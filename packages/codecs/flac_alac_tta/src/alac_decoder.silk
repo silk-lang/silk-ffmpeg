@@ -1,0 +1,325 @@
+/*
+ * ALAC (Apple Lossless Audio Codec) decoder
+ * Copyright (c) 2005 David Hammerton
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/alac.c and alacdsp.c (FFmpeg 9.1).
+import alac_data { ALAC_INFO_SIZE, ALAC_LAYOUTS, ALAC_MAX_CHANNELS, ALAC_PLACES, END, LOW, PAIR }
+import av_bits { BigEndian, BitReader, ByteReader }
+import av_core {
+  AnyDecoder, AudioFrame, CodecParams, Decoder, DECODER_CHANNEL_CONF, DecoderDesc, DecoderOpening, Env, Error, Frame, FrameSink, log2, noMemory,
+  OptionDesc, Packet, Padded, setOptions
+}
+import std.collections.slice { splitAt }
+import std.collections.vec { Vec }
+
+const OPTIONS: [1]OptionDesc = {
+  {
+    .name = "extra_bits_bug", .field = "isBuggy", .help = "Force non-standard decoding process", .kind = .Bool, .usual = .Number(0), .min = 0.0, .max = 1.0
+  },
+}
+struct Options { isBuggy: bool }
+
+/// How the numbers of a frame are coded.
+struct Rice { factor: u32, start: u32, limit: u32 }
+
+/// `ALACContext`
+owned struct AlacDecoder {
+  params: CodecParams,
+  isBuggy: bool,
+  mostSamples: u32,
+  bits: u32,
+  rice: Rice,
+  channels: usize,
+  /// The samples of two channels, then their residuals, then their low bits, `count` for each.
+  memory: Vec<i32>,
+  count: usize,
+}
+
+fn open(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  var options: Options = {}
+  try setOptions<Options>(o.alloc, &mut options, OPTIONS[..], o.options)
+  var params = o.params.share()
+  const extra = params.extra().bytes()
+  if (extra.len < ALAC_INFO_SIZE) return .Err(.InvalidData)
+  // `alac_set_info`
+  var r = ByteReader.new(extra)
+  r.skip(12)
+  const mostSamples = r.be32()
+  if (mostSamples == 0 || mostSamples > 4096 * 4096) return .Err(.InvalidData)
+  r.skip(1)
+  const bits: u32 = r.byte()
+  const factor: u32 = r.byte()
+  const start: u32 = r.byte()
+  const limit: u32 = r.byte()
+  var channels: u32 = r.byte()
+  r.skip(10)
+  const rate = r.be32()
+
+  if (bits == 16) params.sampleFormat = .S16p
+  else if (bits == 20 || bits == 24 || bits == 32) params.sampleFormat = .S32p
+  else return .Err(.PatchWelcome)
+  params.bitsPerRawSample = bits
+  params.sampleRate = rate
+  if (channels < 1) channels = params.layout.channels
+  if (channels < 1) return .Err(.InvalidArgument)
+  if (channels > ALAC_MAX_CHANNELS) return .Err(.PatchWelcome)
+  params.layout = ALAC_LAYOUTS[channels - 1]
+  return AnyDecoder.new<AlacDecoder>(o.alloc, {
+    .params = params, .isBuggy = options.isBuggy, .mostSamples = mostSamples, .bits = bits, .rice = { .factor = factor, .start = start, .limit = limit },
+    .channels = channels, .memory = Vec<i32>.new(o.alloc.asAllocRef()), .count = 0,
+  })
+}
+
+/// `decode_scalar`
+[[gnu::always_inline]]
+fn readNumber(r: &mut BitReader<BigEndian>, k: u32, bits: u32) -> u32 {
+  const x = r.readUnary(0, 9)
+  if (x > 8) return r.readLong(bits)
+  if (k == 1) return x
+  const more = r.show(k)
+  if (more > 1) {
+    r.skip(k)
+    return (x << k) - x + more - 1
+  }
+  r.skip(k - 1)
+  return (x << k) - x
+}
+
+/// `rice_decompress`
+fn readResiduals(in: &mut BitReader<BigEndian>, out: &mut [i32], bits: u32, c: Rice, factor: u32) -> Result<void, Error> {
+  var r = *in
+  var history = c.start
+  var before: u32 = 0
+  for (var i: usize = 0; i < out.len; i++) {
+    if (r.left() <= 0) return .Err(.InvalidData)
+    var k = log2((history >> 9) + 3)
+    if (k > c.limit) k = c.limit
+    const x = readNumber(&mut r, k, bits) + before
+    before = 0
+    out[i] = @cast<i32>(x >> 1) ^ -@cast<i32>(x & 1)
+    history = x > 0xFFFF ? 0xFFFF : history + x * factor - (history * factor >> 9)
+    if (history < 128 && i + 1 < out.len) {
+      // Many zeros can be one number.
+      k = 7 - log2(history) + ((history + 16) >> 6)
+      if (k > c.limit) k = c.limit
+      const size = readNumber(&mut r, k, 16)
+      var zeros: usize = size
+      if (zeros >= out.len - i) zeros = out.len - i - 1
+      for (var j: usize = 0; j < zeros; j++) out[i + 1 + j] = 0
+      i += zeros
+      if (size <= 0xFFFF) before = 1
+      history = 0
+    }
+  }
+  *in = r
+  return .Ok()
+}
+
+fn signOf(v: i32) -> i32 { return v > 0 ? 1 : v < 0 ? -1 : 0 }
+/// `sign_extend`
+[[gnu::always_inline]]
+pub fn narrow(v: i32, bits: u32) -> i32 { return v << (32 - bits) >> (32 - bits) }
+
+/// `lpc_prediction` with an order of 31: each residual is the difference to the sample before.
+fn sum(x: &mut [i32], bits: u32) {
+  for (var i: usize = 1; i < x.len; i++) x[i] = narrow(x[i - 1] + x[i], bits)
+}
+
+/// `lpc_prediction`: the samples from their residuals. The coefficients follow the signal.
+fn predict(residual: &[i32], out: &mut [i32], bits: u32, coefficients: &mut [i16], shift: u32) {
+  const order = coefficients.len
+  if (order == 0 || order == 31) {
+    for (var i: usize = 0; i < out.len; i++) out[i] = residual[i]
+    if (order != 0) sum(out, bits)
+    return
+  }
+  out[0] = residual[0]
+  for (var i: usize = 1; i <= order && i < out.len; i++) out[i] = narrow(out[i - 1] + residual[i], bits)
+  const half = 1i64 << (shift - 1)
+  for (var i = order + 1; i < out.len; i++) {
+    const first = out[i - order - 1]
+    var guess: i32 = 0
+    for (var j: usize = 0; j < order; j++) guess += (out[i - order + j] - first) * coefficients[j]
+    var miss = residual[i]
+    const now = narrow(@cast<i32>((guess + half) >> shift) + first + miss, bits)
+    const way = signOf(miss)
+    for (var j: usize = 0; j < order && miss * way > 0; j++) {
+      const d = first - out[i - order + j]
+      const sign = signOf(d) * way
+      coefficients[j] = @cast<i16>((@cast<i32>(coefficients[j]) - sign) << 16 >> 16)
+      miss -= (d * sign >> shift) * @cast<i32>(j + 1)
+    }
+    out[i] = now
+  }
+}
+
+impl AlacDecoder {
+  /// The two channels of one part of `memory`.
+  fn row(self: &mut Self, part: usize, channel: usize, n: usize) -> &mut [i32] {
+    const at = (2 * part + channel) * self.count
+    return self.memory.asMutSlice()[at..][..n]
+  }
+
+  /// `decode_element`: one channel or two of them, which go to `first` and the one behind it. `known` is how many samples the elements before
+  /// had, or 0.
+  fn decodeElement(self: &mut Self, env: &Env, r: &mut BitReader<BigEndian>, frame: &mut Option<AudioFrame>, first: usize, channels: usize) -> Result<void, Error> {
+    r.skip(16)
+    const hasSize = r.readBit() != 0
+    var extra = r.read(2) << 3
+    const bits = @cast<i32>(self.bits) - @cast<i32>(extra) + @cast<i32>(channels) - 1
+    if (bits > 32) return .Err(.PatchWelcome)
+    if (bits < 1) return .Err(.InvalidData)
+    const isPlain = r.readBit() != 0
+    const samples = hasSize ? r.readLong(32) : self.mostSamples
+    if (samples == 0 || samples > self.mostSamples) return .Err(.InvalidData)
+    if let .Some(f) = &*frame { if (f.samples != samples) return .Err(.InvalidData) }
+    else *frame = .Some(try AudioFrame.new(env.alloc, self.params.sampleFormat, self.params.layout, self.params.sampleRate, samples))
+    const n: usize = samples
+    if (self.count < n) {
+      const missing = 6 * n - self.memory.len()
+      _ = try (self.memory.pushRepeated(0, missing) |> Result.mapErr(noMemory))
+      self.count = n
+    }
+
+    var shift: u32 = 0
+    var weight: u32 = 0
+    if (isPlain) {
+      if (@cast<i64>(r.left()) < @cast<i64>(n * channels) * @cast<i64>(self.bits)) return .Err(.InvalidData)
+      for (var i: usize = 0; i < n; i++) for (var c: usize = 0; c < channels; c++) {
+        const value = r.readSignedLong(self.bits)
+        self.row(0, c, n)[i] = value
+      }
+      extra = 0
+    } else {
+      // `AVERROR(ENOSYS)`
+      if (self.rice.limit == 0) return .Err(.Io(38))
+      shift = r.read(8)
+      weight = r.read(8)
+      if (channels == 2 && weight != 0 && shift > 31) return .Err(.InvalidData)
+      var kinds: [2]u32 = {}
+      var shifts: [2]u32 = {}
+      var factors: [2]u32 = {}
+      var orders: [2]usize = {}
+      var coefficients: [2][32]i16 = {}
+      for (var c: usize = 0; c < channels; c++) {
+        kinds[c] = r.read(4)
+        shifts[c] = r.read(4)
+        factors[c] = r.read(3)
+        orders[c] = r.read(5)
+        if (orders[c] >= self.mostSamples || shifts[c] == 0) return .Err(.InvalidData)
+        for (var i = orders[c]; i > 0;) {
+          i--
+          coefficients[c][i] = @cast<i16>(r.readSigned(16))
+        }
+      }
+      if (extra != 0) {
+        if (@cast<i64>(r.left()) < @cast<i64>(n * channels) * @cast<i64>(extra)) return .Err(.InvalidData)
+        for (var i: usize = 0; i < n; i++) for (var c: usize = 0; c < channels; c++) self.row(2, c, n)[i] = @cast<i32>(r.read(extra))
+      }
+      const width = @cast<u32>(bits)
+      for (var c: usize = 0; c < channels; c++) {
+        const rice = self.rice
+        try readResiduals(r, self.row(1, c, n), width, rice, factors[c] * rice.factor / 4)
+        // It is not in use, as far as anybody knows.
+        if (kinds[c] == 15) sum(self.row(1, c, n), width)
+        const at = self.count
+        const parts = splitAt<i32>(self.memory.asMutSlice(), 2 * at)
+        predict(parts.tail[c * at..][..n], parts.head[c * at..][..n], width, coefficients[c][..orders[c]], shifts[c])
+      }
+    }
+
+    if (extra != 0 && (channels == 1 || self.isBuggy)) self.append(channels, n, extra)
+    if (channels == 2 && weight != 0) {
+      const all = self.memory.asMutSlice()
+      const at = self.count
+      for (var i: usize = 0; i < n; i++) {
+        // `decorrelate_stereo`
+        const b = all[at + i]
+        const a = all[i] - (b * @cast<i32>(weight) >> shift)
+        all[i] = b + a
+        all[at + i] = a
+      }
+    }
+    if (extra != 0 && channels == 2 && !self.isBuggy) self.append(channels, n, extra)
+
+    if let .Some(f) = &mut *frame {
+      const up = self.bits == 20 ? 12u32 : self.bits == 24 ? 8u32 : 0u32
+      const bits = self.bits
+      for (var c: usize = 0; c < channels; c++) {
+        const from = self.row(0, c, n)
+        if (bits == 16) {
+          if let .Some(p) = f.samplePlanesMut<i16>() {
+            const to = p.row(first + c)
+            for (var i: usize = 0; i < n; i++) to[i] = @cast<i16>(from[i] << 16 >> 16)
+          }
+        } else if let .Some(p) = f.samplePlanesMut<i32>() {
+          const to = p.row(first + c)
+          for (var i: usize = 0; i < n; i++) to[i] = from[i] << up
+        }
+      }
+    }
+    return .Ok()
+  }
+
+  /// `append_extra_bits`
+  fn append(self: &mut Self, channels: usize, n: usize, bits: u32) {
+    const all = self.memory.asMutSlice()
+    for (var c: usize = 0; c < channels; c++) {
+      const low = (4 + c) * self.count
+      const at = c * self.count
+      for (var i: usize = 0; i < n; i++) all[at + i] = all[at + i] << bits | all[low + i]
+    }
+  }
+}
+
+impl Decoder for AlacDecoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+
+  /// `alac_decode_frame`
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    var r = try BitReader<BigEndian>.new(data)
+    var frame: Option<AudioFrame> = .None
+    var at: usize = 0
+    var hasEnd = false
+    while (r.left() >= 3) {
+      const element = r.read(3)
+      if (element == END) {
+        hasEnd = true
+        break
+      }
+      if (element > PAIR && element != LOW) return .Err(.PatchWelcome)
+      const channels: usize = element == PAIR ? 2 : 1
+      if (at + channels > self.channels || ALAC_PLACES[self.channels - 1][at] + channels > self.channels) return .Err(.InvalidData)
+      const done = self.decodeElement(env, &mut r, &mut frame, ALAC_PLACES[self.channels - 1][at], channels)
+      if let .Err(e) = done { if (r.left() != 0) return .Err(e) }
+      at += channels
+    }
+    if (!hasEnd) return .Err(.InvalidData)
+    if (at == self.channels) if let .Some(f) = frame { try out.frame(.Audio(f)) }
+    return .Ok(data.len())
+  }
+
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn flush(self: &mut Self) {}
+}
+
+pub const ALAC_DECODER: DecoderDesc = {
+  .name = "alac", .codec = .Alac, .license = 0, .flags = DECODER_CHANNEL_CONF, .options = OPTIONS[..], .filters = "", .open = open,
+}
