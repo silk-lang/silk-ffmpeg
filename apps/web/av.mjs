@@ -74,7 +74,6 @@ export class Module {
     const guard = (f) => { try { return f() } catch (e) { m.#error = e; return -5 } }
     const read = (id, offset, to, n) => m.#files[id].read(Number(offset), n)
     const env = {
-      growMemory: (pages) => { try { return m.#x.memory.grow(pages) } catch { return -1 } },
       hostLog: (p, n) => { m.#log.push(text(p, n)); return 0 },
       hostOpen: (p, n, forWriting) => {
         const path = text(p, n)
