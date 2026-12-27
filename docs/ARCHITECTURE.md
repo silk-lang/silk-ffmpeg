@@ -94,7 +94,7 @@ One decoder of a package cannot be chosen yet, since a package gives its descrip
 
 ## 5. From file to frame
 
-1. `findFormat` skips an ID3 tag, reads the start of the input and asks each `probe`, with FFmpeg's rules: the best score wins, a tie finds nothing.
+1. `findFormat` looks behind any ID3 tags and asks each `probe`, with FFmpeg's rules: the best score wins, a tie finds nothing.
 2. `open` of the demuxer reads the header and says which streams there are.
 3. `next` gives packets. `Decoding` finds the decoder for the stream and sends each packet through it, coming back with the rest while bytes are left.
 4. Frames go to a sink: an encoder and a muxer in `transcode`, a queue in `Player`.
