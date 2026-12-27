@@ -1,0 +1,872 @@
+/*
+ * Copyright (C) 2001-2011 Michael Niedermayer <michaelni@gmx.at>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libswscale/swscale_unscaled.c (FFmpeg 9.1): conversions between pictures of the same size that need no weights. C goes on as if a
+// row had the next bytes too where a width does not suit. Here such bytes are neither read nor written.
+import av_core { clipU8, copyBytes, Error, nearest, PixelFormat }
+import bayer { colorBayer }
+import blend { blendAlpha }
+import formats {
+  depthOf, hasAlpha, hasSwappedChroma, infoOf, is16Bits, isAnyRgb, isBayer, isBigEndian, isFloat, isGray, isHalfFloat, isMoreThan8Bits, isPacked,
+  isPackedRgb, isPlanarRgb, isPlanarYuv, isSemiPlanarYuv, usesPalette
+}
+import av_core { bitsPerPixel }
+import image { Image, ImageMut }
+import input { paletteColor }
+import output { DITHER_AUTO, DITHER_BAYER, DITHER_NONE }
+import quick_rgb { isQuick, paintQuick }
+import rgb_rows { chromaFromBgr, isAyuv, lumaFromBgr, Shuffle, shuffleFor, shuffleRow }
+import setup { ACCURATE_ROUND, BIT_EXACT, Setup }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.num { bswap16, bswap32 }
+import view { Big, filled, Little, numbers, numbersMut, order, order32 }
+import weights { SCALE_FAST_BILINEAR, SCALE_POINT }
+import yuv_to_rgb { RgbTables }
+
+/// The functions that `convert_unscaled` can be.
+pub enum Way {
+  /// `ff_sws_alphablendaway`.
+  Blend,
+  /// `packedCopyWrapper`.
+  CopyPacked,
+  /// `planarCopyWrapper`.
+  CopyPlanes,
+  /// `planarToNv12Wrapper` and `planarToNv24Wrapper`.
+  JoinChroma,
+  /// `nv12ToPlanarWrapper` and `nv24ToPlanarWrapper`.
+  SplitChroma,
+  /// `nv24ToYuv420Wrapper`.
+  ShrinkChroma,
+  /// `ff_yuv2rgb_get_func_ptr`.
+  QuickRgb,
+  /// `planarToP01xWrapper` and `planar8ToP01xleWrapper`.
+  HighBits,
+  /// `yvu9ToYv12Wrapper`.
+  GrowChroma,
+  /// `bgr24ToYv12Wrapper`.
+  FromBgr,
+  /// `rgbToRgbWrapper`.
+  Shuffle,
+  /// `planarRgbToplanarRgbWrapper`.
+  CopyRgbPlanes,
+  /// `planarRgbToRgbWrapper` and `planarRgbaToRgbWrapper`.
+  JoinRgb,
+  /// `planarRgb16ToRgb16Wrapper`.
+  JoinRgb16,
+  /// `rgbToPlanarRgbWrapper` and `rgbToPlanarRgbaWrapper`.
+  SplitRgb,
+  /// `Rgb16ToPlanarRgb16Wrapper`.
+  SplitRgb16,
+  /// `bayer_to_rgb24_wrapper` and so on.
+  Bayer,
+  /// `bswap_16bpc` and `bswap_32bpc`.
+  Swap16,
+  Swap32,
+  /// `palToRgbWrapper` and `palToGbrpWrapper`.
+  Palette,
+  /// `planarToYuy2Wrapper`, `yuv422pToUyvyWrapper` and so on.
+  JoinYuv,
+  /// `yuyvToYuv420Wrapper`, `uyvyToYuv422Wrapper` and so on.
+  SplitYuv,
+  /// `uint_y_to_float_y_wrapper` and `float_y_to_uint_y_wrapper`.
+  GrayToFloat,
+  FloatToGray,
+}
+
+/// A conversion without weights, with what it needs beside the pictures.
+pub owned struct Direct {
+  way: Way, shuffle: Option<Shuffle>, tables: Option<RgbTables>, factors: [9]i32, room: Vec<u8>
+}
+
+fn isByteRgb(f: PixelFormat) -> bool { return match f { .Argb | .Rgba | .Abgr | .Bgra | .Rgb24 | .Bgr24 => true, _ => false } }
+
+fn isRgb16(f: PixelFormat) -> bool {
+  return match f {
+    .Rgb48le | .Rgb48be | .Bgr48le | .Bgr48be | .Rgba64le | .Rgba64be | .Bgra64le | .Bgra64be => true, _ => false
+  }
+}
+
+fn isTenBitRgb(f: PixelFormat) -> bool { return f == PixelFormat.X2rgb10le || f == PixelFormat.X2bgr10le }
+
+fn isPlanarGray(f: PixelFormat) -> bool { return isGray(f) && !hasAlpha(f) }
+
+/// The planar formats of RGB with 9 to 16 bits in the low part of a number.
+fn isPlainRgbPlanes(f: PixelFormat) -> bool {
+  return isPlanarRgb(f) && !isFloat(f) && depthOf(f) > 8 && infoOf(f).components[0].shift == 0
+}
+
+/// One of the pairs of `ff_get_unscaled_swscale` that differ only in the order of bytes.
+fn isSwap16(f: PixelFormat, to: PixelFormat) -> bool {
+  if (f == to || isBigEndian(f) == isBigEndian(to)) return false
+  const name = infoOf(f).name
+  const other = infoOf(to).name
+  if (name.len != other.len || name.len < 3 || !(name[..name.len - 2] == other[..name.len - 2])) return false
+  const n = name[..name.len - 2]
+  // The other formats with numbers of 16 bits are planar and go another way, or C has no function for them.
+  return !isFloat(f) && !(n == "x2rgb10") && !(n == "x2bgr10") && !(n == "y210") && !(n == "y212") && !(n == "y216") && !(n == "xv30") && !(n == "v30x")
+}
+
+/// `ff_get_unscaled_swscale`, from the end to the beginning, because there the last function that suits wins. `drop` is `vChrDrop`.
+fn wayFor(s: &Setup, drop: u32, hasShuffle: bool) -> Option<Way> {
+  const from = s.from
+  const to = s.to
+  const isQuickAndDirty = (s.flags & (SCALE_FAST_BILINEAR | SCALE_POINT)) != 0
+  const isFrom420 = from == PixelFormat.Yuv420p || from == PixelFormat.Yuva420p
+  const isTo420 = to == PixelFormat.Yuv420p || to == PixelFormat.Yuva420p
+  const isFromPacked = from == PixelFormat.Yuyv422 || from == PixelFormat.Uyvy422
+  const isToPacked = to == PixelFormat.Yuyv422 || to == PixelFormat.Uyvy422
+  const a = infoOf(from)
+  const b = infoOf(to)
+
+  const isLikeNumber = isFloat(from) == isFloat(to) && isHalfFloat(from) == isHalfFloat(to)
+  const isLikeChroma = a.log2ChromaWidth == b.log2ChromaWidth && a.log2ChromaHeight + drop == @cast<u32>(b.log2ChromaHeight) &&
+    isSemiPlanarYuv(from) == isSemiPlanarYuv(to) && hasSwappedChroma(from) == hasSwappedChroma(to)
+  if (
+    from == to || isFrom420 && isTo420 ||
+    isLikeNumber && (isPlanarYuv(from) && isPlanarGray(to) || isPlanarYuv(to) && isPlanarGray(from) || isPlanarGray(to) && isPlanarGray(from) ||
+    isPlanarYuv(from) && isPlanarYuv(to) && isLikeChroma)
+  ) return .Some(isPacked(from) ? .CopyPacked : .CopyPlanes)
+
+  if (to == PixelFormat.Yuv420p && (from == PixelFormat.Nv24 || from == PixelFormat.Nv42)) return .Some(.ShrinkChroma)
+  if (isFromPacked && (isTo420 || to == PixelFormat.Yuv422p)) return .Some(.SplitYuv)
+  if (isToPacked && (isFrom420 && isQuickAndDirty || from == PixelFormat.Yuv422p)) return .Some(.JoinYuv)
+  if (from == PixelFormat.Grayf32le && to == PixelFormat.Gray) return .Some(.FloatToGray)
+  if (from == PixelFormat.Gray && to == PixelFormat.Grayf32le) return .Some(.GrayToFloat)
+  if (usesPalette(from) && (isByteRgb(to) || to == PixelFormat.Gbrp || to == PixelFormat.Gbrap)) return .Some(.Palette)
+  if (from != to && isFloat(from) && depthOf(from) == 32 && isPlanarRgb(from) && isSwapOf(from, to)) return .Some(.Swap32)
+  if (isSwap16(from, to)) return .Some(.Swap16)
+  if (isBayer(from)) return isBayer(to) ? .None : .Some(.Bayer)
+  if (depthOf(from) == 8 && isPackedRgb(from) && (to == PixelFormat.Gbrp || to == PixelFormat.Gbrap)) return .Some(.SplitRgb)
+  if (depthOf(from) >= 10 && isPlanarRgb(from) && !isFloat(from) && isTenBitRgb(to)) return .Some(.JoinRgb16)
+  if (isPlainRgbPlanes(from) && isRgb16(to)) return .Some(.JoinRgb16)
+  if (depthOf(to) >= 10 && isPlanarRgb(to) && !isFloat(to) && isTenBitRgb(from)) return .Some(.SplitRgb16)
+  if (isRgb16(from) && isPlainRgbPlanes(to)) return .Some(.SplitRgb16)
+  if ((from == PixelFormat.Gbrp || from == PixelFormat.Gbrap) && isByteRgb(to)) return .Some(.JoinRgb)
+  if (
+    isPlanarRgb(from) && isPlanarRgb(to) && !isFloat(from) && !isFloat(to) && depthOf(from) == depthOf(to) && depthOf(from) != 9 &&
+    a.components[0].shift == 0 && b.components[0].shift == 0 && isBigEndian(from) == isBigEndian(to) && hasAlpha(from) != hasAlpha(to)
+  ) return .Some(.CopyRgbPlanes)
+  const needsDither = isAnyRgb(to) && bitsPerPixel(b) < 24 && (bitsPerPixel(b) < bitsPerPixel(a) || !isAnyRgb(from))
+  if (hasShuffle && (isAyuv(from) || !needsDither || isQuickAndDirty)) return .Some(.Shuffle)
+  if (from == PixelFormat.Bgr24 && isTo420 && (s.flags & ACCURATE_ROUND) == 0 && (s.width & 1) == 0) return .Some(.FromBgr)
+  if (from == PixelFormat.Yuv410p && isTo420 && (s.height & 3) == 0 && (s.flags & BIT_EXACT) == 0) return .Some(.GrowChroma)
+  if (isFrom420 && (to == PixelFormat.P010le || to == PixelFormat.P016le)) return .Some(.HighBits)
+  if ((to == PixelFormat.P010le || to == PixelFormat.P016le) && isDeep420(from)) return .Some(.HighBits)
+  if (
+    (isFrom420 || from == PixelFormat.Yuv422p) && isAnyRgb(to) && (s.flags & ACCURATE_ROUND) == 0 &&
+    (s.dither == DITHER_BAYER || s.dither == DITHER_AUTO) && (s.height & 1) == 0
+  ) return isQuick(to) ? .Some(.QuickRgb) : .None
+  if (to == PixelFormat.Yuv444p && (from == PixelFormat.Nv24 || from == PixelFormat.Nv42)) return .Some(.SplitChroma)
+  if (to == PixelFormat.Yuv420p && (from == PixelFormat.Nv12 || from == PixelFormat.Nv21)) return .Some(.SplitChroma)
+  if ((from == PixelFormat.Yuv444p || from == PixelFormat.Yuva444p) && (to == PixelFormat.Nv24 || to == PixelFormat.Nv42)) {
+    return .Some(.JoinChroma)
+  }
+  if (isFrom420 && (to == PixelFormat.Nv12 || to == PixelFormat.Nv21)) return .Some(.JoinChroma)
+  return .None
+}
+
+fn isDeep420(f: PixelFormat) -> bool {
+  return match f {
+    .Yuv420p10le | .Yuva420p10le | .Yuv420p12le | .Yuv420p14le | .Yuv420p16le | .Yuva420p16le => true,
+    _ => false,
+  }
+}
+
+/// Whether two formats differ only in the order of bytes.
+fn isSwapOf(f: PixelFormat, to: PixelFormat) -> bool {
+  const name = infoOf(f).name
+  const other = infoOf(to).name
+  return isBigEndian(f) != isBigEndian(to) && name.len == other.len && name.len > 2 && name[..name.len - 2] == other[..name.len - 2]
+}
+
+pub fn blendWay(a: SyncAllocRef) -> Direct { return { .Blend, .None, .None, {}, Vec<u8>.new(a.asAllocRef()) } }
+
+/// `None` when only weights do.
+pub fn directFor(a: SyncAllocRef, s: &Setup, drop: u32) -> Result<Option<Direct>, Error> {
+  const shuffle = shuffleFor(s.from, s.to, s.flags)
+  const way = match wayFor(s, drop, match &shuffle { .Some(_) => true, .None => false }) { .Some(w) => w, .None => { return .Ok(.None) } }
+  // C stops the program for a pattern of one row.
+  if (isBayer(s.from) && s.from != s.to && !isBayer(s.to) && s.height < 2) return .Err(.InvalidArgument)
+  const room: usize = isBayer(s.from) && s.to == PixelFormat.Yuv420p ? 6 * ((@cast<usize>(s.width) + 1) & ~1usize) : 0
+  return .Ok(.Some({ way, shuffle, .None, {}, try filled(a, room, 0u8) }))
+}
+
+impl Direct {
+  /// The tables and factors that depend on the matrices.
+  pub fn setColors(self: &mut Self, a: SyncAllocRef, s: &Setup, matrix: &[4]i32, factors: &[9]i32) -> Result<void, Error> {
+    self.factors = *factors
+    if (match self.way { .QuickRgb => true, _ => false }) self.tables = try RgbTables.new(a, s.to, s.from, matrix, s.isFromFull)
+    return .Ok()
+  }
+}
+
+/// Converts a whole picture.
+pub fn runDirect(c: &mut Direct, s: &Setup, source: &Image, out: &mut ImageMut) {
+  // The setup calls a format without alpha by the name of the one that has it in the same bytes.
+  var picture = *source
+  picture.format = s.from
+  const from = &picture
+  out.format = s.to
+  match c.way {
+    .Blend => blendAlpha(from, out, s.blend),
+    .CopyPacked => copyPlane(from, out, 0),
+    .CopyPlanes => copyPlanes(s, from, out),
+    .JoinChroma => {
+      copyPlane(from, out, 0)
+      const u: usize = hasSwappedChroma(out.format) ? 2 : 1
+      for (var y: usize = 0; y < out.planes[1].height(); y++) joinPairs(out.row(1, y), from.row(u, y), from.row(3 - u, y))
+    },
+    .SplitChroma => {
+      copyPlane(from, out, 0)
+      const u: usize = hasSwappedChroma(from.format) ? 1 : 0
+      for (var y: usize = 0; y < out.planes[1].height(); y++) {
+        everySecond(out.row(1, y), from.row(1, y), u)
+        everySecond(out.row(2, y), from.row(1, y), 1 - u)
+      }
+    },
+    .ShrinkChroma => {
+      copyPlane(from, out, 0)
+      const u: usize = hasSwappedChroma(from.format) ? 1 : 0
+      for (var y: usize = 0; 2 * y < from.height; y++) {
+        const above = from.row(1, 2 * y)
+        const below = from.row(1, 2 * y + 1 < from.height ? 2 * y + 1 : 2 * y)
+        meanOfFour(out.row(1, y)[..from.width / 2], above, below, u)
+        meanOfFour(out.row(2, y)[..from.width / 2], above, below, 1 - u)
+      }
+    },
+    .QuickRgb => { if let .Some(t) = &c.tables { paintQuick(t, from, out) } },
+    .HighBits => toHighBits(from, out),
+    .GrowChroma => {
+      copyPlane(from, out, 0)
+      growPlane(from, out, 1)
+      growPlane(from, out, 2)
+      fillBytes(out, 3, 255)
+    },
+    .FromBgr => {
+      for (var y: usize = 0; y < from.height; y++) lumaFromBgr(out.row(0, y), from.row(0, y), &c.factors)
+      for (var y: usize = 0; y < from.height; y += 2) {
+        const o = out.rows(y, y / 2)
+        chromaFromBgr(o.second, o.third, from.row(0, y), from.row(0, y + 1 < from.height ? y + 1 : y), &c.factors)
+      }
+      fillBytes(out, 3, 255)
+    },
+    .Shuffle => {
+      if let .Some(k) = &c.shuffle {
+        for (var y: usize = 0; y < from.height; y++) shuffleRow(k, out.row(0, y), from.row(0, y), from.width)
+      }
+    },
+    .CopyRgbPlanes => {
+      for (var p: usize = 0; p < 3; p++) copyPlane(from, out, p)
+      if (hasAlpha(out.format)) fillPlane(out, 3, true)
+    },
+    .JoinRgb => {
+      const to = out.format
+      for (var y: usize = 0; y < from.height; y++) joinRgb(out.row(0, y), from, y, to)
+    },
+    .JoinRgb16 => {
+      if (isBigEndian(from.format)) joinRgb16<Big>(from, out)
+      else joinRgb16<Little>(from, out)
+    },
+    .SplitRgb => {
+      for (var y: usize = 0; y < from.height; y++) splitRgb(out, from.row(0, y), y, from.format)
+    },
+    .SplitRgb16 => {
+      if (isTenBitRgb(from.format)) splitTens(from, out)
+      else if (isBigEndian(from.format)) splitRgb16<Big>(from, out)
+      else splitRgb16<Little>(from, out)
+    },
+    .Bayer => colorBayer(from, out, &c.factors, c.room.asMutSlice()),
+    .Swap16 => {
+      for (var p: usize = 0; p < 4; p++) {
+        for (var y: usize = 0; y < out.planes[p].height(); y++) {
+          const d = numbersMut<u16>(out.row(p, y))
+          const r = numbers<u16>(from.row(p, y))
+          for (var i: usize = 0; i < d.len; i++) d[i] = bswap16(r[i])
+        }
+      }
+    },
+    .Swap32 => {
+      for (var p: usize = 0; p < 4; p++) {
+        for (var y: usize = 0; y < out.planes[p].height(); y++) swap32(numbersMut<u32>(out.row(p, y)), numbers<u32>(from.row(p, y)))
+      }
+    },
+    .Palette => paintPalette(from, out),
+    .JoinYuv => {
+      const down: u32 = infoOf(from.format).log2ChromaHeight
+      const isLumaFirst = out.format == PixelFormat.Yuyv422
+      for (var y: usize = 0; y < from.height; y++) {
+        joinYuv(out.row(0, y), from.row(0, y), from.row(1, y >> down), from.row(2, y >> down), isLumaFirst)
+      }
+    },
+    .SplitYuv => {
+      const luma: usize = from.format == PixelFormat.Yuyv422 ? 0 : 1
+      for (var y: usize = 0; y < from.height; y++) everySecond(out.row(0, y), from.row(0, y), luma)
+      if (infoOf(out.format).log2ChromaHeight == 0) {
+        for (var y: usize = 0; y < from.height; y++) {
+          everyFourth(out.row(1, y), from.row(0, y), 1 - luma)
+          everyFourth(out.row(2, y), from.row(0, y), 3 - luma)
+        }
+        return
+      }
+      // The chroma of a last row that is alone stays as it is.
+      for (var y: usize = 0; 2 * y + 1 < from.height; y++) {
+        meanOfTwo(out.row(1, y), from.row(0, 2 * y), from.row(0, 2 * y + 1), 1 - luma)
+        meanOfTwo(out.row(2, y), from.row(0, 2 * y), from.row(0, 2 * y + 1), 3 - luma)
+      }
+      fillBytes(out, 3, 255)
+    },
+    .GrayToFloat => {
+      for (var y: usize = 0; y < from.height; y++) {
+        const d = numbersMut<f32>(out.row(0, y))
+        const r = from.row(0, y)
+        for (var i: usize = 0; i < d.len; i++) d[i] = @cast<f32>(r[i]) * (1.0f32 / 255.0f32)
+      }
+    },
+    .FloatToGray => {
+      for (var y: usize = 0; y < from.height; y++) {
+        const d = out.row(0, y)
+        const r = numbers<f32>(from.row(0, y))
+        for (var i: usize = 0; i < d.len; i++) d[i] = @cast<u8>(clipU8(rounded(255.0f32 * r[i])))
+      }
+    },
+  }
+}
+
+/// `lrintf`, cut to 32 bits as C does.
+fn rounded(v: f32) -> i32 {
+  const f = @cast<f64>(v)
+  if (!(f >= -0x1p63 && f < 0x1p63)) return 0
+  return @cast<i32>(nearest(f))
+}
+
+fn copyPlane(from: &Image, out: &mut ImageMut, p: usize) {
+  for (var y: usize = 0; y < out.planes[p].height(); y++) {
+    const d = out.row(p, y)
+    copyBytes(d, from.row(p, y)[..d.len])
+  }
+}
+
+/// `fillPlane`. A plane that is not there has no rows.
+fn fillBytes(out: &mut ImageMut, p: usize, v: u8) {
+  for (var y: usize = 0; y < out.planes[p].height(); y++) {
+    const d = out.row(p, y)
+    for (var i: usize = 0; i < d.len; i++) d[i] = v
+  }
+}
+
+/// `fillPlane` or `fillPlane16`, with chroma that has no color or alpha that nothing shines through.
+fn fillPlane(out: &mut ImageMut, p: usize, isAlpha: bool) {
+  if (depthOf(out.format) <= 8 || depthOf(out.format) > 16) {
+    fillBytes(out, p, isAlpha ? 255 : 128)
+    return
+  }
+  const bits: u32 = infoOf(out.format).components[p].depth
+  const v = @cast<u16>(isAlpha ? 0xFFFFu32 >> (16 - bits) : 1u32 << (bits - 1))
+  const o = isBigEndian(out.format) ? bswap16(v) : v
+  for (var y: usize = 0; y < out.planes[p].height(); y++) {
+    const d = numbersMut<u16>(out.row(p, y))
+    for (var i: usize = 0; i < d.len; i++) d[i] = o
+  }
+}
+
+fn swap32(d: &mut [u32], s: &[u32]) {
+  for (var i: usize = 0; i < d.len; i++) d[i] = bswap32(s[i])
+}
+
+/// `interleaveBytes_c`.
+fn joinPairs(d: &mut [u8], a: &[u8], b: &[u8]) {
+  for (var i: usize = 0; 2 * i + 1 < d.len; i++) {
+    d[2 * i] = a[i]
+    d[2 * i + 1] = b[i]
+  }
+}
+
+/// `deinterleaveBytes_c`, `extract_even_c`, `extract_odd2_c` and `extract_even2_c`, each for one of the outputs.
+fn everySecond(d: &mut [u8], s: &[u8], at: usize) {
+  for (var i: usize = 0; i < d.len; i++) d[i] = s[2 * i + at]
+}
+fn everyFourth(d: &mut [u8], s: &[u8], at: usize) {
+  for (var i: usize = 0; i < d.len; i++) d[i] = s[4 * i + at]
+}
+
+/// `extract_odd2avg_c` and `extract_even2avg_c`.
+fn meanOfTwo(d: &mut [u8], a: &[u8], b: &[u8], at: usize) {
+  for (var i: usize = 0; i < d.len; i++) d[i] = @cast<u8>((@cast<u32>(a[4 * i + at]) + b[4 * i + at] + 1) >> 1)
+}
+
+/// `nv24_to_yuv420p_chroma`.
+fn meanOfFour(d: &mut [u8], a: &[u8], b: &[u8], at: usize) {
+  for (var i: usize = 0; i < d.len; i++) {
+    d[i] = @cast<u8>((@cast<u32>(a[4 * i + at]) + a[4 * i + at + 2] + b[4 * i + at] + b[4 * i + at + 2]) >> 2)
+  }
+}
+
+/// `yuvPlanartoyuy2_c` and `yuvPlanartouyvy_c`, for one row.
+fn joinYuv(d: &mut [u8], y: &[u8], u: &[u8], v: &[u8], isLumaFirst: bool) {
+  const luma: usize = isLumaFirst ? 0 : 1
+  for (var i: usize = 0; 2 * i < y.len; i++) {
+    const p = d[4 * i..][..4]
+    p[luma] = y[2 * i]
+    p[2 + luma] = y[2 * i + 1 < y.len ? 2 * i + 1 : 2 * i]
+    p[1 - luma] = u[i]
+    p[3 - luma] = v[i]
+  }
+}
+
+fn toHighBits(from: &Image, out: &mut ImageMut) {
+  const pairs = from.width / 2
+  if (depthOf(from.format) == 8) {
+    for (var y: usize = 0; y < from.height; y++) {
+      const d = numbersMut<u16>(out.row(0, y))
+      const s = from.row(0, y)
+      for (var i: usize = 0; i < d.len; i++) d[i] = @cast<u16>(s[i]) << 8
+    }
+    for (var y: usize = 0; 2 * y < from.height; y++) {
+      const d = numbersMut<u16>(out.row(1, y))
+      const u = from.row(1, y)
+      const v = from.row(2, y)
+      for (var i: usize = 0; i < pairs; i++) {
+        d[2 * i] = @cast<u16>(u[i]) << 8
+        d[2 * i + 1] = @cast<u16>(v[i]) << 8
+      }
+    }
+    return
+  }
+  const shift = 16 - depthOf(from.format)
+  for (var y: usize = 0; y < from.height; y++) {
+    const d = numbersMut<u16>(out.row(0, y))
+    const s = numbers<u16>(from.row(0, y))
+    for (var i: usize = 0; i < d.len; i++) d[i] = s[i] << shift
+  }
+  for (var y: usize = 0; 2 * y < from.height; y++) {
+    const d = numbersMut<u16>(out.row(1, y))
+    const u = numbers<u16>(from.row(1, y))
+    const v = numbers<u16>(from.row(2, y))
+    for (var i: usize = 0; i < pairs; i++) {
+      d[2 * i] = u[i] << shift
+      d[2 * i + 1] = v[i] << shift
+    }
+  }
+}
+
+/// `planar2x_c`.
+fn growPlane(from: &Image, out: &mut ImageMut, p: usize) {
+  const rows = from.height >> 2
+  if (rows == 0) return
+  growRow(out.row(p, 0), from.row(p, 0), from.row(p, 0))
+  for (var y: usize = 1; y < rows; y++) {
+    const above = from.row(p, y - 1)
+    const below = from.row(p, y)
+    growRow(out.row(p, 2 * y - 1), above, below)
+    growRow(out.row(p, 2 * y), below, above)
+  }
+  growRow(out.row(p, 2 * rows - 1), from.row(p, rows - 1), from.row(p, rows - 1))
+}
+
+/// The numbers between those of `near`, each with one part of the number of `far` on the other side of it.
+fn growRow(d: &mut [u8], near: &[u8], far: &[u8]) {
+  const w = near.len
+  d[0] = @cast<u8>((3 * @cast<u32>(near[0]) + far[0]) >> 2)
+  for (var x: usize = 0; x + 1 < w; x++) {
+    d[2 * x + 1] = @cast<u8>((3 * @cast<u32>(near[x]) + far[x + 1]) >> 2)
+    if (2 * x + 2 < d.len) d[2 * x + 2] = @cast<u8>((3 * @cast<u32>(near[x + 1]) + far[x]) >> 2)
+  }
+  if (2 * w - 1 < d.len) d[2 * w - 1] = @cast<u8>((3 * @cast<u32>(near[w - 1]) + far[w - 1]) >> 2)
+}
+
+/// Where red, green, blue and alpha are in a pixel of bytes.
+fn bytePlaces(f: PixelFormat) -> [4]usize {
+  match f {
+    .Argb => { return { 1, 2, 3, 0 } },
+    .Abgr => { return { 3, 2, 1, 0 } },
+    .Bgra | .Bgr24 => { return { 2, 1, 0, 3 } },
+    _ => { return { 0, 1, 2, 3 } },
+  }
+}
+
+/// `gbr24ptopacked24`, `gbr24ptopacked32` and `gbraptopacked32`.
+fn joinRgb(d: &mut [u8], from: &Image, y: usize, to: PixelFormat) {
+  const g = from.row(0, y)
+  const b = from.row(1, y)
+  const r = from.row(2, y)
+  const at = bytePlaces(to)
+  const n: usize = infoOf(to).components[0].step
+  const red = at[0]
+  const green = at[1]
+  const blue = at[2]
+  for (var i: usize = 0; i < g.len; i++) {
+    d[n * i + red] = r[i]
+    d[n * i + green] = g[i]
+    d[n * i + blue] = b[i]
+  }
+  if (n == 3) return
+  const alpha = at[3]
+  if (hasAlpha(from.format)) {
+    const a = from.row(3, y)
+    for (var i: usize = 0; i < a.len; i++) d[4 * i + alpha] = a[i]
+  } else for (var i: usize = 0; i < g.len; i++) d[4 * i + alpha] = 255
+}
+
+/// `packedtogbr24p`, `packed24togbrap` and `packed32togbrap`.
+fn splitRgb(out: &mut ImageMut, s: &[u8], y: usize, from: PixelFormat) {
+  const at = bytePlaces(from)
+  const n: usize = infoOf(from).components[0].step
+  const o = out.rows(y, y)
+  const red = at[0]
+  const green = at[1]
+  const blue = at[2]
+  for (var i: usize = 0; i < o.first.len; i++) {
+    o.first[i] = s[n * i + green]
+    o.second[i] = s[n * i + blue]
+    o.third[i] = s[n * i + red]
+  }
+  const alpha = at[3]
+  for (var i: usize = 0; i < o.fourth.len; i++) o.fourth[i] = n == 4 ? s[4 * i + alpha] : 255
+}
+
+fn isBlueFirst(f: PixelFormat) -> bool {
+  return match f { .Bgr48le | .Bgr48be | .Bgra64le | .Bgra64be | .X2bgr10le => true, _ => false }
+}
+
+/// `gbr16ptopacked16` and `gbr16ptopacked30`.
+fn joinRgb16<O>(from: &Image, out: &mut ImageMut) {
+  const bits = depthOf(from.format)
+  const first: usize = isBlueFirst(out.format) ? 1 : 2
+  if (isTenBitRgb(out.format)) {
+    const shift = bits + infoOf(from.format).components[0].shift - 10
+    for (var y: usize = 0; y < from.height; y++) {
+      const d = numbersMut<u32>(out.row(0, y))
+      const a = numbers<u16>(from.row(first, y))
+      const b = numbers<u16>(from.row(0, y))
+      const c = numbers<u16>(from.row(3 - first, y))
+      for (var i: usize = 0; i < d.len; i++) {
+        d[i] = (3u32 << 30) + (@cast<u32>(order<O>(a[i]) >> shift) << 20) + (@cast<u32>(order<O>(b[i]) >> shift) << 10) + (order<O>(c[i]) >> shift)
+      }
+    }
+    return
+  }
+  const isBig = isBigEndian(out.format)
+  const up = 16 - bits
+  const down = 2 * (bits - 8)
+  const n: usize = infoOf(out.format).componentCount
+  for (var y: usize = 0; y < from.height; y++) {
+    const d = numbersMut<u16>(out.row(0, y))
+    for (var p: usize = 0; p < n; p++) {
+      const s = numbers<u16>(from.row(p == 0 ? first : p == 1 ? 0 : p == 2 ? 3 - first : 3, y))
+      if (s.len == 0) {
+        for (var i: usize = 0; i < from.width; i++) d[n * i + p] = 0xFFFF
+        continue
+      }
+      for (var i: usize = 0; i < s.len; i++) {
+        const v: u32 = order<O>(s[i])
+        const o = @cast<u16>(v << up | v >> down)
+        d[n * i + p] = isBig ? bswap16(o) : o
+      }
+    }
+  }
+}
+
+/// `packed16togbra16`.
+fn splitRgb16<O>(from: &Image, out: &mut ImageMut) {
+  const shift = 16 - depthOf(out.format)
+  const isBig = isBigEndian(out.format)
+  const n: usize = infoOf(from.format).componentCount
+  const red: usize = isBlueFirst(from.format) ? 2 : 0
+  const most = 0xFFFFu16 >> shift
+  for (var p: usize = 0; p < infoOf(out.format).componentCount; p++) {
+    // Green, blue, red and alpha.
+    const at: usize = p == 0 ? 1 : p == 1 ? 2 - red : p == 2 ? red : 3
+    for (var y: usize = 0; y < from.height; y++) {
+      const d = numbersMut<u16>(out.row(p, y))
+      const s = numbers<u16>(from.row(0, y))
+      if (at >= n) {
+        for (var i: usize = 0; i < d.len; i++) d[i] = isBig ? bswap16(most) : most
+        continue
+      }
+      for (var i: usize = 0; i < d.len; i++) {
+        const v = order<O>(s[n * i + at]) >> shift
+        d[i] = isBig ? bswap16(v) : v
+      }
+    }
+  }
+}
+
+/// `packed30togbra10`.
+fn splitTens(from: &Image, out: &mut ImageMut) {
+  const bits = depthOf(out.format)
+  const shift: u32 = infoOf(out.format).components[0].shift
+  const isBig = isBigEndian(out.format)
+  const up = bits - 10
+  const down = 10 - up
+  const red: u32 = isBlueFirst(from.format) ? 0 : 20
+  const most = @cast<u16>((1u32 << bits) - 1)
+  for (var p: usize = 0; p < infoOf(out.format).componentCount; p++) {
+    const at: u32 = p == 0 ? 10 : p == 1 ? 20 - red : red
+    for (var y: usize = 0; y < from.height; y++) {
+      const d = numbersMut<u16>(out.row(p, y))
+      if (p == 3) {
+        // C shifts what already has its bytes turned.
+        for (var i: usize = 0; i < d.len; i++) d[i] = (isBig ? bswap16(most) : most) << shift
+        continue
+      }
+      const s = numbers<u32>(from.row(0, y))
+      for (var i: usize = 0; i < d.len; i++) {
+        const v = (s[i] >> at) & 0x3FF
+        const o = @cast<u16>((v << up | v >> down) << shift)
+        d[i] = isBig ? bswap16(o) : o
+      }
+    }
+  }
+}
+
+/// `palToRgbWrapper` and `palToGbrpWrapper`, with the part of `ff_update_palette` that is for them.
+fn paintPalette(from: &Image, out: &mut ImageMut) {
+  const colors = numbers<u32>(from.row(1, 0))
+  const isPlanes = isPlanarRgb(out.format)
+  var at = bytePlaces(out.format)
+  // The planes are green, blue and red.
+  if (isPlanes) at = { 2, 0, 1, 3 }
+  var bytes: [256][4]u8 = {}
+  for (var i: u32 = 0; i < 256; i++) {
+    const p = paletteColor(from.format, i, colors)
+    const v = @cast<u32>(p.red) * (1u32 << (8 * @cast<u32>(at[0]))) + @cast<u32>(p.green) * (1u32 << (8 * @cast<u32>(at[1]))) +
+      @cast<u32>(p.blue) * (1u32 << (8 * @cast<u32>(at[2]))) + (p.alpha << (8 * @cast<u32>(at[3])))
+    for (var k: u32 = 0; k < 4; k++) bytes[i][k] = @cast<u8>(v >> (8 * k))
+  }
+  if (isPlanes) {
+    for (var p: usize = 0; p < infoOf(out.format).componentCount; p++) {
+      for (var y: usize = 0; y < from.height; y++) {
+        const d = out.row(p, y)
+        const s = from.row(0, y)
+        for (var i: usize = 0; i < d.len; i++) d[i] = bytes[s[i]][p]
+      }
+    }
+    return
+  }
+  const n: usize = infoOf(out.format).components[0].step
+  for (var y: usize = 0; y < from.height; y++) {
+    const d = out.row(0, y)
+    const s = from.row(0, y)
+    for (var i: usize = 0; i < from.width; i++) {
+      const p = &bytes[s[i]]
+      d[n * i] = p[0]
+      d[n * i + 1] = p[1]
+      d[n * i + 2] = p[2]
+      if (n == 4) d[4 * i + 3] = p[3]
+    }
+  }
+}
+
+/// How the bits of a number become those of another one.
+struct Depths { from: u32, to: u32, fromShift: u32, toShift: u32, isShiftOnly: bool, isRound: bool }
+
+/// `planarCopyWrapper`.
+fn copyPlanes(s: &Setup, from: &Image, out: &mut ImageMut) {
+  const a = infoOf(from.format)
+  const to = out.format
+  const b = infoOf(to)
+  const isShort = isMoreThan8Bits(from.format) || isMoreThan8Bits(to) || is16Bits(from.format) != is16Bits(to)
+  for (var p: usize = 0; p < 4; p++) {
+    const rows = out.planes[p].height()
+    if (rows == 0 || p == 1 && b.componentCount < 3) continue
+    const isMissing = from.planes[p].height() == 0 || p == 1 && a.componentCount < 3 || p == 3 && a.componentCount <= 3
+    if (isMissing) {
+      fillPlane(out, p, p == 3)
+      continue
+    }
+    const k: Depths = {
+      a.components[p].depth, b.components[p].depth, a.components[p].shift, b.components[p].shift,
+      p == 1 || p == 2 || !s.isFromFull && p == 0, s.dither == DITHER_NONE
+    }
+    for (var y: usize = 0; y < rows; y++) {
+      const d = out.row(p, y)
+      const r = from.row(p, y)
+      if (isShort) {
+        if (k.to == 8) {
+          if (isBigEndian(from.format)) lessBits<u8, Big, Little>(d, numbers<u16>(r), &k, y)
+          else lessBits<u8, Little, Little>(d, numbers<u16>(r), &k, y)
+        } else if (k.from == 8) {
+          moreFromBytes(numbersMut<u16>(d), r, &k, isBigEndian(to))
+        } else if (k.from <= k.to) {
+          moreBits(numbersMut<u16>(d), numbers<u16>(r), &k, isBigEndian(from.format), isBigEndian(to))
+        } else if (isBigEndian(from.format)) {
+          if (isBigEndian(to)) lessBits<u16, Big, Big>(numbersMut<u16>(d), numbers<u16>(r), &k, y)
+          else lessBits<u16, Big, Little>(numbersMut<u16>(d), numbers<u16>(r), &k, y)
+        } else if (isBigEndian(to)) lessBits<u16, Little, Big>(numbersMut<u16>(d), numbers<u16>(r), &k, y)
+        else lessBits<u16, Little, Little>(numbersMut<u16>(d), numbers<u16>(r), &k, y)
+      } else if (is16Bits(from.format) && isBigEndian(from.format) != isBigEndian(to)) {
+        const o = numbersMut<u16>(d)
+        const i16s = numbers<u16>(r)
+        for (var i: usize = 0; i < o.len; i++) o[i] = bswap16(i16s[i])
+      } else if (isFloat(from.format) && isBigEndian(from.format) != isBigEndian(to)) swap32(numbersMut<u32>(d), numbers<u32>(r))
+      else copyBytes(d, r[..d.len])
+    }
+  }
+}
+
+/// `COPY816`.
+fn moreFromBytes(d: &mut [u16], s: &[u8], k: &Depths, isBig: bool) {
+  const up = k.to - 8
+  const down = 16 - k.to
+  for (var i: usize = 0; i < d.len; i++) {
+    const v: u32 = s[i]
+    const o = @cast<u16>((k.isShiftOnly ? v << up : v << up | v >> down) << k.toShift)
+    d[i] = isBig ? bswap16(o) : o
+  }
+}
+
+/// `COPY_UP`. C takes four numbers at once where it can, so that bits which a number should not have get into the next one.
+fn moreBits(d: &mut [u16], s: &[u16], k: &Depths, isFromBig: bool, isToBig: bool) {
+  const up = k.to - k.from
+  var i: usize = 0
+  if (!isFromBig && !isToBig && k.isShiftOnly) {
+    if (k.fromShift == 0) {
+      const most = 0xFFFFu16 >> (up + k.toShift)
+      for (; i + 4 <= d.len; i += 4) {
+        const v = s[i..][..4]
+        const o = d[i..][..4]
+        if ((v[0] | v[1] | v[2] | v[3]) <= most) {
+          for (var j: usize = 0; j < 4; j++) o[j] = v[j] << (up + k.toShift)
+        } else fourAtOnce(o, v, k, up)
+      }
+    } else for (; i + 4 <= d.len; i += 4) fourAtOnce(d[i..][..4], s[i..][..4], k, up)
+  }
+  for (; i < d.len; i++) {
+    const v = @cast<u32>(isFromBig ? bswap16(s[i]) : s[i]) >> k.fromShift
+    const o = @cast<u16>((k.isShiftOnly ? v << up : v << up | v >> (2 * k.from - k.to)) << k.toShift)
+    d[i] = isToBig ? bswap16(o) : o
+  }
+}
+
+fn fourAtOnce(d: &mut [u16], s: &[u16], k: &Depths, up: u32) {
+  const all = @cast<u64>(s[0]) | @cast<u64>(s[1]) << 16 | @cast<u64>(s[2]) << 32 | @cast<u64>(s[3]) << 48
+  const v = all >> k.fromShift << up << k.toShift
+  for (var j: u32 = 0; j < 4; j++) d[j] = @cast<u16>(v >> (16 * j))
+}
+
+/// `dithers`: patterns for 1 to 8 bits less.
+const PATTERNS: [8][8][8]u8 = {
+  {
+    { 0, 1, 0, 1, 0, 1, 0, 1 },
+    { 1, 0, 1, 0, 1, 0, 1, 0 },
+    { 0, 1, 0, 1, 0, 1, 0, 1 },
+    { 1, 0, 1, 0, 1, 0, 1, 0 },
+    { 0, 1, 0, 1, 0, 1, 0, 1 },
+    { 1, 0, 1, 0, 1, 0, 1, 0 },
+    { 0, 1, 0, 1, 0, 1, 0, 1 },
+    { 1, 0, 1, 0, 1, 0, 1, 0 },
+  },
+  {
+    { 1, 2, 1, 2, 1, 2, 1, 2 },
+    { 3, 0, 3, 0, 3, 0, 3, 0 },
+    { 1, 2, 1, 2, 1, 2, 1, 2 },
+    { 3, 0, 3, 0, 3, 0, 3, 0 },
+    { 1, 2, 1, 2, 1, 2, 1, 2 },
+    { 3, 0, 3, 0, 3, 0, 3, 0 },
+    { 1, 2, 1, 2, 1, 2, 1, 2 },
+    { 3, 0, 3, 0, 3, 0, 3, 0 },
+  },
+  {
+    { 2, 4, 3, 5, 2, 4, 3, 5 },
+    { 6, 0, 7, 1, 6, 0, 7, 1 },
+    { 3, 5, 2, 4, 3, 5, 2, 4 },
+    { 7, 1, 6, 0, 7, 1, 6, 0 },
+    { 2, 4, 3, 5, 2, 4, 3, 5 },
+    { 6, 0, 7, 1, 6, 0, 7, 1 },
+    { 3, 5, 2, 4, 3, 5, 2, 4 },
+    { 7, 1, 6, 0, 7, 1, 6, 0 },
+  },
+  {
+    { 4, 8, 7, 11, 4, 8, 7, 11 },
+    { 12, 0, 15, 3, 12, 0, 15, 3 },
+    { 6, 10, 5, 9, 6, 10, 5, 9 },
+    { 14, 2, 13, 1, 14, 2, 13, 1 },
+    { 4, 8, 7, 11, 4, 8, 7, 11 },
+    { 12, 0, 15, 3, 12, 0, 15, 3 },
+    { 6, 10, 5, 9, 6, 10, 5, 9 },
+    { 14, 2, 13, 1, 14, 2, 13, 1 },
+  },
+  {
+    { 9, 17, 15, 23, 8, 16, 14, 22 },
+    { 25, 1, 31, 7, 24, 0, 30, 6 },
+    { 13, 21, 11, 19, 12, 20, 10, 18 },
+    { 29, 5, 27, 3, 28, 4, 26, 2 },
+    { 8, 16, 14, 22, 9, 17, 15, 23 },
+    { 24, 0, 30, 6, 25, 1, 31, 7 },
+    { 12, 20, 10, 18, 13, 21, 11, 19 },
+    { 28, 4, 26, 2, 29, 5, 27, 3 },
+  },
+  {
+    { 18, 34, 30, 46, 17, 33, 29, 45 },
+    { 50, 2, 62, 14, 49, 1, 61, 13 },
+    { 26, 42, 22, 38, 25, 41, 21, 37 },
+    { 58, 10, 54, 6, 57, 9, 53, 5 },
+    { 16, 32, 28, 44, 19, 35, 31, 47 },
+    { 48, 0, 60, 12, 51, 3, 63, 15 },
+    { 24, 40, 20, 36, 27, 43, 23, 39 },
+    { 56, 8, 52, 4, 59, 11, 55, 7 },
+  },
+  {
+    { 18, 34, 30, 46, 17, 33, 29, 45 },
+    { 50, 2, 62, 14, 49, 1, 61, 13 },
+    { 26, 42, 22, 38, 25, 41, 21, 37 },
+    { 58, 10, 54, 6, 57, 9, 53, 5 },
+    { 16, 32, 28, 44, 19, 35, 31, 47 },
+    { 48, 0, 60, 12, 51, 3, 63, 15 },
+    { 24, 40, 20, 36, 27, 43, 23, 39 },
+    { 56, 8, 52, 4, 59, 11, 55, 7 },
+  },
+  {
+    { 36, 68, 60, 92, 34, 66, 58, 90 },
+    { 100, 4, 124, 28, 98, 2, 122, 26 },
+    { 52, 84, 44, 76, 50, 82, 42, 74 },
+    { 116, 20, 108, 12, 114, 18, 106, 10 },
+    { 32, 64, 56, 88, 38, 70, 62, 94 },
+    { 96, 0, 120, 24, 102, 6, 126, 30 },
+    { 48, 80, 40, 72, 54, 86, 46, 78 },
+    { 112, 16, 104, 8, 118, 22, 110, 14 },
+  },
+}
+
+/// `DITHER_COPY`, for one row. The numbers behind the last eight do without `fromShift`, and in one case without `toShift`, as in C.
+fn lessBits<D, A, B>(d: &mut [D], s: &[u16], k: &Depths, y: usize) {
+  const shift = k.from - k.to
+  const pattern: &[8]u8 = &PATTERNS[shift - 1][y & 7]
+  const bias = 1u32 << (shift - 1)
+  const whole = d.len & ~7usize
+  if (k.isRound || k.isShiftOnly) {
+    for (var i: usize = 0; i < d.len; i++) {
+      const t = (@cast<u32>(order<A>(s[i])) >> (i < whole ? k.fromShift : 0)) + (k.isRound ? bias : pattern[i & 7])
+      const v = t >> shift
+      put<D, B>(&mut d[i], (v - (v >> k.to)) << k.toShift)
+    }
+    return
+  }
+  for (var i: usize = 0; i < d.len; i++) {
+    const t = @cast<u32>(order<A>(s[i])) >> (i < whole ? k.fromShift : 0)
+    put<D, B>(&mut d[i], (t - (t >> k.to) + pattern[i & 7]) >> shift << (i < whole ? k.toShift : 0))
+  }
+}
+
+[[gnu::always_inline]]
+fn put<D, B>(d: &mut D, v: u32) {
+  static if (Type.same<D, u8>()) { *d = @cast<u8>(v) } else { *d = order<B>(@cast<u16>(v)) }
+}
