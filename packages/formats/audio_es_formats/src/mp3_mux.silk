@@ -1,0 +1,393 @@
+/*
+ * MP3 muxer
+ * Copyright (c) 2003 Fabrice Bellard
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/mp3enc.c (FFmpeg 9.1).
+import av_core {
+  AnyMuxer, Container, Dictionary, Env, Error, Fifo, MediaKind, Muxer, MUXER_NO_TIMES, MuxerDesc, MuxerOpening, noMemory, OptionDesc, Packet,
+  parseInteger, rescale, sameText, sameTextAnyCase, setOptions, SideReader, Stream, Writer
+}
+import av_hash { crc }
+import av_headers { MPEG_AUDIO_BIT_RATES, MPEG_AUDIO_MONO, MPEG_AUDIO_RATES, MpegAudioHeader, readMpegAudioHeader }
+import av_tags { GENRES, Id3Writer }
+import std.collections.vec { Vec }
+
+const OPTIONS: [3]OptionDesc = {
+  {
+    .name = "id3v2_version", .help = "Select ID3v2 version to write. Currently 3 and 4 are supported.", .kind = .UInt, .usual = .Number(4),
+    .min = 0.0, .max = 4.0
+  },
+  {
+    .name = "write_id3v1", .help = "Enable ID3v1 writing. ID3v1 tags are written in UTF-8 which may not be supported by most software.",
+    .kind = .Bool, .usual = .Number(0), .min = 0.0, .max = 1.0
+  },
+  {
+    .name = "write_xing", .help = "Write the Xing header containing file duration.", .kind = .Bool, .usual = .Number(1), .min = 0.0, .max = 1.0
+  },
+}
+struct Options { id3v2Version: u32, writeId3v1: bool, writeXing: bool }
+
+/// `ID3v1_TAG_SIZE`
+const OLD_TAG: usize = 128
+/// `XING_NUM_BAGS`, `XING_TOC_SIZE`, `XING_SIZE`: the last is from the name of the tag to its end.
+const PLACES: usize = 400
+const PARTS: u32 = 100
+const INFO: usize = 156
+/// The largest frame of layer III, which is smaller than this.
+const MOST: usize = 2048
+const UNKNOWN: i32 = -0x7FFFFFFF - 1
+
+fn put16(b: &mut [u8], at: usize, v: u32) {
+  b[at] = @cast<u8>(v >> 8)
+  b[at + 1] = @cast<u8>(v)
+}
+fn put32(b: &mut [u8], at: usize, v: u32) {
+  put16(b, at, v >> 16)
+  put16(b, at + 2, v)
+}
+fn putText(b: &mut [u8], text: &[u8], most: usize) {
+  for (var i: usize = 0; i < text.len && i < most; i++) b[i] = text[i]
+}
+
+/// `id3v1_create_tag`: a tag of the oldest kind, from names of ID3v2. `None` when nothing fits.
+fn oldTag(m: &Dictionary) -> Option<[OLD_TAG]u8> {
+  var b: [OLD_TAG]u8 = {}
+  var count: u32 = 0
+  putText(b[..], "TAG", 3)
+  const names: [4]&[u8] = { "TIT2", "TPE1", "TALB", "comment" }
+  const places: [4]usize = { 3, 33, 63, 97 }
+  for (var i: usize = 0; i < 4; i++) {
+    if let .Some(v) = m.get(names[i]) {
+      putText(b[places[i]..], v, 30)
+      count++
+    }
+  }
+  const dates: [3]&[u8] = { "TYER", "TDRC", "TDAT" }
+  for (var i: usize = 0; i < 3; i++) {
+    if let .Some(v) = m.get(dates[i]) {
+      putText(b[93..], v, 4)
+      count++
+      break
+    }
+  }
+  if let .Some(v) = m.get("TRCK") {
+    b[125] = 0
+    b[126] = @cast<u8>(parseInteger(v, 10).value)
+    count++
+  }
+  b[127] = 0xFF
+  if let .Some(v) = m.get("TCON") {
+    for (var i: usize = 0; i < GENRES[..].len; i++) {
+      if (sameTextAnyCase(v, GENRES[i])) {
+        b[127] = @cast<u8>(i)
+        count++
+        break
+      }
+    }
+  }
+  return count != 0 ? .Some(b) : .None
+}
+
+/// The first frame of the file, which has no sound but says how long the file is.
+struct Xing {
+  bytes: [MOST]u8,
+  header: MpegAudioHeader,
+  /// `xing_frame_offset`: where it is in the file.
+  start: u64,
+  /// `xing_offset`: where the tag is in it.
+  at: usize,
+}
+
+/// `MP3Context`
+owned struct Mp3Muxer {
+  options: Options,
+  padding: Option<u32>,
+  id3: Option<Id3Writer>,
+  metadata: Dictionary,
+  sound: u32,
+  /// `pics_to_write`. Sound waits in `queue` for them, since they are in the tag at the start.
+  missing: u32,
+  queue: Fifo<Packet>,
+  /// `nb_frames`: whether a stream had a packet.
+  had: Vec<bool>,
+  xing: Option<Xing>,
+  checksum: u32,
+  /// `audio_size`
+  bytes: u32,
+  frames: u32,
+  size: i32,
+  /// Where the file was after each `want` frames.
+  want: u32,
+  seen: u32,
+  pos: u32,
+  bag: [PLACES]u64,
+  /// `initial_bitrate`
+  rate: u32,
+  isVariable: bool,
+  first: Option<MpegAudioHeader>,
+  delay: i64,
+  tail: i64,
+}
+
+/// `mp3_init`
+fn open(o: &mut MuxerOpening) -> Result<AnyMuxer, Error> {
+  var own: Options = { .id3v2Version = 4, .writeId3v1 = false, .writeXing = true }
+  try setOptions<Options>(o.alloc, &mut own, OPTIONS[..], o.options)
+  if (own.id3v2Version != 0 && own.id3v2Version < 3) return .Err(.InvalidArgument)
+  const all = o.file.streams.asSlice()
+  var sound: Option<u32> = .None
+  var had = Vec<bool>.new(o.alloc.asAllocRef())
+  for (var i: usize = 0; i < all.len; i++) {
+    _ = try (had.push(false) |> Result.mapErr(noMemory))
+    if (all[i].params.kind == MediaKind.Audio) {
+      const isSecond = match sound { .Some(_) => true, .None => false, }
+      if (isSecond || all[i].params.codec != .Mp3) return .Err(.InvalidArgument)
+      sound = .Some(@cast<u32>(i))
+    } else if (all[i].params.kind != MediaKind.Video) return .Err(.InvalidArgument)
+  }
+  const at = match sound { .Some(i) => i, .None => { return .Err(.InvalidArgument) }, }
+  const missing = @cast<u32>(all.len - 1)
+  // Pictures are in the tag.
+  if (missing != 0 && own.id3v2Version == 0) return .Err(.InvalidArgument)
+  return AnyMuxer.new<Mp3Muxer>(o.alloc, {
+    .options = own, .padding = o.headerPadding, .id3 = .None, .metadata = Dictionary.new(), .sound = at, .missing = missing,
+    .queue = Fifo<Packet>.new(o.alloc), .had = had, .xing = .None, .checksum = 0, .bytes = 0, .frames = 0, .size = 0, .want = 1, .seen = 0, .pos = 0,
+    .bag = {}, .rate = 0, .isVariable = false, .first = .None, .delay = 0, .tail = 0,
+  })
+}
+
+struct Room { header: MpegAudioHeader, at: usize }
+
+/// A frame with room for the tag, with the bit rate that is nearest to that of the stream.
+fn xingHeader(s: &Stream) -> Option<Room> {
+  var version: u32 = 0
+  var rate: u32 = 0
+  while (true) {
+    if (rate == 3) return .None
+    const base: u32 = MPEG_AUDIO_RATES[rate]
+    if (s.params.sampleRate == base) version = 3
+    else if (s.params.sampleRate == base / 2) version = 2
+    else if (s.params.sampleRate == base / 4) version = 0
+    else {
+      rate++
+      continue
+    }
+    break
+  }
+  const channels = s.params.layout.channels
+  if (channels != 1 && channels != 2) return .None
+  const base = 0xFFE00000 | version << 19 | 1 << 17 | 1 << 16 | rate << 10 | (channels == 1 ? MPEG_AUDIO_MONO << 6 : 0)
+  var best: u32 = 1
+  var least: i32 = 0x7FFFFFFF
+  for (var i: u32 = 1; i < 15; i++) {
+    const d = @cast<i32>(@cast<i64>(MPEG_AUDIO_BIT_RATES[version != 3 ? 1 : 0][2][i]) * 1000 - s.params.bitRate)
+    const error = d < 0 ? -d : d
+    if (error < least) {
+      least = error
+      best = i
+    }
+  }
+  for (var i = best; i < 15; i++) {
+    const h = match readMpegAudioHeader(base | i << 12) { .Some(h) => h, .None => { return .None }, }
+    const at: usize = 4 + (h.isLowRate ? h.channels == 1 ? 9usize : 17 : h.channels == 1 ? 17 : 32)
+    if (at + INFO <= h.frameSize) return .Some({ h, at })
+  }
+  return .None
+}
+
+impl Mp3Muxer {
+  /// `mp3_write_xing`: the frame without its numbers, which are known at the end.
+  fn writeXing(self: &mut Self, file: &Container, out: &mut Writer) {
+    if (!out.isSeekable() || !self.options.writeXing) return
+    const s = &file.streams.asSlice()[self.sound]
+    const room = match xingHeader(s) { .Some(x) => x, .None => { return }, }
+    const h = room.header
+    var x: Xing = { .bytes = {}, .header = h, .start = out.position(), .at = room.at }
+    const b = x.bytes[..]
+    put32(b, 0, h.encode())
+    const t = b[room.at..]
+    putText(t, "Xing", 4)
+    // It has the frames, the size, the table and the quality.
+    put32(t, 4, 15)
+    for (var i: u32 = 0; i < PARTS; i++) t[16 + @cast<usize>(i)] = @cast<u8>(255 * i / PARTS)
+    const encoder = s.metadata.get("encoder") |> Option.unwrapOr("Lavf")
+    putText(t[120..], sameText(encoder, "Lavc libmp3lame") ? "Lavf lame" : encoder, 9)
+    self.size = @cast<i32>(h.frameSize)
+    self.bytes = h.frameSize
+    out.write(x.bytes[..h.frameSize])
+    self.xing = .Some(x)
+  }
+
+  /// `mp3_xing_add_frame`, "following lame's VbrTag.c".
+  fn count(self: &mut Self, size: usize) {
+    self.frames++
+    self.seen++
+    self.size += @cast<i32>(size)
+    if (self.want != self.seen) return
+    self.bag[self.pos] = @cast<u64>(@cast<i64>(self.size))
+    self.pos++
+    if (self.pos == PLACES) {
+      // Every second one goes.
+      for (var i: usize = 1; i < PLACES; i += 2) self.bag[i >> 1] = self.bag[i]
+      self.want *= 2
+      self.pos = PLACES / 2
+    }
+    self.seen = 0
+  }
+
+  /// `mp3_write_audio_packet`
+  fn writeSound(self: &mut Self, p: &Packet, out: &mut Writer) -> Result<void, Error> {
+    const b = p.bytes()
+    if (b.len >= 4) {
+      const hasXing = match &self.xing { .Some(_) => true, .None => false, }
+      // What is not a frame is written as it is.
+      if let .Some(h) = readMpegAudioHeader(@cast<u32>(b[0]) << 24 | @cast<u32>(b[1]) << 16 | @cast<u32>(b[2]) << 8 | b[3]) {
+        if (self.rate == 0) self.rate = h.bitRate
+        if (h.bitRate == 0 || self.rate != h.bitRate) self.isVariable = true
+        if let .Some(x) = &self.xing {
+          if let .None = self.first {
+            // The first frame has to be what the stream says.
+            if (h.layer != x.header.layer || h.sampleRate != x.header.sampleRate || h.channels != x.header.channels) return .Err(.InvalidData)
+            self.first = .Some(h)
+          }
+        }
+      }
+      if (hasXing) {
+        self.count(b.len)
+        self.bytes += @cast<u32>(b.len)
+        self.checksum = crc(.N16AnsiLe, self.checksum, b)
+        var isEnd = false
+        if let .Some(d) = p.side.get(.SkipSamples) {
+          if (d.len >= 10) {
+            var r = SideReader.new(d)
+            const start: i64 = r.uint32()
+            const end: i64 = r.uint32()
+            // More than a frame is in several packets.
+            self.tail = end != 0 ? self.tail + end : 0
+            if (self.delay == 0) self.delay = start > 529 ? start - 529 : 0
+            isEnd = true
+          }
+        }
+        if (!isEnd) self.tail = 0
+      }
+    }
+    out.write(b)
+    return .Ok()
+  }
+
+  /// `mp3_queue_flush`, with `mp3_finish_id3v2`.
+  fn start(self: &mut Self, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    if let .Some(id3) = &mut self.id3 { out.write(try id3.finish(self.padding)) }
+    self.id3 = .None
+    self.writeXing(file, out)
+    var done: Result<void, Error> = .Ok()
+    while let .Some(p) = self.queue.pop() { if let .Ok(_) = &done { done = self.writeSound(&p, out) } }
+    return done
+  }
+
+  /// `mp3_update_xing`
+  fn finishXing(self: &mut Self, file: &Container, out: &mut Writer) {
+    const x = match &mut self.xing { .Some(x) => x, .None => { return }, }
+    const end = out.position()
+    if let .Some(h) = self.first {
+      // All of the first frame but what the size comes from.
+      var own = h
+      own.hasCrc = x.header.hasCrc
+      own.bitRateIndex = x.header.bitRateIndex
+      own.hasPadding = x.header.hasPadding
+      put32(x.bytes[..], 0, own.encode())
+    }
+    const t = x.bytes[x.at..]
+    if (!self.isVariable) putText(t, "Info", 4)
+    put32(t, 8, self.frames)
+    put32(t, 12, @cast<u32>(self.size))
+    t[16] = 0
+    for (var i: u32 = 1; i < PARTS; i++) {
+      const place = @cast<i32>(256 * self.bag[i * self.pos / PARTS] / @cast<u64>(@cast<i64>(self.size)))
+      t[16 + @cast<usize>(i)] = @cast<u8>(place < 255 ? place : 255)
+    }
+    if let .Some(d) = file.streams.asSlice()[0].params.side.get(.Replaygain) {
+      if (d.len >= 16) {
+        var r = SideReader.new(d)
+        const track = r.int32()
+        const peak = r.uint32()
+        const album = r.int32()
+        put32(t, 131, @cast<u32>(rescale(peak, 1 << 23, 100000, .NearInf) |> Option.unwrapOr(0i64)))
+        if (track != UNKNOWN) put16(t, 135, gainOf(track) | 1 << 13)
+        if (album != UNKNOWN) put16(t, 137, gainOf(album) | 1 << 14)
+      }
+    }
+    var tail = self.tail != 0 ? self.tail + 529 : 0
+    if (tail > 4095) tail = 4095
+    const delays = @cast<u32>(((self.delay > 4095 ? 4095 : self.delay) << 12) + tail)
+    t[141] = @cast<u8>(delays >> 16)
+    put16(t, 142, delays)
+    put32(t, INFO - 8, self.bytes)
+    put16(t, INFO - 4, self.checksum)
+    const sum = crc(.N16AnsiLe, 0, x.bytes[..190])
+    put16(x.bytes[x.at..], INFO - 2, sum)
+    out.seek(x.start)
+    out.write(x.bytes[..x.header.frameSize])
+    out.seek(end)
+  }
+}
+
+fn gainOf(v: i32) -> u32 {
+  const d = v / 10000
+  return @cast<u32>(d < 0 ? -d : d) & 0x1FF | (v < 0 ? 0x200u32 : 0)
+}
+
+impl Muxer for Mp3Muxer {
+  /// `mp3_write_header`
+  fn begin(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    self.metadata = file.metadata.share()
+    if (self.options.id3v2Version != 0) {
+      var w = try Id3Writer.new(env.alloc, @cast<u8>(self.options.id3v2Version), "ID3")
+      try w.metadata(&mut self.metadata, file.chapters.asSlice())
+      self.id3 = .Some(w)
+    }
+    return self.missing == 0 ? self.start(file, out) : .Ok()
+  }
+
+  /// `mp3_write_packet`
+  fn packet(self: &mut Self, env: &Env, file: &Container, p: &Packet, out: &mut Writer) -> Result<void, Error> {
+    if (p.stream == self.sound) return self.missing != 0 ? self.queue.push(p.share()) : self.writeSound(p, out)
+    // Only the first picture of a stream counts.
+    const had = &mut self.had.asMutSlice()[p.stream]
+    if (self.missing == 0 || *had) return .Ok()
+    if let .Some(id3) = &mut self.id3 { try id3.picture(&file.streams.asSlice()[p.stream], p) }
+    *had = true
+    self.missing--
+    return self.missing == 0 ? self.start(file, out) : .Ok()
+  }
+
+  /// `mp3_write_trailer`
+  fn end(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    if (self.missing != 0) try self.start(file, out)
+    if (self.options.writeId3v1) { if let .Some(b) = oldTag(&self.metadata) { out.write(b[..]) } }
+    self.finishXing(file, out)
+    return .Ok()
+  }
+}
+
+pub const MP3_MUXER: MuxerDesc = {
+  .name = "mp3", .license = 0, .flags = MUXER_NO_TIMES, .options = OPTIONS[..], .extensions = "mp3", .audioCodec = .Mp3, .videoCodec = .Png,
+  .open = open,
+}
