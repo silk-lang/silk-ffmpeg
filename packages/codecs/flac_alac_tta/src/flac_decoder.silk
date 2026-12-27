@@ -1,0 +1,400 @@
+/*
+ * FLAC (Free Lossless Audio Codec) decoder
+ * Copyright (c) 2003 Alex Beregszaszi
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/flacdec.c (FFmpeg 9.1).
+import av_bits { BAD_SIGNED_RICE, BigEndian, BitReader, readSignedRiceFlac }
+import av_core {
+  AnyDecoder, AudioFrame, CodecParams, Decoder, DecoderDesc, DecoderOpening, DecodeSettings, Env, Error, Frame, FrameSink, log2, noMemory,
+  OptionDesc, Packet, Padded, SampleFormat, setOptions
+}
+import av_dsp { FlacDsp, flacDsp16, flacDsp32 }
+import av_hash { crc, CrcId }
+import av_headers {
+  FLAC_BLOCK_INFO, FLAC_BLOCK_VORBIS_COMMENT, FLAC_INFO_SIZE, FLAC_MAX_BLOCK, FLAC_MIN_FRAME, flacBlock, FlacInfo, flacInfoOf, FlacStereo,
+  readFlacFrame, setFlacLayout
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+
+const OPTIONS: [1]OptionDesc = {
+  {
+    .name = "use_buggy_lpc", .help = "emulate old buggy lavc behavior", .kind = .Bool, .usual = .Number(0), .min = 0.0, .max = 1.0, .field = "isBuggy"
+  }
+}
+/// `AV_EF_CRCCHECK | AV_EF_COMPLIANT`, and `AV_EF_EXPLODE`.
+const CHECKS_CRC: u32 = 1 | 1 << 17
+const EXPLODES: u32 = 1 << 3
+
+struct Settings { isBuggy: bool }
+
+/// `FLACContext`.
+owned struct FlacDecoder {
+  params: CodecParams,
+  detect: u32,
+  isBuggy: bool,
+  info: FlacInfo,
+  hasInfo: bool,
+  /// The samples of all channels, `info.maxBlock` for each.
+  decoded: Vec<i32>,
+  /// The samples of a side channel with 33 bits.
+  wide: Vec<i64>,
+  narrowDsp: FlacDsp<i16>,
+  wideDsp: FlacDsp<i32>,
+}
+
+/// `flac_decode_init`.
+fn open(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  var s: Settings = {}
+  try setOptions<Settings>(o.alloc, &mut s, OPTIONS[..], o.options)
+  const a = o.alloc.asAllocRef()
+  var d: FlacDecoder = {
+    .params = o.params.share(), .detect = o.settings.detect, .isBuggy = s.isBuggy, .info = {}, .hasInfo = false, .decoded = Vec<i32>.new(a),
+    .wide = Vec<i64>.new(a), .narrowDsp = flacDsp16(), .wideDsp = flacDsp32(),
+  }
+  if let .Some(e) = &o.params.extradata {
+    const b = match flacInfoOf(e.bytes()) { .Some(b) => b, .None => { return .Err(.InvalidData) }, }
+    try d.setInfo(b)
+  }
+  return AnyDecoder.new<FlacDecoder>(o.alloc, d)
+}
+
+/// A subframe: its samples, for the readers below.
+struct Shape { bits: u32, order: usize }
+
+/// `decode_residuals`: everything behind the first `order` samples.
+fn decodeResiduals(in: &mut BitReader<BigEndian>, out: &mut [i32], order: usize) -> Result<void, Error> {
+  // A copy, which stays in registers.
+  var r = *in
+  const method = r.read(2)
+  const split = r.read(4)
+  const samples = out.len >> split
+  const width = 4 + method
+  const escape = (1u32 << width) - 1
+  if (method > 1 || samples << split != out.len || order > samples) return .Err(.InvalidData)
+  var from = order
+  for (var end = samples; end <= out.len && end != 0; end += samples) {
+    const part = out[from..end]
+    from = end
+    const k = r.read(width)
+    if (k == escape) {
+      const bits = r.read(5)
+      for (var i: usize = 0; i < part.len; i++) part[i] = r.readSignedLong(bits)
+      continue
+    }
+    const limit: u32 = k > 1 ? (0x7FFFFFFFu32 >> (k - 1)) + 2 : 0x7FFFFFFF
+    for (var i: usize = 0; i < part.len; i++) {
+      const v = readSignedRiceFlac(&mut r, k, limit, 1)
+      if (v == BAD_SIGNED_RICE) return .Err(.InvalidData)
+      part[i] = v
+    }
+  }
+  *in = r
+  return .Ok()
+}
+
+/// `decode_subframe_fixed`, behind the residuals. The sums wrap at 32 bits.
+fn predictFixed(out: &mut [i32], order: usize) {
+  if (order == 0) return
+  var a = out[order - 1]
+  var b = order > 1 ? a - out[order - 2] : 0
+  var c = order > 2 ? b - out[order - 2] + out[order - 3] : 0
+  var d = order > 3 ? c - out[order - 2] + 2 * out[order - 3] - out[order - 4] : 0
+  const rest = out[order..]
+  switch (order) {
+    case 1:
+      for (var i: usize = 0; i < rest.len; i++) {
+        a += rest[i]
+        rest[i] = a
+      }
+      break
+    case 2:
+      for (var i: usize = 0; i < rest.len; i++) {
+        b += rest[i]
+        a += b
+        rest[i] = a
+      }
+      break
+    case 3:
+      for (var i: usize = 0; i < rest.len; i++) {
+        c += rest[i]
+        b += c
+        a += b
+        rest[i] = a
+      }
+      break
+    default:
+    for (var i: usize = 0; i < rest.len; i++) {
+      d += rest[i]
+      c += d
+      b += c
+      a += b
+      rest[i] = a
+    }
+  }
+}
+
+/// The factors of the samples before, from the newest on, for each order.
+const FIXED: [5][4]i64 = {
+  { 0, 0, 0, 0 }, { 1, 0, 0, 0 }, { 2, -1, 0, 0 }, { 3, -3, 1, 0 }, { 4, -6, 4, -1 }
+}
+
+/// `DECODER_SUBFRAME_FIXED_WIDE`. `T` is `i32` with its residuals in place, or `i64`.
+fn predictWide<T>(out: &mut [T], residuals: *const i32, order: usize) {
+  const f = &FIXED[order]
+  for (var i = order; i < out.len; i++) {
+    // SAFETY: there are as many residuals as samples.
+    var v: i64 = unsafe { residuals[i] }
+    for (var k: usize = 0; k < order; k++) v += f[k] * out[i - 1 - k]
+    out[i] = @cast<T>(v)
+  }
+}
+
+/// `lpc_analyze_remodulate`: what an encoder with sums of 32 bits meant.
+fn remodulate(out: &mut [i32], c: &[i32], shift: u32, bits: u32) {
+  const half = 1u32 << (bits - 1)
+  const order = c.len
+  var seen: u32 = 0
+  for (var i = order; i < out.len; i++) seen |= @cast<u32>(out[i]) + half
+  if (seen < 2 * half) return
+  for (var i = out.len; i > order;) {
+    i--
+    var p: i64 = 0
+    for (var j: usize = 0; j < order; j++) p += @cast<i64>(c[j]) * out[i - order + j]
+    out[i] -= @cast<i32>(p >> shift)
+  }
+  for (var i = order; i < out.len; i++) {
+    var p: i32 = 0
+    for (var j: usize = 0; j < order; j++) p += c[j] * out[i - order + j]
+    out[i] += p >> shift
+  }
+}
+
+struct Lpc { c: [32]i32, shift: i32 }
+
+fn readLpc(r: &mut BitReader<BigEndian>, order: usize) -> Result<Lpc, Error> {
+  const precision = r.read(4) + 1
+  if (precision == 16) return .Err(.InvalidData)
+  var l: Lpc = {}
+  l.shift = r.readSigned(5)
+  if (l.shift < 0) return .Err(.InvalidData)
+  for (var i = order; i > 0; i--) l.c[i - 1] = r.readSigned(precision)
+  return .Ok(l)
+}
+
+/// `Lpc.shift` holds the precision for the choice between sums of 32 and 64 bits.
+fn precisionAt(r: &BitReader<BigEndian>) -> u32 { return r.show(4) + 1 }
+
+impl FlacDecoder {
+  /// `ff_flac_parse_streaminfo`, `allocate_buffers` and `flac_set_bps`.
+  fn setInfo(self: &mut Self, b: &[u8]) -> Result<void, Error> {
+    try self.info.read(&mut self.params, b)
+    try self.makeRoom()
+    self.setFormat()
+    self.hasInfo = true
+    return .Ok()
+  }
+
+  fn makeRoom(self: &mut Self) -> Result<void, Error> {
+    const all: usize = self.info.channels * self.info.maxBlock
+    if (self.decoded.len() < all) _ = try (self.decoded.pushRepeated(0, all - self.decoded.len()) |> Result.mapErr(noMemory))
+    if (self.info.bits != 32 || self.info.channels != 2) return .Ok()
+    if (self.wide.len() < self.info.maxBlock) _ = try (self.wide.pushRepeated(0, self.info.maxBlock - self.wide.len()) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+
+  fn setFormat(self: &mut Self) { self.params.sampleFormat = self.info.bits > 16 ? SampleFormat.S32 : SampleFormat.S16 }
+
+  /// `decode_subframe`.
+  fn decodeChannel(self: &mut Self, r: &mut BitReader<BigEndian>, channel: usize, size: usize, stereo: FlacStereo) -> Result<void, Error> {
+    const at = channel * self.info.maxBlock
+    const out = self.decoded.asMutSlice()[at..][..size]
+    const dsp = &self.wideDsp
+    var bits = self.info.bits
+    if (channel == 0 ? stereo == FlacStereo.RightSide : stereo == FlacStereo.LeftSide || stereo == FlacStereo.MidSide) bits++
+    if (r.readBit() != 0) return .Err(.InvalidData)
+    const kind = r.read(6)
+    var wasted: u32 = 0
+    if (r.readBit() != 0) {
+      const left = r.left()
+      if (left <= 0 || (left < bits && r.showLong(@cast<u32>(left)) == 0) || r.showLong(bits - 1) == 0) return .Err(.InvalidData)
+      wasted = 1 + r.readUnary(1, @cast<u32>(r.left()))
+      bits -= wasted
+    }
+    // Only the side channel of samples with 32 bits has more.
+    const isWide = bits == 33
+    const all: &mut [i64] = isWide || wasted + bits == 33 ? self.wide.asMutSlice()[..size] : self.wide.asMutSlice()[..0]
+    if (kind == 0) {
+      if (isWide) {
+        const v = r.readSigned64(33)
+        for (var i: usize = 0; i < size; i++) all[i] = v
+      } else {
+        const v = r.readSignedLong(bits)
+        for (var i: usize = 0; i < size; i++) out[i] = v
+      }
+    } else if (kind == 1) {
+      if (isWide) for (var i: usize = 0; i < size; i++) all[i] = r.readSigned64(33)
+      else for (var i: usize = 0; i < size; i++) out[i] = r.readSignedLong(bits)
+    } else {
+      const isFixed = kind >= 8 && kind <= 12
+      if (!isFixed && kind < 32) return .Err(.InvalidData)
+      const order: usize = isFixed ? kind - 8 : kind - 31
+      // C writes the first samples behind the end of a frame that is shorter, and then finds that it is wrong.
+      if (order > size) return .Err(.InvalidData)
+      if (isWide) for (var i: usize = 0; i < order; i++) all[i] = r.readSigned64(33)
+      else for (var i: usize = 0; i < order; i++) out[i] = r.readSignedLong(bits)
+      if (isFixed) {
+        try decodeResiduals(r, out, order)
+        if (isWide) predictWide<i64>(all, out.ptr, order)
+        else if (bits + order <= 32) predictFixed(out, order)
+        else predictWide<i32>(out, out.ptr, order)
+      } else {
+        const precision = precisionAt(r)
+        const l = try readLpc(r, order)
+        const c = l.c[..order]
+        try decodeResiduals(r, out, order)
+        if (isWide) dsp.lpc33(all, out, c, l.shift)
+        else if (self.isBuggy ? self.info.bits <= 16 : bits <= 16 && bits + precision + log2(@cast<u32>(order)) <= 32) dsp.lpc16(out, c, l.shift)
+        else {
+          dsp.lpc32(out, c, l.shift)
+          if (self.info.bits <= 16) remodulate(out, c, @cast<u32>(l.shift), bits)
+        }
+      }
+    }
+    if (wasted != 0) {
+      if (wasted + bits == 33) dsp.wasted33(all, out, wasted)
+      else if (wasted < 32) dsp.wasted32(out, wasted)
+    }
+    return .Ok()
+  }
+
+  /// `decorrelate_33bps`.
+  fn joinWide(self: &mut Self, size: usize, stereo: FlacStereo) {
+    const side = self.wide.asSlice()[..size]
+    const both = self.decoded.asMutSlice()
+    const step: usize = self.info.maxBlock
+    for (var i: usize = 0; i < size; i++) {
+      const s = side[i]
+      match stereo {
+        .LeftSide => { both[step + i] = @cast<i32>(@cast<i64>(both[i]) - s) },
+        .RightSide => { both[i] = @cast<i32>(@cast<i64>(both[step + i]) + s) },
+        .MidSide => {
+          const a = @cast<i64>(both[i]) - (s >> 1)
+          both[i] = @cast<i32>(a + s)
+          both[step + i] = @cast<i32>(a)
+        },
+        .Independent => {},
+      }
+    }
+  }
+
+  /// `FLACDSPContext.decorrelate`.
+  fn write<T>(self: &Self, dsp: &FlacDsp<T>, f: &mut AudioFrame, stereo: FlacStereo) -> Result<void, Error> {
+    const size: usize = f.samples
+    var planes = match f.samplePlanesMut<T>() { .Some(p) => p, .None => { return .Err(.InvalidData) }, }
+    const to = planes.row(0)
+    const step: usize = self.info.maxBlock
+    const all = self.decoded.asSlice()
+    const shift = Type.sizeOf<T>() * 8 - self.info.bits
+    const how = @cast<usize>(stereo)
+    if (how != 0) dsp.interleaved[how - 1](to, all[..size], all[step..][..size], @cast<u32>(shift))
+    else for (var i: usize = 0; i < self.info.channels; i++) dsp.independent(to, i, self.info.channels, all[i * step..][..size], @cast<u32>(shift))
+    return .Ok()
+  }
+
+  /// `parse_streaminfo` and `get_metadata_size`: a whole file as packets begins with its headers.
+  fn readInline(self: &mut Self, b: &[u8]) -> Result<usize, Error> {
+    if (!self.hasInfo && b.len >= FLAC_INFO_SIZE + 8) {
+      const h = flacBlock(b[4..])
+      if (h.kind != FLAC_BLOCK_INFO || h.size != FLAC_INFO_SIZE) return .Err(.InvalidData)
+      try self.setInfo(b[8..])
+    }
+    for (var at: usize = 4; b.len - at >= 4;) {
+      const h = flacBlock(b[at..])
+      at += 4
+      if (b.len - at < h.size) return .Err(.InvalidData)
+      at += h.size
+      if (h.isLast) return .Ok(at)
+    }
+    return .Err(.InvalidData)
+  }
+}
+
+impl Decoder for FlacDecoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+
+  /// `flac_decode_frame` and `decode_frame`.
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const b = data.bytes()
+    if (b.len > 5 && b[0] == 0x7F && b[1] == 'F' && b[2] == 'L' && b[3] == 'A' && b[4] == 'C') return .Ok(b.len)
+    if (b.len > 0 && (b[0] & 0x7F) == FLAC_BLOCK_VORBIS_COMMENT) return .Ok(b.len)
+    if (b.len < FLAC_MIN_FRAME) return .Ok(b.len)
+    if (b[0] == 'f' && b[1] == 'L' && b[2] == 'a' && b[3] == 'C') return self.readInline(b)
+
+    var r = try BitReader<BigEndian>.new(data)
+    const h = try readFlacFrame(&mut r, data)
+    const i = &mut self.info
+    const isOther = i.channels != 0 && h.channels != i.channels && self.hasInfo
+    i.channels = h.channels
+    setFlacLayout(&mut self.params, h.channels)
+    if (isOther) try self.makeRoom()
+    if (self.info.bits == 0) {
+      if (h.bits == 0) return .Err(.InvalidData)
+      self.info.bits = h.bits
+      self.params.bitsPerRawSample = h.bits
+      self.setFormat()
+    } else if (h.bits != 0 && h.bits != self.info.bits) return .Err(.InvalidData)
+    if (self.info.maxBlock == 0) self.info.maxBlock = FLAC_MAX_BLOCK
+    if (h.block > self.info.maxBlock) return .Err(.InvalidData)
+    if (h.sampleRate != 0) self.info.sampleRate = h.sampleRate
+    if (self.info.sampleRate == 0) return .Err(.InvalidData)
+    self.params.sampleRate = self.info.sampleRate
+    if (!self.hasInfo) {
+      try self.makeRoom()
+      self.hasInfo = true
+    }
+
+    for (var c: usize = 0; c < h.channels; c++) try self.decodeChannel(&mut r, c, h.block, h.stereo)
+    _ = r.align()
+    r.skip(16)
+    const used: usize = r.position() / 8
+    if ((self.detect & CHECKS_CRC) != 0 && (self.detect & EXPLODES) != 0 && crc(CrcId.N16Ansi, 0, b[..used < b.len ? used : b.len]) != 0) {
+      return .Err(.InvalidData)
+    }
+    var f = try AudioFrame.new(env.alloc, self.params.sampleFormat, self.params.layout, self.params.sampleRate, h.block)
+    var stereo = h.stereo
+    if (self.info.bits == 32 && stereo != FlacStereo.Independent) {
+      self.joinWide(h.block, stereo)
+      stereo = FlacStereo.Independent
+    }
+    if (self.info.bits > 16) try self.write<i32>(&self.wideDsp, &mut f, stereo)
+    else try self.write<i16>(&self.narrowDsp, &mut f, stereo)
+    if (used > b.len) return .Err(.InvalidData)
+    try out.frame(.Audio(f))
+    return .Ok(used)
+  }
+
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn flush(self: &mut Self) {}
+}
+
+pub const FLAC_DECODER: DecoderDesc = {
+  .name = "flac", .codec = .Flac, .license = 0, .flags = 0, .options = OPTIONS[..], .filters = "", .open = open,
+}
