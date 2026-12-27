@@ -1,0 +1,279 @@
+/*
+ * Copyright (c) 2011 Stefano Sabatini
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavfilter/aeval.c (FFmpeg 9.1).
+//! `aevalsrc` and `aeval`: sound from an expression for each channel, without an input or from the samples of one.
+import av_core {
+  AnyFilter, ChannelLayout, Env, Error, Expression, ExpressionFunctions, ExpressionNames, Filter, FILTER_TIMELINE, FilterCreation, FilterDesc, FilterSetup,
+  FormatQuery, Frame, FrameFilter, noMemory, OptionDesc, Pads, parseQuantity, sameText, SampleFormat, scaled, setOptions
+}
+import av_graph { intFrom, newSound, ONE_AUDIO, secondsOf, unknownNumber }
+import common { soundLike }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+
+const NAMES: [6]&[u8] = { "ch", "n", "nb_in_channels", "nb_out_channels", "t", "s" }
+const CH: usize = 0
+const N: usize = 1
+const INS: usize = 2
+const OUTS: usize = 3
+const T: usize = 4
+const S: usize = 5
+const FUNCTIONS: [1]&[u8] = { "val" }
+
+struct EvalOptions {
+  exprs: Option<Vec<u8>>, nbSamples: i32, sampleRate: Option<Vec<u8>>, duration: i64, channelLayout: Option<Vec<u8>>
+}
+const SOURCE_OPTIONS: [9]OptionDesc = {
+  {
+    .name = "exprs", .kind = .Text, .help = "set the '|'-separated list of channels expressions",
+  },
+  {
+    .name = "nb_samples", .kind = .Int, .usual = .Number(1024), .min = 0.0, .max = 2147483647.0, .help = "set the number of samples per requested frame",
+  },
+  {
+    .name = "n", .field = "nbSamples", .kind = .Int, .usual = .Number(1024), .min = 0.0, .max = 2147483647.0, .help = "set the number of samples per requested frame",
+  },
+  {
+    .name = "sample_rate", .kind = .Text, .usual = .Text("44100"), .help = "set the sample rate",
+  },
+  {
+    .name = "s", .field = "sampleRate", .kind = .Text, .usual = .Text("44100"), .help = "set the sample rate",
+  },
+  {
+    .name = "duration", .kind = .Duration, .usual = .Number(-1), .min = -1.0, .max = 0x1p63, .help = "set audio duration",
+  },
+  {
+    .name = "d", .field = "duration", .kind = .Duration, .usual = .Number(-1), .min = -1.0, .max = 0x1p63, .help = "set audio duration",
+  },
+  { .name = "channel_layout", .kind = .Text, .help = "set channel layout", },
+  { .name = "c", .field = "channelLayout", .kind = .Text, .help = "set channel layout", },
+}
+const FILTER_OPTIONS: [3]OptionDesc = {
+  {
+    .name = "exprs", .kind = .Text, .help = "set the '|'-separated list of channels expressions",
+  },
+  { .name = "channel_layout", .kind = .Text, .help = "set channel layout", },
+  { .name = "c", .field = "channelLayout", .kind = .Text, .help = "set channel layout", },
+}
+pub const AEVALSRC_FILTER: FilterDesc = {
+  .name = "aevalsrc", .license = 0, .flags = 0, .inputs = {}, .outputs = ONE_AUDIO[..], .options = SOURCE_OPTIONS[..], .inOrder = {}, .open = openSource
+}
+pub const AEVAL_FILTER: FilterDesc = {
+  .name = "aeval", .license = 0, .flags = FILTER_TIMELINE, .inputs = ONE_AUDIO[..], .outputs = ONE_AUDIO[..], .options = FILTER_OPTIONS[..], .inOrder = {}, .open = openFilter
+}
+
+/// `parse_channel_expressions`: one for each part of the text, and the last one again for the channels that have none. -1 is as many as there
+/// are parts.
+fn readExpressions(a: SyncAllocRef, text: &[u8], isFilter: bool, wanted: i64) -> Result<Vec<Expression>, Error> {
+  if (text.len == 0) return .Err(.InvalidArgument)
+  const names: ExpressionNames = {
+    .constants = NAMES[..], .functions1 = FUNCTIONS[..(isFilter ? 1 : 0)], .functions2 = {}
+  }
+  var all = Vec<Expression>.new(a.asAllocRef())
+  var last: &[u8] = ""
+  var at: usize = 0
+  while (at < text.len) {
+    var end = at
+    while (end < text.len && text[end] != '|') end++
+    // `av_strtok`: empty parts do not count.
+    if (end != at) {
+      last = text[at..][..end - at]
+      _ = try (all.push(try Expression.parse(a, last, &names)) |> Result.mapErr(noMemory))
+    }
+    at = end + 1
+  }
+  if (all.len() == 0 && wanted > 0) return .Err(.InvalidArgument)
+  while (wanted > @cast<i64>(all.len())) _ = try (all.push(try Expression.parse(a, last, &names)) |> Result.mapErr(noMemory))
+  if (wanted > 0 && @cast<i64>(all.len()) != wanted) return .Err(.InvalidArgument)
+  return .Ok(all)
+}
+
+owned struct Eval {
+  expressions: Vec<Expression>,
+  text: Vec<u8>,
+  layout: ChannelLayout,
+  /// The output has the layout of the input, and the expressions are read when that is known.
+  isSame: bool,
+  rate: i32,
+  count: i32,
+  duration: i64,
+  pts: i64,
+  n: u64,
+  values: [6]f64,
+  /// The samples of all channels of the input at one time.
+  now: Vec<f64>,
+}
+
+fn open(c: &mut FilterCreation, isFilter: bool) -> Result<Eval, Error> {
+  const a = c.alloc
+  var o: EvalOptions = {}
+  try setOptions(a, &mut o, isFilter ? FILTER_OPTIONS[..] : SOURCE_OPTIONS[..], c.options)
+  var text = Vec<u8>.new(a.asAllocRef())
+  if let .Some(t) = &o.exprs { try (text.pushSlice(t.asSlice()) |> Result.mapErr(noMemory)) }
+  var s: Eval = {
+    .expressions = Vec<Expression>.new(a.asAllocRef()), .text = text, .layout = ChannelLayout.unspecified(0), .isSame = false, .rate = 0, .count = o.nbSamples,
+    .duration = o.duration, .pts = 0, .n = 0, .values = {}, .now = Vec<f64>.new(a.asAllocRef()),
+  }
+  if let .Some(l) = &o.channelLayout {
+    if (isFilter && sameText(l.asSlice(), "same")) s.isSame = true
+    else {
+      s.layout = match ChannelLayout.fromText(a, l.asSlice()) {
+        .Ok(x) => x, .Err(e) => { return .Err(e.isKind(.PatchWelcome) ? e : .InvalidArgument) },
+      }
+      s.expressions = try readExpressions(a, s.text.asSlice(), isFilter, s.layout.channels)
+    }
+  } else {
+    s.expressions = try readExpressions(a, s.text.asSlice(), isFilter, -1)
+    if (s.expressions.len() == 0) return .Err(.InvalidArgument)
+    s.layout = ChannelLayout.usual(@cast<u32>(s.expressions.len()))
+  }
+  if let .Some(r) = &o.sampleRate {
+    const n = try parseQuantity(r.asSlice())
+    if (n.used != r.len() || !(n.value >= 1.0) || n.value > 2147483647.0 || @cast<f64>(intFrom(n.value)) != n.value) return .Err(.InvalidArgument)
+    s.rate = intFrom(n.value)
+  }
+  return .Ok(s)
+}
+
+owned struct EvalSource { eval: Eval }
+fn openSource(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
+  const s: EvalSource = { try open(c, false) }
+  return AnyFilter.active<EvalSource>(c.alloc, s)
+}
+fn openFilter(c: &mut FilterCreation) -> Result<AnyFilter, Error> { return AnyFilter.new<Eval>(c.alloc, try open(c, true)) }
+
+/// `val(ch)`.
+struct Samples<'a> { values: &'a [f64]}
+impl<'a> ExpressionFunctions for Samples<'a> {
+  fn call1(self: &Self, index: u32, x: f64) -> f64 {
+    const last = @cast<u32>(self.values.len) - 1
+    const at = @cast<u32>(intFrom(x))
+    return self.values[at < last ? at : last]
+  }
+  fn call2(self: &Self, index: u32, x: f64, y: f64) -> f64 { return unknownNumber() }
+}
+
+const DOUBLES: [1]i32 = { @cast<i32>(SampleFormat.Dblp) }
+
+impl Filter for EvalSource {
+  fn formats(self: &mut Self, q: &mut dyn FormatQuery) -> Result<bool, Error> {
+    try q.allow(.Common, .Samples, DOUBLES[..])
+    const layout: [1]ChannelLayout = { self.eval.layout }
+    try q.allowLayouts(.Common, layout[..])
+    const rate: [1]i32 = { self.eval.rate }
+    try q.allow(.Common, .Rates, rate[..])
+    return .Ok(true)
+  }
+  fn configure(self: &mut Self, env: &Env, i: u32, links: &mut dyn FilterSetup) -> Result<void, Error> {
+    const e = &mut self.eval
+    const l = links.output(0)
+    l.timeUnit = { 1, e.rate }
+    l.sampleRate = @cast<u32>(e.rate)
+    e.values[S] = @cast<f64>(e.rate)
+    e.values[INS] = unknownNumber()
+    e.values[OUTS] = @cast<f64>(l.layout.channels)
+    return .Ok()
+  }
+  fn activate(self: &mut Self, env: &Env, pads: &mut dyn Pads) -> Result<void, Error> {
+    if (!pads.isWanted(0)) return .Ok()
+    const e = &mut self.eval
+    var count: i64 = e.count
+    if (e.duration >= 0) {
+      const rest = scaled(e.duration, e.rate, 1000000) - e.pts
+      if (rest < count) count = @cast<i64>(@cast<i32>(rest))
+      if (count == 0 || scaled(@cast<i64>(e.n), 1000000, e.rate) >= e.duration) {
+        pads.end(0, { .EndOfFile, .Some(e.pts) })
+        return .Ok()
+      }
+    }
+    // C has no buffer for a frame without samples.
+    if (count <= 0) return .Err(.OutOfMemory)
+    const l = *pads.output(0)
+    var f = try newSound(env.alloc, &l, @cast<u32>(count))
+    if let .Some(p) = f.samplePlanesMut<f64>() {
+      const all = e.expressions.asMutSlice()
+      for (var i: usize = 0; i < @cast<usize>(count); i++) {
+        e.values[N] = @cast<f64>(e.n)
+        e.values[T] = e.values[N] * 1.0 / @cast<f64>(e.rate)
+        for (var j: usize = 0; j < all.len; j++) p.row(j)[i] = all[j].eval(e.values[..])
+        e.n++
+      }
+    }
+    f.pts = .Some(e.pts)
+    f.sampleRate = @cast<u32>(e.rate)
+    e.pts += count
+    return pads.give(0, .Audio(f))
+  }
+}
+
+impl FrameFilter for Eval {
+  fn formats(self: &mut Self, q: &mut dyn FormatQuery) -> Result<bool, Error> {
+    try q.allowAll(.Input(0), .Layouts)
+    if (!self.isSame) {
+      const layout: [1]ChannelLayout = { ChannelLayout.unspecified(@cast<u32>(self.expressions.len())) }
+      try q.allowLayouts(.Output(0), layout[..])
+    }
+    try q.allow(.Common, .Samples, DOUBLES[..])
+    return .Ok(true)
+  }
+  fn configure(self: &mut Self, env: &Env, i: u32, links: &mut dyn FilterSetup) -> Result<void, Error> {
+    const l = *links.input(0)
+    if (self.isSame) {
+      self.layout = l.layout
+      self.expressions = try readExpressions(env.alloc, self.text.asSlice(), true, l.layout.channels)
+    }
+    self.n = 0
+    const outs = links.output(0).layout.channels
+    if (outs > self.expressions.len()) return .Err(.InvalidArgument)
+    self.values[INS] = @cast<f64>(l.layout.channels)
+    self.values[OUTS] = @cast<f64>(outs)
+    self.values[S] = @cast<f64>(l.sampleRate)
+    self.values[T] = unknownNumber()
+    self.now.clear()
+    for (var k: u32 = 0; k < l.layout.channels; k++) _ = try (self.now.push(0.0) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+  fn frame(self: &mut Self, env: &Env, input: u32, given: Frame, pads: &mut dyn Pads) -> Result<void, Error> {
+    const f = match given { .Audio(s) => s, _ => { return .Ok() }, }
+    const l = *pads.output(0)
+    const in = *pads.input(0)
+    var out = try soundLike(env.alloc, &l, f.samples, &f)
+    const from = match f.samplePlanes<f64>() { .Some(p) => p, .None => { return .Err(.InvalidArgument) }, }
+    if let .Some(p) = out.samplePlanesMut<f64>() {
+      const start = secondsOf(f.pts, in.timeUnit)
+      const all = self.expressions.asMutSlice()
+      const now = self.now.asMutSlice()
+      for (var i: usize = 0; i < f.samples; i++) {
+        self.values[N] = @cast<f64>(self.n)
+        self.values[T] = start + @cast<f64>(i) * 1.0 / @cast<f64>(in.sampleRate)
+        for (var j: usize = 0; j < now.len; j++) now[j] = from.row(j)[i]
+        const samples: Samples = { now }
+        for (var j: usize = 0; j < l.layout.channels; j++) {
+          self.values[CH] = @cast<f64>(j)
+          p.row(j)[i] = all[j].evalWith(self.values[..], &samples)
+        }
+        self.n++
+      }
+    }
+    return pads.give(0, .Audio(out))
+  }
+  fn finish(self: &mut Self, env: &Env, pads: &mut dyn Pads) -> Result<void, Error> { return .Ok() }
+}
