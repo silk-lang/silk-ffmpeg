@@ -1,0 +1,518 @@
+/*
+ * audio resampling
+ * Copyright (c) 2004-2012 Michael Niedermayer <michaelni@gmx.at>
+ * bessel function: Copyright (c) 2006 Xiaogang Zhang
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libswresample/resample.c, resample_dsp.c and resample_template.c (FFmpeg 9.1). The notices have the same terms.
+//! Another sample rate: a filter for each place between two samples.
+import av_core { clip, clipI16, clipI32, Error, nearest, noMemory, reduce, rescale, SampleFormat }
+import av_dsp { besselI0, truncate32 }
+import samples { Channels, Store }
+import std.collections.vec { Vec }
+import std.math
+import std.mem.allocator { SyncAllocRef }
+
+/// `SwrFilterType`.
+pub enum ResampleFilter : u32 { Cubic = 0, BlackmanNuttall = 1, Kaiser = 2 }
+
+/// What `resample_init` is given.
+pub struct ResamplerSettings {
+  pub outRate: i32,
+  pub inRate: i32,
+  pub filterSize: i32,
+  pub phaseShift: u32,
+  pub isLinear: bool,
+  pub cutoff: f64,
+  pub format: SampleFormat,
+  pub filter: ResampleFilter,
+  pub kaiserBeta: f64,
+  pub isExact: bool,
+}
+
+/// `ResampleContext`.
+pub owned struct Resampler {
+  _alloc: SyncAllocRef,
+  _format: SampleFormat,
+  _filter: ResampleFilter,
+  _kaiserBeta: f64,
+  _factor: f64,
+  /// The filters, as numbers of the format.
+  _bank: Vec<u64>,
+  _length: i32,
+  _stride: i32,
+  _isLinear: bool,
+  _phases: i32,
+  _phasesToCompensate: i32,
+  _idealIncrement: i32,
+  _increment: i32,
+  _incrementDiv: i32,
+  _incrementMod: i32,
+  _sourceIncrement: i32,
+  _index: i32,
+  _frac: i32,
+  /// `compensation_distance`.
+  _distance: i32,
+}
+
+/// What `run` has done: how many samples came out, and how many were used.
+pub struct Resampled { pub made: i32, pub used: i32 }
+
+/// What `prepare` found.
+pub enum Prepared { NeedsMore, Used(i32) }
+
+/// The numbers in the memory of a bank.
+fn numbers<T>(bank: &Vec<u64>) -> &[T] {
+  // SAFETY: all formats have no more than 8 bytes, and every pattern of bits is a number.
+  return unsafe {
+    {
+      .ptr = @cast<*const T>(bank.asSlice().ptr), .len = bank.len() * 8 / Type.sizeOf<T>()
+    }
+  }
+}
+fn numbersMut<T>(bank: &mut Vec<u64>) -> &mut [T] {
+  // SAFETY: as above.
+  return unsafe {
+    {
+      .ptr = @cast<*T>(bank.asMutSlice().ptr), .len = bank.len() * 8 / Type.sizeOf<T>()
+    }
+  }
+}
+
+fn sizeOf(f: SampleFormat) -> usize { return f == SampleFormat.S16p ? 2 : f == SampleFormat.Dblp ? 8 : 4 }
+
+/// A coefficient of the bank. `lrintf` takes a float.
+[[gnu::always_inline]]
+fn coefficient<T>(v: f64) -> T {
+  static if (Type.same<T, i16>()) { return clipI16(@cast<i32>(nearest(@cast<f32>(v)))) }
+  else static if (Type.same<T, i32>()) { return clipI32(nearest(v)) }
+  else { return @cast<T>(v) }
+}
+
+/// The taps of one phase go into the bank, and backwards as those of the phase on the other side.
+fn store<T>(bank: &mut Vec<u64>, taps: &[f64], phase: usize, phases: usize, stride: usize, scale: f64, norm: f64) {
+  const all = numbersMut<T>(bank)
+  const count = taps.len
+  for (var i: usize = 0; i < count; i++) all[phase * stride + i] = coefficient<T>(taps[i] * scale / norm)
+  if (phases % 2 != 0) return
+  for (var i: usize = 0; i < count; i++) all[(phases - phase) * stride + count - 1 - i] = all[phase * stride + i]
+}
+
+/// The filter behind the last one is the first one, a sample later.
+fn closeBank<T>(bank: &mut Vec<u64>, phases: usize, stride: usize) {
+  const all = numbersMut<T>(bank)
+  for (var i: usize = 0; i + 1 < stride; i++) all[stride * phases + 1 + i] = all[i]
+  all[stride * phases] = all[stride - 1]
+}
+
+impl Resampler {
+  /// `resample_init`.
+  pub fn new(a: SyncAllocRef, s: &ResamplerSettings) -> Result<Self, Error> {
+    const cutoff = s.cutoff != 0.0 ? s.cutoff : 0.97
+    const wanted = @cast<f64>(s.outRate) * cutoff / @cast<f64>(s.inRate)
+    const factor = wanted > 1.0 ? 1.0 : wanted
+    var phases: i32 = 1 << s.phaseShift
+    var compensating = phases
+    if (@cast<f64>(s.filterSize) / factor > 8388607.0) return .Err(.OutOfMemory)
+    var length = truncate32(math.ceil(@cast<f64>(s.filterSize) / factor))
+    if (length < 1) length = 1
+    if (length > 1) length = (length + 1) & ~1
+    if (s.isExact) {
+      const exact = reduce(s.outRate, s.inRate, 0x7FFFFFFF).value.num
+      if (exact <= phases) {
+        compensating = exact * (phases / exact)
+        phases = exact
+      }
+    }
+    const scaled = reduce(s.outRate, @cast<i64>(s.inRate) * phases, 0x3FFFFFFF)
+    var r: Resampler = {
+      ._alloc = a, ._format = s.format, ._filter = s.filter, ._kaiserBeta = s.kaiserBeta, ._factor = factor, ._bank = Vec<u64>.new(a.asAllocRef()),
+      ._length = length, ._stride = (length + 7) & ~7, ._isLinear = s.isLinear, ._phases = phases, ._phasesToCompensate = compensating,
+      ._idealIncrement = 0, ._increment = 0, ._incrementDiv = 0, ._incrementMod = 0, ._sourceIncrement = 0, ._index = 0, ._frac = 0, ._distance = 0,
+    }
+    r._bank = try r.buildBank(phases)
+    if (!scaled.isExact) return .Err(.OutOfMemory)
+    r.setIncrements(scaled.value.num, scaled.value.den)
+    r._index = -phases * ((length - 1) / 2)
+    return .Ok(r)
+  }
+
+  fn setIncrements(self: &mut Self, source: i32, target: i32) {
+    self._sourceIncrement = source
+    self._increment = target
+    while (self._increment < 1 << 20 && self._sourceIncrement < 1 << 20) {
+      self._increment *= 2
+      self._sourceIncrement *= 2
+    }
+    self._idealIncrement = self._increment
+    self.divide()
+  }
+  fn divide(self: &mut Self) {
+    self._incrementDiv = self._increment / self._sourceIncrement
+    self._incrementMod = self._increment % self._sourceIncrement
+  }
+
+  /// `build_filter`, with the filter behind the last one.
+  fn buildBank(self: &Self, phases: i32) -> Result<Vec<u64>, Error> {
+    const stride = @cast<usize>(self._stride)
+    const taps = @cast<usize>(self._length)
+    const bytes = @cast<u64>(stride) * @cast<u64>(phases + 1) * sizeOf(self._format)
+    if (bytes > 0x7FFFFFFF) return .Err(.OutOfMemory)
+    var bank = try (Vec<u64>.zeroed(self._alloc.asAllocRef(), @cast<usize>((bytes + 7) / 8)) |> Result.mapErr(noMemory))
+    var tab = Vec<f64>.new(self._alloc.asAllocRef())
+    _ = try (tab.pushRepeated(0.0, taps) |> Result.mapErr(noMemory))
+
+    const half = phases % 2 != 0 ? phases : phases / 2 + 1
+    const center = (self._length - 1) / 2
+    const count: f64 = phases
+    const factor = self._factor
+    const isWhole = factor == 1.0
+    const scale: f64 = self._format == SampleFormat.S16p ? 32768.0 : self._format == SampleFormat.S32p ? 0x1p30 : 1.0
+    var norm = 0.0
+    for (var phase: i32 = 0; phase < half; phase++) {
+      const part = @cast<f64>(phase) / count
+      var s = isWhole ? math.sin(math.PI * @cast<f64>(phase) / count) * ((center & 1) != 0 ? 1.0 : -1.0) : 0.0
+      for (var i: usize = 0; i < taps; i++) {
+        const place = @cast<f64>(@cast<i32>(i) - center) - part
+        var x = math.PI * place * factor
+        var y = x == 0.0 ? 1.0 : isWhole ? s / x : math.sin(x) / x
+        match self._filter {
+          .Cubic => {
+            const d = -0.5
+            x = math.abs(place * factor)
+            if (x < 1.0) y = 1.0 - 3.0 * x * x + 2.0 * x * x * x + d * (-x * x + x * x * x)
+            else y = d * (-4.0 + 8.0 * x - 5.0 * x * x + x * x * x)
+          },
+          .BlackmanNuttall => {
+            const w = 2.0 * x / (factor * @cast<f64>(self._length))
+            const t = -math.cos(w)
+            y *= 0.3635819 - 0.4891775 * t + 0.1365995 * (2.0 * t * t - 1.0) - 0.0106411 * (4.0 * t * t * t - 3.0 * t)
+          },
+          .Kaiser => {
+            const w = 2.0 * x / (factor * @cast<f64>(self._length) * math.PI)
+            const rest = 1.0 - w * w
+            y *= besselI0(self._kaiserBeta * math.sqrt(rest > 0.0 ? rest : 0.0))
+          },
+        }
+        tab.asMutSlice()[i] = y
+        s = -s
+        if (phase == 0) norm += y
+      }
+      const at = @cast<usize>(phase)
+      const n = @cast<usize>(phases)
+      match self._format {
+        .S16p => { store<i16>(&mut bank, tab.asSlice(), at, n, stride, scale, norm) },
+        .S32p => { store<i32>(&mut bank, tab.asSlice(), at, n, stride, scale, norm) },
+        .Fltp => { store<f32>(&mut bank, tab.asSlice(), at, n, stride, scale, norm) },
+        _ => { store<f64>(&mut bank, tab.asSlice(), at, n, stride, scale, norm) },
+      }
+    }
+    match self._format {
+      .S16p => { closeBank<i16>(&mut bank, @cast<usize>(phases), stride) },
+      .S32p => { closeBank<i32>(&mut bank, @cast<usize>(phases), stride) },
+      .Fltp => { closeBank<f32>(&mut bank, @cast<usize>(phases), stride) },
+      _ => { closeBank<f64>(&mut bank, @cast<usize>(phases), stride) },
+    }
+    return .Ok(bank)
+  }
+
+  /// `rebuild_filter_bank_with_compensation`: as many phases as a compensation needs.
+  fn refine(self: &mut Self) -> Result<void, Error> {
+    const phases = self._phasesToCompensate
+    if (phases == self._phases) return .Ok()
+    const bank = try self.buildBank(phases)
+    const r = reduce(self._sourceIncrement, @cast<i64>(self._increment) * (phases / self._phases), 0x3FFFFFFF)
+    if (!r.isExact) return .Err(.InvalidArgument)
+    self.setIncrements(r.value.num, r.value.den)
+    self._index *= phases / self._phases
+    self._phases = phases
+    self._bank = bank
+    return .Ok()
+  }
+
+  /// `set_compensation`: `delta` samples more or less within the next `distance`.
+  pub fn setCompensation(self: &mut Self, delta: i32, distance: i32) -> Result<void, Error> {
+    if (distance != 0 && delta != 0) try self.refine()
+    self._distance = distance
+    const ideal = self._idealIncrement
+    self._increment = distance != 0 ? @cast<i32>(@cast<i64>(ideal) - @cast<i64>(ideal) * delta / distance) : ideal
+    self.divide()
+    return .Ok()
+  }
+
+  /// `multiple_resample`.
+  pub fn run(self: &mut Self, out: &Channels, room: i32, from: &Channels, given: i32) -> Resampled {
+    var made = self._distance != 0 && self._distance < room ? self._distance : room
+    const most = 0x3FFFFFFFFFFFFFFF / @cast<i64>(self._phases) / self._sourceIncrement
+    const count: i32 = given < most ? given : @cast<i32>(most)
+    var used: i32 = 0
+    const source: i64 = self._sourceIncrement
+    if (self._length == 1 && self._phases == 1) {
+      const at = 0x100000000i64 * self._frac / source + 0x100000000i64 * self._index + 1
+      const step = 0x100000000i64 * self._increment / source + 1
+      const possible = @cast<i32>((@cast<i64>(count) * source - self._frac + self._increment - 1) / self._increment)
+      made = made < possible ? made : possible
+      if (made < 0) made = 0
+      if (made > 0) {
+        for (var c: usize = 0; c < out.count; c++) {
+          match self._format {
+            .S16p => { pickNearest<i16>(out, from, c, made, count, at, step) },
+            .S32p => { pickNearest<i32>(out, from, c, made, count, at, step) },
+            .Fltp => { pickNearest<f32>(out, from, c, made, count, at, step) },
+            _ => { pickNearest<f64>(out, from, c, made, count, at, step) },
+          }
+        }
+        const rest = @cast<i64>(self._frac) + @cast<i64>(made) * self._incrementMod
+        self._index += made * self._incrementDiv
+        self._index += @cast<i32>(rest / source)
+        used = self._index
+        self._frac = @cast<i32>(rest % source)
+        self._index = 0
+      }
+    } else {
+      const end = (1 + @cast<i64>(count) - self._length) * self._phases
+      const fine = (end - self._index) * source - self._frac
+      const possible = @cast<i32>((fine + self._increment - 1) / self._increment)
+      made = made < possible ? made : possible
+      if (made < 0) made = 0
+      if (made > 0) {
+        const isLinear = self._isLinear && (self._frac != 0 || self._incrementMod != 0)
+        const index = self._index
+        const frac = self._frac
+        for (var c: usize = 0; c < out.count; c++) {
+          self._index = index
+          self._frac = frac
+          used = match self._format {
+            .S16p => isLinear ? self.linear<i16, i32>(out, from, c, made, count) : self.common<i16, i32>(out, from, c, made, count),
+            .S32p => isLinear ? self.linear<i32, i64>(out, from, c, made, count) : self.common<i32, i64>(out, from, c, made, count),
+            .Fltp => isLinear ? self.linear<f32, f32>(out, from, c, made, count) : self.common<f32, f32>(out, from, c, made, count),
+            _ => isLinear ? self.linear<f64, f64>(out, from, c, made, count) : self.common<f64, f64>(out, from, c, made, count),
+          }
+        }
+      }
+    }
+    if (self._distance != 0) {
+      self._distance -= made
+      if (self._distance == 0) {
+        self._increment = self._idealIncrement
+        self.divide()
+      }
+    }
+    return { made, used }
+  }
+
+  /// `resample_common`: the nearest filter. `W` holds the sum.
+  fn common<T, W>(self: &mut Self, out: &Channels, from: &Channels, c: usize, made: i32, count: i32) -> i32 {
+    const dst = out.samplesMut<T>(c, @cast<usize>(made))
+    const src = from.samples<T>(c, @cast<usize>(count))
+    const bank = numbers<T>(&self._bank)
+    const length = @cast<usize>(self._length)
+    const stride = @cast<usize>(self._stride)
+    const phases = self._phases
+    const div = self._incrementDiv
+    const mod = self._incrementMod
+    const source = self._sourceIncrement
+    var index = self._index
+    var frac = self._frac
+    var at: i32 = 0
+    while (index >= phases) {
+      at++
+      index -= phases
+    }
+    for (var n: usize = 0; n < dst.len; n++) {
+      const taps = bank[@cast<usize>(index) * stride..][..length]
+      const s = src[@cast<usize>(at)..][..length]
+      var a: W = half<W>()
+      var b: W = 0
+      var i: usize = 0
+      for (; i + 1 < length; i += 2) {
+        a += @cast<W>(s[i]) * @cast<W>(taps[i])
+        b += @cast<W>(s[i + 1]) * @cast<W>(taps[i + 1])
+      }
+      if (i < length) a += @cast<W>(s[i]) * @cast<W>(taps[i])
+      static if (Type.same<T, i16>()) { dst[n] = clipI16(@cast<i32>((@cast<i64>(a) + b) >> 15)) }
+      else static if (Type.same<T, i32>()) { dst[n] = clipI32((a + b) >> 30) }
+      else { dst[n] = a + b }
+      frac += mod
+      index += div
+      if (frac >= source) {
+        frac -= source
+        index++
+      }
+      while (index >= phases) {
+        at++
+        index -= phases
+      }
+    }
+    self._index = index
+    self._frac = frac
+    return at
+  }
+
+  /// `resample_linear`: a mean of two filters.
+  fn linear<T, W>(self: &mut Self, out: &Channels, from: &Channels, c: usize, made: i32, count: i32) -> i32 {
+    const dst = out.samplesMut<T>(c, @cast<usize>(made))
+    const src = from.samples<T>(c, @cast<usize>(count))
+    const bank = numbers<T>(&self._bank)
+    const length = @cast<usize>(self._length)
+    const stride = @cast<usize>(self._stride)
+    const phases = self._phases
+    const div = self._incrementDiv
+    const mod = self._incrementMod
+    const source = self._sourceIncrement
+    const inverse = 1.0 / @cast<f64>(source)
+    var index = self._index
+    var frac = self._frac
+    var at: i32 = 0
+    while (index >= phases) {
+      at++
+      index -= phases
+    }
+    for (var n: usize = 0; n < dst.len; n++) {
+      const taps = bank[@cast<usize>(index) * stride..][..length]
+      const next = bank[@cast<usize>(index + 1) * stride..][..length]
+      const s = src[@cast<usize>(at)..][..length]
+      var a: W = half<W>()
+      var b: W = half<W>()
+      for (var i: usize = 0; i < length; i++) {
+        a += @cast<W>(s[i]) * @cast<W>(taps[i])
+        b += @cast<W>(s[i]) * @cast<W>(next[i])
+      }
+      static if (Type.same<T, i16>()) {
+        a += @cast<i32>(@cast<i64>(b - a) * frac / source)
+        dst[n] = clipI16(a >> 15)
+      } else static if (Type.same<T, i32>()) {
+        a += (b - a) / source * frac
+        dst[n] = clipI32(a >> 30)
+      } else {
+        dst[n] = @cast<T>(@cast<f64>(a) + @cast<f64>(b - a) * inverse * @cast<f64>(frac))
+      }
+      frac += mod
+      index += div
+      if (frac >= source) {
+        frac -= source
+        index++
+      }
+      while (index >= phases) {
+        at++
+        index -= phases
+      }
+    }
+    self._index = index
+    self._frac = frac
+    return at
+  }
+
+  /// `get_delay`, for `waiting` samples that are not used yet.
+  pub fn delay(self: &Self, waiting: i32, inRate: i32, base: i64) -> i64 {
+    var n: i64 = waiting - (self._length - 1) / 2
+    n = n * self._phases - self._index
+    n = n * self._sourceIncrement - self._frac
+    return rescale(n, base, @cast<i64>(inRate) * self._sourceIncrement * self._phases, .NearInf) |> Option.unwrapOr(LOWEST)
+  }
+
+  /// `get_out_samples`: no more than this can come out, or nothing when that is more than C counts.
+  pub fn most(self: &Self, waiting: i32, more: i32, inRate: i32, outRate: i32) -> Option<i64> {
+    var n = (@cast<i64>(waiting) + 2 + more) * self._phases - self._index
+    n = (rescale(n, outRate, @cast<i64>(inRate) * self._phases, .Up) |> Option.unwrapOr(LOWEST)) + 2
+    if (self._distance != 0) {
+      if (n > 0x7FFFFFFF) return .None
+      const longer = (n * self._idealIncrement - 1) / self._increment + 1
+      if (longer > n) n = longer
+    }
+    return .Some(n)
+  }
+
+  /// `resample_flush`: the end of the sound is mirrored.
+  pub fn flush(self: &Self, waiting: &mut Store, index: i32, count: &mut i32) -> Result<void, Error> {
+    const mirrored = ((*count < self._length ? *count : self._length) + 1) / 2
+    _ = try waiting.reserve(index + *count + mirrored)
+    const v = &waiting.view
+    const end = index + *count
+    for (var j: i32 = 0; j < mirrored; j++) {
+      // A sample in front of the first one does not exist.
+      if (end - j - 1 < 0) break
+      moveSample(v, end + j, v, end - j - 1)
+    }
+    *count += mirrored
+    return .Ok()
+  }
+
+  /// `invert_initial_buffer`: the begin of the sound is mirrored too, once enough of it is there.
+  pub fn prepare(self: &mut Self, waiting: &mut Store, from: &Channels, given: i32, index: &mut i32, count: &mut i32) -> Result<Prepared, Error> {
+    if (self._index >= 0) return .Ok(.Used(0))
+    const length = self._length
+    const n = given + *count < length + 1 ? given + *count : length + 1
+    _ = try waiting.reserve(length * 2 + 1)
+    const v = &waiting.view
+    for (var i = *count; i < n; i++) moveSample(v, length + i, from, i - *count)
+    if (n < length + 1) {
+      *count = n
+      *index = length
+      return .Ok(.NeedsMore)
+    }
+    for (var i: i32 = 1; i <= length; i++) moveSample(v, length - i, v, length + i)
+    const used = n - *count
+    *index = length
+    while (self._index < 0) {
+      *index -= 1
+      self._index += self._phases
+    }
+    const all = *count + length > 1 + length * 2 ? *count + length : 1 + length * 2
+    *count = all - *index
+    return .Ok(.Used(used > 0 ? used : 0))
+  }
+}
+
+const LOWEST: i64 = -0x7FFFFFFFFFFFFFFF - 1
+
+/// `FOFFSET`.
+[[gnu::always_inline]]
+const fn half<W>() -> W {
+  static if (Type.same<W, i32>()) { return 1 << 14 }
+  else static if (Type.same<W, i64>()) { return 1 << 29 }
+  else { return 0 }
+}
+
+/// One sample of all channels, which are planar.
+fn moveSample(to: &Channels, at: i32, from: &Channels, fromAt: i32) {
+  if (at < 0 || at >= to.room || fromAt < 0 || fromAt >= from.room) return
+  for (var c: usize = 0; c < from.count; c++) {
+    // SAFETY: both places are inside, and two samples are the same or apart.
+    unsafe {
+      const size = to.size
+      const o = to.at[c] + @cast<usize>(at) * size
+      const b = from.at[c] + @cast<usize>(fromAt) * size
+      if (size == 2) *@cast<*u16>(o) = *@cast<*const u16>(b)
+      else if (size == 4) *@cast<*u32>(o) = *@cast<*const u32>(b)
+      else *@cast<*u64>(o) = *@cast<*const u64>(b)
+    }
+  }
+}
+
+/// `resample_one`: no filter at all.
+fn pickNearest<T>(out: &Channels, from: &Channels, c: usize, made: i32, count: i32, at: i64, step: i64) {
+  const dst = out.samplesMut<T>(c, @cast<usize>(made))
+  const src = from.samples<T>(c, @cast<usize>(count))
+  var i = at
+  for (var n: usize = 0; n < dst.len; n++) {
+    dst[n] = src[@cast<usize>(i >> 32)]
+    i += step
+  }
+}
