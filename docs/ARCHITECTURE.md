@@ -30,7 +30,7 @@ The drawback of the choice: on the main thread of a page a module can only be us
 | Decoder | `decode` gives frames to a sink and returns the bytes that it used; `drain` and `flush`. No codec is asked twice for the same thing. One that can work on several packets at once is a `StepDecoder`, see section 5 |
 | Lookup | A driver finds parsers, decoders and filters among the components that the program lists. A demuxer that needs a parser says so with `Stream.parsing` and depends on none |
 | Options | Each component has a table of names, types, ranges and defaults, as `AVOption`. The field is found by its name when the program is compiled. A name that nobody knows is an error |
-| Player | `av_media.Player` pulls: `next()` returns a frame. `transcode` is the loop of the command line |
+| Player | `av_media.Player` pulls: `next()` returns a picture or sound, from one stream of each kind. `transcode` is the loop of the command line |
 | Input | `readAt(offset, bytes)`, blocking, given by the program. A demuxer borrows it for each call |
 | Output | `create` is called with the first packet and not before, so a run that fails early leaves an old file alone |
 | Surroundings | `Env` with allocator and executor is lent for each call and never stored |
@@ -39,7 +39,7 @@ The drawback of the choice: on the main thread of a page a module can only be us
 | Errors | One small `Error`. Exit codes of the tool follow FFmpeg |
 | SIMD | Tables of functions for each DSP area. Scalar code is the reference; vector code comes in milestone 4 |
 | Numbers | No contraction and no reordering of floats: scalar, vector, native and wasm give the same bits |
-| Backends | Direct for daily work and for wasm releases; LLVM `-O3` for native releases. Look at wasm again after COMPILER item 5 |
+| Backends | Direct for daily work and for wasm releases; LLVM `-O3` for native releases. A small wasm module is smallest from Direct with `-Os` |
 | Licence | LGPL 2.1 or later. GPL files only below `packages/gpl`. Eleven components with LGPL source that upstream enables only with `--enable-gpl` carry `LICENSE_GPL` as well: we follow upstream |
 | Command line | A strict subset of FFmpeg's. An option that is not supported is an error |
 | What FFmpeg has only through libraries | See section 7 |
@@ -59,6 +59,7 @@ packages/native     files and threads of an operating system
 packages/wasm       memory and input of a wasm host
 packages/all_lgpl, packages/all_gpl
 apps/ffmpeg, apps/ffprobe, apps/web
+apps/player         a small wasm module that plays WAV: the pattern for modules with one purpose
 apps/seek           the program that FATE seeks with
 ```
 
@@ -85,11 +86,28 @@ static assert(allows(LINKED[..], 0), "this program is LGPL")
 A set can also have a part of a package. This plays WAV and has no muxer and no encoder:
 
 ```silk
-const LINKED: [2]ComponentSet = { { .demuxers = av_wav.components().demuxers }, { .decoders = av_pcm.components().decoders } }
+const LINKED: [2]ComponentSet = { forReading(av_wav.components()), forReading(av_pcm.components()) }
+const PARTS: PlayerParts = playerParts(LINKED[..])
 ```
 
-A wasm module with a `Player` for the first list has 296,886 bytes (94,202 with gzip), for the second one 234,611 (89,497). With Matroska and the decoders of FFV1 and FLAC it has 577,700 (222,280). Neither has the text of a muxer that it does not name. The first version had 114,129 and 55,072: what came since is
-the driver of demuxers, which is the same for every format, so a second format adds only itself.
+`apps/player` is this program for wasm. It has 170,625 bytes (62,317 with gzip). [TESTING.md](TESTING.md#sizes) has other modules, and what is in this one.
+
+### What keeps a module small
+
+A linker drops what nobody names. A function that every program calls therefore must not name what only some of them need:
+
+1. **A driver names no parser, filter, reader of tags, converter or format.** It takes a table of functions, each of them optional: `DecodeParts`, `DemuxParts`, `PlayerParts`, `PageParts`. A `const fn` with the name of the table
+   (`playerParts(sets)`) fills it when the program is compiled, from what the listed components need: no component with a parser, no driver of parsers. A program that only knows its components while it runs takes `EVERY_PLAYER_PART`
+   and the like. What a driver does only for some components gets a field in such a table and a condition in its `const fn`.
+2. **A module that only reads says so.** `forReading(set)` leaves out encoders and muxers, and with them their options and their texts: 62 KB for WAV and PCM.
+3. **Tables that every program has contain numbers.** The names of codecs, of kinds of side data and of colors, the long descriptions and the texts of enums are in tables of their own, behind the function that gives the name.
+   Nothing in a driver may call such a function, also not for the text of an error.
+4. **What the headers say needs no look at the packets.** `look = .None` in `PlayerParts` leaves out `findStreamInfo`. For WAV that saves 15 KB more. The function that chooses the parts keeps it, since a file with a wrong header is played differently without it.
+5. A player skips ID3 tags. One that shows them sets `demux.tags` to `ID3_READER` of `av_tags`.
+6. Direct with `-Os` gives the smallest modules: a seventh less than `-O3`.
+
+A module that grows by more than a few hundred bytes for a component that it does not list has broken one of these rules. `silk build` in `apps/player` shows it.
+
 One decoder of a package cannot be chosen yet, since a package gives its descriptors as one list.
 
 ## 5. From file to frame
@@ -169,12 +187,13 @@ The end of [section 10](#10-signatures-of-the-shared-packages) lists what is mis
 
 ## 6. WebAssembly
 
-`apps/web` builds three modules from one source: the default one, one without SIMD, and one from LLVM for comparison. All import seven functions: memory growth, open, size, read, write, rewrite and log. They were run in node and in Chrome.
+`apps/web` builds three modules from one source: the default one, one without SIMD, and one from LLVM for comparison. All import six functions: open, size, read, write, rewrite and log. They were run in node and in Chrome.
+`apps/player` builds one that only plays, and only WAV. `apps/web/av.mjs` loads all of them.
 
-- `Module.run(args, inputs)` is the command line on files in memory or behind a URL. `Module.open(input)` gives a `Player` that returns sound as `Float32Array`s and seeks.
+- `Module.run(args, inputs)` is the command line on files in memory or behind a URL. `Module.open(input)` gives a `Player` that returns pictures as planes of bytes and sound as `Float32Array`s, and seeks.
 - `fromUrlSync` reads with synchronous range requests, in a worker. `fromUrl` and `fromBlob` are asynchronous and need JSPI.
 - An error of a component is a `MediaError`. A panic is a `WebAssembly.RuntimeError` and ends the instance; load the module again. No panic is known.
-- Planned: smaller modules for one purpose, an npm package with types, WebCodecs where the browser has a decoder, frames without a copy.
+- Planned: an npm package with types, WebCodecs where the browser has a decoder, frames without a copy.
 
 ## 7. What FFmpeg does not have itself
 
@@ -379,6 +398,36 @@ pub fn makeRoom(self, a: AllocRef, at: u64, size: u64) -> Result<void, Error>
 pub fn own(self, a: SyncAllocRef) -> Result<&mut Vec<IndexEntry>, Error>
 ```
 
+What a file says about itself, since milestone 2:
+
+```silk
+// CodecParams: width and height are what is shown, codedWidth and codedHeight what the codec stores. A decoder sets all four with this.
+pub fn setSize(self, width: u32, height: u32, lowres: u32, mostPixels: i64) -> Result<void, Error>   // ff_set_dimensions
+
+// Container.groups: AVStreamGroup. GroupKind has the parameters of each kind; GroupEntry is a stream or another group.
+pub fn new(a: SyncAllocRef, id: i64, kind: GroupKind) -> Self
+
+// SideList: a piece of side data can have metadata (AVFrameSideData.metadata)
+pub fn describe(self, a: SyncAllocRef, kind: K, key: &[u8], value: &[u8]) -> Result<void, Error>
+
+// A demuxer reads tags of ID3 through FileOpening.tags, so that it does not name them. Pictures become streams.
+pub struct TagReader { read: *fn(SyncAllocRef, &mut Reader, &mut Dictionary, u64) -> Result<TagExtras, Error>, add: ... }
+
+// An option that is a list: the field is a Vec, and OptionDesc.list has the separator and how many there can be.
+pub struct OptionList { separator: u8, least: u32, most: u32 }
+
+// Dates of metadata. `now` comes from the caller, since no component has a clock.
+pub fn parseDate(s: &[u8], now: Option<i64>) -> Result<i64, Error>
+pub fn setDate(a: SyncAllocRef, to: &mut Dictionary, key: &[u8], time: i64) -> Result<void, Error>
+pub fn creationTime(m: &Dictionary, now: Option<i64>) -> Result<Option<i64>, Error>
+
+// Timecode, with the texts and numbers of SMPTE
+pub fn new(rate: Rational, flags: u32, start: i32) -> Result<Self, Error>
+```
+
+`av_riff` writes the headers of WAV and BMP for every codec (`wavHeader`, `bitmapHeader`). `av_tags` has the tables that the demuxer and the muxer of MOV share and `movLanguage`; `av_matroska_demux` the ids and names for the muxer of
+Matroska; `av_mux` `reshapeRows` and `packetPalette` for raw pictures in AVI and MOV.
+
 `AnyDecoder.new` and `AnyDecoder.steps`, `AnyDemuxer.new` and `AnyDemuxer.withFinder`, `AnyFilter.new` and `AnyFilter.active` take the two kinds of a component. The descriptors `DecoderDesc`, `EncoderDesc`, `ParserDesc`,
 `PacketFilterDesc`, `DemuxerDesc`, `MuxerDesc` and `FilterDesc` have what C has in `FFCodec` and its relatives.
 
@@ -457,6 +506,15 @@ All kernels of a package follow these forms, for each block size and depth that 
 ### Drivers
 
 ```silk
+// Decoding, Demuxing and Player. The parts are those of section 4. Decoding also takes the unit of the times of the packets,
+// Demuxing where the file begins in the input.
+pub fn new(env: &Env, sets: &[ComponentSet], parts: &DecodeParts, desc: &'static DecoderDesc, params: &CodecParams, unit: Rational,
+           settings: DecodeSettings, options: &mut Dictionary) -> Result<Self, Error>
+pub fn new(env: &Env, sets: &'static [ComponentSet], parts: &DemuxParts, desc: &'static DemuxerDesc, input: &mut dyn Input, start: u64,
+           name: &[u8], settings: DemuxSettings, options: &mut Dictionary) -> Result<Self, Error>
+pub fn open(env: &Env, sets: &'static [ComponentSet], parts: &PlayerParts, input: &mut dyn Input, name: &[u8],
+            settings: PlayerSettings) -> Result<Self, Error>
+
 // av_codec: Decoding, Encoding, FilterChain, Joiner
 pub fn packet(self, env: &Env, packet: &Packet, out: &mut dyn FrameSink) -> Result<void, Error>
 pub fn drain(self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error>
@@ -496,7 +554,6 @@ pub fn done(self)
 | Muxers with an order of packets of their own (`interleave_packet`), and flushing one | A field in `MuxerDesc` with a default, and an interface of its own |
 | What an encoder takes, when that depends on its other options (MJPEG with `-strict`, chroma locations of MPEG-2) | `EncoderDesc` has fixed lists. A function in it with a default that is asked first |
 | Statistics of a first pass for encoders (`-pass`) | Text in `EncodeSettings`, and side data of a packet |
-| Groups of streams, coded size next to the shown one | Fields in `Container` and `CodecParams` |
 | Sound frames from a pool, pictures with room around them | `BufferPool` and `VideoFrame.over` exist; a pool on top of them |
 | Side data that belongs to a link of a graph | A field in `Link` |
 | Pictures of hardware | Not planned before tier 3 |

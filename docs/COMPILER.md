@@ -113,7 +113,7 @@ cannot choose a platform on the command line, since `--target` is the name of a 
 - `duplicate_drops`: each module that lets go of a value brings a copy of the function that frees it, and so do the instances of generic functions. In a player for WAV from
   LLVM that was 21 of 227 KB of code. The linkers could keep one of the functions with the same name and the same bytes.
 - `llvm_data_sections`: a native program from LLVM keeps constants that nothing uses. It costs size, once programs link few of many packages.
-- `wasm_dependency_exports`: only the entry can export, so `apps/web/src/main.silk` has all exported functions.
+- `wasm_dependency_exports`: only the entry can export, so `apps/web/src/main.silk` has all exported functions, and `apps/player/src/main.silk` repeats those of a player.
 
 ## 23. Names for profiles
 

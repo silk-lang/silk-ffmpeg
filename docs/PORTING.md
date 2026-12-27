@@ -4,7 +4,7 @@ The rules for porting a component of FFmpeg 9.1. "Item N" means an entry in [COM
 exists because of such a gap. Mark the place with `TODO(silk N)`, or with the name of the reproducer while it has no number, so that it goes away when the gap does, and do not bend a design around one. A new gap gets an item and a reproducer.
 
 The examples in sections 3 to 11 were compiled and run on Direct (`-O0`, `-O3`) and LLVM (`-O3`) with compiler 12363-952ecb15c3dd before this repository was made. They show forms and are not files of
-this repository, unless a path is given.
+this repository, unless a path is given. The port itself needs release 12960.
 
 ## Contents
 
