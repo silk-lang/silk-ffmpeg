@@ -1,0 +1,483 @@
+/*
+ * AOM film grain synthesis
+ * Copyright (c) 2023 Niklas Haas <ffmpeg@haasn.xyz>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+/*
+ * Copyright © 2018, Niklas Haas
+ * Copyright © 2018, VideoLAN and dav1d authors
+ * Copyright © 2018, Two Orioles, LLC
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice, this
+ *    list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ *    this list of conditions and the following disclaimer in the documentation
+ *    and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+ * WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
+ * ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+ * (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ * ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+ * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+// Port of libavcodec/aom_film_grain.c and aom_film_grain_template.c, and of `AVFilmGrainParams` in libavutil/film_grain_params.h (FFmpeg 9.1).
+//! Film grain in the way of AV1. HEVC and VVC can have it too, in a message of ITU-T T.35.
+import aom_grain_table { GAUSSIAN }
+import av_bits { BigEndian, BitReader }
+import av_core { Buffer, Error, noMemory }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef, SyncAllocRef }
+
+/// A value and how strong the grain is there.
+[[zeroable]]
+pub struct GrainPoint { pub at: u8, pub strength: u8 }
+
+/// `AVFilmGrainParams` with `AVFilmGrainAOMParams`. The colors are numbers of H.273, 2 for unknown, and `range` is an `AVColorRange`.
+[[zeroable]]
+pub struct AomGrain {
+  pub seed: u32,
+  pub width: u32,
+  pub height: u32,
+  pub subX: u32,
+  pub subY: u32,
+  pub range: u32,
+  pub primaries: u32,
+  pub transfer: u32,
+  pub space: u32,
+  pub lumaDepth: u32,
+  pub chromaDepth: u32,
+  pub lumaCount: u32,
+  pub luma: [14]GrainPoint,
+  pub isFromLuma: bool,
+  pub chromaCount: [2]u32,
+  pub chroma: [2][10]GrainPoint,
+  pub scalingShift: u32,
+  /// The filter over the noise: how far it reaches back, and its coefficients.
+  pub lag: u32,
+  pub lumaFilter: [24]i8,
+  pub chromaFilter: [2][25]i8,
+  pub filterShift: u32,
+  pub grainShift: u32,
+  pub factor: [2]i32,
+  pub lumaFactor: [2]i32,
+  pub offset: [2]i32,
+  pub hasOverlap: bool,
+  pub isLimited: bool,
+}
+
+type Bits = BitReader<BigEndian>
+fn flag(r: &mut Bits) -> bool { return r.readBit() != 0 }
+
+/// How strengths follow from those of the first set. False when there are none.
+fn follow(r: &mut Bits, count: &mut u32, to: &mut [GrainPoint], from: &[GrainPoint]) {
+  const scale = @cast<i32>(r.read(9)) - 256
+  const offset = @cast<i32>(r.read(9)) - 256
+  const bits = r.read(3)
+  if (bits == 0) return
+  *count = @cast<u32>(from.len)
+  var more: [14]i32 = {}
+  for (var i: usize = 0; i < from.len; i++) more[i] = @cast<i32>(r.read(bits)) - (1i32 << (bits - 1))
+  const step = @cast<i32>(r.read(3))
+  for (var i: usize = 0; i < from.len; i++) {
+    const v = ((@cast<i32>(from[i].strength) * scale + 8) >> 4) + offset + more[i] * step
+    to[i].at = from[i].at
+    to[i].strength = @cast<u8>(v < 0 ? 0 : v > 255 ? 255 : v)
+  }
+}
+
+/// Points with rising values. Those of chroma have an offset for their strength.
+fn readPoints(r: &mut Bits, to: &mut [GrainPoint], hasOffset: bool) -> Result<void, Error> {
+  const valueBits = r.read(3) + 1
+  const bits = r.read(2) + 5
+  const more: u32 = hasOffset ? r.read(8) : 0
+  var value: u32 = 0
+  for (var i: usize = 0; i < to.len; i++) {
+    value += r.read(valueBits)
+    if (value > 255 || i != 0 && value == to[i - 1].at) return .Err(.InvalidData)
+    to[i].at = @cast<u8>(value)
+    to[i].strength = @cast<u8>(r.read(bits) + more)
+  }
+  return .Ok()
+}
+
+fn readFilter(r: &mut Bits, to: &mut [i8]) {
+  const bits = r.read(2) + 5
+  for (var i: usize = 0; i < to.len; i++) to[i] = @cast<i8>(@cast<i32>(r.read(bits)) - (1i32 << (bits - 1)))
+}
+
+/// What is behind `update_grain`. `first` is the first set, when it is whole.
+fn readSet(r: &mut Bits, g: &mut AomGrain, first: Option<AomGrain>) -> Result<void, Error> {
+  const units = r.read(4)
+  g.width = r.read(12) << units
+  g.height = r.read(12) << units
+  const isLumaOnly = flag(r)
+  if (!isLumaOnly) {
+    g.subX = r.readBit()
+    g.subY = r.readBit()
+  }
+  g.primaries = 2
+  g.transfer = 2
+  g.space = 2
+  if (flag(r)) {
+    g.lumaDepth = r.read(3) + 8
+    if (!isLumaOnly) g.chromaDepth = g.lumaDepth
+    if (flag(r)) {
+      g.primaries = r.read(8)
+      g.transfer = r.read(8)
+      g.space = r.read(8)
+      g.range = r.readBit() + 1
+      if (g.primaries >= 23 || g.primaries == 3 || g.primaries == 0) return .Err(.InvalidData)
+      if (g.transfer >= 19 || g.transfer == 3 || g.transfer == 0) return .Err(.InvalidData)
+      if (g.space >= 18 || g.space == 3) return .Err(.InvalidData)
+    }
+  }
+  const follows = flag(r)
+  var from: AomGrain = {}
+  if let .Some(f) = first { from = f }
+  else if (follows) return .Err(.InvalidData)
+  if (follows && flag(r)) follow(r, &mut g.lumaCount, g.luma[..], from.luma[..from.lumaCount])
+  else {
+    g.lumaCount = r.read(4)
+    if (g.lumaCount > 14) return .Err(.InvalidData)
+    if (g.lumaCount != 0) try readPoints(r, g.luma[..g.lumaCount], false)
+  }
+  var isLike: [2]bool = {}
+  if (!isLumaOnly) {
+    g.isFromLuma = flag(r)
+    for (var i: usize = 0; i < 2 && !g.isFromLuma; i++) {
+      isLike[i] = follows && flag(r)
+      if (isLike[i]) {
+        g.factor[i] = from.factor[i]
+        g.lumaFactor[i] = from.lumaFactor[i]
+        g.offset[i] = from.offset[i]
+        follow(r, &mut g.chromaCount[i], g.chroma[i][..], from.chroma[i][..from.chromaCount[i]])
+        continue
+      }
+      g.chromaCount[i] = r.read(4)
+      if (g.chromaCount[i] > 10) return .Err(.InvalidData)
+      try readPoints(r, g.chroma[i][..g.chromaCount[i]], true)
+    }
+  }
+  g.scalingShift = r.read(2) + 8
+  g.lag = r.read(2)
+  const count: usize = 2 * g.lag * (g.lag + 1)
+  if (g.lumaCount != 0) readFilter(r, g.lumaFilter[..count])
+  for (var i: usize = 0; i < 2; i++) {
+    if (g.isFromLuma || g.chromaCount[i] != 0) readFilter(r, g.chromaFilter[i][..count + (g.lumaCount != 0 ? 1usize : 0usize)])
+  }
+  g.filterShift = r.read(2) + 6
+  g.grainShift = r.read(2)
+  for (var i: usize = 0; i < 2; i++) {
+    if (g.chromaCount[i] == 0 || isLike[i]) continue
+    g.factor[i] = @cast<i32>(r.read(8)) - 128
+    g.lumaFactor[i] = @cast<i32>(r.read(8)) - 128
+    g.offset[i] = @cast<i32>(r.read(9)) - 256
+  }
+  g.hasOverlap = flag(r)
+  g.isLimited = flag(r)
+  return .Ok()
+}
+
+/// `ff_aom_parse_film_grain_sets`: the sets of `AVFilmGrainAFGS1Params` in the order of their numbers, `.None` when the message says that there
+/// is no grain.
+pub fn readAomGrain(a: SyncAllocRef, message: &[u8]) -> Result<Option<Vec<AomGrain>>, Error> {
+  const padded = try Buffer.from(a, message)
+  var reader = try Bits.new(padded.padded())
+  const r = &mut reader
+  if (!flag(r)) return .Ok(.None)
+  r.skip(4)
+  const sets = r.read(3) + 1
+  var all: [8]AomGrain = {}
+  var has: [8]bool = {}
+  var first: Option<AomGrain> = .None
+  for (var n: u32 = 0; n < sets; n++) {
+    const start = r.position()
+    const isShort = flag(r)
+    const size = r.read(isShort ? 2 : 8)
+    const at = r.read(3)
+    if (has[at]) return .Err(.InvalidData)
+    if (!flag(r)) continue
+    const g = &mut all[at]
+    *g = {}
+    g.seed = r.read(16)
+    if (!flag(r)) continue
+    try readSet(r, g, first)
+    if (n == 0) first = .Some(*g)
+    const used = r.position() - start
+    if (used > size * 8) return .Err(.InvalidData)
+    r.skip(size * 8 - used)
+    has[at] = true
+  }
+  var out = Vec<AomGrain>.new(a.asAllocRef())
+  for (var i: usize = 0; i < 8; i++) if (has[i]) _ = try (out.push(all[i]) |> Result.mapErr(noMemory))
+  return .Ok(.Some(out))
+}
+
+// The size of `AVFilmGrainParams`, and where the parameters of its kind are.
+pub const _GRAIN_SIZE: usize = 10848
+pub const _GRAIN_KIND: usize = 56
+pub fn _put32(b: &mut [u8], at: usize, v: u32) {
+  for (var i: usize = 0; i < 4; i++) b[at + i] = @cast<u8>(v >> @cast<u32>(8 * i) & 255)
+}
+
+fn putPoints(b: &mut [u8], from: &[GrainPoint]) {
+  for (var i: usize = 0; i < from.len; i++) {
+    b[2 * i] = from[i].at
+    b[2 * i + 1] = from[i].strength
+  }
+}
+
+impl AomGrain {
+  /// `AVFilmGrainParams` for side data.
+  pub fn toBuffer(self: &Self, a: SyncAllocRef) -> Result<Buffer, Error> {
+    var out = try Buffer.zeroed(a, _GRAIN_SIZE)
+    const b = match out.bytesMut() { .Some(b) => b, .None => { return .Err(.OutOfMemory) }, }
+    const head: [14]u32 = {
+      1, 0, self.seed, 0, self.width, self.height, self.subX, self.subY, self.range, self.primaries, self.transfer, self.space, self.lumaDepth, self.chromaDepth
+    }
+    for (var i: usize = 0; i < 14; i++) _put32(b, 4 * i, head[i])
+    const p = b[_GRAIN_KIND..]
+    _put32(p, 0, self.lumaCount)
+    putPoints(p[4..], self.luma[..])
+    _put32(p, 32, self.isFromLuma ? 1 : 0)
+    for (var c: usize = 0; c < 2; c++) {
+      _put32(p, 36 + 4 * c, self.chromaCount[c])
+      putPoints(p[44 + 20 * c..], self.chroma[c][..])
+      for (var i: usize = 0; i < 25; i++) p[116 + 25 * c + i] = @bitcast<u8>(self.chromaFilter[c][i])
+      _put32(p, 176 + 4 * c, @cast<u32>(self.factor[c]))
+      _put32(p, 184 + 4 * c, @cast<u32>(self.lumaFactor[c]))
+      _put32(p, 192 + 4 * c, @cast<u32>(self.offset[c]))
+    }
+    _put32(p, 84, self.scalingShift)
+    _put32(p, 88, self.lag)
+    for (var i: usize = 0; i < 24; i++) p[92 + i] = @bitcast<u8>(self.lumaFilter[i])
+    _put32(p, 168, self.filterShift)
+    _put32(p, 172, self.grainShift)
+    _put32(p, 200, self.hasOverlap ? 1 : 0)
+    _put32(p, 204, self.isLimited ? 1 : 0)
+    return .Ok(out)
+  }
+}
+
+// Adding it --------------------------------------------------------------------------------------------------------------------------
+pub const _WIDTH: usize = 82
+const HEIGHT: usize = 73
+pub const _BLOCK: usize = 32
+/// How much of the block before and of this one there is in the first two columns or rows, and in the only one of half the size.
+pub const _MIX: [2][2][2]i32 = { { { 27, 17 }, { 17, 27 } }, { { 23, 22 }, {} } }
+
+pub fn _random(bits: u32, state: &mut u32) -> u32 {
+  const r = *state
+  const bit = (r ^ r >> 1 ^ r >> 3 ^ r >> 12) & 1
+  *state = r >> 1 | bit << 15
+  return *state >> (16 - bits) & ((1u32 << bits) - 1)
+}
+pub fn _rounded(v: i32, shift: u32) -> i32 { return (v + ((1i32 << shift) >> 1)) >> shift }
+pub fn _clip(v: i32, least: i32, most: i32) -> i32 { return v < least ? least : v > most ? most : v }
+
+/// `generate_grain_y_c` and `generate_grain_uv_c`: `plane` is 0 to 2.
+fn makeNoise(g: &AomGrain, depth: u32, plane: usize, out: &mut [i16], luma: &[i16], subX: u32, subY: u32) {
+  const SEEDS: [3]u32 = { 0, 0xB524, 0x49D8 }
+  const width: usize = plane != 0 && subX != 0 ? 44 : _WIDTH
+  const height: usize = plane != 0 && subY != 0 ? 38 : HEIGHT
+  const shift = 12 - depth + g.grainShift
+  const most = 128i32 << (depth - 8)
+  var state = g.seed ^ SEEDS[plane]
+  for (var y: usize = 0; y < height; y++) {
+    for (var x: usize = 0; x < width; x++) {
+      const v = _rounded(GAUSSIAN[_random(11, &mut state)], shift)
+      // C keeps it in a byte for 8 bits.
+      out[y * _WIDTH + x] = depth == 8 ? @cast<i8>(v) : @cast<i16>(v)
+    }
+  }
+  const lag: usize = g.lag
+  const count = 2 * lag * (lag + 1)
+  const filter = plane == 0 ? g.lumaFilter[..count] : g.chromaFilter[plane - 1][..count]
+  for (var y: usize = 3; y < height; y++) {
+    for (var x: usize = 3; x < width - 3; x++) {
+      const at = y * _WIDTH + x
+      var sum: i32 = 0
+      for (var k: usize = 0; k < count; k++) sum += @cast<i32>(filter[k]) * out[at - (lag - k / (2 * lag + 1)) * _WIDTH - lag + k % (2 * lag + 1)]
+      if (plane != 0 && g.lumaCount != 0) {
+        const from = (((y - 3) << subY) + 3) * _WIDTH + ((x - 3) << subX) + 3
+        var v: i32 = 0
+        for (var i: usize = 0; i <= subY; i++) for (var k: usize = 0; k <= subX; k++) v += luma[from + i * _WIDTH + k]
+        sum += _rounded(v, subX + subY) * g.chromaFilter[plane - 1][count]
+      }
+      out[at] = @cast<i16>(_clip(out[at] + _rounded(sum, g.filterShift), -most, most - 1))
+    }
+  }
+}
+
+/// `generate_scaling`.
+fn makeScaling(points: &[GrainPoint], depth: u32, out: &mut [u8]) {
+  const up = depth - 8
+  const n = points.len
+  for (var i: usize = 0; i < out.len; i++) out[i] = 0
+  if (n == 0) return
+  for (var i: usize = 0; i < @cast<usize>(points[0].at) << up; i++) out[i] = points[0].strength
+  const last = @cast<usize>(points[n - 1].at) << up
+  for (var i: usize = 0; i + 1 < n; i++) {
+    const dx = @cast<i32>(points[i + 1].at) - points[i].at
+    const delta = (@cast<i32>(points[i + 1].strength) - points[i].strength) * ((0x10000 + (dx >> 1)) / dx)
+    var d: i32 = 0x8000
+    for (var x: usize = 0; x < @cast<usize>(dx); x++) {
+      out[(points[i].at + x) << up] = @cast<u8>(points[i].strength + (d >> 16))
+      d += delta
+    }
+  }
+  for (var i = last; i < out.len; i++) out[i] = points[n - 1].strength
+  if (up == 0) return
+  const step: usize = 1usize << up
+  for (var x = @cast<usize>(points[0].at) << up; x < last; x += step) {
+    const range = @cast<i32>(out[x + step]) - out[x]
+    var r = @cast<i32>(step >> 1)
+    for (var k: usize = 1; k < step; k++) {
+      r += range
+      out[x + k] = @cast<u8>(out[x] + (r >> up))
+    }
+  }
+}
+
+/// Where the planes of a picture are: the size of the first one, how much smaller the others are, and the samples of a row and the next.
+[[zeroable]]
+pub struct AomPicture {
+  pub width: usize, pub height: usize, pub subX: u32, pub subY: u32, pub depth: u32, pub isRgb: bool, pub stride: [3]usize
+}
+
+/// `ff_aom_apply_film_grain`: what it finds out before the first sample.
+pub owned struct AomNoise {
+  pub _grain: AomGrain, pub _at: AomPicture, pub _noise: [3]Vec<i16>, pub _scaling: [3]Vec<u8>
+}
+
+impl AomNoise {
+  pub fn new(a: AllocRef, g: &AomGrain, at: &AomPicture) -> Result<Self, Error> {
+    var s: Self = {
+      ._grain = *g, ._at = *at, ._noise = { Vec<i16>.new(a), Vec<i16>.new(a), Vec<i16>.new(a) }, ._scaling = { Vec<u8>.new(a), Vec<u8>.new(a), Vec<u8>.new(a) }
+    }
+    for (var i: usize = 0; i < 3; i++) {
+      if (i != 0 && !s._isChanged(i)) continue
+      var noise = try (Vec<i16>.zeroed(a, _WIDTH * (HEIGHT + 1)) |> Result.mapErr(noMemory))
+      makeNoise(g, at.depth, i, noise.asMutSlice(), s._noise[0].asSlice(), at.subX, at.subY)
+      s._noise[i] = noise
+      if (i != 0 && g.isFromLuma) continue
+      var scaling = try (Vec<u8>.zeroed(a, 1usize << at.depth) |> Result.mapErr(noMemory))
+      makeScaling(i == 0 ? g.luma[..g.lumaCount] : g.chroma[i - 1][..g.chromaCount[i - 1]], at.depth, scaling.asMutSlice())
+      s._scaling[i] = scaling
+    }
+    return .Ok(s)
+  }
+
+  pub fn _isChanged(self: &Self, plane: usize) -> bool {
+    const g = &self._grain
+    return plane == 0 ? g.lumaCount != 0 : g.isFromLuma || g.chromaCount[plane - 1] != 0
+  }
+
+  /// Makes one plane, 0 to 2, of the picture with grain. `luma` is the first plane without it.
+  pub fn add<P>(self: &Self, plane: usize, to: &mut [P], from: &[P], luma: &[P]) {
+    const g = &self._grain
+    const at = &self._at
+    const subX: u32 = plane == 0 ? 0 : at.subX
+    const subY: u32 = plane == 0 ? 0 : at.subY
+    const width = (at.width + subX) >> subX
+    const stride = at.stride[plane]
+    if (!self._isChanged(plane)) {
+      for (var y: usize = 0; y < (at.height + subY) >> subY; y++) for (var x: usize = 0; x < width; x++) to[y * stride + x] = from[y * stride + x]
+      return
+    }
+    const up = at.depth - 8
+    const most = 128i32 << up
+    const highest = (1i32 << at.depth) - 1
+    const low: i32 = g.isLimited ? 16i32 << up : 0
+    const high: i32 = g.isLimited ? (plane == 0 || at.isRgb ? 235i32 : 240i32) << up : highest
+    const noise = self._noise[plane].asSlice()
+    const scaling = self._scaling[plane != 0 && g.isFromLuma ? 0usize : plane].asSlice()
+    const across = _BLOCK >> subX
+    const down = _BLOCK >> subY
+    for (var row: usize = 0; row * _BLOCK < at.height; row++) {
+      const left = at.height - row * _BLOCK
+      const h = ((left < _BLOCK ? left : _BLOCK) + subY) >> subY
+      const isBelow = g.hasOverlap && row != 0
+      // One is for this row and the other for the one before.
+      var seeds: [2]u32 = {}
+      for (var i: usize = 0; i < 2; i++) {
+        const k = @cast<i32>(row) - @cast<i32>(i)
+        seeds[i] = g.seed ^ @cast<u32>(k * 37 + 178 & 255) << 8 ^ @cast<u32>(k * 173 + 105 & 255)
+      }
+      // Where the noise of a block is: this one, the one on the left, the one above and the one between them.
+      var places: [4]usize = {}
+      for (var bx: usize = 0; bx < width; bx += across) {
+        const w = width - bx < across ? width - bx : across
+        const mixesX: usize = !g.hasOverlap || bx == 0 ? 0 : 2usize >> subX
+        const mixesY: usize = isBelow ? 2usize >> subY : 0
+        for (var i: usize = 0; i < 2; i++) {
+          places[2 * i + 1] = places[2 * i] + across
+          const v = _random(8, &mut seeds[i])
+          const top = 3 + (2usize >> subY) * (3 + (v & 15)) + down * i
+          places[2 * i] = top * _WIDTH + 3 + (2usize >> subX) * (3 + (v >> 4))
+        }
+        for (var y: usize = 0; y < h; y++) {
+          const o = (row * down + y) * stride + bx
+          const l = (row * _BLOCK + (y << subY)) * at.stride[0]
+          for (var x: usize = 0; x < w; x++) {
+            const n = y * _WIDTH + x
+            var v: i32 = noise[places[0] + n]
+            if (x < mixesX) {
+              const m = &_MIX[subX][x]
+              v = _clip(_rounded(noise[places[1] + n] * m[0] + v * m[1], 5), -most, most - 1)
+            }
+            if (y < mixesY) {
+              var above: i32 = noise[places[2] + n]
+              if (x < mixesX) {
+                const m = &_MIX[subX][x]
+                above = _clip(_rounded(noise[places[3] + n] * m[0] + above * m[1], 5), -most, most - 1)
+              }
+              const m = &_MIX[subY][y]
+              v = _clip(_rounded(above * m[0] + v * m[1], 5), -most, most - 1)
+            }
+            const s = @cast<i32>(from[o + x])
+            var place = s
+            if (plane != 0) {
+              const lx = (bx + x) << subX
+              place = @cast<i32>(luma[l + lx])
+              // C repeats the last sample of a row where its number is odd.
+              if (subX != 0) place = (place + @cast<i32>(luma[l + (lx + 1 < at.width ? lx + 1 : lx)]) + 1) >> 1
+              if (!g.isFromLuma) {
+                place = _clip((place * g.lumaFactor[plane - 1] + s * g.factor[plane - 1] >> 6) + g.offset[plane - 1] * (1i32 << up), 0, highest)
+              }
+            }
+            const change = _rounded(scaling[@cast<usize>(place & highest)] * v, g.scalingShift)
+            to[o + x] = @cast<P>(_clip(s + change, low, high))
+          }
+        }
+      }
+    }
+  }
+}
