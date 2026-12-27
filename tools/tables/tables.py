@@ -40,6 +40,15 @@ def write(name, files, what, text):
 codecs = rows("codec")
 assert [int(c[0]) for c in codecs] == sorted(int(c[0]) for c in codecs), "binary search needs the order"
 names = variants([c[5] for c in codecs])
+
+
+def flags(text):
+    """The kinds of subtitles are bits 16 and 17 in C. Here all bits fit in one byte."""
+    bits = int(text, 0)
+    assert bits & ~0x3003F == 0
+    return bits & 0x3F | bits >> 16 << 6
+
+
 write(
     "codec_id.silk",
     ("libavcodec/codec_desc.c", "libavcodec/utils.c"),
@@ -55,7 +64,7 @@ pub enum CodecId : u32 {{
   None = 0,
 {"".join(f"  {n} = {c[0]},{chr(10)}" for n, c in zip(names, codecs))}}}
 
-/// The parts of `AVCodecDescriptor` that demuxers and muxers need.
+/// The parts of `AVCodecDescriptor` that demuxers and muxers need. Its name is not here, since every program has this table: `codecName`.
 pub struct CodecInfo {{
   pub id: CodecId,
   pub kind: MediaKind,
@@ -64,8 +73,7 @@ pub struct CodecInfo {{
   /// `av_get_exact_bits_per_sample`: 0 when blocks also hold other data.
   pub exactBits: u8,
   /// `CODEC_*` bits: `AV_CODEC_PROP_*`.
-  pub flags: u32,
-  pub name: &'static [u8],
+  pub flags: u8,
 }}
 
 pub const CODEC_INTRA_ONLY: u32 = 1
@@ -76,24 +84,40 @@ pub const CODEC_REORDER: u32 = 8
 /// A packet can hold one field, so its duration can be half a frame.
 pub const CODEC_FIELDS: u32 = 16
 pub const CODEC_ENHANCEMENT: u32 = 32
-pub const CODEC_BITMAP_SUBTITLE: u32 = 0x10000
-pub const CODEC_TEXT_SUBTITLE: u32 = 0x20000
+pub const CODEC_BITMAP_SUBTITLE: u32 = 64
+pub const CODEC_TEXT_SUBTITLE: u32 = 128
 
 const CODECS: [{len(codecs)}]CodecInfo = {{
-{"".join(f'  {{ CodecId.{n}, MediaKind.{KIND[c[1]]}, {c[2]}, {c[3]}, {c[4]}, "{c[5]}" }},{chr(10)}' for n, c in zip(names, codecs))}}}
+{"".join(f'  {{ CodecId.{n}, MediaKind.{KIND[c[1]]}, {c[2]}, {c[3]}, {flags(c[4])} }},{chr(10)}' for n, c in zip(names, codecs))}}}
 
-/// `avcodec_descriptor_get`. `.None` for `CodecId.None`.
-pub fn codecInfo(id: CodecId) -> Option<&'static CodecInfo> {{
+const NAMES: [{len(codecs)}]&'static [u8] = {{
+{"".join(f'  "{c[5]}",{chr(10)}' for c in codecs)}}}
+
+fn find(id: CodecId) -> Option<usize> {{
   var low: usize = 0
   var high: usize = CODECS[..].len
   while (low < high) {{
     const middle = (low + high) / 2
     const at = @cast<u32>(CODECS[middle].id)
-    if (at == @cast<u32>(id)) return .Some(&CODECS[middle])
+    if (at == @cast<u32>(id)) return .Some(middle)
     if (at < @cast<u32>(id)) low = middle + 1
     else high = middle
   }}
   return .None
+}}
+
+/// `avcodec_descriptor_get`. `.None` for `CodecId.None`.
+pub fn codecInfo(id: CodecId) -> Option<&'static CodecInfo> {{
+  return match find(id) {{
+    .Some(i) => .Some(&CODECS[i]),
+    .None => .None,
+  }}
+}}
+
+/// `avcodec_get_type`. A codec that nobody knows is data.
+pub const fn codecKind(id: CodecId) -> MediaKind {{
+  for (var i: usize = 0; i < CODECS[..].len; i++) if (CODECS[i].id == id) return CODECS[i].kind
+  return .Data
 }}
 
 /// `av_get_bits_per_sample`.
@@ -122,8 +146,8 @@ pub fn codecHas(id: CodecId, flags: u32) -> bool {{
 
 /// `avcodec_get_name`.
 pub fn codecName(id: CodecId) -> &'static [u8] {{
-  return match codecInfo(id) {{
-    .Some(c) => c.name,
+  return match find(id) {{
+    .Some(i) => NAMES[i],
     .None => "none",
   }}
 }}
@@ -219,10 +243,10 @@ pub enum FrameSide : u8 {{
 const PACKET_NAMES: [{len(packet)}]&'static [u8] = {{
 {"".join(f'  "{t}",{chr(10)}' for _, _, t in packet)}}}
 
-/// `AVSideDataDescriptor`.
-struct FrameSideInfo {{ flags: u8, name: &'static [u8] }}
-const FRAME_SIDES: [{len(frame)}]FrameSideInfo = {{
-{"".join(f'  {{ {t.split(" ", 1)[0]}, "{t.split(" ", 1)[1]}" }},{chr(10)}' for _, _, t in frame)}}}
+// `AVSideDataDescriptor`, in two parts, since every program with frames has the first one.
+const FRAME_FLAGS: [{len(frame)}]u8 = {{ {", ".join(t.split(" ", 1)[0] for _, _, t in frame)} }}
+const FRAME_NAMES: [{len(frame)}]&'static [u8] = {{
+{"".join(f'  "{t.split(" ", 1)[1]}",{chr(10)}' for _, _, t in frame)}}}
 
 // `AV_SIDE_DATA_PROP_*`: what makes a kind of frame side data wrong.
 pub const SIDE_GLOBAL: u32 = 1
@@ -234,9 +258,9 @@ pub const SIDE_DEPENDS_ON_CHANNELS: u32 = 16
 /// `av_packet_side_data_name`.
 pub fn packetSideName(kind: PacketSide) -> &'static [u8] {{ return PACKET_NAMES[@cast<u32>(kind)] }}
 /// `av_frame_side_data_name`.
-pub fn frameSideName(kind: FrameSide) -> &'static [u8] {{ return FRAME_SIDES[@cast<u32>(kind)].name }}
+pub fn frameSideName(kind: FrameSide) -> &'static [u8] {{ return FRAME_NAMES[@cast<u32>(kind)] }}
 /// `AVSideDataDescriptor.props`: `SIDE_*` bits.
-pub fn frameSideFlags(kind: FrameSide) -> u32 {{ return FRAME_SIDES[@cast<u32>(kind)].flags }}
+pub fn frameSideFlags(kind: FrameSide) -> u32 {{ return FRAME_FLAGS[@cast<u32>(kind)] }}
 """,
 )
 
