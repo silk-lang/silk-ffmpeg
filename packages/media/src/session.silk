@@ -27,13 +27,13 @@ import av_core {
   EncodeSettings, Env, Error, Fifo, Frame, FrameSink, Input, isSome, Link, MediaKind, MICROSECONDS, MUXER_GLOBAL_HEADER, MuxerDesc, NO_TIME, noMemory, Output,
   Packet, PacketSink, pixelInfo, plus, Rational, rawTime, scaledTime, Stream
 }
-import av_demux { Demuxing }
+import av_demux { Demuxing, seekWithin }
 import av_graph { OpenPads }
 import av_mux { Muxing, MuxSettings }
 import choice { copyChapters, copyFileMetadata, copyStreamMetadata, finishMetadata }
 import decoded_times { DecodedTimes }
 import filtering { Filtering, Made, Need, Product }
-import input_times { InputTimes }
+import input_times { InputTimes, Moment }
 import output_times { Fate, OutputTimes }
 import std.collections.vec { Vec }
 import std.mem.allocator { SyncAllocRef }
@@ -61,6 +61,21 @@ pub owned struct Track {
   pub times: DecodedTimes,
   /// `-r` in front of the input, or 0/0.
   pub forced: Rational,
+  pub filters: Option<InputFilters>,
+}
+
+/// `-bsf` in front of an input: `DemuxStream.bsf`. The rest of the program sees `stream`, which is what comes out of the filters.
+pub owned struct InputFilters {
+  pub chain: FilterChain,
+  pub stream: Stream,
+  /// Where the last packet in front of them is, for a copy: `FrameData.dts_est`.
+  pub guess: i64,
+}
+impl Track {
+  /// `InputStream.par`, with what the file says about the stream.
+  pub fn stream<'a>(self: &'a Self, file: &'a Demuxing, at: u32) -> &'a Stream {
+    return match &self.filters { .Some(f) => &f.stream, .None => file.stream(at), }
+  }
 }
 
 /// `Demuxer`.
@@ -70,6 +85,8 @@ pub owned struct Source {
   /// `-t`: a copy of a stream ends here, in microseconds.
   pub length: Option<i64>,
   pub tracks: Vec<Track>,
+  /// `-stream_loop`: how often it comes again, less than 0 for without an end.
+  pub loops: i32,
   pub hasEnded: bool,
 }
 
@@ -487,22 +504,111 @@ impl Session {
     }
     var p = match next {
       .Some(x) => x,
-      .None => { return self.endSource(w, at) },
+      .None => { return self.endPass(w, at) },
     }
     const stream = p.stream
     const unit = s.file.stream(stream).timeUnit
     const guess = try s.times.packet(&s.file.file, &mut p, .None, s.tracks.asSlice()[stream].forced)
     const isLate = match s.length { .Some(t) => guess >= t, .None => false, }
+    if (!isSome(&s.tracks.asSlice()[stream].filters)) return self.send(w, at, p, unit, guess, isLate)
+    // As in C, a copy does not end at `-t` behind filters.
+    var out = Filtered { .packets = Fifo<Packet>.new(w.env.alloc) }
+    const done = self.filterInput(w, at, stream, .Some(p), &mut out)
+    if let .Some(f) = &mut self.sources.asMutSlice()[at].tracks.asMutSlice()[stream].filters { f.guess = guess }
+    try self.sendFiltered(w, at, stream, &mut out)
+    if let .Err(e) = done {
+      // An error of these filters ends the input.
+      if (e.isKind(.OutOfMemory)) return .Err(e)
+      self.failure = .Some(e)
+      return self.endSource(w, at)
+    }
+    return .Ok()
+  }
 
+  fn filterInput(self: &mut Self, w: &mut Work, at: u32, stream: u32, p: Option<Packet>, out: &mut Filtered) -> Result<void, Error> {
+    const f = match &mut self.sources.asMutSlice()[at].tracks.asMutSlice()[stream].filters { .Some(x) => x, .None => { return .Ok() }, }
+    if let .Some(x) = p { return f.chain.filter(w.env, x, out) }
+    const done = f.chain.drain(w.env, out)
+    f.chain.flush()
+    return done
+  }
+
+  fn sendFiltered(self: &mut Self, w: &mut Work, at: u32, stream: u32, out: &mut Filtered) -> Result<void, Error> {
+    const f = match &self.sources.asSlice()[at].tracks.asSlice()[stream].filters { .Some(x) => x, .None => { return .Ok() }, }
+    const unit = f.chain.timeUnit()
+    const guess = f.guess
+    while let .Some(x) = out.packets.pop() {
+      var p: Packet = x
+      p.stream = stream
+      try self.send(w, at, p, unit, guess, false)
+    }
+    return .Ok()
+  }
+
+  /// The end of the file: what is in the filters comes out, and with `-stream_loop` it starts again.
+  fn endPass(self: &mut Self, w: &mut Work, at: u32) -> Result<void, Error> {
+    const count = @cast<u32>(self.sources.asSlice()[at].tracks.len())
+    for (var i: u32 = 0; i < count; i++) {
+      if (!isSome(&self.sources.asSlice()[at].tracks.asSlice()[i].filters)) continue
+      var out = Filtered { .packets = Fifo<Packet>.new(w.env.alloc) }
+      const done = self.filterInput(w, at, i, .None, &mut out)
+      try self.sendFiltered(w, at, i, &mut out)
+      if let .Err(e) = done {
+        if (e.isKind(.OutOfMemory)) return .Err(e)
+        self.failure = .Some(e)
+      }
+    }
+    if (self.sources.asSlice()[at].loops == 0) return self.endSource(w, at)
+
+    // `demux_flush`: the decoders give all that they have, and start again.
+    var end: Moment = { NO_TIME, { 1, 1 } }
+    for (var i: u32 = 0; i < count; i++) {
+      if (!self.isDecoded(at, i)) continue
+      try self.drainDecoder(w, at, i)
+      const t = &mut self.sources.asMutSlice()[at].tracks.asMutSlice()[i]
+      if let .Some(d) = &mut t.decoding {
+        if (d.params().kind == MediaKind.Audio) {
+          const last: Moment = { rawTime(t.times.end()), t.times.endUnit() }
+          if (end.time == NO_TIME || last.time != NO_TIME && compareTimes(end.time, end.unit, last.time, last.unit) < 0) end = last
+        }
+        d.flush(w.env)
+      }
+    }
+    const s = &mut self.sources.asMutSlice()[at]
+    const start = rawTime(s.file.file.start)
+    if let .Err(e) = seekWithin(&mut s.file, w.env, w.inputs.input(at), .None, NO_TIME, start, start, false) {
+      if (e.isKind(.OutOfMemory)) return .Err(e)
+      self.failure = .Some(e)
+      return self.endSource(w, at)
+    }
+    s.times.again(end)
+    if (s.loops > 0) s.loops--
+    return .Ok()
+  }
+
+  /// What a decoder still has goes to the graphs.
+  fn drainDecoder(self: &mut Self, w: &mut Work, at: u32, stream: u32) -> Result<void, Error> {
+    var got = Fifo<Frame>.new(w.env.alloc)
+    if let .Some(d) = &mut self.sources.asMutSlice()[at].tracks.asMutSlice()[stream].decoding {
+      var sink: Frames = { &mut got }
+      try d.drain(w.env, &mut sink)
+    }
+    return self.decoded(w, at, stream, &mut got)
+  }
+
+  /// `sch_demux_send`: to the copies and to the decoder. The times of the packet are in `from`.
+  fn send(self: &mut Self, w: &mut Work, at: u32, given: Packet, from: Rational, guess: i64, isLate: bool) -> Result<void, Error> {
+    var p = given
+    const stream = p.stream
     for (var i: u32 = 0; i < self.routes.len(); i++) {
       const r = &mut self.routes.asMutSlice()[i]
       if (!r.isFed || isSome(&r.encoder) || !comesFrom(r.source, at, stream)) continue
       var fate: Fate = .End
       var q = p.share()
-      if (!isLate) fate = r.times.copied(&mut q, unit, r.kind, guess, self.start, self.length)
+      if (!isLate) fate = r.times.copied(&mut q, from, r.kind, guess, self.start, self.length)
       match fate {
         .Keep => {
-          note(&q, unit, &mut r.last)
+          note(&q, from, &mut r.last)
           try r.packets.push(q)
         },
         .Drop => {},
@@ -546,13 +652,8 @@ impl Session {
     const count = @cast<u32>(self.sources.asSlice()[at].tracks.len())
     for (var i: u32 = 0; i < count; i++) {
       if (!self.isDecoded(at, i)) continue
-      var got = Fifo<Frame>.new(w.env.alloc)
-      const track = &mut self.sources.asMutSlice()[at].tracks.asMutSlice()[i]
-      if let .Some(d) = &mut track.decoding {
-        var sink: Frames = { &mut got }
-        try d.drain(w.env, &mut sink)
-      } else continue
-      try self.decoded(w, at, i, &mut got)
+      if (!isSome(&self.sources.asSlice()[at].tracks.asSlice()[i].decoding)) continue
+      try self.drainDecoder(w, at, i)
       const t = &self.sources.asSlice()[at].tracks.asSlice()[i].times
       const end = t.end()
       const unit = t.endUnit()
