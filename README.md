@@ -23,7 +23,7 @@ What works gives what FFmpeg gives, bit for bit; [docs/TESTING.md](docs/TESTING.
 
 ## Build
 
-You need [Silk](https://github.com/silk-lang/silk), release 12510 or later (`install.sh --latest`).
+You need [Silk](https://github.com/silk-lang/silk), release 12960 or later (`install.sh --latest`).
 
 ```sh
 silk build -j 2

@@ -65,7 +65,7 @@ av_core = { path = "../../core/base" }
 
 **Things that surprise people who come from C**
 
-- `const` locals of array type work, but `ARRAY.len` in arithmetic does not (item 23): write `ARRAY[..].len`.
+- An array has no `len`: write `ARRAY[..].len`.
 - A static function of a type needs `Self.` in front. `default` and names of types cannot be names of methods.
 - There are no nested functions with slices in their parameters, since they need lifetimes (`V0028`).
 - Literals take the type of the other side only when it is known: `expectEqual(n, 3usize)`, `unwrapOr(-1i64)`. Large unsigned literals need `u64`.
@@ -138,7 +138,7 @@ fn beforeFixed(at: i32, len: u32) -> bool { return at < 0 || @cast<u32>(at) < le
 
 **Division** truncates like C. A zero divisor and `INT_MIN / -1` end the program, so check divisors that come from a file.
 
-**Floats.** Multiply and add are never fused on their own; ask for it with `std.math.fma`. The conversion of a float that does not fit is not the same everywhere today (item 2): clip in floating point before `@cast`, which is right in both C and Silk.
+**Floats.** Multiply and add are never fused on their own; ask for it with `std.math.fma`. A float that does not fit becomes the nearest integer that does, and NaN becomes 0, on every target. C on x86-64 gives the smallest integer for all of them, so where a file can bring such a number, write what C does: `nearest` of `av_core`, `truncate32` of `av_dsp`. For `rint` there is `math.roundEven`, which is one instruction in WebAssembly.
 
 ## 4. Structs, enums, unions, bit fields
 
@@ -160,7 +160,7 @@ pub struct SliceContext {
 }
 ```
 
-The attribute goes **after** `struct`. In front of it, it is ignored without a word (item 16). `struct [[gnu::packed]]` works too, but see "Headers".
+The attribute stands behind `struct` or in front of it. `struct [[gnu::packed]]` works too, but see "Headers".
 
 **Enums.** Use one where C uses an enum, and constants for flags. A number from a file never becomes an enum by a cast:
 
@@ -285,7 +285,7 @@ const VLC: [16]VlcEntry = buildVlc(LENGTHS[..], CODES[..])
 
 `static assert` checks a value of the table at compile time. One evaluation can take 2,000,000 steps and calls can nest 128 deep. A table with 65,536 simple entries fits. Integer and float arithmetic work, but `sin`, `exp` and `pow` do not (item 17). Until they do, decide by what the decoder promises: an integer decoder gets its table copied from C by a script, and any other can build it at first use.
 
-**Tables at first use.** This is `ff_thread_once`. It is the form of last resort: it needs `unsafe`, and its lock does not compile for WebAssembly (item 3).
+**Tables at first use.** This is `ff_thread_once`. It is the form of last resort, since it needs `unsafe` and is state that outlives a call.
 
 ```silk
 // `ff_thread_once`: a table that needs `sin`, which the compiler cannot evaluate. `sineWindow` is the only way to it.
@@ -442,7 +442,7 @@ pub fn highDsp(bits: u32) -> Option<ResidualDsp<u16>> {
 }
 ```
 
-`dspOf` must not be a `const fn`: the functions that only a `const fn` names are then missing at link time (item 15).
+As a `const fn`, `dspOf` makes a table at compile time.
 
 **Macros that take an operation**, like `OP` in h264qpel, get a type with a method:
 
@@ -473,7 +473,7 @@ fn sixTap<S: Store>(dst: &mut [u8], src: &[u8]) {
 }
 ```
 
-Do not pass the operation as a closure for now: Direct calls it for each pixel, even in an `always_inline` function (item 12).
+A closure that is passed to an `always_inline` function is inlined as well.
 
 | C macro | Silk |
 | --- | --- |
@@ -638,7 +638,7 @@ What this costs, in instructions for each pixel (measured before this repository
 - Indexing one big slice with `y * stride + x` is as fast without checks, but costs 12.32 instead of 10.15 with them. A slice for each row costs nothing extra, since the check moves out of the inner loop.
 - The gap to C on Direct comes from missing vectorization, not from the slices (item 13).
 
-Slices are checked at `-O0` and with `-fbounds-checks`, also inside `unsafe`. **From `-O1` on there is no check**, and a wrong index from a damaged file reads or writes other memory. So check once at the boundary, where a size, position or stride comes from the file, and return `InvalidData`. Fuzz the default build, which is `-O0`: `silk build` ignores `-fbounds-checks` (item 25). Raw pointers are never checked.
+Slices are checked at `-O0` and with `-fbounds-checks`, also inside `unsafe`. **From `-O1` on there is no check**, and a wrong index from a damaged file reads or writes other memory. So check once at the boundary, where a size, position or stride comes from the file, and return `InvalidData`. Fuzz a build with `silk build -O3 -fbounds-checks`, which is fast and has the checks of `-O0`. Raw pointers are never checked.
 
 **When `unsafe` is right:** where one check covers many accesses and slices cannot say so. The bit readers of `av_bits` are that case: the type `Padded` proves that 64 readable bytes follow the data, as `AV_INPUT_BUFFER_PADDING_SIZE` does by convention. `unsafe` turns no check off and costs nothing by itself; it only marks what the compiler cannot prove. Keep it to a few lines, inside a type with a safe interface, and write `// SAFETY:` with the reason.
 
@@ -696,7 +696,7 @@ pub fn addRow(line: &mut [u8], residual: &[i16]) {
 }
 ```
 
-On LLVM this is 1.27 instructions for each pixel, against 4.95 for the scalar C code that clang vectorizes. On Direct it is 42.71, because the minimum and maximum of `i16` become scalar loops there (item 7). Write it this way all the same. The scalar version stays next to it as the reference for its test.
+On LLVM this is 1.27 instructions for each pixel, against 4.95 for the scalar C code that clang vectorizes. On Direct it was 42.71 with release 12363, which had no instruction for the minimum and maximum of `i16`; 12960 has it. Write it this way all the same. The scalar version stays next to it as the reference for its test.
 
 ## 9. Buffers, frames and references
 
@@ -828,7 +828,6 @@ or `Sequential`, which is also the one for WebAssembly today (item 9).
 - Waiting for another thread is only for `Progress`, with the `Waiter` that the executor provides.
 - **Several packets at once** are for a `StepDecoder`: `begin` reads headers in order and gives tasks. A task may wait for tasks that started before it and for nothing else, or a program with few threads hangs. `Sequential` runs a task at
   once and stops the program when one would have to wait, so a wrong order shows without threads. [ARCHITECTURE.md](ARCHITECTURE.md), section 5, says how the large codecs fit.
-- An array of atomics in a local must be `var` for now (item 1), or the program crashes.
 - The result must not depend on the number of threads. `packages/native` tests this with the executor, and FATE does it for codecs.
 
 ## 13. Tests
@@ -861,10 +860,11 @@ test "short codes, a long one and one without an end" {
 
 Every package must build for `wasm32-unknown-unknown`, except `packages/native` and the native programs `apps/ffmpeg`, `apps/ffprobe` and `apps/seek`. `silk build` in the root builds all programs, so a package that is in `av_all` and does not fit fails there.
 
-- No `std.os`, no files, no threads, no locks: they do not compile for this target (item 3).
+- No `std.os`, no files and no threads. The locks of `std.sync` compile, and nobody else ever holds one.
 - `usize` has 32 bits. Sizes and offsets in files are `u64`, and a size is checked before it becomes `usize`.
-- No `sin`, `pow` or `exp` in code that runs (item 4). Bring the table.
-- `std.simd` works on Direct and becomes `v128`. Keep vectors in locals and out of structs (item 6).
+- `sin`, `pow`, `exp` and the others are in `std.math` for every target. In `f32` and for 32-bit tables they give the bits of glibc with the functions that
+  [TESTING.md](TESTING.md#mathematics) names. In `f64` a few results differ in the last bit.
+- `std.simd` becomes `v128` on both backends.
 - There is one stack of limited size. Put more than a few KiB in the state.
 - A module cannot catch a panic. It ends the instance, so damaged input must be an `Error`.
 

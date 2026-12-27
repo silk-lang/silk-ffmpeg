@@ -270,8 +270,8 @@ Those that belong to one package stand in its `src/lib.silk`. These are of the d
 
 ## Fuzzing
 
-There is no fuzzer in the repository yet. Before a component is listed: change bytes of its headers, cut the files, and compare the exit code and output with C. Use the program of `silk build`
-without options: it is `-O0`, and an index out of bounds ends it with exit code 134. `silk build -fbounds-checks` is ignored (COMPILER item 25). Run the same files on `silk build -O3`, which has no
+There is no fuzzer in the repository yet. Before a component is listed: change bytes of its headers, cut the files, and compare the exit code and output with C. Use the program of
+`silk build -O3 -fbounds-checks`: an index out of bounds ends it with exit code 134, as with `-O0`, and it is much faster. Run the same files on `silk build -O3`, which has no
 checks: its results must be the same.
 
 For WAV, 3,400 files were made: 16 formats of 8 to 64 bits, 1 to 65 channels, rates from 1 to 2^31 - 1, odd and cut-off sizes, wrong `fact`, `ds64`, `bext` and masks, and up to 8 changed places in the header.

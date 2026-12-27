@@ -19,8 +19,8 @@ For people and programs. [docs/PORTING.md](docs/PORTING.md) has the forms, [docs
 3. **Exact means equal.** Output is compared with FFmpeg 9.1 in plain C. Never change a reference, a tolerance or a sample to make a test pass. A difference that must stay is
    written down with its reason in the comment at the top of the package's `src/lib.silk`.
 4. **Port first, improve later.** Keep the order of checks and of output. Scalar code comes first and stays as the reference for vector code.
-5. **Input is hostile.** Check sizes, positions and counts where they come from the file. Fuzz the default build before a component is listed: it is `-O0`, which checks
-   bounds. `silk build -fbounds-checks` does nothing yet, and optimized builds have no checks ([docs/TESTING.md](docs/TESTING.md#fuzzing)).
+5. **Input is hostile.** Check sizes, positions and counts where they come from the file. Fuzz a build with bounds checks before a component is listed: the default
+   one, which is `-O0`, or the faster `silk build -O3 -fbounds-checks`. A plain `-O3` has no checks ([docs/TESTING.md](docs/TESTING.md#fuzzing)).
 6. **No global state, no threads, no files, no printing** in anything but `packages/native`, `packages/wasm`, `packages/tool` and `apps`. Everything else also builds for WebAssembly.
 7. **Licences.** Copy the notice of each C file. A file under the GPL goes below `packages/gpl`. Nothing else may depend on that. Do not translate `tests/checkasm`, which is GPL.
 8. **Problems of Silk are fixed in Silk.** If the compiler or library is wrong, slow or lacks something: make a small program in `compiler-items/NAME/`, whose first
