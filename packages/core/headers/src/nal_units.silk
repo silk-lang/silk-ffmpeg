@@ -1,0 +1,273 @@
+/*
+ * H.264/HEVC common parsing code
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/h2645_parse.c and h2645_parse.h (FFmpeg 9.1).
+//! Cuts a packet of H.264, HEVC, VVC or LCEVC into NAL units, behind start codes or behind their lengths, and takes out the bytes that keep
+//! start codes out of the data.
+import av_bits { BigEndian, BitReader }
+import av_core { Buffer, CodecId, copyBytes, Error, noMemory, Padded, PADDING }
+import nal_types {
+  H264_NAL_PPS, H264_NAL_SPS, HEVC_NAL_PPS, HEVC_NAL_SPS, HEVC_NAL_VPS, VVC_IDR_W_RADL, VVC_OPI_NUT, VVC_RSV_IRAP_11, VVC_SUFFIX_APS_NUT
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+
+/// `H2645_FLAG_IS_NALFF`: each unit has its length in front, as in MP4. Otherwise start codes separate them.
+pub const NAL_LENGTHS: u32 = 1
+/// `H2645_FLAG_SMALL_PADDING`: a unit without escapes stays where it is. Without this flag each unit is copied.
+pub const NAL_IN_PLACE: u32 = 2
+
+/// `H2645NAL`, without its bytes. `NalUnits.data` gives these.
+pub struct NalUnit {
+  /// The type of the unit, one of `H264_NAL_*`, `HEVC_NAL_*` or `VVC_*_NUT`.
+  pub kind: u32,
+  /// `nal_ref_idc` of H.264.
+  pub refIdc: u32,
+  /// `nuh_temporal_id_plus1 - 1` and `nuh_layer_id` of HEVC and VVC.
+  pub temporalId: u32,
+  pub layerId: u32,
+  /// Its bytes, header and all: in the packet when `isInPlace`, and else in `NalUnits.clean`.
+  pub isInPlace: bool,
+  pub at: usize,
+  pub len: usize,
+  /// `size_bits`: how many bits it has in front of the stop bit.
+  pub bits: u32,
+  /// Where it is in the packet, escapes and all.
+  pub rawAt: usize,
+  pub rawLen: usize,
+  _skipsAt: usize,
+  _skips: usize,
+}
+
+/// `H2645Packet`: the units of one packet. Use it again for the next one, so that its memory stays.
+pub owned struct NalUnits {
+  _units: Vec<NalUnit>,
+  /// The bytes of the units that are not in place, one behind the other.
+  _clean: Buffer,
+  _skips: Vec<u32>,
+}
+
+/// `get_nalsize`: the length in front of a unit. It is neither 0 nor longer than what follows.
+pub fn nalLength(b: &[u8], size: usize) -> Result<usize, Error> {
+  if (size >= b.len) return .Err(.InvalidData)
+  var n: u32 = 0
+  for (var i: usize = 0; i < size; i++) n = n << 8 | b[i]
+  if (n == 0 || n > 0x7FFFFFFF || n > b.len - size) return .Err(.InvalidData)
+  return .Ok(n)
+}
+
+/// The first `00 00 01` or `00 00 03`, or the end.
+fn findMark(b: &[u8]) -> usize {
+  var i: usize = 0
+  while (i + 2 < b.len) {
+    const c = b[i + 2]
+    if (c == 0) i++
+    else if ((c == 1 || c == 3) && b[i] == 0 && b[i + 1] == 0) return i
+    else i += 3
+  }
+  return b.len
+}
+
+/// `find_next_start_code`: where the bytes behind `00 00 01` start. Without one this is the end.
+fn afterStartCode(b: &[u8]) -> usize {
+  var i: usize = 0
+  while (i + 3 < b.len) {
+    const c = b[i + 2]
+    if (c == 0) i++
+    else if (c == 1 && b[i] == 0 && b[i + 1] == 0) return i + 3
+    else i += 3
+  }
+  return b.len
+}
+
+/// `get_bit_length`: what is in front of the stop bit.
+fn bitLength(b: &[u8], least: usize, dropsZeros: bool) -> Result<u32, Error> {
+  var n = b.len
+  while (dropsZeros && n > 0 && b[n - 1] == 0) n--
+  if (n == 0) return .Ok(0)
+  var spare: u32 = 0
+  if (n <= least) {
+    if (b.len < least) return .Err(.InvalidData)
+    n = least
+  } else if (b[n - 1] != 0) spare = @cast<u32>(@ctz(@cast<u32>(b[n - 1]))) + 1
+  if (n > 0x7FFFFFFF / 8) return .Err(.OutOfRange)
+  return .Ok(@cast<u32>(n) * 8 - spare)
+}
+
+/// Reads the header of a unit into `u`. Whether it can be used at all.
+fn readHeader(u: &mut NalUnit, data: Padded, codec: CodecId) -> Result<bool, Error> {
+  var g = try BitReader<BigEndian>.ofBits(data, u.bits)
+  if (g.readBit() != 0) return .Ok(false)
+  if (codec == CodecId.Vvc) {
+    g.skip(1)
+    u.layerId = g.read(6)
+    u.kind = g.read(5)
+    const next = g.read(3)
+    u.temporalId = next - 1
+    return .Ok(next != 0 && !(u.kind >= VVC_IDR_W_RADL && u.kind <= VVC_RSV_IRAP_11 && next != 1))
+  }
+  if (codec == CodecId.Lcevc) {
+    if (g.readBit() != 1) return .Ok(false)
+    u.kind = g.read(5)
+    return .Ok(true)
+  }
+  if (codec == CodecId.Hevc) {
+    u.kind = g.read(6)
+    u.layerId = g.read(6)
+    const next = g.read(3)
+    u.temporalId = next - 1
+    return .Ok(next != 0 && u.layerId != 63)
+  }
+  u.refIdc = g.read(2)
+  u.kind = g.read(5)
+  return .Ok(true)
+}
+
+/// `ff_h2645_extract_rbsp`: the unit that starts with `b`, up to the next start code.
+fn unescape(skips: &mut Vec<u32>, u: &mut NalUnit, given: &[u8], out: &mut [u8], used: &mut usize, mayStay: bool) -> Result<void, Error> {
+  var b = given
+  var i = findMark(b)
+  if (i < b.len && b[i + 2] == 1) b = b[..i]
+  if (i >= b.len) {
+    i = b.len
+    if (mayStay) {
+      u.isInPlace = true
+      u.at = u.rawAt
+      u.len = b.len
+      u.rawLen = b.len
+      return .Ok()
+    }
+  }
+  const to = out[*used..]
+  copyBytes(to[..i], b[..i])
+  var from = i
+  var n = i
+  while (from + 2 < b.len) {
+    const c = b[from + 2]
+    if (c > 3) {
+      to[n] = b[from]
+      to[n + 1] = b[from + 1]
+      n += 2
+      from += 2
+    } else if (b[from] == 0 && b[from + 1] == 0 && c != 0) {
+      // The next start code, or what cannot be in a unit.
+      if (c != 3) break
+      to[n] = 0
+      to[n + 1] = 0
+      n += 2
+      from += 3
+      _ = try (skips.push(@cast<u32>(n - 1)) |> Result.mapErr(noMemory))
+      u._skips++
+      continue
+    }
+    to[n] = b[from]
+    n++
+    from++
+  }
+  if (from + 2 >= b.len) {
+    for (; from < b.len; from++) {
+      to[n] = b[from]
+      n++
+    }
+  }
+  for (var k = n; k < n + PADDING; k++) to[k] = 0
+  u.at = *used
+  u.len = n
+  u.rawLen = from
+  *used += from
+  return .Ok()
+}
+
+impl NalUnits {
+  pub fn new(a: SyncAllocRef) -> Result<Self, Error> {
+    return .Ok({
+      ._units = Vec<NalUnit>.new(a.asAllocRef()), ._clean = try Buffer.zeroed(a, 0), ._skips = Vec<u32>.new(a.asAllocRef())
+    })
+  }
+
+  pub fn units(self: &Self) -> &[NalUnit] { return self._units.asSlice() }
+  /// The buffer with the units that were changed. Another owner may keep it: the next `split` then takes a new one.
+  pub fn clean(self: &Self) -> &Buffer { return &self._clean }
+
+  /// The bytes of unit `i`, where `packet` is what `split` got.
+  pub fn data<'a>(self: &'a Self, i: usize, packet: Padded<'a>) -> Padded<'a> {
+    const u = self._units.at(i)
+    return (u.isInPlace ? packet : self._clean.padded()).after(u.at).first(u.len)
+  }
+
+  /// `skipped_bytes_pos` of unit `i`: where a byte was taken out, as places in its bytes. HEVC and VVC need them for entry points.
+  pub fn skipped(self: &Self, i: usize) -> &[u32] {
+    const u = self._units.at(i)
+    return self._skips.asSlice()[u._skipsAt..][..u._skips]
+  }
+
+  /// `ff_h2645_packet_split`. `lengthSize` is for `NAL_LENGTHS`: how many bytes a length has. An error can leave units, as in C.
+  pub fn split(self: &mut Self, a: SyncAllocRef, packet: Padded, lengthSize: usize, codec: CodecId, flags: u32) -> Result<void, Error> {
+    const b = packet.bytes()
+    if (b.len > 0x7FFFFFFF - PADDING) return .Err(.OutOfMemory)
+    self._units.clear()
+    self._skips.clear()
+    var hasRoom = self._clean.len() >= b.len + PADDING
+    if (hasRoom) hasRoom = match self._clean.bytesMut() { .Some(_) => true, .None => false, }
+    if (!hasRoom) self._clean = try Buffer.zeroed(a, b.len + PADDING)
+    const out = match self._clean.bytesMut() { .Some(m) => m, .None => { return .Err(.OutOfMemory) }, }
+    var used: usize = 0
+    var at: usize = 0
+    var nextLength = (flags & NAL_LENGTHS) != 0 ? 0 : b.len
+    while (b.len - at >= 4) {
+      var room: usize = 0
+      if (at == nextLength) {
+        room = try nalLength(b[at..], lengthSize)
+        at += lengthSize
+        nextLength = at + room
+      } else {
+        at += afterStartCode(b[at..nextLength])
+        if (at == b.len) return self._units.isEmpty() ? .Err(.InvalidData) : .Ok()
+        if (at >= nextLength) continue
+        room = nextLength - at
+      }
+
+      var u: NalUnit = {}
+      u.rawAt = at
+      u._skipsAt = self._skips.len()
+      try unescape(&mut self._skips, &mut u, b[at..][..room], out, &mut used, (flags & NAL_IN_PLACE) != 0)
+      at += u.rawLen
+      // Commit 3566042a0 of FFmpeg: a stream of MPEG-PS that was cut wrongly.
+      const isLoose = b.len - at >= 4 && b[at] == 0 && b[at + 1] == 0 && b[at + 2] == 1 && b[at + 3] == 0xE0
+      const data = (u.isInPlace ? packet : unsafe { Padded.assume(out[..out.len - PADDING]) }).after(u.at).first(u.len)
+      u.bits = match bitLength(data.bytes(), codec == CodecId.Hevc ? 2 : 1, !isLoose) { .Ok(n) => n, .Err(_) => 0, }
+      if (u.len == 0 || u.bits == 0 || !try readHeader(&mut u, data, codec)) {
+        self._skips.truncate(u._skipsAt)
+        continue
+      }
+      _ = try (self._units.push(u) |> Result.mapErr(noMemory))
+    }
+    return .Ok()
+  }
+}
+
+/// `ff_h2645_unit_requires_zero_byte`: whether the start code of unit `index` of a picture has a fourth byte.
+pub fn needsZeroByte(codec: CodecId, kind: u32, index: usize) -> bool {
+  if (index == 0) return true
+  if (codec == CodecId.H264) return kind == H264_NAL_SPS || kind == H264_NAL_PPS
+  if (codec == CodecId.Hevc) return kind == HEVC_NAL_VPS || kind == HEVC_NAL_SPS || kind == HEVC_NAL_PPS
+  if (codec == CodecId.Vvc) return kind >= VVC_OPI_NUT && kind <= VVC_SUFFIX_APS_NUT
+  return false
+}
