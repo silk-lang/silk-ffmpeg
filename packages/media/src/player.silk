@@ -1,88 +1,186 @@
 //! Pull instead of push: a program asks for the next frame, as `av_read_frame` and `avcodec_receive_frame` do together.
 import av_codec { Decoding }
 import av_core {
-  ComponentSet, DecodeSettings, DEMUXER_NO_TIMES, Dictionary, Discard, Env, Error, Fifo, findDecoder, Frame, FrameSink, Input, MICROSECONDS, rescaleTime, Stream
+  CodecParams, ComponentSet, DecodeSettings, DEMUXER_NO_TIMES, Dictionary, Discard, Env, Error, Fifo, Frame, FrameSink, findDecoder, Input, MediaKind,
+  MICROSECONDS, noMemory, rescaleTime, Stream, VideoFrame
 }
-import av_demux { Demuxing, DemuxSettings, findFormat, findStreamInfo, seek }
+import av_demux {
+  Demuxing, DemuxParts, demuxParts, DemuxSettings, EVERY_DEMUX_PART, findFormat, findStreamInfo, seek
+}
+import best_stream { bestStream }
 import decoded_times { DecodedTimes, guessLayout }
+import std.collections.vec { Vec }
 
-/// One stream of a file, decoded. The input is lent for each call, since the program owns it.
-pub owned struct Player {
-  _file: Demuxing, _stream: u32, _decoding: Decoding, _times: DecodedTimes, _queue: Fifo<Frame>, _isEnd: bool
+/// What a player needs for its components, so that a module with a player for one format stays small:
+///
+///     const PARTS: PlayerParts = playerParts(LINKED[..])
+///     Player.open(env, LINKED[..], &PARTS, input, "", PlayerSettings.new())
+pub struct PlayerParts {
+  pub demux: DemuxParts,
+  /// `findStreamInfo`. A program that only plays formats whose header says everything, such as WAV, can set it to `.None`. Then a stream lacks what
+  /// only its decoder or its packets say, such as the first time, the bit rate and the format of its samples.
+  pub look: Option<*fn(&mut Demuxing, &Env, &mut dyn Input) -> Result<bool, Error>>,
+  pub picture: Option<*fn(&mut DecodedTimes, &mut VideoFrame, &CodecParams)>,
+}
+pub const EVERY_PLAYER_PART: PlayerParts = {
+  .demux = EVERY_DEMUX_PART, .look = .Some(findStreamInfo), .picture = .Some(_timePicture)
 }
 
-struct Sink<'a> { frames: &'a mut Fifo<Frame> }
+/// The parts for the components of a program, at compile time.
+pub const fn playerParts(sets: &'static [ComponentSet]) -> PlayerParts {
+  var p: PlayerParts = {
+    .demux = demuxParts(sets), .look = .Some(findStreamInfo), .picture = .None
+  }
+  if let .Some(_) = p.demux.decode.picture { p.picture = .Some(_timePicture) }
+  return p
+}
+pub fn _timePicture(t: &mut DecodedTimes, f: &mut VideoFrame, decoder: &CodecParams) { t.picture(f, decoder) }
+
+/// Which streams a program wants. The best one of each kind plays.
+pub struct PlayerSettings { pub hasPictures: bool, pub hasSound: bool, pub hasText: bool }
+impl PlayerSettings {
+  pub fn new() -> Self {
+    return { true, true, false }
+  }
+}
+
+owned struct Playing { stream: u32, decoding: Decoding, times: DecodedTimes }
+owned struct Waiting { from: usize, frame: Frame }
+
+/// The best streams of a file, decoded. The input is lent for each call, since the program owns it.
+pub owned struct Player {
+  _file: Demuxing, _parts: PlayerParts, _playing: Vec<Playing>, _queue: Fifo<Waiting>, _isEnd: bool
+}
+
+struct Sink<'a> { frames: &'a mut Fifo<Waiting>, from: usize }
 impl<'a> FrameSink for Sink<'a> {
-  fn frame(self: &mut Self, f: Frame) -> Result<void, Error> { return self.frames.push(f) }
+  fn frame(self: &mut Self, f: Frame) -> Result<void, Error> { return self.frames.push({ self.from, f }) }
 }
 
 impl Player {
-  /// Opens the first stream that a linked decoder can decode. `name` is the name of the file, or "".
-  pub fn open(env: &Env, sets: &'static [ComponentSet], input: &mut dyn Input, name: &[u8]) -> Result<Self, Error> {
+  /// Opens the best pictures and the best sound that a linked decoder can decode. `name` is the name of the file, or "". `NotFound` when there is
+  /// nothing to play.
+  pub fn open(
+    env: &Env, sets: &'static [ComponentSet], parts: &PlayerParts, input: &mut dyn Input, name: &[u8], settings: PlayerSettings
+  ) -> Result<Self, Error> {
     const found = try findFormat(env.alloc, sets, input, name)
     var none = Dictionary.new()
-    var file = try Demuxing.new(env, sets, found.demuxer, input, 0, name, DemuxSettings.new(), &mut none)
-    _ = try findStreamInfo(&mut file, env, input)
+    var file = try Demuxing.new(env, sets, &parts.demux, found.demuxer, input, 0, name, DemuxSettings.new(), &mut none)
+    if let .Some(look) = parts.look { _ = try look(&mut file, env, input) }
     const hasNoTimes = (found.demuxer.flags & DEMUXER_NO_TIMES) != 0
-    for (var i: u32 = 0; i < file.streamCount(); i++) {
-      const s = file.stream(i)
-      const desc = match findDecoder(sets, s.params.codec) { .Some(d) => d, .None => { continue }, }
-      var known = s.params.share()
-      guessLayout(&mut known)
-      match Decoding.new(env, sets, desc, &known, s.timeUnit, DecodeSettings.new(), &mut none) {
-        .Ok(d) => {
-          const times = DecodedTimes.new(s, hasNoTimes)
-          for (var k: u32 = 0; k < file.streamCount(); k++) if (k != i) file.setDiscard(k, Discard.All)
-          return .Ok({
-            ._file = file, ._stream = i, ._decoding = d, ._times = times, ._queue = Fifo<Frame>.new(env.alloc), ._isEnd = false
-          })
-        },
-        .Err(e) => { if (e.isKind(.OutOfMemory)) return .Err(e) },
+    var playing = Vec<Playing>.new(env.alloc.asAllocRef())
+    var failed = Vec<u32>.new(env.alloc.asAllocRef())
+    const kinds: [3]MediaKind = { .Video, .Audio, .Subtitle }
+    const wanted: [3]bool = { settings.hasPictures, settings.hasSound, settings.hasText }
+    for (var k: usize = 0; k < 3; k++) {
+      if (!wanted[k]) continue
+      const related: Option<u32> = playing.isEmpty() ? .None : .Some(playing.asSlice()[0].stream)
+      // A decoder can refuse a stream. Then the next best one plays.
+      while let .Some(i) = bestStream(&file, sets, kinds[k], related, failed.asSlice()) {
+        const s = file.stream(i)
+        const desc = match findDecoder(sets, s.params.codec) { .Some(d) => d, .None => { break }, }
+        var known = s.params.share()
+        guessLayout(&mut known)
+        match Decoding.new(env, sets, &parts.demux.decode, desc, &known, s.timeUnit, DecodeSettings.new(), &mut none) {
+          .Ok(d) => {
+            const p: Playing = { .stream = i, .decoding = d, .times = DecodedTimes.new(s, hasNoTimes) }
+            _ = try (playing.push(p) |> Result.mapErr(noMemory))
+            break
+          },
+          .Err(e) => { if (e.isKind(.OutOfMemory)) return .Err(e) },
+        }
+        _ = try (failed.push(i) |> Result.mapErr(noMemory))
       }
     }
-    return .Err(.NotFound)
+    if (playing.isEmpty()) return .Err(.NotFound)
+    var p: Self = {
+      ._file = file, ._parts = *parts, ._playing = playing, ._queue = Fifo<Waiting>.new(env.alloc), ._isEnd = false
+    }
+    for (var i: u32 = 0; i < p._file.streamCount(); i++) if let .None = p.find(i) { p._file.setDiscard(i, Discard.All) }
+    return .Ok(p)
   }
 
-  pub fn stream(self: &Self) -> &Stream { return self._file.stream(self._stream) }
+  fn find(self: &Self, stream: u32) -> Option<usize> {
+    const all = self._playing.asSlice()
+    for (var i: usize = 0; i < all.len; i++) if (all[i].stream == stream) return .Some(i)
+    return .None
+  }
 
-  /// `.None` at the end. The times of sound count samples, and those of pictures are in the unit of `stream()`.
+  /// The stream of a kind that plays.
+  pub fn stream(self: &Self, kind: MediaKind) -> Option<&Stream> {
+    const all = self._playing.asSlice()
+    for (var i: usize = 0; i < all.len; i++) {
+      const s = self._file.stream(all[i].stream)
+      if (s.params.kind == kind) return .Some(s)
+    }
+    return .None
+  }
+  /// The file, with its streams, tags and duration.
+  pub fn file(self: &Self) -> &Demuxing { return &self._file }
+
+  /// The next frame of any stream that plays, in the order of the file, and `.None` at the end. The times of sound count samples, and those of
+  /// pictures are in the unit of their stream: `seconds` knows both.
   pub fn next(self: &mut Self, env: &Env, input: &mut dyn Input) -> Result<Option<Frame>, Error> {
     while (true) {
-      if let .Some(f) = self._queue.pop() {
-        match f {
-          .Audio(sound) => {
-            var s = sound
-            self._times.sound(&mut s)
-            return .Ok(.Some(.Audio(s)))
+      if let .Some(w) = self._queue.pop() {
+        const from = w.from
+        var frame = w.frame
+        const p = &mut self._playing.asMutSlice()[from]
+        match &mut frame {
+          .Audio(s) => { p.times.sound(s) },
+          .Video(v) => {
+            if let .Some(time) = self._parts.picture { time(&mut p.times, v, p.decoding.params()) }
           },
-          .Video(picture) => {
-            var v = picture
-            self._times.picture(&mut v, self._decoding.params())
-            return .Ok(.Some(.Video(v)))
-          },
-          .Subtitle(text) => { return .Ok(.Some(.Subtitle(text))) },
+          .Subtitle(_) => {},
         }
+        return .Ok(.Some(frame))
       }
       if (self._isEnd) return .Ok(.None)
-      var sink: Sink = { &mut self._queue }
       if let .Some(p) = try self._file.next(env, input) {
-        if (p.stream == self._stream) try self._decoding.packet(env, &p, &mut sink)
+        if let .Some(i) = self.find(p.stream) {
+          var sink: Sink = { &mut self._queue, i }
+          try self._playing.asMutSlice()[i].decoding.packet(env, &p, &mut sink)
+        }
       } else {
         self._isEnd = true
-        try self._decoding.drain(env, &mut sink)
+        for (var i: usize = 0; i < self._playing.len(); i++) {
+          var sink: Sink = { &mut self._queue, i }
+          try self._playing.asMutSlice()[i].decoding.drain(env, &mut sink)
+        }
       }
     }
   }
 
-  /// Goes to the last frame that starts at `seconds` or before.
+  /// When a frame of `next` starts.
+  pub fn seconds(self: &Self, f: &Frame) -> Option<f64> {
+    match f {
+      .Audio(s) => {
+        const at = try s.pts
+        return .Some(@cast<f64>(at) / @cast<f64>(s.sampleRate))
+      },
+      .Video(v) => {
+        const at = try v.pts
+        const u = (try self.stream(.Video)).timeUnit
+        return .Some(@cast<f64>(at) * @cast<f64>(u.num) / @cast<f64>(u.den))
+      },
+      .Subtitle(t) => { return .Some(@cast<f64>(try t.pts) / 1000000.0) },
+    }
+  }
+
+  /// Goes to the last frame at `seconds` or before that can be decoded alone, of the pictures when there are some. The frames of the other
+  /// streams start near it.
   pub fn seek(self: &mut Self, env: &Env, input: &mut dyn Input, seconds: f64) -> Result<void, Error> {
     if (!(seconds >= 0.0 && seconds < 1.0e12)) return .Err(.InvalidArgument)
-    const time = rescaleTime(@cast<i64>(seconds * 1000000.0), MICROSECONDS, self.stream().timeUnit, .Down)
+    const main = self._playing.asSlice()[0].stream
+    const time = rescaleTime(@cast<i64>(seconds * 1000000.0), MICROSECONDS, self._file.stream(main).timeUnit, .Down)
     const to = match time { .Some(t) => t, .None => { return .Err(.InvalidArgument) }, }
-    try seek(&mut self._file, env, input, .Some(self._stream), to, { .isBackward = true, .anyFrame = false })
+    try seek(&mut self._file, env, input, .Some(main), to, { .isBackward = true, .anyFrame = false })
     self._queue.clear()
-    self._decoding.flush(env)
-    self._times.forget()
+    for (var i: usize = 0; i < self._playing.len(); i++) {
+      const p = &mut self._playing.asMutSlice()[i]
+      p.decoding.flush(env)
+      p.times.forget()
+    }
     self._isEnd = false
     return .Ok()
   }
