@@ -311,7 +311,7 @@ pub fn row(self, y: usize, w: &dyn Waiter) -> &[T]
 pub fn report(self, rows: u32, w: &dyn Waiter)
 pub fn await(self, rows: u32, w: &dyn Waiter)
 
-pub fn forEach<J: Job + Sync>(jobs: &dyn Executor, count: u32, job: &J)
+pub fn forEach<J: Job>(jobs: &dyn Executor, count: u32, job: &J)
 pub fn forEachOf<S: Sync>(jobs: &dyn Executor, count: u32, state: &S, run: *fn(&S, u32, u32))   // run may be generic
 ```
 
