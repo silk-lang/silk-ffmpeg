@@ -1,0 +1,528 @@
+/*
+ * MJPEG decoder
+ * Copyright (c) 2000, 2001 Fabrice Bellard
+ * Copyright (c) 2003 Alex Beregszaszi
+ * Copyright (c) 2003-2004 Michael Niedermayer
+ *
+ * Support for external huffman table, various fixes (AVID workaround),
+ * aspecting, new decode_frame mechanism and apple mjpeg-b support
+ *                                  by Alex Beregszaszi
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of the segments before a scan in libavcodec/mjpegdec.c (FFmpeg 9.1).
+//! The segments of a JPEG: tables, the size and the format of the picture, comments and what applications add.
+import av_bits { ByteReader }
+import av_core {
+  Buffer, DETECT_EXPLODE, Error, FramePool, isPictureSize, isSome, noMemory, PixelFormat, sameText, Stereo3d, tag, untilZero
+}
+import av_dsp { IdctAlgorithm, idctDsp16, idctDsp8, permuteScan, ZIGZAG }
+import av_headers {
+  Exif, GAIN_MAP_NAME, JPEG_AC_CHROMA_BITS, JPEG_AC_CHROMA_VALUES, JPEG_AC_LUMA_BITS, JPEG_AC_LUMA_VALUES, JPEG_DC_CHROMA_BITS, JPEG_DC_LUMA_BITS,
+  JPEG_DC_VALUES, readGainMap
+}
+import context { JpegDecoder, JpegIdct }
+import huffman { jpegVlc }
+import std.mem.allocator { SyncAllocRef }
+
+const SKIP_ALL: i8 = 48
+const STEREO_INVERTED: u32 = 1
+
+/// `init_default_huffman_tables`.
+pub fn setUsualTables(s: &mut JpegDecoder) -> Result<void, Error> {
+  const a = s.alloc
+  s.vlcs[0][0] = .Some(try jpegVlc(a, &JPEG_DC_LUMA_BITS, JPEG_DC_VALUES[..], false))
+  s.vlcs[0][1] = .Some(try jpegVlc(a, &JPEG_DC_CHROMA_BITS, JPEG_DC_VALUES[..], false))
+  for (var i: usize = 1; i < 3; i++) {
+    s.vlcs[i][0] = .Some(try jpegVlc(a, &JPEG_AC_LUMA_BITS, JPEG_AC_LUMA_VALUES[..], i == 1))
+    s.vlcs[i][1] = .Some(try jpegVlc(a, &JPEG_AC_CHROMA_BITS, JPEG_AC_CHROMA_VALUES[..], i == 1))
+  }
+  return .Ok()
+}
+
+/// `init_idct`.
+pub fn idctFor(kind: u32, lowres: u32, bits: u32) -> JpegIdct {
+  if (lowres == 0) if let .Some(d) = idctDsp16(bits) { return .Words(d) }
+  const algorithm: IdctAlgorithm = match kind {
+    1 => .Integer,
+    2 => .Simple,
+    14 => .Xvid,
+    20 => .Float,
+    _ => .Auto,
+  }
+  return .Bytes(idctDsp8(algorithm, lowres))
+}
+
+pub fn setIdct(s: &mut JpegDecoder) {
+  s.idct = idctFor(s.idctKind, s.lowres, s.params.bitsPerRawSample)
+  s.scan = match &s.idct {
+    .Bytes(d) => permuteScan(&ZIGZAG, &d.permutation), .Words(d) => permuteScan(&ZIGZAG, &d.permutation),
+  }
+}
+
+/// `parse_avid`: which field comes first.
+pub fn readAvid(s: &mut JpegDecoder, data: &[u8]) {
+  if (data.len > 12 && data[12] == 1) s.polarity = true
+  if (data.len > 12 && data[12] == 2) s.polarity = false
+}
+
+/// `mjpeg_parse_len`: how many bytes the segment has behind its length.
+fn segment(r: &mut ByteReader) -> Result<usize, Error> {
+  const n = r.be16()
+  if (n < 2 || r.left() < n - 2) return .Err(.InvalidData)
+  return .Ok(n - 2)
+}
+
+/// `ff_mjpeg_decode_dqt`.
+pub fn readQuants(s: &mut JpegDecoder, r: &mut ByteReader) -> Result<void, Error> {
+  var left = try segment(r)
+  while (left >= 65) {
+    const b = r.byteu()
+    const isWide = b >> 4 != 0
+    const size: usize = isWide ? 129 : 65
+    if (b >> 4 > 1 || left < size || (b & 15) >= 4) return .Err(.InvalidData)
+    const q = &mut s.quants[b & 15]
+    for (var i: usize = 0; i < 64; i++) {
+      q[i] = @cast<u16>(isWide ? r.be16u() : r.byteu())
+      if (q[i] == 0 && (s.detect & DETECT_EXPLODE) != 0) return .Err(.InvalidData)
+    }
+    left -= size
+  }
+  return .Ok()
+}
+
+/// `ff_mjpeg_decode_dht`.
+pub fn readHuffman(s: &mut JpegDecoder, r: &mut ByteReader) -> Result<void, Error> {
+  var left = try segment(r)
+  while (left > 0) {
+    if (left < 17) return .Err(.InvalidData)
+    const b = r.byteu()
+    const kind = b >> 4
+    const index = b & 15
+    if (kind >= 2 || index >= 4) return .Err(.InvalidData)
+    var counts: [17]u8 = {}
+    var n: usize = 0
+    for (var i: usize = 1; i <= 16; i++) {
+      counts[i] = @cast<u8>(r.byteu())
+      n += counts[i]
+    }
+    left -= 17
+    if (left < n || n > 256) return .Err(.InvalidData)
+    const values = r.take(n)
+    left -= n
+    // A table that is wrong leaves none.
+    s.vlcs[kind][index] = .None
+    s.vlcs[kind][index] = .Some(try jpegVlc(s.alloc, &counts, values, kind > 0))
+    if (kind > 0) {
+      s.vlcs[2][index] = .None
+      s.vlcs[2][index] = .Some(try jpegVlc(s.alloc, &counts, values, false))
+    }
+  }
+  return .Ok()
+}
+
+/// What `ff_mjpeg_decode_sof` makes of the sampling factors.
+struct Chosen { format: PixelFormat, saysRange: bool }
+
+fn isNamedRgb(s: &JpegDecoder) -> bool { return s.ids[0] == 'R' && s.ids[1] == 'G' && s.ids[2] == 'B' }
+
+/// The switch over `pix_fmt_id`. `.None` for a sampling that FFmpeg does not know either.
+fn chooseFormat(s: &mut JpegDecoder, id: u32) -> Option<Chosen> {
+  const isDeep = s.bits > 8
+  const isLimited = s.isLimited
+  match id {
+    0x11110000 => { return s.isBayer ? .Some({ .Gray16le, false }) : .None },
+    0x11111100 => {
+      if (s.isRgb) return .Some({ s.bits <= 9 ? .Bgr24 : .Bgr48le, false })
+      if (s.adobe == 0 || isNamedRgb(s)) return .Some({ isDeep ? .Gbrp16le : .Gbrp, false })
+      return .Some({ isDeep ? .Yuv444p16le : isLimited ? .Yuv444p : .Yuvj444p, true })
+    },
+    0x11111111 => {
+      if (s.isRgb) return .Some({ s.bits <= 9 ? .Abgr : .Rgba64le, false })
+      if (s.adobe == 0 && !isDeep) return .Some({ .Gbrap, false })
+      return .Some({ isDeep ? .Yuva444p16le : .Yuva444p, true })
+    },
+    0x11412100 => {
+      if (isDeep || !isNamedRgb(s)) return .None
+      s.upscaleH[0] = 4
+      s.upscaleH[1] = 0
+      s.upscaleH[2] = 1
+      return .Some({ .Gbrp, false })
+    },
+    0x22111122 | 0x22111111 => {
+      if (isDeep || (s.adobe != 0 && s.adobe != 2)) return .Some({ isDeep ? .Yuva420p16le : .Yuva420p, true })
+      for (var i: usize = 1; i < 3; i++) {
+        s.upscaleH[i] = 1
+        s.upscaleV[i] = 1
+      }
+      return s.adobe == 0 ? .Some({ .Gbrap, false }) : .Some({ .Yuva444p, true })
+    },
+    0x12121100 | 0x22122100 | 0x21211100 | 0x21112100 | 0x22211200 | 0x22221100 | 0x22112200 | 0x11222200 => {
+      if (isDeep) return .None
+      if (s.adobe == 0 || isNamedRgb(s)) return .Some({ .Gbrp, false })
+      return .Some({ isLimited ? .Yuv444p : .Yuvj444p, true })
+    },
+    0x11000000 | 0x13000000 | 0x14000000 | 0x31000000 | 0x33000000 | 0x34000000 | 0x41000000 | 0x43000000 | 0x44000000 => {
+      return .Some({ isDeep ? .Gray16le : s.forcePalette != 0 ? .Pal8 : .Gray, false })
+    },
+    0x12111100 | 0x14121200 | 0x14111100 | 0x22211100 | 0x22112100 => {
+      const isRgb = isNamedRgb(s)
+      if (isDeep) return .None
+      if (isRgb || id == 0x14111100) {
+        s.upscaleV[1] = 1
+        s.upscaleV[2] = 1
+      }
+      return isRgb ? .Some({ .Gbrp, false }) : .Some({ isLimited ? .Yuv440p : .Yuvj440p, true })
+    },
+    0x21111100 => {
+      if (isNamedRgb(s)) {
+        if (isDeep) return .None
+        s.upscaleH[1] = 1
+        s.upscaleH[2] = 1
+        return .Some({ .Gbrp, false })
+      }
+      return .Some({ isDeep ? .Yuv422p16le : isLimited ? .Yuv422p : .Yuvj422p, true })
+    },
+    0x11311100 => {
+      if (isDeep || !isNamedRgb(s)) return .None
+      s.upscaleH[0] = 2
+      s.upscaleH[2] = 2
+      return .Some({ .Gbrp, false })
+    },
+    0x31111100 => {
+      if (isDeep) return .None
+      s.upscaleH[1] = 2
+      s.upscaleH[2] = 2
+      return .Some({ isLimited ? .Yuv444p : .Yuvj444p, true })
+    },
+    0x22121100 | 0x22111200 | 0x41211100 => { return isDeep ? .None : .Some({ isLimited ? .Yuv422p : .Yuvj422p, true }) },
+    0x22111100 | 0x23111100 | 0x42111100 | 0x24111100 => {
+      if (isDeep) {
+        if (id == 0x22111100) return .Some({ .Yuv420p16le, true })
+        // C has set these when it finds out.
+        s.params.pixelFormat = .Yuv420p16le
+        s.params.color.range = isLimited ? .Mpeg : .Jpeg
+        return .None
+      }
+      for (var i: usize = 1; i < 3; i++) {
+        if (id == 0x42111100) s.upscaleH[i] = 1
+        if (id == 0x24111100) s.upscaleV[i] = 1
+        if (id == 0x23111100) s.upscaleV[i] = 2
+      }
+      return .Some({ isLimited ? .Yuv420p : .Yuvj420p, true })
+    },
+    0x41111100 => { return isDeep ? .None : .Some({ isLimited ? .Yuv411p : .Yuvj411p, true }) },
+    _ => { return .None },
+  }
+}
+
+fn isSet(b: &[4]u8) -> bool { return (b[0] | b[1] | b[2] | b[3]) != 0 }
+
+/// `ff_mjpeg_decode_sof`.
+pub fn readFrame(s: &mut JpegDecoder, r: &mut ByteReader) -> Result<void, Error> {
+  s.scanNumber = 0
+  s.upscaleH = {}
+  s.upscaleV = {}
+  const size = try segment(r)
+  if (size < 6) return .Err(.InvalidData)
+  var bits = @cast<i32>(r.byteu())
+  if (bits > 16 || bits < 1) return .Err(.InvalidData)
+  if (@cast<i32>(s.params.bitsPerRawSample) != bits) {
+    s.params.bitsPerRawSample = @cast<u32>(bits)
+    setIdct(s)
+  }
+  if (s.hasPegasusRct) bits = 9
+  if (bits == 9 && !s.hasPegasusRct) s.hasRct = true
+  if (s.isLossless && s.lowres != 0) return .Err(.PatchWelcome)
+  var height = @cast<i32>(r.be16u())
+  const width = @cast<i32>(r.be16u())
+  if (s.isInterlaced && s.width == width && s.height == height + 1) height = s.height
+  if (!isPictureSize(@cast<u32>(width), @cast<u32>(height), 0x7FFFFFFFFFFFFFFF)) return .Err(.InvalidData)
+  if (!s.isProgressive && !s.isLs && s.packetSize != 0) {
+    // A block needs at least two bits.
+    if (@cast<i64>((width + 7) / 8 * ((height + 7) / 8)) > s.packetSize * 4) return .Err(.InvalidData)
+  }
+  const count = @cast<usize>(r.byteu())
+  if (count == 0 || count > 4) return .Err(.InvalidData)
+  const isSecondField = s.isInterlaced && s.isBottomField != s.polarity
+  if (isSecondField && count != s.count) return .Err(.InvalidData)
+  if (s.isLs && bits > 8 && count != 1) return .Err(.PatchWelcome)
+  if (size - 6 != 3 * count) return .Err(.InvalidData)
+  s.count = count
+  s.scanned = 0
+  s.mostAcross = 1
+  s.mostDown = 1
+  var across: [4]i32 = {}
+  var down: [4]i32 = {}
+  for (var i: usize = 0; i < count; i++) {
+    s.ids[i] = r.byteu()
+    const b = r.byteu()
+    across[i] = @cast<i32>(b >> 4)
+    down[i] = @cast<i32>(b & 15)
+    if (across[i] > s.mostAcross) s.mostAcross = across[i]
+    if (down[i] > s.mostDown) s.mostDown = down[i]
+    s.quantIndex[i] = r.byteu()
+    if (s.quantIndex[i] >= 4 || across[i] == 0 || down[i] == 0) return .Err(.InvalidData)
+  }
+  if (count == 4 && s.ids[0] == 'C' && s.ids[1] == 'M' && s.ids[2] == 'Y' && s.ids[3] == 'K') s.adobe = 0
+  if (s.isLs && (s.mostAcross > 1 || s.mostDown > 1)) return .Err(.PatchWelcome)
+  var isSame = width == s.width && height == s.height && bits == s.bits
+  for (var i: usize = 0; i < 4; i++) if (across[i] != s.across[i] || down[i] != s.down[i]) isSame = false
+  if (!isSame) {
+    s.width = width
+    s.height = height
+    s.bits = bits
+    s.across = across
+    s.down = down
+    s.isInterlaced = false
+    s.hasPicture = false
+    if (s.isFirst && (!s.isMultiscope || s.isQuick) && s.originalHeight != 0 && height < @cast<i32>(s.originalHeight * 3 / 4)) {
+      // The container knows of twice the rows: each picture of the file is a field.
+      s.isInterlaced = true
+      s.isBottomField = s.polarity
+      height *= 2
+    }
+    try s.params.setSize(@cast<u32>(width), @cast<u32>(height), s.lowres, s.mostPixels)
+    if (isAvrn(s) && s.originalHeight < @cast<u32>(height)) s.params.height = (s.originalHeight + (1u32 << s.lowres) - 1) >> s.lowres
+    if (s.isBayer && count == 2) s.params.width *= 2
+    s.isFirst = false
+  }
+  if (s.isBayer && s.isProgressive) return .Err(.InvalidData)
+  if (s.hasPicture && s.isInterlaced && s.isBottomField != s.polarity) {
+    if (s.isProgressive) return .Err(.InvalidData)
+  } else {
+    try startPicture(s)
+    if (s.skipFrame == SKIP_ALL) return .Ok()
+  }
+  const format = s.params.pixelFormat
+  if ((s.isRgb && !s.isLossless && !s.isLs) || (!s.isRgb && s.isLs && s.count > 1) || (format == .Pal8 && !s.isLs)) return .Err(.PatchWelcome)
+  if (s.isProgressive) {
+    const h = s.mostAcross * 8
+    const v = s.mostDown * 8
+    const columns = (width + h - 1) / h
+    const rows = (height + v - 1) / v
+    for (var i: usize = 0; i < s.count; i++) {
+      s.blockStride[i] = columns * s.across[i]
+      const n = @cast<usize>(s.blockStride[i]) * @cast<usize>(rows * s.down[i])
+      s.blocks[i] = .None
+      s.lastFilled[i] = .None
+      s.blocks[i] = .Some(try Buffer.zeroed(s.alloc, n * 128))
+      s.lastFilled[i] = .Some(try Buffer.zeroed(s.alloc, n))
+    }
+  }
+  return .Ok()
+}
+
+/// A file with both fields in one picture, and a height that is not a multiple of a block.
+pub fn isAvrn(s: &JpegDecoder) -> bool { return s.params.tag == tag("AVRn") || s.params.tag == tag("AVDJ") }
+
+/// The second half of `ff_mjpeg_decode_sof`: the format, and a new picture.
+fn startPicture(s: &mut JpegDecoder) -> Result<void, Error> {
+  if (s.mostDown == 1 && s.mostAcross == 1 && s.isLossless && (s.count == 3 || s.count == 4)) s.isRgb = true
+  else if (!s.isLossless) s.isRgb = false
+  var id: u32 = 0
+  for (var i: usize = 0; i < 4; i++) id = id << 8 | @cast<u32>(s.across[i]) << 4 | @cast<u32>(s.down[i])
+  // Factors that are all even are halved, which can leave 1 of 2.
+  if ((id & 0xD0D0D0D0) == 0) id -= (id & 0xF0F0F0F0) >> 1
+  if ((id & 0x0D0D0D0D) == 0) id -= (id & 0x0F0F0F0F) >> 1
+  for (var i: u32 = 0; i < 8; i++) {
+    const j = 6 + (i & 1) - (i & 6)
+    const own = id >> (4 * i) & 15
+    var other = id >> (4 * j) & 15
+    const isOuter = i < 2 || i > 5
+    if (own == 1 && other != 2 && isOuter) other = id >> (8 + 4 * (i & 1)) & 15
+    if (own == 1 && other != 2 && isOuter) other = id >> (16 + 4 * (i & 1)) & 15
+    if (own == 1 && other == 2) {
+      if ((i & 1) != 0) s.upscaleH[j / 2] = 1
+      else s.upscaleV[j / 2] = 1
+    }
+  }
+  const isKnown = !s.isBayer || id == 0x11110000 || id == 0x11000000
+  const format: Option<Chosen> = isKnown ? chooseFormat(s, id) : .None
+  const chosen = match format {
+    .Some(c) => c,
+    .None => {
+      s.upscaleH = {}
+      s.upscaleV = {}
+      return .Err(.PatchWelcome)
+    },
+  }
+  s.params.pixelFormat = chosen.format
+  if (chosen.saysRange) s.params.color.range = s.isLimited ? .Mpeg : .Jpeg
+  if ((isSet(&s.upscaleH) || isSet(&s.upscaleV)) && s.lowres != 0) return .Err(.PatchWelcome)
+  if (s.isLs) {
+    s.upscaleH = {}
+    s.upscaleV = {}
+    if (s.count == 3) s.params.pixelFormat = .Rgb24
+    else if (s.count != 1) return .Err(.PatchWelcome)
+    else if (s.bits > 8) s.params.pixelFormat = .Gray16le
+    else s.params.pixelFormat = s.paletteIndex != 0 || s.forcePalette != 0 ? .Pal8 : .Gray
+  }
+  if (s.skipFrame == SKIP_ALL) {
+    s.hasPicture = true
+    return .Ok()
+  }
+  s.picture = .None
+  s.lastFormat = .None
+  // Blocks go over the edge, at most those of a macroblock of 32 x 16 pixels, for each field.
+  const format = s.params.pixelFormat
+  const by = (1u32 << s.lowres) - 1
+  const width = (s.params.codedWidth + by) >> s.lowres
+  const height = (s.params.codedHeight + by) >> s.lowres
+  const wide = s.params.width > width ? s.params.width : width
+  // The memory of a picture with another size is not used again, so that a damaged picture shows nothing of it.
+  if (s.poolWidth != wide || s.poolHeight != height) s.pool = FramePool.new()
+  s.poolWidth = wide
+  s.poolHeight = height
+  var f = try s.pool.get(s.alloc, format, (wide + 31) & ~31u32, (height + 31) & ~31u32)
+  try f.show(wide, height)
+  f.isKey = true
+  f.kind = .I
+  // A later segment can say something else.
+  if let .Some(r) = s.params.sampleAspect { f.sampleAspect = r }
+  if (format == .Pal8) {
+    const first = f.planes[1].first
+    if let .Some(b) = f.data.bytesMut() {
+      for (var i: usize = 0; i < 1024; i++) b[first + i] = 0
+    }
+  }
+  for (var i: usize = 0; i < 4; i++) s.strides[i] = s.isInterlaced ? f.planes[i].stride * 2 : f.planes[i].stride
+  s.picture = .Some(f)
+  s.lastFormat = format
+  s.hasPicture = true
+  return .Ok()
+}
+
+/// `mjpeg_decode_dri`.
+pub fn readInterval(s: &mut JpegDecoder, r: &mut ByteReader) -> Result<void, Error> {
+  if (r.be16() != 4) return .Err(.InvalidData)
+  s.entropy.interval = @cast<i32>(r.be16())
+  return .Ok()
+}
+
+/// `mjpeg_decode_app`. `marker` is the number of the segment from 0 on.
+pub fn readApp(s: &mut JpegDecoder, r: &mut ByteReader, marker: u32) -> Result<void, Error> {
+  const len = try segment(r)
+  if (len < 4) {
+    if ((s.detect & DETECT_EXPLODE) != 0) return .Err(.InvalidData)
+    r.skipu(len)
+    return .Ok()
+  }
+  return readAppData(s, r.take(len), marker)
+}
+
+fn readAppData(s: &mut JpegDecoder, all: &[u8], marker: u32) -> Result<void, Error> {
+  var r = ByteReader.new(all)
+  const a = s.alloc
+  const id = r.be32u()
+  const len = r.left()
+  const rest = r.rest()
+  match @bswap(id) {
+    tag("JFIF") => {
+      if (len < 8) return .Ok()
+      r.skipu(4)
+      const num = r.be16u()
+      const den = r.be16u()
+      s.params.sampleAspect = num != 0 && den != 0 ? .Some({ @cast<i32>(num), @cast<i32>(den) }) : .None
+      return .Ok()
+    },
+    tag("Adob") => {
+      if (len >= 8 && rest[0] == 'e' && !(rest[1] == '_' && rest[2] == 'C' && rest[3] == 'M')) {
+        s.adobe = @cast<i32>(rest[7])
+        return .Ok()
+      }
+    },
+    tag("LJIF") => {
+      if (len < 9) return .Ok()
+      const kind = rest[8]
+      const isRgb = kind == 1 || kind == 2 ? true : s.isRgb
+      const hasRct = kind == 1 ? false : kind == 2 ? true : s.hasPegasusRct
+      if (s.isBayer || (s.hasPicture && (isRgb != s.isRgb || hasRct != s.hasPegasusRct))) return .Ok()
+      s.isRgb = isRgb
+      s.hasPegasusRct = hasRct
+      return .Ok()
+    },
+    tag("rloc") => { if (len > 0) return .Ok() },
+    tag("mrfx") => {
+      if (len > 0) {
+        s.transform = rest[0]
+        return .Ok()
+      }
+    },
+    _ => {},
+  }
+  if (marker == 3 && @bswap(id) == tag("_JPS") && len >= 10) {
+    const flags = rest[7]
+    const layout = rest[8]
+    const kind = rest[9]
+    // 0 is a single picture, then come side by side, top and bottom, and after others lines.
+    const how: u32 = kind != 1 ? 0 : layout == 1 ? 6 : layout == 2 ? 1 : layout == 3 ? 2 : 0
+    var stereo = Stereo3d.new(how)
+    if (kind == 1 && (flags & 4) == 0) stereo.flags = STEREO_INVERTED
+    s.stereo = .Some(stereo)
+    return .Ok()
+  }
+  if (marker == 1 && @bswap(id) == tag("Exif") && len >= 2) {
+    if (isSome(&s.exif)) return .Ok()
+    if let .Ok(e) = Exif.parse(a, rest[2..], .Tiff) { if (e.entries.len() != 0) s.exif = .Some(e) }
+    return .Ok()
+  }
+  if (marker != 2) return .Ok()
+  if (@bswap(id) == tag("ICC_") && len >= 10) {
+    if (!startsWith(rest, "PROFILE")) return .Ok()
+    const number = @cast<usize>(rest[8])
+    const count = @cast<usize>(rest[9])
+    if (number == 0 || count == 0 || (s.icc.len() != 0 && count != s.icc.len()) || number > count) return .Ok()
+    if (s.icc.len() == 0) {
+      _ = try (s.icc.reserve(count) |> Result.mapErr(noMemory))
+      for (var i: usize = 0; i < count; i++) _ = try (s.icc.push({ .data = .None }) |> Result.mapErr(noMemory))
+    }
+    const part = &mut s.icc.asMutSlice()[number - 1]
+    if let .Some(_) = &part.data { return .Ok() }
+    part.data = .Some(try Buffer.from(a, rest[10..]))
+    s.iccRead++
+    return .Ok()
+  }
+  if (@bswap(id) == tag("urn:") && startsWith(all, GAIN_MAP_NAME[..])) {
+    const data = all[GAIN_MAP_NAME[..].len..]
+    if (data.len > 4 && !isSome(&s.gainMap)) if let .Ok(m) = readGainMap(data) { s.gainMap = .Some(m) }
+  }
+  return .Ok()
+}
+
+fn startsWith(data: &[u8], with: &[u8]) -> bool {
+  if (data.len < with.len) return false
+  for (var i: usize = 0; i < with.len; i++) if (data[i] != with[i]) return false
+  return true
+}
+
+/// `mjpeg_decode_com`: some programs say in a comment what is wrong with their files.
+pub fn readComment(s: &mut JpegDecoder, r: &mut ByteReader) -> Result<void, Error> {
+  const len = try segment(r)
+  const all = r.take(len)
+  if (all.len == 0) return .Ok()
+  const text = untilZero(all[all.len - 1] == 10 ? all[..all.len - 1] : all)
+  if (startsWith(text, "AVID")) readAvid(s, all)
+  else if (sameText(text, "CS=ITU601")) s.isLimited = true
+  else if ((startsWith(text, "Intel(R) JPEG Library, version 1") && s.params.tag != 0) || startsWith(text, "Metasoft MJPEG Codec")) s.isFlipped = true
+  else if (sameText(text, "MULTISCOPE II")) {
+    s.params.sampleAspect = .Some({ 1, 2 })
+    s.isMultiscope = true
+  }
+  return .Ok()
+}
