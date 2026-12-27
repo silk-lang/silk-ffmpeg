@@ -9,6 +9,7 @@ The reference is FFmpeg 9.1, built in plain C. Where C gives exact output, the p
 | Tests of packages | `silk test -j 2` | only Silk | mistakes in a function, against tables and checksums that C programs in `tools/reference` made |
 | Samples | the same command, `tests/conformance` | only Silk | any change in decoded sound, packets or times of 38 files |
 | WebAssembly | `node apps/web/test.mjs [MODULE]` | node | a wasm module that differs from the native program |
+| Facades | `python3 -I tools/facades.py [NAME...]` | only Silk | an export that does not compile and that no program uses yet, which `silk build` does not report |
 | Browser | `node apps/web/browser_test.mjs` | Chrome or Chromium | broken reading in a worker or with JSPI |
 | FATE | `sh tools/oracle/run.sh` | FFmpeg's source, a C compiler | any difference in what is ported, by FFmpeg's own cases |
 
@@ -57,11 +58,11 @@ The drivers were compared with the C functions, in programs outside of this repo
 
 | Driver | Compared | Different |
 | --- | --- | --- |
-| Demuxing with parsers, stream information, decoders and seeks: `avformat_open_input` to `av_seek_frame` | 50,500 files in memory with toy formats | 0 |
+| Demuxing with parsers, stream information, decoders and seeks: `avformat_open_input` to `av_seek_frame` | 56,500 files in memory with toy formats | 0 |
 | Parsers: `av_parser_parse2` with toy parsers | 39,117 lines of output | 0 |
-| Muxing: `avformat_init_output` to `av_write_trailer` | 30,000 streams of packets | 0 |
-| Graphs: formats and converters | 30,000 | 1, where C has undefined behavior |
-| Graphs: running, with several inputs and outputs | 56,000 | 0 |
+| Muxing: `avformat_init_output` to `av_write_trailer` | 36,000 streams of packets | 0 |
+| Graphs: formats and converters | 33,000 | 2, where C takes a text that it never set as options of `scale` |
+| Graphs: running, with several inputs and outputs | 59,000 | 0 |
 | Text of graphs | 60,000 | 0 |
 | Times of the command line: `ts_fixup`, `audio_ts_process`, `video_frame_process`, `video_sync_process`, `mux_fixup_ts` | 56,000 sequences | 0 |
 | Options, expressions, sizes, rates, times, colors, layouts | 123,704 texts | 6, layouts for ambisonics, which are not ported |
@@ -76,6 +77,24 @@ reads as another format, and float samples that do not fit (see [Known differenc
 
 Sizes with `--no-cache`: `ffmpeg` 851,544 with `-O3`, 655,128 with `-O3 --backend=llvm`. `av.wasm` 415,872 (132,694 with gzip), without SIMD 414,876, from LLVM 482,119. They are 2.5 times those of the first version: the drivers do for WAV
 all that they do for any format.
+
+## Results of core after its packages were merged
+
+Same compiler and machine. `silk test`: 36 in `av_all_gpl`, 38 in `av_native`, 63 in `conformance`, with `-O0`, with `-O3 --no-cache`, with `--backend=llvm --leak-check --no-cache` and with `--backend=llvm -O3 --no-cache`. FATE is as above
+for the native program with `-O0` and `-O3`, and for the wasm module from Direct `-O0` and `-O3`, without SIMD, and from LLVM. `test.mjs` passed for these four. `tools/facades.py`: 13 packages, no error.
+
+The packages were compared with the C functions again after names and types had changed, in programs outside of this repository. Nothing was different, on Direct `-O0` and `-O3` and on LLVM `-O3`:
+
+| Package | Compared, for each of the three |
+| --- | --- |
+| `av_bits` | 1,601,335 reads, 46,883 writes, 285,508 operations on bytes, 782,348 symbols of the range coder, 835,047 of CABAC, 623 tables of codes, 9,377,491 bytes of LZW, 60,000 rounds of LZF and Snappy |
+| `av_hash` | 49,501 results of hashes, checksums, base64, LZO and ciphers |
+| `av_tx` | 18,180 transforms of 1 to 300 numbers in `f32`, `f64` and `i32`, each run twice |
+| `av_dsp` | 400 random calls for each of 42 kinds of functions, 1,500 for error concealment |
+| `av_dsp`, vectors of sound | 99,993 calls with 14,326,565 numbers; NaN only as NaN, whatever its bits |
+| `av_core`, `common.silk` and rounding | 239,374,192 results, not with `-O0` |
+
+On wasm, both backends: the checksums of the tests of `av_hash` and `av_tx` (with `sin` and `cos` from JavaScript), ten groups of readers and writers of `av_bits`, and calls of `av_dsp` that were recorded natively gave the same.
 
 ## FATE
 

@@ -42,6 +42,19 @@ milestone of [ROADMAP.md](ROADMAP.md) cannot do without, then speed, then comfor
 **Order of work.** 25 comes first: it hides the checks that fuzzing relies on. Item 24, stale code at `-O3` behind a facade, is fixed since release 12510. 1 and 2 give wrong results, and 1 is a crash. 3, 4 and 5 are small and decide how good the wasm module is. Then 11, 14 and
 20, which every person who ports a package meets. 6, 7 and 8 belong together and have to be ready when milestone 4 starts.
 
+**Found while core was written, without a number yet.** Each has a reproducer with the name in `compiler-items/`, whose first comment says what is expected. `TODO(silk NAME)` marks the detour.
+
+| Name | What happens | Kind | In the port |
+| - | - | - | - |
+| `wasm_stale_array` | Direct wasm at `-O3`: an array that starts as zeros has what an earlier call left on the stack | **wrong code** | `lsp.silk` of `av_dsp` does not read that element. The most urgent of these |
+| `unused_module` | A module of a library of which a program uses nothing is not looked at, so `silk build` and `silk test` succeed with errors in it | tools | `tools/facades.py` compiles what each facade exports |
+| `generic_import` | A generic method that uses a name without importing it compiles when its caller imports that name | wrong, silent | none |
+| `const_fn_mut_slice` | A `const fn` cannot fill a table through a `&mut` slice | bug | `Vlc` is built when a codec opens |
+| `match_function_arms` | Functions as arms of a `match` have two types when a parameter is a reference to an array | bug | `ripemd.silk` |
+| `const_array_argument` | A `const` array is refused where a generic function takes an array by value | bug | `error_resilience.silk` uses `var` |
+| `inline_private` | An `always_inline` function that calls a private one is not inlined from another module | speed | the range encoder has a `pub` helper |
+| `mut_reload` | What is behind one `&mut` is loaded again after a store through another | speed | bit readers are copied to a local in hot loops |
+
 ## 25. `silk build` ignores options
 
 `silk build -O3 -fbounds-checks` with an index behind the end of an array.

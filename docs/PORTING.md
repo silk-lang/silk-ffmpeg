@@ -56,6 +56,9 @@ av_core = { path = "../../core/base" }
   `silk build` and `silk test` read this file. A bare `silk -o x main.silk` does not and reports `V0002`.
 
 - Names: `av_crc_get_table` becomes `crcTable`. Drop `av_`, `ff_` and the module prefix. Functions and fields are `camelCase`, types `PascalCase`, constants `UPPER_CASE`, files `snake_case.silk`.
+- What makes a value is `new`, or `from`, `over` and the like when there are several ways. A flag is `isX`, `hasX` or a verb, `cropsExactly`. A number that C returns as an error is a `Result`, and "none" is an `Option`. A constant of a group
+  starts with the group, `TX_IN_PLACE`, `DECODER_DELAY`. A name in a facade has to make sense alone: `TransformKind` and not `Kind`.
+- Look into `av_core`, `av_bits` and `av_dsp` before you write a helper. [ARCHITECTURE.md](ARCHITECTURE.md#10-signatures-of-the-shared-packages) lists what they have.
 - A `///` comment says what a function promises and names the C function in backquotes, so that a search for `get_se_golomb` finds the port.
 - Everything is private unless marked `pub`. A field that callers must not touch starts with `_`. A generic `pub fn` cannot use a private helper (`V0029`), so that helper is `pub` with a leading `_`.
 - `silk fmt` decides the layout, and `silk fmt --check` must pass. There are no semicolons between statements. A `return` value starts on the same line. The preprocessor does not exist.
@@ -77,9 +80,8 @@ av_core = { path = "../../core/base" }
 | `size_t`, `ptrdiff_t` (`linesize` in hot code) | `usize`, `isize` |
 | `long` | `i64` or `i32`, whichever the format means |
 | `x + 1U`, `(unsigned)x * y`, `SUINT` | plain `x + 1`, `x * y` |
-| `av_log2(x)` | `31 - clz32(x \| 1)` from `std.num` |
+| `av_log2(x)`, `av_clip`, `av_clip_uint8`, `av_clip_int16`, `av_clip_intp2`, `av_clip_uintp2`, `sign_extend`, `FFABS`, `mid_pred` | `log2`, `clip`, `clipU8`, `clipI16`, `clipSigned`, `clipUnsigned`, `signExtend`, `magnitude`, `median3` of `av_core` |
 | `av_bswap32`, `AV_RL32`, `AV_WB16` | `bswap32` (`std.num`), `readU32Le`, `writeU16Be` (`std.encoding.endian`) |
-| `av_clip_uint8` | `clipU8` below |
 | `(int)f`, `lrintf(f)` | see "Floats" |
 
 **Overflow.** Signed and unsigned arithmetic wrap at every optimization level on both backends. No optimization assumes that signed overflow cannot happen, so `a + 1 > a` is false for the largest `a`. The casts that FFmpeg needs against undefined behavior go away.
@@ -106,7 +108,7 @@ fn promoted(a: u8, b: u8) -> i32 { return a - b }
 [[gnu::noinline]]
 fn stored(a: i32) -> i16 { return a }
 
-// Sign extension: `sign_extend` of libavcodec/mathops.h.
+// Sign extension: `sign_extend` of libavcodec/mathops.h. This one, for a `u32`, and the next two are in `av_core`: import them.
 [[gnu::always_inline]]
 pub fn signExtend(value: i32, bits: u32) -> i32 { return value << (32 - bits) >> (32 - bits) }
 
@@ -321,7 +323,9 @@ component, one function that opens it, and one interface to use it. They are all
 | `cb.decode`, `AV_CODEC_CAP_DELAY` | `decode` gives frames to a sink and returns the bytes it used, `drain` gives the rest. `DECODER_*` bits say what the driver has to know |
 | `ff_get_buffer`, `ff_progress_frame_get_buffer` | `FramePool.get`, and `Picture.start` for one that others wait for |
 | `ff_thread_finish_setup` | the end of `StepDecoder.begin`; see section 12 |
-| `avctx->execute2` | `forEach(env.jobs, n, &job)` |
+| `avctx->execute2` | `forEach(env.jobs, n, &job)`, or `forEachOf(env.jobs, n, &state, run<P>)` for a function that is generic |
+| `ff_init_block_index`, `s->dest[0]`, `linesize` | `PictureWriter.shared` or `Bands`, and `flat()` of a block; see section 8 |
+| `ff_format_shift_data` | `Writer.makeRoom` |
 | `s->pb` | the `Reader` or `Writer` that comes with each call. It belongs to the driver |
 | `st->`, `s->metadata`, `avpriv_new_chapter` | `file: &mut Container`, which also comes with each call |
 | `avctx->width = x`, `st->codecpar` | `params` of the component. Whoever finds something out writes it there |
@@ -335,12 +339,12 @@ A decoder, shortened from `packages/codecs/pcm/src/pcm.silk`:
 ```silk
 impl Decoder for PcmDecoder {
   fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
-  fn decode(self: &mut Self, env: &Env, packet: &Packet, data: &[u8], out: &mut dyn FrameSink) -> Result<usize, Error> {
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
     ...
     var frame = try AudioFrame.new(env.alloc, self.format, self.layout, self.sampleRate, samples)
     ...
     try out.frame(.Audio(frame))
-    return .Ok(data.len)
+    return .Ok(data.len())
   }
   fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
   fn flush(self: &mut Self) {}
@@ -588,7 +592,23 @@ impl<'a, T> Plane<'a, T> {
 
 Row 0 is the top row for a negative stride too, so no kernel knows about the sign. `'a` ties the plane to its buffer: the compiler refuses to free, resize or lend the buffer while the plane is in use.
 
-**Kernels take rows, not pointers.** Get one slice for each row and loop over it:
+**Which form for what:**
+
+| A codec wants | Form |
+| --- | --- |
+| to write one block, and nothing else at that time | `plane.block(x, y, w, h)`, then `row(y)` |
+| to call a function of `av_dsp` | `block.flat()`, which gives the slice, the place and the stride that these functions take |
+| rows for each thread, with nothing outside of them | `Bands`: safe, a job takes its band once |
+| slices or CTU rows side by side, with filters that reach over the border | `writer.shared<P>(i)` and `Progress` between the rows. Each access is `unsafe`; the comment says which progress makes it right |
+| to read what it wrote itself in this picture, for intra prediction or intra block copy | the same block with room above and to the left, or `planeAsIs` |
+| a reference | `picture.plane<P>(i, rows, env.waiter())`, asked for the lowest row that the filter touches |
+| one field | `picture.field`, `startFields`, or `layout.field(parity)` for a frame of one's own |
+| motion vectors, a segment map, modes of the picture before | `Table<T>`, with fields and progress as a picture has |
+| room around the picture | none exists. `videoDsp8().emulatedEdge` completes a block, as `emulated_edge_mc` does, into a buffer with the **same stride** as the picture where the next function has one stride for both |
+
+A field picture is given to `StepSink.picture` with the packet of its second field, when both have their task. Whoever waits for a field without one waits forever.
+
+**Kernels take rows, not pointers.** Get one slice for each row and loop over it. The kernels that `av_dsp` has from C work on `Flat`, since C calls many of them with places in front of the block:
 
 ```silk
 /// `put_pixels_clamped`-style kernel: the plane is unpacked to one slice for each row, and the loop runs over slices.
@@ -620,15 +640,19 @@ What this costs, in instructions for each pixel (measured before this repository
 
 Slices are checked at `-O0` and with `-fbounds-checks`, also inside `unsafe`. **From `-O1` on there is no check**, and a wrong index from a damaged file reads or writes other memory. So check once at the boundary, where a size, position or stride comes from the file, and return `InvalidData`. Fuzz the default build, which is `-O0`: `silk build` ignores `-fbounds-checks` (item 25). Raw pointers are never checked.
 
-**When `unsafe` is right:** where one check covers many accesses and slices cannot say so. The bit reader, which comes in milestone 1, is that case: its type `Padded` proves that 64 readable bytes follow the data, as `AV_INPUT_BUFFER_PADDING_SIZE` does by convention. `unsafe` turns no check off and costs nothing by itself; it only marks what the compiler cannot prove. Keep it to a few lines, inside a type with a safe interface, and write `// SAFETY:` with the reason.
+**When `unsafe` is right:** where one check covers many accesses and slices cannot say so. The bit readers of `av_bits` are that case: the type `Padded` proves that 64 readable bytes follow the data, as `AV_INPUT_BUFFER_PADDING_SIZE` does by convention. `unsafe` turns no check off and costs nothing by itself; it only marks what the compiler cannot prove. Keep it to a few lines, inside a type with a safe interface, and write `// SAFETY:` with the reason.
 
 ```silk
 /// Data with `PADDING` readable bytes behind it. A reader needs no bounds check for its loads, since this type can only be
 /// made from storage that has them.
 pub struct Padded<'a> {
-  _storage: &'a [u8],
+  _start: *const u8,
+  _len: usize,
 }
 ```
+
+Decoders and parsers get their data as `Padded`, and `Packet.padded()`, `Buffer.padded()`, `Joiner.join` and `CodecParams.extra()` give it. `after(n)` and `first(n)` are parts of it, which stay padded. Data that a codec writes itself, such as a NAL unit without
+its escape bytes, goes to a `Vec<u8>` or an array with 64 more bytes, and `Padded.from(storage, len)` checks that they are there. `bytes()` is the plain slice.
 
 ```silk
 /// `UPDATE_CACHE` and `GET_CACHE`: at least 25 bits from the position on, the first one at the top, or at the bottom of
@@ -638,12 +662,14 @@ pub fn cache(self: &Self) -> u32 {
   // SAFETY: `skip` keeps `_index` at or below `_bits + 8`, so this ends 5 bytes into the padding.
   var word: u32 = 0
   unsafe {
-    _ = @memcpy(@cast<*void>(&mut word), @cast<*const void>(self._data._storage.ptr + (self._index >> 3)), 4)
+    _ = @memcpy(@cast<*void>(&mut word), @cast<*const void>(self._data._start + (self._index >> 3)), 4)
   }
   static if (Type.same<Order, LittleEndian>()) { return word >> (self._index & 7) }
   else { return bswap32(word) << (self._index & 7) }
 }
 ```
+
+**Vectors of sound** go through `floatDsp<f32>()`, `fixedDsp()` and `scaleDsp<f32>()`. They take slices of one length and need no pointer. `overlap` with a source inside the output is `overlapInPlace`, since a slice to write and one to read cannot be the same memory.
 
 **SIMD.** `std.simd.vector` has fixed vectors of 128 and 256 bits for integers and floats, with the same code for all targets:
 
@@ -788,7 +814,7 @@ fn sumDeltas(arena: &mut ArenaAllocator, packet: &[u8]) -> Result<i32, AllocErro
 }
 ```
 
-Check sizes from a file against a limit **before** allocating, and multiply in `usize` or `u64`, not in `i32`. `Vec.zeroed` takes only integers and `bool` today (item 19); for a struct use `pushRepeated({}, n)`.
+Check sizes from a file against a limit **before** allocating, and multiply in `usize` or `u64`, not in `i32`. `Vec.zeroed` takes only integers and `bool` today (item 19); for a struct use `pushRepeated({}, n)`, and for floats `try (v.pushRepeated(0.0, n) |> Result.mapErr(noMemory))`.
 
 ## 12. Threads
 
@@ -796,6 +822,8 @@ Keep threads out of components. A decoder says what can run side by side and cal
 or `Sequential`, which is also the one for WebAssembly today (item 9).
 
 - A `Job` is shared by all threads, so it holds what they read, and `Bands` or atomics for what they write. The compiler checks that: `forEach` wants `Sync`.
+- A job with a type parameter, such as one for `u8` and `u16`, cannot be an `impl Job` (item 14). It is a function: `forEachOf(env.jobs, count, &state, row<u16>)`.
+- Jobs begin in the order of their indexes. So a row may wait for the row above it, as in WPP, and for nothing with a higher index.
 - `worker` is a number below `workers()`. Use it to choose scratch memory, as `threadnr` in C.
 - Waiting for another thread is only for `Progress`, with the `Waiter` that the executor provides.
 - **Several packets at once** are for a `StepDecoder`: `begin` reads headers in order and gives tasks. A task may wait for tasks that started before it and for nothing else, or a program with few threads hangs. `Sequential` runs a task at
