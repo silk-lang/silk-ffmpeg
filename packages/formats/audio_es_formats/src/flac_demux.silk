@@ -1,0 +1,246 @@
+/*
+ * Raw FLAC demuxer
+ * Copyright (c) 2001 Fabrice Bellard
+ * Copyright (c) 2005 Alex Beregszaszi
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/flacdec.c and of the parts of rawdec.c that it uses (FFmpeg 9.1).
+//
+// Not ported: `AVFMT_FLAG_FAST_SEEK`, which takes the times and places of the seek table for true. Without it C does not look at the table.
+import av_codec { Parsing as Parser }
+import av_core {
+  AnyDemuxer, Buffer, ChannelLayout, CodecParams, ComponentSet, Container, Demuxer, DEMUXER_GENERIC_INDEX, DEMUXER_ID3, DemuxerDesc,
+  Env, Error, FileOpening, OptionDesc, Packet, Padded, parseInteger, Parsing, Probing, Reader, sameText, SeekMode, setOptions,
+  Stream, TimeFinder
+}
+import av_flac_alac_tta
+import av_headers {
+  FLAC_BLOCK_CUE_SHEET, FLAC_BLOCK_INFO, FLAC_BLOCK_PICTURE, FLAC_BLOCK_SEEK_TABLE, FLAC_BLOCK_VORBIS_COMMENT, flacBlock, FLAC_INFO_SIZE
+}
+import av_tags { readFlacPicture, readReplayGain, readVorbisCommentsAndPictures }
+import std.encoding.endian { readU64Be }
+
+fn byteAt(s: &[u8], i: usize) -> u8 { return i < s.len ? s[i] : 0 }
+
+const MASK_KEY: &'static [u8] = "WAVEFORMATEXTENSIBLE_CHANNEL_MASK"
+/// `sr_table`: the rates of the code in a header, in units of 50 Hz.
+const RATES: [16]u32 = { 0, 1764, 3528, 3840, 160, 320, 441, 480, 640, 882, 960, 1920, 0, 0, 0, 0 }
+const PARSERS: [1]ComponentSet = { av_flac_alac_tta.components() }
+
+/// `ff_raw_demuxer_class`.
+pub const RAW_OPTIONS: [1]OptionDesc = {
+  {
+    .name = "raw_packet_size", .kind = .Int, .usual = .Number(1024), .min = 1.0, .max = 2147483647.0
+  },
+}
+
+/// `flac_probe` with `raw_flac_probe`.
+fn probe(p: &Probing) -> u32 {
+  const b = p.head
+  if (byteAt(b, 0) == 0xFF && (byteAt(b, 1) & 0xFE) == 0xF8) {
+    const size = byteAt(b, 2)
+    const kind = byteAt(b, 3)
+    // Codes for a size, a rate, channels and bits that nothing uses, and a bit that has to be 0.
+    if ((size & 0xF0) == 0 || (size & 15) == 15 || (kind & 0xF0) >= 0xB0 || (kind & 6) == 6 || (kind & 1) != 0) return 0
+    return 13
+  }
+  if (b.len < 21 || !sameText(b[..4], "fLaC")) return 0
+  const block = flacBlock(b[4..8])
+  const least = @cast<u32>(b[8]) << 8 | b[9]
+  const most = @cast<u32>(b[10]) << 8 | b[11]
+  const rate = (@cast<u32>(b[18]) << 16 | @cast<u32>(b[19]) << 8 | b[20]) >> 4
+  const isUsual = (b[4] & 0x7F) == FLAC_BLOCK_INFO && block.size == FLAC_INFO_SIZE && least >= 16 && most >= least && rate != 0 && rate <= 655350
+  return isUsual ? 100 : 50
+}
+
+struct Flac { packetSize: usize }
+
+/// The next block of the header, as `ffio_read_size` reads it.
+fn readBlock(env: &Env, io: &mut Reader, size: usize) -> Result<Buffer, Error> {
+  if let .Some(total) = io.size() { if (total < io.position() + size) return .Err(.InvalidData) }
+  var b = try Buffer.zeroed(env.alloc, size)
+  if let .Some(to) = b.bytesMut() {
+    if (io.read(to) != size) {
+      try io.check()
+      return .Err(.InvalidData)
+    }
+  }
+  return .Ok(b)
+}
+
+/// The tracks of a CD as chapters.
+fn readCueSheet(env: &Env, file: &mut Container, b: &[u8]) -> Result<void, Error> {
+  if (b.len < 431) return .Err(.InvalidData)
+  const tracks = @cast<i32>(b[395]) - 1
+  if (tracks <= 0) return .Err(.InvalidData)
+  const unit = file.streams.asSlice()[0].timeUnit
+  var at: usize = 396
+  for (var i: i32 = 0; i < tracks; i++) {
+    if (at + 36 > b.len) return .Err(.InvalidData)
+    const start = @cast<i64>(readU64Be(b, at))
+    const id = @cast<i64>(b[at + 8])
+    var name = b[at + 9..][..12]
+    var len: usize = 0
+    while (len < name.len && name[len] != 0) len++
+    const points: usize = b[at + 35]
+    if (points == 0) return .Err(.InvalidData)
+    at += 36 + points * 12
+    try file.addChapter(env.alloc, id, unit, start, .None, "")
+    const all = file.chapters.asMutSlice()
+    // The number of the recording. It is there also when it is empty.
+    for (var k: usize = 0; k < all.len; k++) if (all[k].id == id) {
+      try all[k].metadata.set(env.alloc, "title", name[..len], 0)
+      break
+    }
+  }
+  return .Ok()
+}
+
+/// `flac_read_header`.
+fn open(env: &Env, io: &mut Reader, o: &mut FileOpening) -> Result<AnyDemuxer, Error> {
+  var own: Options = {}
+  try setOptions<Options>(env.alloc, &mut own, RAW_OPTIONS[..], o.options)
+  const a = env.alloc
+  const file = &mut *o.file
+  var s = Stream.new(CodecParams.new(.Flac), { 1, 90000 })
+  s.wrapBits = 33
+  s.parsing = Parsing.FullRaw
+  _ = try file.add(s)
+  const demuxer: Flac = { @cast<usize>(own.rawPacketSize) }
+
+  var mark: [4]u8 = {}
+  _ = io.read(mark[..])
+  if (!sameText(mark[..], "fLaC")) {
+    // A stream without a header.
+    setRate(file.stream(0), 50 * RATES[mark[2] & 15])
+    // C goes back by 4 bytes, and stays at the end when there were not as many.
+    if (io.position() >= 4) io.seek(io.position() - 4)
+    return AnyDemuxer.withFinder<Flac>(a, demuxer)
+  }
+  var hasInfo = false
+  var isLast = false
+  while (!io.isEnd() && !isLast) {
+    var head: [4]u8 = {}
+    if (io.read(head[..]) != 4) {
+      try io.check()
+      return .Err(.EndOfFile)
+    }
+    const block = flacBlock(head[..])
+    isLast = block.isLast
+    const kind = block.kind
+    const isKnown = kind == FLAC_BLOCK_INFO || kind == FLAC_BLOCK_CUE_SHEET || kind == FLAC_BLOCK_PICTURE || kind == FLAC_BLOCK_VORBIS_COMMENT
+    if (!isKnown && kind != FLAC_BLOCK_SEEK_TABLE) {
+      io.skip(block.size)
+      if (io.isEnd()) return .Err(.EndOfFile)
+      if (!hasInfo) return .Err(.InvalidData)
+      continue
+    }
+    const bytes = try readBlock(env, io, block.size)
+    const b = bytes.bytes()
+    if (kind == FLAC_BLOCK_INFO) {
+      if (hasInfo || block.size != FLAC_INFO_SIZE) return .Err(.InvalidData)
+      hasInfo = true
+      const rate = (@cast<u32>(b[10]) << 16 | @cast<u32>(b[11]) << 8 | b[12]) >> 4
+      const samples = readU64Be(b, 13) >> 24 & 0xFFFFFFFFF
+      const t = file.stream(0)
+      t.params.extradata = .Some(bytes.share())
+      setRate(t, rate)
+      if (rate != 0 && samples != 0) t.duration = .Some(@cast<i64>(samples))
+    } else if (kind == FLAC_BLOCK_CUE_SHEET) try readCueSheet(env, file, b)
+    else if (kind == FLAC_BLOCK_PICTURE) {
+      const more: Option<&mut Reader> = o.compliance <= 0 ? .Some(&mut *io) : .None
+      try readFlacPicture(a, file, b, more, o.detect)
+    } else if (kind == FLAC_BLOCK_VORBIS_COMMENT) {
+      if (!hasInfo) return .Err(.InvalidData)
+      var m = file.metadata.share()
+      match readVorbisCommentsAndPictures(a, file, &mut m, b) {
+        .Err(e) => { if (e.isKind(.OutOfMemory)) return .Err(e) },
+        .Ok(_) => { file.metadata = m },
+      }
+      if let .Some(text) = file.metadata.get(MASK_KEY) {
+        const mask = @cast<u64>(parseInteger(text, 0).value)
+        if (mask != 0 && mask <= 0x3FFFF) {
+          if let .Some(l) = ChannelLayout.fromMask(mask) { file.stream(0).params.layout = l }
+          try file.metadata.remove(a, MASK_KEY, 0)
+        }
+      }
+    }
+  }
+  const m = file.metadata.share()
+  try readReplayGain(a, file.stream(0), &m)
+  return AnyDemuxer.withFinder<Flac>(a, demuxer)
+}
+
+struct Options { rawPacketSize: i32 }
+
+/// `avpriv_set_pts_info` with the rate of the samples, when it is known.
+fn setRate(s: &mut Stream, rate: u32) {
+  if (rate == 0) return
+  s.timeUnit = { 1, @cast<i32>(rate) }
+  s.wrapBits = 64
+}
+
+/// `ff_raw_read_partial_packet`.
+pub fn readRaw(env: &Env, io: &mut Reader, size: usize) -> Result<Option<Packet>, Error> {
+  match io.part(env.alloc, size) {
+    .Ok(p) => { return .Ok(.Some(p)) },
+    .Err(e) => { return e.isKind(.EndOfFile) ? .Ok(.None) : .Err(e) },
+  }
+}
+
+impl Demuxer for Flac {
+  fn next(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader) -> Result<Option<Packet>, Error> { return readRaw(env, io, self.packetSize) }
+  /// `flac_seek`.
+  fn seek(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader, stream: u32, time: i64, mode: SeekMode) -> Result<Option<i64>, Error> {
+    return .Err(.NotSeekable)
+  }
+}
+
+impl TimeFinder for Flac {
+  /// `flac_read_timestamp`: the time of the first frame that is whole. Only its parser knows where one starts.
+  fn timeAt(
+    self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader, stream: u32, position: &mut u64, limit: u64
+  ) -> Result<Option<i64>, Error> {
+    io.seek(*position)
+    if (io.position() != *position) return .Ok(.None)
+    var params = file.stream(stream).params.share()
+    var parser = match try Parser.new(env.alloc, PARSERS[..], &params) { .Some(p) => p, .None => { return .Ok(.None) }, }
+    parser.state.usesCodecTime = true
+    while (true) {
+      const found = try readRaw(env, io, self.packetSize)
+      const isEnd = match &found { .None => true, .Some(_) => false, }
+      const data = match &found { .Some(p) => p.padded(), .None => Padded.empty(), }
+      const cut = try parser.parse(env.alloc, &mut params, data, .None, .None, .Some(@cast<i64>(*position)))
+      const size = cut.frame.len()
+      if (size != 0) {
+        if let .Some(t) = parser.state.pts {
+          // The search may have started inside of a frame. So this counts back from the next one.
+          *position = @cast<u64>(parser.state._next - @cast<i64>(size))
+          return .Ok(.Some(t))
+        }
+      } else if (isEnd) return .Ok(.None)
+    }
+    return .Ok(.None)
+  }
+}
+
+pub const FLAC_DEMUXER: DemuxerDesc = {
+  .name = "flac", .license = 0, .flags = DEMUXER_GENERIC_INDEX | DEMUXER_ID3, .options = RAW_OPTIONS[..], .extensions = "flac",
+  .probe = .Some(probe), .open = open,
+}

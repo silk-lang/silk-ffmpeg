@@ -54,6 +54,7 @@ milestone of [ROADMAP.md](ROADMAP.md) cannot do without, then speed, then comfor
 | `const_array_argument` | A `const` array is refused where a generic function takes an array by value | bug | `error_resilience.silk` uses `var` |
 | `inline_private` | An `always_inline` function that calls a private one is not inlined from another module | speed | the range encoder has a `pub` helper |
 | `mut_reload` | What is behind one `&mut` is loaded again after a store through another | speed | bit readers are copied to a local in hot loops |
+| `array_element` | A generic method whose parameter is an array by value is refused: `Vec<[32]u8>.pushRepeated` | bug | `ffv1/src/header.silk` has a struct around the array |
 
 ## 25. `silk build` ignores options
 

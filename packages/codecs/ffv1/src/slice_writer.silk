@@ -1,0 +1,545 @@
+/*
+ * FFV1 encoder
+ *
+ * Copyright (c) 2003-2013 Michael Niedermayer <michaelni@gmx.at>
+ * Copyright (c) 2003-2016 Michael Niedermayer <michaelni@gmx.at>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/ffv1enc.c and ffv1enc_template.c (FFmpeg 9.1): encode_slice and what it calls.
+//! A slice on its way out. `P` is a sample of the picture, or a whole pixel for 8 bits of RGB, and `T` what a row holds while it is coded.
+import av_bits { BigEndian, BitWriter }
+import av_core { Error, noMemory, Plane, VideoFrame }
+import header { FRESH, Header }
+import line_writer { encodeLine, putSymbol, Ring, RingRows, Target }
+import remap_writer { Remaps }
+import slice { Depths, halved, Slice }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+
+/// How the colors of RGB lie in a picture.
+pub enum Colors {
+  /// One number with 8 bits for each.
+  Whole,
+  /// 16 bits for each, side by side: red first.
+  Mixed,
+  /// Planes: green, blue, red.
+  Green,
+  /// The same planes under the numbers of below 16 bits without alpha: `src[0]` counts as blue there and `src[1]` as green.
+  Blue,
+}
+
+/// What all slices of a picture share.
+pub struct Job<'a> {
+  pub header: &'a Header,
+  pub frame: &'a VideoFrame,
+  pub isKey: bool,
+  /// `remap_mode` and `remap_optimizer`.
+  pub remap: i32,
+  pub optimizer: usize,
+  pub colors: Colors,
+}
+
+/// The memory of one thread.
+pub owned struct Workspace {
+  narrow: Ring<i16>,
+  wide: Ring<i32>,
+  remaps: Remaps,
+  row: _FourRows,
+}
+
+/// Green, blue, red and alpha of a row.
+pub owned struct _FourRows { _all: Vec<i32>, _width: usize }
+pub struct _Four<'a> {
+  pub g: &'a mut [i32], pub b: &'a mut [i32], pub r: &'a mut [i32], pub a: &'a mut [i32]
+}
+impl _FourRows {
+  pub fn resize(self: &mut Self, width: usize) -> Result<void, Error> {
+    self._width = width
+    if (self._all.len() < 4 * width) _ = try (self._all.pushRepeated(0, 4 * width - self._all.len()) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+  pub fn at(self: &mut Self, p: usize) -> &mut [i32] { return self._all.asMutSlice()[p * self._width..][..self._width] }
+  pub fn all(self: &mut Self) -> _Four {
+    const n = self._width
+    const b = self._all.asMutSlice()[..4 * n]
+    // SAFETY: these are the four quarters of `b`.
+    return unsafe {
+      {
+        .g = { .ptr = b.ptr, .len = n }, .b = { .ptr = b.ptr + n, .len = n }, .r = { .ptr = b.ptr + 2 * n, .len = n }, .a = { .ptr = b.ptr + 3 * n, .len = n }
+      }
+    }
+  }
+}
+
+impl Workspace {
+  pub fn new(a: SyncAllocRef) -> Self {
+    const r = a.asAllocRef()
+    return {
+      .narrow = Ring<i16>.new(a), .wide = Ring<i32>.new(a), .remaps = Remaps.new(a),
+      .row = { Vec<i32>.new(r), 0 },
+    }
+  }
+}
+
+/// `encode_slice_header`.
+pub fn _writeHeader(j: &Job, s: &mut Slice, o: &mut Target) {
+  const h = j.header
+  const c = &mut o.range
+  var state = FRESH
+  putSymbol(c, &mut state, s.gridX)
+  putSymbol(c, &mut state, s.gridY)
+  putSymbol(c, &mut state, 0)
+  putSymbol(c, &mut state, 0)
+  for (var i: usize = 0; i < h.planeCount; i++) putSymbol(c, &mut state, @cast<i32>(s.contexts[i].table))
+  putSymbol(c, &mut state, !j.frame.isInterlaced ? 3 : j.frame.isTopFieldFirst ? 1 : 2)
+  putSymbol(c, &mut state, j.frame.sampleAspect.num)
+  putSymbol(c, &mut state, j.frame.sampleAspect.den)
+  if (h.version <= 3) return
+  c.put(&mut state.at[0], s.isPlain)
+  if (s.isPlain) _clearContexts(h, s)
+  putSymbol(c, &mut state, @cast<i32>(s.isPlain))
+  if (!s.isPlain && h.colorSpace != 0) {
+    putSymbol(c, &mut state, s.factorB)
+    putSymbol(c, &mut state, s.factorR)
+  }
+  putSymbol(c, &mut state, s.remap)
+}
+
+pub fn _clearContexts(h: &Header, s: &mut Slice) {
+  for (var i: usize = 0; i < h.planeCount; i++) s.contexts[i].reset(h)
+}
+
+/// The part of plane `i` that belongs to a slice. A pixel has `step` samples.
+pub fn _part<'a, P>(f: &'a VideoFrame, i: u32, x: u32, y: u32, width: u32, height: u32, step: u32) -> Result<Plane<'a, P>, Error> {
+  if let .Some(p) = f.plane<P>(i) { if let .Some(b) = p.block(x * step, y, width * step, height) { return .Ok(b) } }
+  return .Err(.InvalidData)
+}
+
+/// One plane of a picture that is no RGB.
+pub struct _Flat<'a, P> {
+  from: Plane<'a, P>,
+  contexts: usize,
+  plane: usize,
+  step: usize,
+  first: usize
+}
+
+/// How far the samples of 9 to 15 bits are up in 16.
+pub fn _upShift(h: &Header) -> u32 { return h.bits <= 8 || h.isLow ? 0 : @cast<u32>(16 - h.bits) }
+
+/// `load_plane`.
+pub fn _notePlane<P>(h: &Header, m: &mut Remaps, p: &_Flat<P>) -> Result<void, Error> {
+  try m.clearNarrow(p.plane)
+  const map = m.narrow[p.plane].asMutSlice()
+  const shift = _upShift(h)
+  const width = p.from.width() / p.step
+  for (var y: usize = 0; y < p.from.height(); y++) {
+    const row = p.from.row(y)
+    for (var x: usize = 0; x < width; x++) map[@cast<u32>(row[x * p.step + p.first]) >> shift] = 1
+  }
+  return .Ok()
+}
+
+/// `encode_plane`. False when it did not fit.
+pub fn _encodePlane<P>(h: &Header, s: &mut Slice, o: &mut Target, w: &mut Workspace, p: &_Flat<P>, isRice: bool) -> Result<bool, Error> {
+  const width = p.from.width() / p.step
+  const shift = _upShift(h)
+  const isPlain = s.isPlain
+  const c = &mut s.contexts[p.contexts]
+  const q = &h.tables.asSlice()[c.table]
+  var run: u32 = 0
+  try w.narrow.clear(1, width)
+  for (var y: usize = 0; y < p.from.height(); y++) {
+    const from = p.from.row(y)
+    var r = w.narrow.at(0, y)
+    const to = r.now[3..][..width]
+    if (p.step == 1) for (var x: usize = 0; x < width; x++) to[x] = @cast<i16>(@cast<u32>(from[x]) >> shift)
+    else for (var x: usize = 0; x < width; x++) to[x] = @cast<i16>(@cast<u32>(from[x * p.step + p.first]) >> shift)
+    if (s.remap != 0) {
+      const map = w.remaps.narrow[p.plane].asSlice()
+      for (var x: usize = 0; x < width; x++) to[x] = @cast<i16>(map[@cast<u16>(to[x])])
+    }
+    if (!encodeLine<i16>(o, c, q, &mut r, width, @cast<u32>(h.bits), isRice, isPlain, &mut run)) return .Ok(false)
+  }
+  return .Ok(true)
+}
+
+/// The planes in the order in which they are written.
+pub fn _flats<'a, P>(j: &Job<'a>, s: &Slice, out: &mut [4]Option<_Flat<'a, P>>) -> Result<void, Error> {
+  const h = j.header
+  const f = j.frame
+  if (!h.hasChroma && h.hasAlpha) {
+    const both = try _part<P>(f, 0, s.x, s.y, s.width, s.height, 2)
+    out[0] = .Some({ both, 0, 0, 2, 0 })
+    out[1] = .Some({ both, 1, 1, 2, 1 })
+    return .Ok()
+  }
+  out[0] = .Some({ try _part<P>(f, 0, s.x, s.y, s.width, s.height, 1), 0, 0, 1, 0 })
+  if (h.hasChroma) {
+    const x = s.x >> h.chromaShiftX
+    const y = s.y >> h.chromaShiftY
+    const width = halved(s.width, h.chromaShiftX)
+    const height = halved(s.height, h.chromaShiftY)
+    for (var i: u32 = 1; i < 3; i++) out[i] = .Some({ try _part<P>(f, i, x, y, width, height, 1), 1, i, 1, 0 })
+  }
+  if (h.hasAlpha) out[3] = .Some({ try _part<P>(f, 3, s.x, s.y, s.width, s.height, 1), 2, 3, 1, 0 })
+  return .Ok()
+}
+
+/// The planes of RGB, or the one that has all colors.
+pub struct _Tones<'a, P> { at: [4]Option<Plane<'a, P>>, kind: Colors, hasAlpha: bool }
+
+pub fn _tones<'a, P>(j: &Job<'a>, s: &Slice) -> Result<_Tones<'a, P>, Error> {
+  const f = j.frame
+  var t: _Tones<P> = { { .None, .None, .None, .None }, j.colors, j.header.hasAlpha }
+  match j.colors {
+    .Whole => { t.at[0] = .Some(try _part<P>(f, 0, s.x, s.y, s.width, s.height, 1)) },
+    .Mixed => {
+      t.at[0] = .Some(try _part<P>(f, 0, s.x, s.y, s.width, s.height, j.header.hasAlpha ? 4 : 3))
+    },
+    .Green | .Blue => {
+      for (var i: u32 = 0; i < (j.header.hasAlpha ? 4u32 : 3u32); i++) t.at[i] = .Some(try _part<P>(f, i, s.x, s.y, s.width, s.height, 1))
+    },
+  }
+  return .Ok(t)
+}
+
+pub fn _copyRow<P>(p: &Option<Plane<P>>, y: usize, to: &mut [i32]) {
+  if let .Some(q) = p {
+    const row = q.row(y)[..to.len]
+    for (var x: usize = 0; x < to.len; x++) to[x] = @cast<i32>(row[x])
+  }
+}
+
+/// Row `y` as four rows of numbers.
+pub fn _loadRow<P>(t: &_Tones<P>, y: usize, width: usize, out: &mut _FourRows) {
+  match t.kind {
+    .Green | .Blue => {
+      const isBlue = match t.kind { .Blue => true, _ => false, }
+      _copyRow<P>(&t.at[isBlue ? 1 : 0], y, out.at(0))
+      _copyRow<P>(&t.at[isBlue ? 0 : 1], y, out.at(1))
+      _copyRow<P>(&t.at[2], y, out.at(2))
+      if (t.hasAlpha) _copyRow<P>(&t.at[3], y, out.at(3))
+    },
+    .Whole => {
+      const p = match &t.at[0] { .Some(p) => p, .None => { return }, }
+      const row = p.row(y)[..width]
+      const c = out.all()
+      for (var x: usize = 0; x < width; x++) {
+        const v = @cast<u32>(row[x])
+        c.b[x] = @cast<i32>(v & 255)
+        c.g[x] = @cast<i32>((v >> 8) & 255)
+        c.r[x] = @cast<i32>((v >> 16) & 255)
+        c.a[x] = @cast<i32>(v >> 24)
+      }
+    },
+    .Mixed => {
+      const p = match &t.at[0] { .Some(p) => p, .None => { return }, }
+      const step: usize = t.hasAlpha ? 4 : 3
+      const row = p.row(y)[..width * step]
+      const c = out.all()
+      for (var x: usize = 0; x < width; x++) {
+        c.r[x] = @cast<i32>(row[x * step])
+        c.g[x] = @cast<i32>(row[x * step + 1])
+        c.b[x] = @cast<i32>(row[x * step + 2])
+        if (t.hasAlpha) c.a[x] = @cast<i32>(row[x * step + 3])
+      }
+    },
+  }
+}
+
+/// `rct_y_coeff`: the factors of red and of blue.
+const FACTORS: [15][2]i32 = {
+  { 0, 0 }, { 1, 1 }, { 2, 2 }, { 0, 2 }, { 2, 0 }, { 4, 0 }, { 0, 4 }, { 0, 3 }, { 3, 0 }, { 3, 1 }, { 1, 3 }, { 1, 2 }, { 2, 1 }, { 0, 1 },
+  { 1, 0 },
+}
+
+/// Finds the factors that leave the smallest differences: `choose_rct_params`.
+pub struct _Choice { sums: [15]i32 }
+impl _Choice {
+  pub fn new() -> Self { return { {} } }
+  /// `above` keeps the differences of the row above.
+  pub fn add(self: &mut Self, c: &_Four, above: &mut RingRows<i16>, isFirst: bool) {
+    var last: [3]i32 = {}
+    const n = c.g.len
+    // Red lies behind green.
+    const kept = above.now[..2 * n]
+    const blues = above.last[..n]
+    for (var x: usize = 0; x < n; x++) {
+      const ag = c.g[x] - last[0]
+      const ab = c.b[x] - last[1]
+      const ar = c.r[x] - last[2]
+      if (x != 0 && !isFirst) {
+        const dg = ag - kept[x]
+        const db = ab - blues[x] - dg
+        const dr = ar - kept[n + x] - dg
+        for (var i: usize = 0; i < 15; i++) {
+          const v = dg + ((dr * FACTORS[i][0] + db * FACTORS[i][1]) >> 2)
+          self.sums[i] += v < 0 ? -v : v
+        }
+      }
+      kept[x] = @cast<i16>(ag)
+      blues[x] = @cast<i16>(ab)
+      kept[n + x] = @cast<i16>(ar)
+      last = { c.g[x], c.b[x], c.r[x] }
+    }
+  }
+  pub fn finish(self: &Self, s: &mut Slice) {
+    var best: usize = 0
+    for (var i: usize = 1; i < 15; i++) if (self.sums[i] < self.sums[best]) best = i
+    s.factorB = FACTORS[best][1]
+    s.factorR = FACTORS[best][0]
+  }
+}
+
+pub fn _chooseFactors<P>(j: &Job, s: &mut Slice, w: &mut Workspace) -> Result<void, Error> {
+  const width: usize = s.width
+  // Two rows of twice the width have room for the three.
+  try w.narrow.clear(1, 2 * width)
+  try w.row.resize(width)
+  var choice = _Choice.new()
+  const t = try _tones<P>(j, s)
+  for (var y: usize = 0; y < s.height; y++) {
+    _loadRow<P>(&t, y, width, &mut w.row)
+    static if (Type.same<P, u32>()) {
+      if (j.header.bits == 32) {
+        // C takes the 32 bits of a float for two numbers with 16, so it sees the left half of the slice.
+        for (var i: usize = 0; i < 3; i++) {
+          const row = w.row.at(i)
+          for (var x = width; x > 0;) {
+            x--
+            row[x] = @cast<i32>((@cast<u32>(row[x / 2]) >> (x % 2 * 16)) & 0xFFFF)
+          }
+        }
+      }
+    }
+    var above = w.narrow.at(0, 0)
+    choice.add(&w.row.all(), &mut above, y == 0)
+  }
+  choice.finish(s)
+  return .Ok()
+}
+
+/// `load_rgb_frame` and `load_rgb_float32_frame`: which numbers there are.
+pub fn _noteColors<P>(j: &Job, s: &Slice, w: &mut Workspace) -> Result<void, Error> {
+  const width: usize = s.width
+  const count: usize = j.header.hasAlpha ? 4 : 3
+  const isWide = j.header.bits == 32
+  try w.row.resize(width)
+  for (var p: usize = 0; p < count; p++) try (isWide ? w.remaps.clearWide(p, width * s.height) : w.remaps.clearNarrow(p))
+  const t = try _tones<P>(j, s)
+  for (var y: usize = 0; y < s.height; y++) {
+    _loadRow<P>(&t, y, width, &mut w.row)
+    for (var p: usize = 0; p < count; p++) {
+      const row = w.row.at(p)
+      // As in C, alpha stays as it is.
+      if (isWide) for (var x: usize = 0; x < width; x++) w.remaps.setWide(p, y * width + x, @cast<u32>(row[x]), s.remap == 2 && p < 3)
+      else {
+        const map = w.remaps.narrow[p].asMutSlice()
+        for (var x: usize = 0; x < width; x++) map[@cast<u16>(row[x])] = 1
+      }
+    }
+  }
+  return .Ok()
+}
+
+/// `encode_rgb_frame` and `encode_float32_rgb_frame`.
+pub fn _encodeRgb<T, P>(
+  j: &Job, s: &mut Slice, o: &mut Target, m: &Remaps, rows: &mut _FourRows, ring: &mut Ring<T>, isRice: bool
+) -> Result<bool, Error> {
+  const h = j.header
+  const width: usize = s.width
+  const count: usize = h.hasAlpha ? 4 : 3
+  const d = try s.depths(h)
+  const isPlain = s.isPlain
+  var run: u32 = 0
+  try ring.clear(4, width)
+  try rows.resize(width)
+  const t = try _tones<P>(j, s)
+  for (var y: usize = 0; y < s.height; y++) {
+    if (h.bits == 32) {
+      for (var p: usize = 0; p < count; p++) {
+        const from = m.wide[p].asSlice()[y * width..][..width]
+        const row = rows.at(p)
+        for (var x: usize = 0; x < width; x++) row[x] = @cast<i32>(from[x])
+      }
+    } else {
+      _loadRow<P>(&t, y, width, rows)
+      if (s.remap != 0) {
+        for (var p: usize = 0; p < count; p++) {
+          const map = m.narrow[p].asSlice()
+          const row = rows.at(p)
+          for (var x: usize = 0; x < width; x++) row[x] = map[@cast<u16>(row[x])]
+        }
+      }
+    }
+    const c = rows.all()
+    if (!isPlain) for (var x: usize = 0; x < width; x++) _mixColors(s, d.offset, &mut c.g[x], &mut c.b[x], &mut c.r[x])
+    for (var p: usize = 0; p < count; p++) {
+      var line = ring.at(p, y)
+      const from = rows.at(p)
+      const to = line.now[3..][..width]
+      for (var x: usize = 0; x < width; x++) to[x] = @cast<T>(from[x])
+      const c = &mut s.contexts[(p + 1) / 2]
+      const q = &h.tables.asSlice()[c.table]
+      if (!encodeLine<T>(o, c, q, &mut line, width, d.bits[p], isRice, isPlain, &mut run)) return .Ok(false)
+    }
+  }
+  return .Ok(true)
+}
+
+/// Takes green out of the others, and some of them into green.
+[[gnu::always_inline]]
+pub fn _mixColors(s: &Slice, offset: i32, g: &mut i32, b: &mut i32, r: &mut i32) {
+  const blue = *b - *g
+  const red = *r - *g
+  *g += (blue * s.factorB + red * s.factorR) >> 2
+  *b = blue + offset
+  *r = red + offset
+}
+
+/// Two rows of a Bayer pattern as one of each color: the mean of both greens, blue, red, and the difference of the greens.
+pub fn _loadBayer<P>(p: &Plane<P>, y: usize, width: usize, isPlain: bool, out: &mut _FourRows) {
+  const upper = p.row(y)
+  const lower = p.row(y + 1)
+  const c = out.all()
+  for (var x: usize = 0; x < width; x++) {
+    const green = @cast<i32>(upper[2 * x + 1])
+    const green2 = @cast<i32>(lower[2 * x])
+    const apart = green - green2
+    c.g[x] = isPlain ? green : green2 + (apart >> 1)
+    c.b[x] = @cast<i32>(lower[2 * x + 1])
+    c.r[x] = @cast<i32>(upper[2 * x])
+    c.a[x] = isPlain ? green2 : apart
+  }
+}
+
+/// `choose_rct_params_bayer`.
+pub fn _chooseBayer<P>(j: &Job, s: &mut Slice, w: &mut Workspace) -> Result<void, Error> {
+  const width: usize = s.width / 2
+  try w.narrow.clear(1, 2 * width)
+  try w.row.resize(width)
+  var choice = _Choice.new()
+  const p = try _part<P>(j.frame, 0, s.x, s.y, s.width, s.height, 1)
+  for (var y: usize = 0; y < s.height; y += 2) {
+    _loadBayer<P>(&p, y, width, false, &mut w.row)
+    var above = w.narrow.at(0, 0)
+    choice.add(&w.row.all(), &mut above, y == 0)
+  }
+  choice.finish(s)
+  return .Ok()
+}
+
+/// `encode_bayer_frame`.
+pub fn _encodeBayer<P>(j: &Job, s: &mut Slice, o: &mut Target, w: &mut Workspace, isRice: bool) -> Result<bool, Error> {
+  const h = j.header
+  const width: usize = s.width / 2
+  const d = try s.depths(h)
+  const isPlain = s.isPlain
+  var run: u32 = 0
+  try w.wide.clear(4, width)
+  try w.row.resize(width)
+  const from = try _part<P>(j.frame, 0, s.x, s.y, s.width, s.height, 1)
+  // The rows in the order in which they are written, and their contexts.
+  const order: [4]usize = { 0, 3, 1, 2 }
+  const contexts: [4]usize = { 0, 2, 1, 1 }
+  for (var y: usize = 0; y < s.height; y += 2) {
+    _loadBayer<P>(&from, y, width, isPlain, &mut w.row)
+    if (!isPlain) {
+      const c = w.row.all()
+      for (var x: usize = 0; x < width; x++) {
+        _mixColors(s, d.offset, &mut c.g[x], &mut c.b[x], &mut c.r[x])
+        c.a[x] += d.offset
+      }
+    }
+    for (var p: usize = 0; p < 4; p++) {
+      var line = w.wide.at(p, y / 2)
+      const row = w.row.at(order[p])
+      const to = line.now[3..][..width]
+      for (var x: usize = 0; x < width; x++) to[x] = row[x]
+      const c = &mut s.contexts[contexts[p]]
+      const q = &h.tables.asSlice()[c.table]
+      if (!encodeLine<i32>(o, c, q, &mut line, width, d.bits[p], isRice, isPlain, &mut run)) return .Ok(false)
+    }
+  }
+  return .Ok(true)
+}
+
+/// The samples of a slice, behind its header. False when they did not fit.
+pub fn _encodeSamples<P>(j: &Job, s: &mut Slice, o: &mut Target, w: &mut Workspace, isRice: bool) -> Result<bool, Error> {
+  const h = j.header
+  if (h.colorSpace == 0) {
+    var all: [4]Option<_Flat<P>> = { .None, .None, .None, .None }
+    try _flats<P>(j, s, &mut all)
+    for (var i: usize = 0; i < 4; i++) if let .Some(p) = &all[i] { if (!(try _encodePlane<P>(h, s, o, w, p, isRice))) return .Ok(false) }
+    return .Ok(true)
+  }
+  if (h.isBayer) return _encodeBayer<P>(j, s, o, w, isRice)
+  if (h.isWide) return _encodeRgb<i32, P>(j, s, o, &w.remaps, &mut w.row, &mut w.wide, isRice)
+  return _encodeRgb<i16, P>(j, s, o, &w.remaps, &mut w.row, &mut w.narrow, isRice)
+}
+
+pub fn _writeRemap<P>(j: &Job, s: &mut Slice, o: &mut Target, w: &mut Workspace) -> Result<void, Error> {
+  const h = j.header
+  if (h.colorSpace == 0) {
+    var all: [4]Option<_Flat<P>> = { .None, .None, .None, .None }
+    try _flats<P>(j, s, &mut all)
+    for (var i: usize = 0; i < 4; i++) if let .Some(p) = &all[i] { try _notePlane<P>(h, &mut w.remaps, p) }
+  } else try _noteColors<P>(j, s, w)
+  if (h.bits == 32) return w.remaps.writeWide(h, s, &mut o.range, j.optimizer)
+  w.remaps.writeNarrow(h, s, &mut o.range)
+  return .Ok()
+}
+
+/// `encode_slice`. It returns the number of bytes from the start of the buffer.
+pub fn encodeSlice<P>(j: &Job, s: &mut Slice, o: &mut Target, w: &mut Workspace, isRice: bool) -> Result<usize, Error> {
+  const h = j.header
+  const start = o.range.mark()
+  s.isPlain = false
+  s.remap = j.remap
+  s.factorB = 1
+  s.factorR = 1
+  if (h.version > 3 && h.colorSpace == 1) try _chooseFactors<P>(j, s, w)
+  else if (h.isBayer) try _chooseBayer<P>(j, s, w)
+  while (true) {
+    if (j.isKey) _clearContexts(h, s)
+    if (h.version > 2) _writeHeader(j, s, o)
+    if (s.remap != 0) try _writeRemap<P>(j, s, o, w)
+    const isRiceNow = isRice && !s.isPlain
+    // C writes behind the buffer.
+    if (o.range.room() < 8) return .Err(.InvalidData)
+    var size: usize = 0
+    if (isRiceNow) {
+      if (h.version > 2 || s.x == 0 && s.y == 0) size = o.range.finish(h.version > 2 ? 1 : 0)
+      const rest = o.range.rest()
+      // SAFETY: from here on only `bits` writes, or `range` again from the start of the slice, and then `bits` is done.
+      o.bits = BitWriter<BigEndian>.new(unsafe { { .ptr = rest.ptr, .len = rest.len } })
+    }
+    const fits = try _encodeSamples<P>(j, s, o, w, isRiceNow)
+    if (isRiceNow) {
+      o.bits.flush()
+      size += o.bits.written().len
+    } else size = o.range.finish(1)
+    if (fits) return o.range.room() < 0 ? .Err(.InvalidData) : .Ok(size)
+    // The samples as they are take less.
+    if (h.version < 4 || s.isPlain) return .Err(.InvalidData)
+    s.isPlain = true
+    o.range.rewind(&start)
+  }
+}

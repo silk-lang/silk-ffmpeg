@@ -1,0 +1,302 @@
+/*
+ * FFV1 encoder
+ *
+ * Copyright (c) 2003-2013 Michael Niedermayer <michaelni@gmx.at>
+ * Copyright (c) 2003-2016 Michael Niedermayer <michaelni@gmx.at>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/ffv1enc.c and ffv1enc_template.c (FFmpeg 9.1): the numbers that a picture has at all, and what stands for them.
+import av_bits { RangeEncoder }
+import av_core { Error, noMemory }
+import header { FRESH, Header, SymbolStates }
+import line_writer { putSignedSymbol, putSymbol }
+import slice { Slice }
+import std.collections.slice { sort }
+import std.collections.vec { Vec }
+import std.math.single as libm
+import std.mem.allocator { SyncAllocRef }
+
+const MAX_LOG2_FACTORS: usize = 10
+const MAX_FACTORS: usize = 1 << MAX_LOG2_FACTORS
+const MAX_LOG2_FACTOR: usize = 22
+
+/// `struct FFV1RemapBuffers` and `fltmap`, `bitmap` and `unit` of a slice.
+pub owned struct Remaps {
+  /// What stands for the number with this index.
+  pub narrow: [4]Vec<u16>,
+  /// What stands for each sample.
+  pub wide: [4]Vec<u32>,
+  /// The samples in order: the number, and in the lowest 32 bits which sample it is.
+  units: [4]Vec<u64>,
+  factors: Vec<i32>,
+  tried: Vec<i32>,
+  scores: Vec<f32>,
+}
+
+fn sized<T>(v: &mut Vec<T>, n: usize) -> Result<void, Error> {
+  const zero: T = {}
+  if (v.len() < n) _ = try (v.pushRepeated(zero, n - v.len()) |> Result.mapErr(noMemory))
+  return .Ok()
+}
+
+impl Remaps {
+  pub fn new(a: SyncAllocRef) -> Self {
+    const r = a.asAllocRef()
+    return {
+      .narrow = {
+        Vec<u16>.new(r), Vec<u16>.new(r), Vec<u16>.new(r), Vec<u16>.new(r)
+      },
+      .wide = {
+        Vec<u32>.new(r), Vec<u32>.new(r), Vec<u32>.new(r), Vec<u32>.new(r)
+      },
+      .units = {
+        Vec<u64>.new(r), Vec<u64>.new(r), Vec<u64>.new(r), Vec<u64>.new(r)
+      }, .factors = Vec<i32>.new(r), .tried = Vec<i32>.new(r),
+      .scores = Vec<f32>.new(r),
+    }
+  }
+
+  /// No number of plane `p`.
+  pub fn clearNarrow(self: &mut Self, p: usize) -> Result<void, Error> {
+    self.narrow[p].clear()
+    return sized<u16>(&mut self.narrow[p], 65536)
+  }
+
+  pub fn clearWide(self: &mut Self, p: usize, count: usize) -> Result<void, Error> {
+    self.units[p].clear()
+    try sized<u64>(&mut self.units[p], count)
+    return sized<u32>(&mut self.wide[p], count)
+  }
+
+  /// `load_rgb_float32_frame` for one sample.
+  [[gnu::always_inline]]
+  pub fn setWide(self: &mut Self, p: usize, i: usize, v: u32, flips: bool) {
+    const key = flips && (v & 0x80000000) == 0 ? v ^ 0x7FFFFFFF : v
+    self.units[p].asMutSlice()[i] = @cast<u64>(key) << 32 | i
+  }
+
+  /// `encode_histogram_remap`, for up to 16 bits.
+  pub fn writeNarrow(self: &mut Self, h: &Header, s: &mut Slice, c: &mut RangeEncoder) {
+    const len = 1usize << @cast<u32>(h.bits)
+    const flip: usize = s.remap == 2 ? 0x7FFF : 0
+    for (var p: usize = 0; p < 1 + 2 * @cast<usize>(h.hasChroma) + @cast<usize>(h.hasAlpha); p++) {
+      const map = self.narrow[p].asMutSlice()
+      var first = FRESH
+      putSymbol(c, &mut first, 0)
+      var states: [2]SymbolStates = { FRESH, FRESH }
+      var n: u32 = 0
+      var last: usize = 0
+      var run: i32 = 0
+      for (var i: usize = 0; i < len; i++) {
+        const at = i ^ ((i & 0x8000) != 0 ? 0 : flip)
+        const isThere: usize = map[at]
+        map[at] = @cast<u16>(n)
+        n += @cast<u32>(isThere)
+        if (last == isThere) {
+          run++
+          continue
+        }
+        putSymbol(c, &mut states[last], run)
+        if (run == 0) last = isThere
+        run = 0
+      }
+      if (run != 0) putSymbol(c, &mut states[last], run)
+      s.remapCount[p] = @cast<i32>(n)
+    }
+  }
+
+  /// `encode_float32_remap_segment`: with `isLast` for real, without it only to see how many bits it takes.
+  fn writeSegment(self: &mut Self, s: &mut Slice, c: &mut RangeEncoder, p: usize, row: usize, factorCount: i32, isLast: bool) -> i32 {
+    const count: i64 = @cast<i64>(s.width) * s.height
+    const units = self.units[p].asSlice()
+    const map = self.wide[p].asMutSlice()
+    const factors = self.tried.asMutSlice()[..@cast<usize>(factorCount) + 1]
+    const from = self.factors.asSlice()[row * (MAX_FACTORS + 1)..][..factors.len]
+    for (var i: usize = 0; i < factors.len; i++) factors[i] = from[i]
+    const start = c.mark()
+    var first = FRESH
+    putSymbol(c, &mut first, factorCount)
+    // The states of steps, of the rest behind a step, and of factors: `state[lu][0]`, `state[lu][1]` and `state[0][2]`.
+    var steps: [2]SymbolStates = { FRESH, FRESH }
+    var rests: [2]SymbolStates = { FRESH, FRESH }
+    var news = FRESH
+    var isDense: usize = 0
+    var run: i32 = 0
+    var last: i64 = -1
+    var number: i32 = -1
+    /// The index of the factor that counts, or -1.
+    var at: i32 = -1
+    /// A run is gone through twice: first to see how long it is, and then to write what is behind each of its steps.
+    var isSecond = false
+    var runStart: i64 = 0
+    // C keeps `last` in 32 bits here, so a step from above half of the range is longer by 2^32. A decoder counts with 32 bits, too.
+    var runLast: i32 = 0
+    var runAt: i32 = 0
+    for (var i: i64 = 0; i < count + 1; i++) {
+      const factor: i64 = at < 0 ? 1 : factors[at] < 0 ? -factors[at] : factors[at]
+      var v: i64 = 0
+      if (i == count) {
+        if (last == 0xFFFFFFFF && (run == 0 || isSecond)) break
+        v = last + ((1i64 << 32) - last + factor - 1) / factor * factor
+        // So that a run ends.
+        v += @cast<i64>(isDense) * factor
+      } else v = @cast<i64>(units[i] >> 32)
+      if (last != v) {
+        var rest = v - last
+        var step = (rest + factor / 2) / factor
+        if (step < 1) step = 1
+        rest -= step * factor
+        if (isDense != 0) {
+          if (run == 0) {
+            runStart = i - 1
+            runLast = @cast<i32>(last)
+            runAt = at
+          }
+          if (step == 1) {
+            if (isSecond && factor > 1) putSignedSymbol(c, &mut rests[1], @cast<i32>(rest))
+            run++
+          } else {
+            if (isSecond) {
+              if (run == 0) isDense = 0
+              // `v` is not written yet.
+              i--
+              last += factor
+            } else {
+              putSymbol(c, &mut steps[1], run)
+              i = runStart
+              last = runLast
+              at = runAt
+            }
+            isSecond = !isSecond
+            run = 0
+            continue
+          }
+        } else {
+          putSymbol(c, &mut steps[0], @cast<i32>(step - 1))
+          if (factor > 1) putSignedSymbol(c, &mut rests[0], @cast<i32>(rest))
+          if (step == 1) isDense = 1
+        }
+        last = v
+        at = @cast<i32>(((last + 1) * factorCount) >> 32)
+        if (run == 0 || isSecond) {
+          // C would read behind the last factor for the number that ends the list.
+          if (at <= factorCount && factors[at] < 0) {
+            factors[at] = -factors[at]
+            putSymbol(c, &mut news, factors[at])
+          }
+          if (i < count) number++
+        }
+      }
+      if ((run == 0 || isSecond) && isLast && i < count) map[units[i] & 0xFFFFFFFF] = @cast<u32>(number)
+    }
+    const bits = c.count()
+    if (isLast) s.remapCount[p] = number + 1
+    else c.rewind(&start)
+    return bits
+  }
+
+  /// `encode_float32_remap`: the same for 32 bits, where numbers can be multiples of a factor.
+  pub fn writeWide(self: &mut Self, h: &Header, s: &mut Slice, c: &mut RangeEncoder, optimizer: usize) -> Result<void, Error> {
+    const mostCounts: [6]usize = { 1, 1, 1, 9, 9, 10 }
+    const countSteps: [6]usize = { 1, 1, 1, 9, 9, 1 }
+    const mostFactors: [6]usize = { 1, 8, 8, 9, 22, 22 }
+    const factorSteps: [6]usize = { 1, 8, 1, 1, 1, 1 }
+    const most = mostFactors[optimizer]
+    const step = factorSteps[optimizer]
+    const isTried = optimizer >= 3
+    const hasStairs = optimizer == 3
+    // `magic_log2`: the bits of a float as its logarithm.
+    const isRough = optimizer < 4
+    try sized<i32>(&mut self.factors, (MAX_LOG2_FACTORS + 1) * (MAX_FACTORS + 1))
+    try sized<i32>(&mut self.tried, MAX_FACTORS + 1)
+    for (var p: usize = 0; p < 1 + 2 * @cast<usize>(h.hasChroma) + @cast<usize>(h.hasAlpha); p++) {
+      sort<u64>(self.units[p].asMutSlice())
+      var best: usize = 0
+      var sums: [MAX_LOG2_FACTORS + 1]f32 = {}
+      for (var k: usize = 0; k <= mostCounts[optimizer]; k += countSteps[optimizer]) {
+        const count = 1usize << k
+        const width = MAX_LOG2_FACTOR + 1
+        self.scores.clear()
+        try sized<f32>(&mut self.scores, (MAX_FACTORS + 1) * width)
+        sums[k] = @cast<f32>(2 * k)
+        if (isRough) sums[k] = @cast<f32>(@bitcast<u32>(@cast<f32>(count) * @cast<f32>(count)))
+        const units = self.units[p].asSlice()
+        const scores = self.scores.asMutSlice()
+        var last: i64 = -1
+        var lastAt: i64 = -1
+        for (var i: usize = 0; i < units.len; i++) {
+          const v = @cast<i64>(units[i] >> 32)
+          const at = ((v + 1) * @cast<i64>(count)) >> 32
+          if (v != last) {
+            const table = scores[@cast<usize>(((last + 1) * @cast<i64>(count)) >> 32) * width..][..width]
+            for (var f: usize = 0; f <= most; f += step) {
+              const delta = v - last
+              var factor: i64 = 1
+              if (last >= 0) factor = hasStairs && count == 512 && f == most ? stair(at) : factorOf(f)
+              var cost = (delta + factor / 2) / factor
+              if (cost < 1) cost = 1
+              var score: f32 = 1.0
+              if (factor > 1) {
+                const off = delta - cost * factor
+                score *= @cast<f32>((off < 0 ? -off : off) + 1)
+                if (count > 1) score *= score
+              }
+              score *= @cast<f32>(cost)
+              score *= score
+              if (at != lastAt) score *= @cast<f32>(factor)
+              table[f] += isRough ? @cast<f32>(@bitcast<u32>(score)) : logarithm(score)
+            }
+          }
+          last = v
+          lastAt = at
+        }
+        const factors = self.factors.asMutSlice()[k * (MAX_FACTORS + 1)..][..MAX_FACTORS + 1]
+        for (var i: usize = 0; i < count; i++) {
+          const table = scores[i * width..][..width]
+          var least: usize = 0
+          for (var f: usize = 0; f <= most; f += step) if (table[f] < table[least]) least = f
+          factors[i] = -@cast<i32>(hasStairs && count == 512 && least == most ? stair(@cast<i64>(i)) : factorOf(least))
+          sums[k] += table[least]
+        }
+        factors[count] = 1
+        if (isTried) sums[k] = @cast<f32>(self.writeSegment(s, c, p, k, @cast<i32>(count), false))
+        if (sums[k] < sums[best]) best = k
+      }
+      _ = self.writeSegment(s, c, p, best, 1 << @cast<u32>(best), true)
+    }
+    return .Ok()
+  }
+}
+
+/// WebAssembly has no C library.
+const HAS_LIBM: bool = Target.arch != TargetArch.Wasm32
+/// The highest `remap_optimizer`. Those above 3 need `log2f`, and other rounding could choose other factors than C.
+pub const LAST_OPTIMIZER: i32 = HAS_LIBM ? 5 : 3
+fn logarithm(x: f32) -> f32 {
+  static if (HAS_LIBM) { return libm.log2(x) }
+  else { return 0 }
+}
+
+fn factorOf(log2: usize) -> i64 { return (0x10001i64 << @cast<u32>(log2)) >> 16 }
+
+/// A factor for each power of 2 from -8 to 16, as numbers of 1/256 have them.
+fn stair(i: i64) -> i64 {
+  const from: i64 = 0x378 / 8
+  return i >= from && i <= 23 + from ? 0x800080i64 >> @cast<u32>(i - from) : 1
+}

@@ -1,0 +1,343 @@
+/*
+ * FLAC parser
+ * Copyright (c) 2010 Michael Chinen
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/flac_parser.c (FFmpeg 9.1).
+//! Cuts a stream into frames. The sync code of a frame also turns up inside of one, so the parser collects `ENOUGH` headers with a right
+//! CRC-8, compares each with the next ones, and takes the chain that fits best.
+import av_bits { BigEndian, BitReader }
+import av_core {
+  AnyParser, CodecId, CodecParams, copyBytes, Error, isSome, noMemory, Padded, PADDING, Parsed, Parser, ParserDesc, ParserState
+}
+import av_hash { crc, CrcId }
+import av_headers { FlacFrame, readFlacFrame, setFlacLayout }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+
+/// `FLAC_MAX_SEQUENTIAL_HEADERS`: with how many of the next headers one is compared.
+const NEIGHBORS: usize = 4
+/// `FLAC_MIN_HEADERS`.
+const ENOUGH: usize = 10
+/// `FLAC_AVG_FRAME_SIZE`.
+const USUAL_SIZE: usize = 8192
+/// `MAX_FRAME_HEADER_SIZE`.
+const HEADER_SIZE: usize = 16
+/// Points: `FLAC_HEADER_BASE_SCORE`, `FLAC_HEADER_CHANGED_PENALTY` and so on.
+const BASE: i32 = 10
+const CHANGED: i32 = 7
+const CRC_FAILED: i32 = 50
+const NOT_PENALIZED: i32 = 100000
+const NOT_SCORED: i32 = -100000
+
+/// `FLACHeaderMarker`.
+struct Marker {
+  /// From the start of the collected bytes on.
+  offset: usize,
+  frame: FlacFrame,
+  /// What speaks against the header at each distance as the next one.
+  penalties: [NEIGHBORS]i32,
+  score: i32,
+  /// The number of the header that follows best.
+  child: Option<usize>,
+}
+
+/// `FLACParseContext`.
+owned struct FlacParser {
+  /// The collected bytes are those from `start` to `end`, with room for the padding behind them.
+  bytes: Vec<u8>,
+  start: usize,
+  end: usize,
+  /// The size that the ring buffer of C has. It decides when a stream counts as something else.
+  room: usize,
+  headers: Vec<Marker>,
+  best: Option<usize>,
+  hasFound: bool,
+  /// The next call returns the best header, since this one returned what is in front of it.
+  isReady: bool,
+  isAtEnd: bool,
+  last: FlacFrame,
+  hasLast: bool,
+}
+
+fn open(a: SyncAllocRef, p: &CodecParams) -> Result<AnyParser, Error> {
+  return AnyParser.new<FlacParser>(a, {
+    .bytes = Vec<u8>.new(a.asAllocRef()), .start = 0, .end = 0, .room = (ENOUGH + 3) * USUAL_SIZE, .headers = Vec<Marker>.new(a.asAllocRef()),
+    .best = .None, .hasFound = false, .isReady = false, .isAtEnd = false, .last = {}, .hasLast = false,
+  })
+}
+
+/// `frame_header_is_valid`: a header with a right CRC and a possible subframe behind it.
+fn frameAt(b: Padded) -> Option<FlacFrame> {
+  var r = match BitReader<BigEndian>.new(b.first(HEADER_SIZE + 1)) { .Ok(r) => r, .Err(_) => { return .None }, }
+  const f = match readFlacFrame(&mut r, b) { .Ok(f) => f, .Err(_) => { return .None }, }
+  if (r.readBit() != 0) return .None
+  const kind = r.read(6)
+  return kind < 2 || (kind >= 8 && kind <= 12) || kind >= 32 ? .Some(f) : .None
+}
+
+/// `check_header_fi_mismatch`.
+fn changes(a: &FlacFrame, b: &FlacFrame) -> i32 {
+  var n: i32 = 0
+  if (a.sampleRate != b.sampleRate) n += CHANGED
+  if (a.bits != b.bits) n += CHANGED
+  if (a.isVariable != b.isVariable) n += BASE
+  if (a.channels != b.channels) n += CHANGED
+  return n
+}
+
+impl FlacParser {
+  fn size(self: &Self) -> usize { return self.end - self.start }
+
+  /// `flac_fifo_write`. A copy with padding, so that a frame can be handed out where it is.
+  fn write(self: &mut Self, b: &[u8]) -> Result<void, Error> {
+    const size = self.size()
+    if (self.room - size < b.len) self.room += size > b.len ? size : b.len
+    if (self.start > size) {
+      const all = self.bytes.asMutSlice()
+      for (var i: usize = 0; i < size; i++) all[i] = all[self.start + i]
+      self.start = 0
+      self.end = size
+    }
+    const needed = self.end + b.len + PADDING
+    if (self.bytes.len() < needed) _ = try (self.bytes.pushRepeated(0, needed - self.bytes.len()) |> Result.mapErr(noMemory))
+    copyBytes(self.bytes.asMutSlice()[self.end..][..b.len], b)
+    self.end += b.len
+    return .Ok()
+  }
+
+  /// `flac_fifo_read_wrap`.
+  fn part(self: &Self, at: usize, len: usize) -> Padded {
+    return Padded.from(self.bytes.asSlice()[self.start + at..], len) |> Option.unwrapOr(Padded.empty())
+  }
+
+  /// `find_new_headers`, for the bytes from `from` on.
+  fn findHeaders(self: &mut Self, from: usize) -> Result<void, Error> {
+    self.hasFound = false
+    const size = self.size()
+    for (var i = from; i + HEADER_SIZE <= size; i++) {
+      const b = self.bytes.asSlice()[self.start + i..]
+      if (b[0] != 0xFF || (b[1] & 0xFE) != 0xF8) continue
+      const f = match frameAt(self.part(i, size - i)) { .Some(f) => f, .None => { continue }, }
+      _ = try (self.headers.push({ i, f, { NOT_PENALIZED, NOT_PENALIZED, NOT_PENALIZED, NOT_PENALIZED }, 0, .None }) |> Result.mapErr(noMemory))
+      self.hasFound = true
+    }
+    return .Ok()
+  }
+
+  /// `check_header_mismatch` for the header `at` and the one that is `distance` + 1 behind it.
+  fn mismatch(self: &Self, at: usize, distance: usize) -> i32 {
+    const all = self.headers.asSlice()
+    const child = at + distance + 1
+    const a = &all[at].frame
+    const b = &all[child].frame
+    var n = changes(a, b)
+    var isExpected = false
+    if (b.number - a.number != a.block && b.number != a.number + 1) {
+      // Frames in the middle are probably right, and then this is no surprise.
+      var frame = a.number
+      var sample = a.number
+      for (var i = at; i < child; i++) {
+        const p = &all[i].penalties
+        if (p[0] >= CRC_FAILED && p[1] >= CRC_FAILED && p[2] >= CRC_FAILED && p[3] >= CRC_FAILED) continue
+        frame++
+        sample += all[i].frame.block
+      }
+      if (frame == b.number || sample == b.number) isExpected = n == 0
+      n += CHANGED
+    }
+    const l = &self.last
+    const follows = l.isVariable == a.isVariable && l.number + (l.isVariable ? @cast<i64>(l.block) : 1) == a.number
+    const checks = !follows && n == 0 && !isExpected
+    if (!checks && (n == 0 || isExpected)) return n
+    // A checksum is expensive, so no byte is in two of them. This one is right when that of both frames is and one of them was not.
+    var sum: u32 = 1
+    var isInverted = false
+    const known = all[at].penalties[distance]
+    if (known < CRC_FAILED || known == NOT_PENALIZED) {
+      var from = at
+      var to = child
+      if (distance > 0 && all[at].penalties[distance - 1] >= CRC_FAILED) {
+        from = child - 1
+        isInverted = true
+      } else if (distance > 0 && all[at + 1].penalties[distance - 1] >= CRC_FAILED) {
+        to = at + 1
+        isInverted = true
+      }
+      sum = crc(CrcId.N16Ansi, 0, self.part(all[from].offset, all[to].offset - all[from].offset).bytes())
+    }
+    if ((sum == 0) == isInverted) n += CRC_FAILED
+    return n
+  }
+
+  /// `score_sequences` and `score_header`, from the last header backwards.
+  fn scoreAll(self: &mut Self) {
+    const count = self.headers.len()
+    var most = NOT_SCORED
+    for (var at = count; at > 0;) {
+      at--
+      const base = BASE - (self.hasLast ? changes(&self.last, &self.headers.asSlice()[at].frame) : 0)
+      var score = base
+      for (var d: usize = 0; d < NEIGHBORS && at + d + 1 < count; d++) {
+        if (self.headers.asSlice()[at].penalties[d] == NOT_PENALIZED) {
+          const n = self.mismatch(at, d)
+          self.headers.asMutSlice()[at].penalties[d] = n
+        }
+        const child = self.headers.asSlice()[at + d + 1].score - self.headers.asSlice()[at].penalties[d]
+        if (BASE + child > score) {
+          self.headers.asMutSlice()[at].child = .Some(at + d + 1)
+          score = base + child
+        }
+      }
+      self.headers.asMutSlice()[at].score = score
+      if (score >= most) {
+        self.best = .Some(at)
+        most = score
+      }
+    }
+  }
+
+  /// Drops the first `n` headers.
+  fn dropHeaders(self: &mut Self, n: usize) {
+    const all = self.headers.asMutSlice()
+    for (var i = n; i < all.len; i++) {
+      all[i - n] = all[i]
+      if let .Some(c) = all[i].child { all[i - n].child = c >= n ? .Some(c - n) : .None }
+    }
+    const left = all.len - n
+    self.headers.truncate(left)
+  }
+
+  /// `get_best_header`: the frame, and how far the next one begins in front of the end of what is collected.
+  fn take(self: &mut Self, s: &mut ParserState, p: &mut CodecParams, at: usize) -> Parsed {
+    const m = self.headers.asSlice()[at]
+    const size = self.size()
+    const end = match m.child { .Some(c) => self.headers.asSlice()[c].offset, .None => size, }
+    setFlacLayout(p, m.frame.channels)
+    p.sampleRate = m.frame.sampleRate
+    s.duration = m.frame.block
+    if (s.usesCodecTime) {
+      if (m.frame.isVariable) s.pts = .Some(m.frame.number)
+      else if (isSome(&m.child)) s.pts = .Some(m.frame.number * m.frame.block)
+    }
+    self.isReady = false
+    self.hasLast = true
+    self.last = m.frame
+    const back = @cast<i64>(end) - @cast<i64>(size)
+    return {
+      isSome(&m.child) && back > -(1i64 << 28) ? @cast<i32>(back) : 0, self.part(m.offset, end - m.offset)
+    }
+  }
+
+  /// Takes the frame that the last call returned out of what is collected.
+  fn drop(self: &mut Self, best: usize) {
+    if let .Some(child) = self.headers.asSlice()[best].child {
+      const offset = self.headers.asSlice()[child].offset
+      self.dropHeaders(child)
+      self.start += offset
+      const all = self.headers.asMutSlice()
+      for (var i: usize = 0; i < all.len; i++) all[i].offset -= offset
+    } else {
+      self.dropHeaders(best + 1)
+      // At the end no frame follows, so these are inside of the last one.
+      if (self.isAtEnd) {
+        self.headers.clear()
+        self.start = self.end
+      }
+    }
+    self.best = .None
+  }
+}
+
+const ZEROS: [HEADER_SIZE]u8 = {}
+
+impl Parser for FlacParser {
+  /// `flac_parse`.
+  fn parse<'a>(self: &'a mut Self, a: SyncAllocRef, s: &mut ParserState, p: &mut CodecParams, data: Padded<'a>) -> Result<Parsed<'a>, Error> {
+    const b = data.bytes()
+    if (s.isWhole) {
+      if let .Some(f) = frameAt(data) {
+        s.duration = f.block
+        if (p.sampleRate == 0) p.sampleRate = f.sampleRate
+        if (s.usesCodecTime) s.pts = .Some(f.isVariable ? f.number : f.number * f.block)
+      }
+      return .Ok({ @cast<i32>(b.len), data })
+    }
+    if let .Some(best) = self.best {
+      if (self.isReady && self.headers.len() >= ENOUGH) return .Ok(self.take(s, p, best))
+      const hasChild = isSome(&self.headers.asSlice()[best].child)
+      self.drop(best)
+      if (hasChild && self.headers.len() >= ENOUGH) {
+        self.best = .Some(0)
+        return .Ok(self.take(s, p, 0))
+      }
+    }
+
+    var used: usize = 0
+    while (b.len != 0 ? used < b.len && self.headers.len() < ENOUGH : !self.isAtEnd) {
+      var next: &[u8] = ZEROS[..]
+      if (b.len == 0) self.isAtEnd = true
+      else {
+        const wanted = (ENOUGH - self.headers.len() + 1) * USUAL_SIZE
+        next = b[used..][..b.len - used < wanted ? b.len - used : wanted]
+      }
+      used += b.len == 0 ? 0 : next.len
+      const nothing: Parsed = { @cast<i32>(used), Padded.empty() }
+      // Less than one header in 20 frames: this is no FLAC.
+      if (self.size() == self.room && self.size() / USUAL_SIZE > self.headers.len() * 20) return .Ok(nothing)
+      try self.write(next)
+      const seen = next.len + HEADER_SIZE - 1
+      try self.findHeaders(self.size() > seen ? self.size() - seen : 0)
+      if (!self.isAtEnd && self.headers.len() < ENOUGH) {
+        if (used < b.len) continue
+        return .Ok(nothing)
+      }
+      if (self.isAtEnd || self.hasFound) self.scoreAll()
+      if (self.isAtEnd) self.end -= HEADER_SIZE
+    }
+
+    const all = self.headers.asSlice()
+    var best = self.best
+    for (var i: usize = 0; i < all.len; i++) {
+      if let .Some(k) = best { if (all[i].score <= all[k].score) continue }
+      best = .Some(i)
+    }
+    if let .Some(k) = best {
+      // A bad header only counts when there is nothing else to go on with.
+      if (all[k].score <= 0 && (b.len == 0 || used != 0 || all.len < ENOUGH)) best = .None
+    }
+    self.best = best
+    if let .Some(k) = best {
+      self.isReady = true
+      const offset = self.headers.asSlice()[k].offset
+      if (offset > 0) {
+        // What is in front of the first good header goes out as a frame of its own.
+        s.duration = 0
+        return .Ok({
+          b.len != 0 ? @cast<i32>(used) : @cast<i32>(offset) - @cast<i32>(self.size()), self.part(0, offset)
+        })
+      }
+      if (b.len == 0) return .Ok(self.take(s, p, k))
+    }
+    return .Ok({ @cast<i32>(used), Padded.empty() })
+  }
+}
+
+const CODECS: [1]CodecId = { .Flac }
+pub const FLAC_PARSER: ParserDesc = { .codecs = CODECS[..], .license = 0, .open = open }

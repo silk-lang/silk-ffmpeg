@@ -183,7 +183,7 @@ Bindings and hardware have no packages yet. They are in `inventory/work.json` wi
 | The interfaces fit small codecs but not H.264, HEVC, VP9 or VVC | Section 5 says how each of them fits. FFV1 and Matroska in milestone 1 are the first real ones; H.264 in milestone 2 is the test of `StepDecoder` |
 | More than about 6 workers gain nothing while each waits for its dependencies | Freeze signatures of `core` first; give codecs recorded packets instead of a demuxer |
 | A codec passes FATE and is wrong elsewhere | Comparison with the C function on random and damaged input; many components have no case in FATE at all |
-| Speed of a whole decoder is unknown | Only kernels were measured. Measure H.264 as soon as it works, in milestone 2 |
+| Speed of a whole decoder with vectors is unknown | FFV1 and FLAC are as fast as C without assembly ([TESTING.md](TESTING.md#speed-of-decoding-whole-files)). They have hardly any vectors, so measure H.264 as soon as it works, in milestone 2 |
 | Size of browser modules is unknown for real codecs | A limit for each published module |
 | Changes of Silk break the port | One compiler version for everybody, updated on purpose |
 | AArch64, macOS, Windows, Firefox and Safari | Nothing here ran there yet |
@@ -396,7 +396,7 @@ pub fn readSe(r: &mut BitReader<BigEndian>) -> i32
 pub fn fromLengths(a: SyncAllocRef, bits: u32, lengths: Column, symbols: Column, offset: i32, flags: u32) -> Result<Self, Error>
 pub fn table(self) -> &[VlcEntry]
 
-// CabacDecoder<'a>, RangeDecoder<'a>
+// CabacDecoder<'a>, RangeDecoder<'a> (RangeReader<'a> is one without its tables, for hot loops)
 pub fn new(data: Padded<'a>) -> Result<Self, Error>
 pub fn read(self, state: &mut u8) -> u32
 pub fn readBypass(self) -> u32
