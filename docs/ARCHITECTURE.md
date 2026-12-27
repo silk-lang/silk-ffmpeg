@@ -363,6 +363,16 @@ interface Muxer {
   fn end(self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error>
 }
 
+// Env.files, for demuxers and muxers that open other files by name. env.ownFiles() is an error when the program lends none.
+interface Files {
+  fn open(self, name: &[u8]) -> Result<AnyInput, Error>                      // AnyInput.get() is an Input
+  fn create(self, name: &[u8]) -> Result<AnyOutput, Error>                   // AnyOutput.get() is an Output; call finish() at the end
+  fn has(self, name: &[u8]) -> bool
+  fn list(self, folder: &[u8], out: &mut dyn NameSink) -> Result<void, Error>
+  fn changedAt(self, name: &[u8]) -> Result<i64, Error>
+  fn rename(self, from: &[u8], to: &[u8]) -> Result<void, Error>
+}
+
 interface FrameFilter {
   fn formats(self, q: &mut dyn FormatQuery) -> Result<bool, Error>
   fn configure(self, env: &Env, i: u32, links: &mut dyn FilterSetup) -> Result<void, Error>
@@ -397,6 +407,13 @@ interface Executor {
 pub fn makeRoom(self, a: AllocRef, at: u64, size: u64) -> Result<void, Error>
 pub fn own(self, a: SyncAllocRef) -> Result<&mut Vec<IndexEntry>, Error>
 ```
+
+A program owns the inputs and outputs that it knows of and lends them for each call. Image sequences, playlists and lists of files need others that only the component can name. They get them from `Env.files`:
+
+- `av_native.LocalFiles` has the files of a computer. `av_wasm.HostFiles` asks the page: `run(args, files, find)` and `open(source, files, find)` of `av.mjs` take sources by name, and a function that finds the rest, so a page can fetch the segments of a playlist when they are due. With `async` it may answer with a promise.
+- A format that opens everything itself has `DEMUXER_NO_FILE` or `MUXER_NO_FILE`, and gets a `NoFile`. `av_demux.opensItself` says so before anything is opened, also when only the name of the input tells the format. A format with a file of its own that opens more of them has `DEMUXER_OPENS_FILES`. A module for a page only has the code for other files when one of these is linked.
+- `Files` opens whatever it is asked for. A component that takes names out of a file checks them first, as FFmpeg does with its lists of protocols and extensions.
+- `FileOpening.name` and `Container.name` are the names of the input and of the output, for names that are relative to them.
 
 What a file says about itself, since milestone 2:
 
@@ -550,7 +567,6 @@ pub fn done(self)
 | Missing | How it fits |
 | --- | --- |
 | Commands to a filter (`process_command`, `sendcmd`) | An interface of its own and `AnyFilter.withCommands`, as `AnyDemuxer.withFinder` |
-| Demuxers that open other files (HLS, DASH, concat) | Something in `Env` that opens an input by its name |
 | Muxers with an order of packets of their own (`interleave_packet`), and flushing one | A field in `MuxerDesc` with a default, and an interface of its own |
 | What an encoder takes, when that depends on its other options (MJPEG with `-strict`, chroma locations of MPEG-2) | `EncoderDesc` has fixed lists. A function in it with a default that is asked first |
 | Statistics of a first pass for encoders (`-pass`) | Text in `EncodeSettings`, and side data of a packet |
