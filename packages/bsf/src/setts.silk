@@ -1,0 +1,207 @@
+/*
+ * Copyright (c) 2021 Paul B Mahol
+ * Copyright (c) 2024 Anton Khirnov <anton@khirnov.net>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/bsf/setts.c (FFmpeg 9.1).
+//! Computes new times for packets.
+//!
+//! Difference from C: a packet that has side data and no bytes keeps its place. C drops the one in front of it, or it.
+import av_core {
+  AnyPacketFilter, CodecParams, Env, Error, Expression, ExpressionNames, FilterOpening, nearest, NO_TIME, OptionDesc, Packet, PacketFilter, PacketFilterDesc,
+  PacketSink, Rational, rawTime, scaledTime, setOptions, someTime
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { replace }
+
+const NAMES: [21]&'static [u8] = {
+  "N", "TS", "POS", "PREV_INPTS", "PREV_INDTS", "PREV_INDURATION", "PREV_OUTPTS", "PREV_OUTDTS", "PREV_OUTDURATION", "NEXT_PTS", "NEXT_DTS",
+  "NEXT_DURATION", "PTS", "DTS", "DURATION", "STARTPTS", "STARTDTS", "TB", "TB_OUT", "SR", "NOPTS"
+}
+const N: usize = 0
+const TS: usize = 1
+const POS: usize = 2
+const PREV_IN: usize = 3
+const PREV_OUT: usize = 6
+const NEXT: usize = 9
+const NOW: usize = 12
+const START_PTS: usize = 15
+const START_DTS: usize = 16
+const TB: usize = 17
+const TB_OUT: usize = 18
+const SR: usize = 19
+const NOPTS: usize = 20
+
+const OPTIONS: [6]OptionDesc = {
+  {
+    .name = "ts", .kind = .Text, .usual = .Text("TS"), .help = "set expression for packet PTS and DTS"
+  },
+  { .name = "pts", .kind = .Text, .help = "set expression for packet PTS" },
+  { .name = "dts", .kind = .Text, .help = "set expression for packet DTS" },
+  {
+    .name = "duration", .kind = .Text, .usual = .Text("DURATION"), .help = "set expression for packet duration"
+  },
+  {
+    .name = "time_base", .kind = .Ratio, .usual = .Real(0.0), .min = 0.0, .max = 2147483647.0, .help = "set output timebase"
+  },
+  { .name = "prescale", .kind = .Bool, .help = "convert to output timebase before evaluation" },
+}
+owned struct Options {
+  ts: Option<Vec<u8>>, pts: Option<Vec<u8>>, dts: Option<Vec<u8>>, duration: Option<Vec<u8>>, timeBase: Rational, prescale: bool
+}
+
+/// The times of a packet as C has them.
+struct Times { pts: i64, dts: i64, duration: i64 }
+/// Those of an empty packet. C changes the unit of this "no time" too, and then it is a time.
+const NOTHING: Times = { NO_TIME, NO_TIME, 0 }
+fn scale(t: Times, from: Rational, to: Rational) -> Times {
+  return {
+    scaledTime(t.pts, from, to), scaledTime(t.dts, from, to), scaledTime(t.duration, from, to)
+  }
+}
+
+/// `SetTSContext`.
+owned struct SetTimes {
+  params: CodecParams,
+  from: Rational,
+  to: Rational,
+  hasUnit: bool,
+  prescales: bool,
+  index: i64,
+  values: [21]f64,
+  ts: Expression,
+  duration: Expression,
+  pts: Option<Expression>,
+  dts: Option<Expression>,
+  previousIn: Times,
+  previousOut: Times,
+  /// The next one to go out. It waits because expressions see the one behind it.
+  waiting: Option<Packet>,
+}
+
+fn expression(a: SyncAllocRef, s: &Option<Vec<u8>>, usual: &[u8]) -> Result<Expression, Error> {
+  const names: ExpressionNames = { .constants = NAMES[..] }
+  const text = match s { .Some(t) => t.asSlice(), .None => usual, }
+  return Expression.parse(a, text, &names)
+}
+fn optional(a: SyncAllocRef, s: &Option<Vec<u8>>) -> Result<Option<Expression>, Error> {
+  if let .None = s { return .Ok(.None) }
+  return .Ok(.Some(try expression(a, s, "")))
+}
+fn ratio(r: Rational) -> f64 { return r.den == 0 ? 0.0 : @cast<f64>(r.num) / @cast<f64>(r.den) }
+
+/// `setts_init`.
+fn open(o: &mut FilterOpening) -> Result<AnyPacketFilter, Error> {
+  var own: Options = { .None, .None, .None, .None, { 0, 1 }, false }
+  try setOptions<Options>(o.alloc, &mut own, OPTIONS[..], o.options)
+  const ts = try expression(o.alloc, &own.ts, "TS")
+  const duration = try expression(o.alloc, &own.duration, "DURATION")
+  const pts = try optional(o.alloc, &own.pts)
+  const dts = try optional(o.alloc, &own.dts)
+  const unit = own.timeBase
+  const hasUnit = unit.num > 0 && unit.den > 0
+  if (!hasUnit && (unit.num != 0 || unit.den == 0)) return .Err(.InvalidData)
+  const to = hasUnit ? unit : o.timeUnit
+  const prescales = hasUnit && own.prescale
+  const none = @cast<f64>(NO_TIME)
+  var values: [21]f64 = {}
+  values[START_PTS] = none
+  values[START_DTS] = none
+  values[NOPTS] = none
+  values[TB_OUT] = ratio(to)
+  values[SR] = @cast<f64>(o.params.sampleRate)
+  values[TB] = ratio(prescales ? to : o.timeUnit)
+  const nothing = scale(NOTHING, o.timeUnit, to)
+  return AnyPacketFilter.new<SetTimes>(o.alloc, {
+    .params = o.params.share(), .from = o.timeUnit, .to = to, .hasUnit = hasUnit, .prescales = prescales, .index = 0, .values = values, .ts = ts,
+    .duration = duration, .pts = pts, .dts = dts, .previousIn = prescales ? nothing : NOTHING, .previousOut = NOTHING, .waiting = .None,
+  })
+}
+
+fn timesOf(p: &Packet) -> Times { return { rawTime(p.pts), rawTime(p.dts), p.duration } }
+
+impl SetTimes {
+  /// `PRESCALED`.
+  fn given(self: &Self, t: Times) -> Times { return self.prescales ? scale(t, self.from, self.to) : t }
+  fn put(self: &mut Self, at: usize, t: Times) {
+    self.values[at] = @cast<f64>(t.pts)
+    self.values[at + 1] = @cast<f64>(t.dts)
+    self.values[at + 2] = @cast<f64>(t.duration)
+  }
+
+  /// `setts_filter` for the packet that waited, where `next` are the times of the one behind it.
+  fn emit(self: &mut Self, given: Packet, next: Times, out: &mut dyn PacketSink) -> Result<void, Error> {
+    var p = given
+    const now = self.given(timesOf(&p))
+    const none = @cast<f64>(NO_TIME)
+    if (self.values[START_PTS] == none) self.values[START_PTS] = @cast<f64>(now.pts)
+    if (self.values[START_DTS] == none) self.values[START_DTS] = @cast<f64>(now.dts)
+    self.values[N] = @cast<f64>(self.index)
+    self.index++
+    self.values[TS] = @cast<f64>(now.dts)
+    self.values[POS] = match p.position { .Some(at) => @cast<f64>(at), .None => -1.0, }
+    self.put(NOW, now)
+    const before = self.previousIn
+    self.put(PREV_IN, before)
+    const sent = self.previousOut
+    self.put(PREV_OUT, sent)
+    self.put(NEXT, next)
+
+    const ts = nearest(self.ts.eval(self.values[..]))
+    var t: Times = { ts, ts, nearest(self.duration.eval(self.values[..])) }
+    if let .Some(e) = &mut self.pts {
+      self.values[TS] = @cast<f64>(now.pts)
+      t.pts = nearest(e.eval(self.values[..]))
+    }
+    if let .Some(e) = &mut self.dts {
+      self.values[TS] = @cast<f64>(now.dts)
+      t.dts = nearest(e.eval(self.values[..]))
+    }
+    self.previousIn = now
+    if (self.hasUnit && !self.prescales) t = scale(t, self.from, self.to)
+    self.previousOut = t
+    p.pts = someTime(t.pts)
+    p.dts = someTime(t.dts)
+    p.duration = t.duration
+    return out.packet(p)
+  }
+}
+
+impl PacketFilter for SetTimes {
+  fn params(self: &Self) -> &CodecParams { return &self.params }
+  fn timeUnit(self: &Self) -> Rational { return self.to }
+
+  fn filter(self: &mut Self, env: &Env, given: Packet, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const next = self.given(timesOf(&given))
+    const waited = replace(&mut self.waiting, .Some(given))
+    if let .Some(p) = waited { return self.emit(p, next, out) }
+    return .Ok()
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const waited = replace(&mut self.waiting, .None)
+    if let .Some(p) = waited { return self.emit(p, self.given(NOTHING), out) }
+    return .Ok()
+  }
+  /// As in C, a jump changes nothing here.
+  fn flush(self: &mut Self) {}
+}
+
+/// Computes the times of packets from expressions.
+pub const SETTS_FILTER: PacketFilterDesc = { .name = "setts", .license = 0, .options = OPTIONS[..], .open = open }

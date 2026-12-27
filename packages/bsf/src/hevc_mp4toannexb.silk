@@ -1,0 +1,297 @@
+/*
+ * copyright (c) 2015 Anton Khirnov
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/bsf/hevc_mp4toannexb.c (FFmpeg 9.1).
+//! HEVC of MP4, with a length in front of each NAL unit, as a stream with start codes. The parameter sets stand in front of key frames then.
+import av_bits { ByteReader }
+import av_core {
+  AnyPacketFilter, Buffer, CodecId, CodecParams, copyBytes, Env, Error, FilterOpening, log2, noMemory, Packet, PacketFilter, PacketFilterDesc, PacketSink,
+  Padded, Rational
+}
+import av_headers {
+  HEVC_NAL_AUD, HEVC_NAL_BLA_W_LP, HEVC_NAL_PPS, HEVC_NAL_RSV_IRAP_VCL23, HEVC_NAL_RSV_VCL31, HEVC_NAL_SEI_PREFIX, HEVC_NAL_SEI_SUFFIX, HEVC_NAL_SPS,
+  HEVC_NAL_VPS
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+
+const START_CODE: [4]u8 = { 0, 0, 0, 1 }
+const CODECS: [1]CodecId = { CodecId.Hevc }
+
+/// `MIN_HEVCC_LENGTH`, `MAX_EXTRADATA_NALS`, `MAX_PS_CHAIN_DEPTH` and `MAX_PS_CHECKS_PER_PACKET`.
+const LEAST_EXTRA: usize = 23
+const MOST_UNITS: usize = 2048
+const MOST_STEPS: u32 = 16
+const MOST_CHECKS: u32 = 128
+
+/// `HEVCNALUnit`: a unit of the extradata, with its start code.
+struct Unit {
+  at: usize,
+  len: usize,
+  kind: u32,
+  hash: u32,
+  /// This packet has the same one.
+  isMatched: bool,
+  /// This packet still needs it.
+  isWanted: bool,
+  /// The next one in the same bucket, plus 1.
+  next: usize,
+}
+
+/// `HEVCBSFContext`.
+owned struct ToAnnexB {
+  params: CodecParams,
+  unit: Rational,
+  extra: Vec<u8>,
+  units: Vec<Unit>,
+  setCount: u32,
+  /// The first unit of each hash, plus 1. Their number is a power of 2.
+  buckets: Vec<usize>,
+  lengthSize: usize,
+  isMp4: bool,
+  /// The kinds that this packet has already, as bits from `HEVC_NAL_VPS` on.
+  sentKinds: u32,
+  hasSps: bool,
+}
+
+fn isSet(kind: u32) -> bool { return kind >= HEVC_NAL_VPS && kind <= HEVC_NAL_PPS }
+
+/// `hash_ps`: FNV-1a.
+fn hashOf(b: &[u8]) -> u32 {
+  var h: u32 = 2166136261
+  for (var i: usize = 0; i < b.len; i++) h = (h ^ b[i]) * 16777619
+  return h
+}
+
+fn isSame(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) return false
+  for (var i: usize = 0; i < a.len; i++) if (a[i] != b[i]) return false
+  return true
+}
+
+/// `hevc_mp4toannexb_init`.
+fn open(o: &mut FilterOpening) -> Result<AnyPacketFilter, Error> {
+  const list = o.alloc.asAllocRef()
+  var s: ToAnnexB = {
+    .params = o.params.share(), .unit = o.timeUnit, .extra = Vec<u8>.new(list), .units = Vec<Unit>.new(list), .setCount = 0,
+    .buckets = Vec<usize>.new(list), .lengthSize = 0, .isMp4 = false, .sentKinds = 0, .hasSps = false,
+  }
+  const e = o.params.extra()
+  const b = e.bytes()
+  if (b.len >= LEAST_EXTRA && !(b[0] == 0 && b[1] == 0 && (b[2] == 1 || b[2] == 0 && b[3] == 1))) {
+    try s.readExtra(o.alloc, e)
+    s.params.extradata = .Some(try Buffer.from(o.alloc, s.extra.asSlice()))
+  }
+  return AnyPacketFilter.new<ToAnnexB>(o.alloc, s)
+}
+
+impl ToAnnexB {
+  /// `hevc_extradata_to_annexb`: takes the units of hvcC.
+  fn readExtra(self: &mut Self, a: SyncAllocRef, extra: Padded) -> Result<void, Error> {
+    const list = a.asAllocRef()
+    var r = ByteReader.new(extra.bytes())
+    r.skip(21)
+    const lengthSize: usize = (r.byte() & 3) + 1
+    const arrays = r.byte()
+    var out = Vec<u8>.new(list)
+    var units = Vec<Unit>.new(list)
+    var setCount: u32 = 0
+    for (var i: u32 = 0; i < arrays; i++) {
+      if (r.left() < 3) return .Err(.InvalidData)
+      const kind = r.byte() & 0x3F
+      const count = r.be16()
+      if (!isSet(kind) && kind != HEVC_NAL_SEI_PREFIX && kind != HEVC_NAL_SEI_SUFFIX) return .Err(.InvalidData)
+      if (count > MOST_UNITS - units.asSlice().len) return .Err(.InvalidData)
+      for (var j: u32 = 0; j < count; j++) {
+        if (r.left() < 2) return .Err(.InvalidData)
+        const size: usize = r.be16()
+        if (size < 2 || size > r.left()) return .Err(.InvalidData)
+        const data = r.take(size)
+        const u: Unit = {
+          .at = out.asSlice().len, .len = size + 4, .kind = kind, .hash = isSet(kind) ? hashOf(data) : 0u32, .isMatched = false, .isWanted = true, .next = 0,
+        }
+        if (isSet(kind)) setCount++
+        _ = try (units.push(u) |> Result.mapErr(noMemory))
+        _ = try (out.pushSlice(START_CODE[..]) |> Result.mapErr(noMemory))
+        _ = try (out.pushSlice(data) |> Result.mapErr(noMemory))
+      }
+    }
+    var buckets = Vec<usize>.new(list)
+    if (setCount > 0) {
+      const size = @cast<usize>(1) << log2((setCount * 2 > 32 ? setCount * 2 - 1 : 31u32) * 2)
+      _ = try (buckets.pushRepeated(0, size) |> Result.mapErr(noMemory))
+      const all = units.asMutSlice()
+      const first = buckets.asMutSlice()
+      for (var i: usize = 0; i < all.len; i++) {
+        if (!isSet(all[i].kind)) continue
+        const at = all[i].hash & (size - 1)
+        all[i].next = first[at]
+        first[at] = i + 1
+      }
+    }
+    self.extra = out
+    self.units = units
+    self.setCount = setCount
+    self.buckets = buckets
+    self.lengthSize = lengthSize
+    self.isMp4 = true
+    return .Ok()
+  }
+
+  /// Marks the parameter set of the extradata that is the same as this one, and gives how many it found that nobody had found before.
+  fn mark(self: &mut Self, kind: u32, b: &[u8]) -> u32 {
+    var found: u32 = 0
+    const hash = hashOf(b)
+    const first = self.buckets.asSlice()
+    var at = first[hash & (first.len - 1)]
+    const extra = self.extra.asSlice()
+    const units = self.units.asMutSlice()
+    for (var step: u32 = 0; at != 0 && step < MOST_STEPS; step++) {
+      const u = &mut units[at - 1]
+      if (u.kind == kind && u.hash == hash && !u.isMatched && isSame(extra[u.at + 4..][..u.len - 4], b)) {
+        u.isMatched = true
+        found++
+      }
+      at = u.next
+    }
+    return found
+  }
+
+  /// `emit_extradata_type`.
+  fn emit(self: &mut Self, kind: u32, out: &mut Out) {
+    const bit = 1u32 << (kind - HEVC_NAL_VPS)
+    if ((self.sentKinds & bit) != 0) return
+    self.sentKinds |= bit
+    const extra = self.extra.asSlice()
+    const units = self.units.asMutSlice()
+    for (var i: usize = 0; i < units.len; i++) {
+      if (!units[i].isWanted || units[i].kind != kind) continue
+      out.bytes(extra[units[i].at..][..units[i].len])
+      units[i].isWanted = false
+      if (kind == HEVC_NAL_SPS) self.hasSps = true
+    }
+  }
+
+  /// `flush_extradata_before`: what has to stand in front of a unit of this kind.
+  fn sendBefore(self: &mut Self, kind: u32, out: &mut Out) {
+    if (kind == HEVC_NAL_AUD || kind > HEVC_NAL_RSV_VCL31 && !isSet(kind) && kind != HEVC_NAL_SEI_PREFIX && kind != HEVC_NAL_SEI_SUFFIX) return
+    self.emit(HEVC_NAL_VPS, out)
+    if (kind == HEVC_NAL_VPS) return
+    self.emit(HEVC_NAL_SPS, out)
+    if (kind == HEVC_NAL_SPS || kind == HEVC_NAL_SEI_PREFIX && !self.hasSps) return
+    self.emit(HEVC_NAL_PPS, out)
+    if (kind == HEVC_NAL_PPS || kind == HEVC_NAL_SEI_PREFIX) return
+    self.emit(HEVC_NAL_SEI_PREFIX, out)
+    if (kind == HEVC_NAL_SEI_SUFFIX) self.emit(HEVC_NAL_SEI_SUFFIX, out)
+  }
+}
+
+struct Out<'a> { data: &'a mut [u8], len: usize }
+impl Out {
+  fn bytes(self: &mut Self, b: &[u8]) {
+    copyBytes(self.data[self.len..][..b.len], b)
+    self.len += b.len
+  }
+}
+
+/// The next unit of a packet, without its length.
+fn nextUnit<'a>(r: &mut ByteReader<'a>, lengthSize: usize) -> Result<&'a [u8], Error> {
+  if (r.left() < lengthSize) return .Err(.InvalidData)
+  var size: u32 = 0
+  for (var i: usize = 0; i < lengthSize; i++) size = size << 8 | r.byte()
+  if (size < 2 || size > r.left()) return .Err(.InvalidData)
+  return .Ok(r.take(size))
+}
+
+impl PacketFilter for ToAnnexB {
+  fn params(self: &Self) -> &CodecParams { return &self.params }
+  fn timeUnit(self: &Self) -> Rational { return self.unit }
+
+  /// `hevc_mp4toannexb_filter`.
+  fn filter(self: &mut Self, env: &Env, given: Packet, out: &mut dyn PacketSink) -> Result<void, Error> {
+    var p = given
+    const extra = p.side.data(.NewExtradata)
+    if let .Some(e) = extra {
+      const b = e.bytes()
+      if (b.len >= LEAST_EXTRA && (b[0] == 1 || b[0] == 0 && (b[1] != 0 || b[2] > 1))) {
+        try self.readExtra(env.alloc, e.padded())
+        try p.side.remove(env.alloc, .NewExtradata)
+      }
+    }
+    if (!self.isMp4) return out.packet(p)
+
+    var units = self.units.asMutSlice()
+    for (var i: usize = 0; i < units.len; i++) units[i].isMatched = false
+    var unmatched = self.setCount
+    var checks: u32 = 0
+    // A set that stands behind one that needs it does not take the place of the one in the extradata.
+    var least: u32 = HEVC_NAL_VPS
+    var isKey = false
+    var hasSets = false
+    var size: u64 = 0
+    var r = ByteReader.new(p.bytes())
+    while (r.left() > 0) {
+      const u = try nextUnit(&mut r, self.lengthSize)
+      const kind = @cast<u32>(u[0]) >> 1 & 0x3F
+      if (!isKey && kind == HEVC_NAL_SEI_PREFIX) least = HEVC_NAL_PPS
+      if (!isKey && isSet(kind)) {
+        hasSets = true
+        if (kind >= least) {
+          least = kind
+          if (unmatched > 0 && checks < MOST_CHECKS) {
+            checks++
+            unmatched -= self.mark(kind, u)
+          }
+        }
+      }
+      size += 4 + u.len
+      if (kind >= HEVC_NAL_BLA_W_LP && kind <= HEVC_NAL_RSV_IRAP_VCL23) isKey = true
+    }
+
+    self.sentKinds = 0
+    self.hasSps = false
+    units = self.units.asMutSlice()
+    for (var i: usize = 0; i < units.len; i++) {
+      units[i].isWanted = isKey && !(hasSets && units[i].isMatched && isSet(units[i].kind))
+      if (units[i].isWanted) size += units[i].len
+    }
+    if (size > 0x7FFFFFFF) return .Err(.InvalidData)
+
+    var data = try Buffer.zeroed(env.alloc, @cast<usize>(size))
+    var to: Out = { .data = try data.own(env.alloc), .len = 0 }
+    r = ByteReader.new(p.bytes())
+    while (r.left() > 0) {
+      const u = try nextUnit(&mut r, self.lengthSize)
+      const kind = @cast<u32>(u[0]) >> 1 & 0x3F
+      if (isKey) self.sendBefore(kind, &mut to)
+      if (kind == HEVC_NAL_SPS) self.hasSps = true
+      to.bytes(START_CODE[..])
+      to.bytes(u)
+    }
+    if (isKey) self.emit(HEVC_NAL_SEI_SUFFIX, &mut to)
+    return out.packet(p.withData(data))
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> { return .Ok() }
+  /// As in C, a jump changes nothing here.
+  fn flush(self: &mut Self) {}
+}
+
+/// Changes HEVC of MP4, Matroska or FLV into a stream with start codes.
+pub const HEVC_MP4TOANNEXB_FILTER: PacketFilterDesc = { .name = "hevc_mp4toannexb", .license = 0, .codecs = CODECS[..], .open = open }
