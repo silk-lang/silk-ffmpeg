@@ -4,7 +4,7 @@ The rules for porting a component of FFmpeg 9.1. "Item N" means an entry in [COM
 exists because of such a gap. Mark the place with `TODO(silk N)`, or with the name of the reproducer while it has no number, so that it goes away when the gap does, and do not bend a design around one. A new gap gets an item and a reproducer.
 
 The examples in sections 3 to 11 were compiled and run on Direct (`-O0`, `-O3`) and LLVM (`-O3`) with compiler 12363-952ecb15c3dd before this repository was made. They show forms and are not files of
-this repository, unless a path is given. The port itself needs release 12960.
+this repository, unless a path is given. The port itself needs release 13080.
 
 ## Contents
 
@@ -356,8 +356,8 @@ fn open(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
 }
 ```
 
-- `AnyDecoder` owns a state of any type, since a struct cannot hold `*dyn Decoder` yet (item 14). A list in a descriptor is a slice of a
-  constant array, `FORMATS[..]`. The address of a single constant is no constant (item 17), so lists hold copies of descriptors.
+- `AnyDecoder` owns a state of any type, since the library has no owner for a `dyn` value yet (item 14). A list in a descriptor is a slice of a
+  constant array, `FORMATS[..]`. Lists hold copies of descriptors: they are from when the address of a single constant was no constant.
 - `probe` is a function of the descriptor because it runs before anything is open.
 - A component has no global state, prints nothing, starts no thread and opens no file. What it needs is in `Env` and `Input`.
 - `open` checks everything that later calls rely on. Later calls check what comes from the data.
@@ -814,7 +814,7 @@ fn sumDeltas(arena: &mut ArenaAllocator, packet: &[u8]) -> Result<i32, AllocErro
 }
 ```
 
-Check sizes from a file against a limit **before** allocating, and multiply in `usize` or `u64`, not in `i32`. `Vec.zeroed` takes only integers and `bool` today (item 19); for a struct use `pushRepeated({}, n)`, and for floats `try (v.pushRepeated(0.0, n) |> Result.mapErr(noMemory))`.
+Check sizes from a file against a limit **before** allocating, and multiply in `usize` or `u64`, not in `i32`. `Vec.zeroed` takes every type for which `Type.isZeroable` is true, such as numbers and structs of them; for others use `try (v.pushRepeated({}, n) |> Result.mapErr(noMemory))`.
 
 ## 12. Threads
 

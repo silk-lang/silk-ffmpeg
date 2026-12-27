@@ -236,7 +236,7 @@ What still has to wait for something else:
 ## 10. Signatures of the shared packages
 
 These are frozen: what is here changes only in a change of its own, with all callers. Adding is fine at any time. The comments in the sources say what each promises and which C function it is;
-`python3 -I tools/facades.py` compiles everything that a facade exports. `self` stands for `&Self` or `&mut Self`.
+`silk build --all` compiles everything that a facade exports. `self` stands for `&Self` or `&mut Self`.
 
 They were tried before they were frozen. Small programs with the shape of an H.264 decoder (two fields, slices side by side, motion of the reference picture, concealment), an HEVC decoder (rows two blocks behind each
 other, 8 and 16 bits from one source), an AAC decoder, an MP4 demuxer and muxer with the index in front, and an overlay filter were written against them, and ran with four threads and with none. They decode nothing real: what a

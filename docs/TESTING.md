@@ -9,9 +9,36 @@ The reference is FFmpeg 9.1, built in plain C. Where C gives exact output, the p
 | Tests of packages | `silk test -j 2` | only Silk | mistakes in a function, against tables and checksums that C programs in `tools/reference` made |
 | Samples | the same command, `tests/conformance` | only Silk | any change in decoded sound, packets or times of 38 files |
 | WebAssembly | `node apps/web/test.mjs [MODULE]` | node | a wasm module that differs from the native program. `apps/player/out/player.wasm` only plays |
-| Facades | `python3 -I tools/facades.py [NAME...]` | only Silk | an export that does not compile and that no program uses yet, which `silk build` does not report |
+| Packages | `silk build --all -j 2` | only Silk | a module that does not compile and that no program uses yet, which `silk build` does not look at |
 | Browser | `node apps/web/browser_test.mjs` | Chrome or Chromium | broken reading in a worker or with JSPI |
 | FATE | `sh tools/oracle/run.sh` | FFmpeg's source, a C compiler | any difference in what is ported, by FFmpeg's own cases |
+
+## Results of milestone 3
+
+### Silk 13080
+
+The port of milestone 2 built with 12960, the same with 13080, and without the detours that 13080 makes unnecessary. x86-64 Linux, node 22.24.
+
+| Module of `apps/player`, bytes and gzip | 12960 | 13080 | without the detours |
+| --- | -: | -: | -: |
+| WAV demuxer, PCM decoders | 175,762, 63,569 | 143,870, 58,231 | 144,680, 58,608 |
+| MP4 demuxer alone | 506,139, 196,142 | 436,333, 185,535 | 437,143, 185,820 |
+| **MP4 demuxer, H.264, AAC** | 1,580,211, 570,877 | 1,423,154, 541,804 | 1,423,964, 541,903 |
+| Matroska demuxer, FFV1 | 493,241, 197,360 | 428,573, 187,985 | 429,383, 188,394 |
+| `av.wasm` | 7,192,779 | 7,109,915 | 7,112,199 |
+
+The last column is 810 bytes larger, since `rescale` divides 128 bits with a function of the compiler. `ffmpeg` with `-O3` has 11,126,720, 11,380,592 and 11,384,656 bytes.
+
+Seconds of CPU time with one thread, the smallest of 5 runs in turn, 3 for wasm, on a machine that others used:
+
+| | 12960 | 13080 | without the detours | wasm: 12960 | 13080 | without the detours |
+| --- | -: | -: | -: | -: | -: | -: |
+| H.264, 1280x720, 200 pictures | 1.41 | 1.22 | 1.24 | 2.07 | 1.88 | 1.83 |
+| 80 s of AAC-LC | 0.09 | 0.09 | 0.09 | 0.33 | 0.32 | 0.34 |
+| FFV1 with the range coder, 1280x720, 75 pictures | 2.73 | 2.74 | 2.63 | 4.07 | 4.27 | 3.97 |
+| 75 of the first ones, scaled to 640x360 | 0.80 | 0.60 | 0.59 | 1.36 | 1.12 | 1.22 |
+
+All gave the same output.
 
 ## Results of milestone 2
 
