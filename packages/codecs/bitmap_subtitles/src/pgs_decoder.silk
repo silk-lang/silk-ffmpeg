@@ -1,0 +1,365 @@
+/*
+ * PGS subtitle decoder
+ * Copyright (c) 2009 Stephen Backway
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/pgssubdec.c and of the colors of libavutil/colorspace.h (FFmpeg 9.1).
+//! The subtitles of Blu-ray. A display set names objects, which are pictures with runs, and a palette. Both stay for the rest of an epoch.
+import av_core {
+  AnyDecoder, Buffer, CodecParams, Decoder, DecoderDesc, DecoderOpening, DETECT_EXPLODE, Env, Error, FrameSink, MICROSECONDS, noMemory, NO_TIME, OptionDesc, Packet,
+  Padded, Rational, rawTime, scaledTime, setOptions, someTime, Subtitle, SubtitleRect
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+
+const MOST_PALETTES: usize = 8
+const MOST_OBJECTS: usize = 64
+const MOST_SHOWN: usize = 2
+const IS_CROPPED: u32 = 0x80
+const IS_FORCED: u32 = 0x40
+
+/// `PGSSubObjectRef` without the window and the crop, which FFmpeg reads and does not use.
+struct Place { id: u32, flags: u32, x: u32, y: u32 }
+/// `PGSSubObject`. The runs are padded with zeros when they are read.
+owned struct Picture { id: u32, width: u32, height: u32, runs: Option<Vec<u8>>, left: u32 }
+struct Palette { id: u32, colors: [256]u32 }
+
+struct Options { forcedSubsOnly: bool }
+const OPTIONS: [1]OptionDesc = {
+  {
+    .name = "forced_subs_only", .help = "Only show forced subtitles", .kind = .Bool, .usual = .Number(0), .max = 1.0
+  },
+}
+
+owned struct PgsDecoder {
+  params: CodecParams,
+  unit: Rational,
+  mostPixels: i64,
+  /// `AV_EF_EXPLODE`.
+  isStrict: bool,
+  onlyForced: bool,
+  pts: i64,
+  palette: u32,
+  places: [MOST_SHOWN]Place,
+  shown: usize,
+  /// The first `paletteCount` and `pictureCount` count. What the others had in an earlier epoch is still there, as in C.
+  palettes: Vec<Palette>,
+  paletteCount: usize,
+  pictures: Vec<Picture>,
+  pictureCount: usize,
+}
+
+fn open(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  var given: Options = { false }
+  try setOptions(o.alloc, &mut given, OPTIONS[..], o.options)
+  var p = o.params.share()
+  p.pixelFormat = .Pal8
+  return AnyDecoder.new<PgsDecoder>(o.alloc, {
+    .params = p, .unit = o.timeUnit, .mostPixels = o.settings.mostPixels, .isStrict = (o.settings.detect & DETECT_EXPLODE) != 0,
+    .onlyForced = given.forcedSubsOnly, .pts = 0, .palette = 0, .places = {}, .shown = 0, .palettes = Vec<Palette>.new(o.alloc.asAllocRef()),
+    .paletteCount = 0, .pictures = Vec<Picture>.new(o.alloc.asAllocRef()), .pictureCount = 0,
+  })
+}
+
+fn fix(v: f64) -> i32 { return @cast<i32>(v * 1024.0 + 0.5) }
+fn clip(v: i32) -> u32 { return v < 0 ? 0 : v > 255 ? 255 : @cast<u32>(v) }
+/// `YUV_TO_RGB1_CCIR`, or the one for BT.709, with `YUV_TO_RGB2_CCIR`.
+pub fn toRgb(luma: u8, blue: u8, red: u8, isBt709: bool) -> u32 {
+  const cb = @cast<i32>(blue) - 128
+  const cr = @cast<i32>(red) - 128
+  const y = (@cast<i32>(luma) - 16) * fix(255.0 / 219.0)
+  var r = 512
+  var g = 512
+  var b = 512
+  if (isBt709) {
+    r += fix(1.5747 * 255.0 / 224.0) * cr
+    g += -fix(0.1873 * 255.0 / 224.0) * cb - fix(0.4682 * 255.0 / 224.0) * cr
+    b += fix(1.8556 * 255.0 / 224.0) * cb
+  } else {
+    r += fix(1.40200 * 255.0 / 224.0) * cr
+    g += -fix(0.34414 * 255.0 / 224.0) * cb - fix(0.71414 * 255.0 / 224.0) * cr
+    b += fix(1.77200 * 255.0 / 224.0) * cb
+  }
+  return clip(y + r >> 10) << 16 | clip(y + g >> 10) << 8 | clip(y + b >> 10)
+}
+
+/// A segment. What it is too short for comes from the packet behind it, as in C, and is 0 behind the packet.
+struct Segment<'a> { all: &'a [u8], at: usize, end: usize }
+impl<'a> Segment<'a> {
+  fn byte(self: &mut Self) -> u32 {
+    const v: u32 = self.at < self.all.len ? self.all[self.at] : 0
+    self.at++
+    return v
+  }
+  fn be16(self: &mut Self) -> u32 {
+    const v = self.byte()
+    return v << 8 | self.byte()
+  }
+  fn left(self: &Self) -> i64 { return @cast<i64>(self.end) - @cast<i64>(self.at) }
+}
+
+/// `decode_rle`: the picture, and whether it is all there.
+owned struct Painted { pixels: Buffer, isFull: bool }
+fn paint(a: SyncAllocRef, runs: &[u8], width: u32, height: u32, isStrict: bool) -> Result<Painted, Error> {
+  const all: usize = @cast<usize>(width) * height
+  var made = try Buffer.zeroed(a, all)
+  const to = try made.own(a)
+  var at: usize = 0
+  var filled: usize = 0
+  var rows: u32 = 0
+  while (at < runs.len && rows < height) {
+    var color = runs[at]
+    var run: usize = 1
+    at++
+    if (color == 0) {
+      const flags: u32 = at < runs.len ? runs[at] : 0
+      at++
+      run = flags & 0x3F
+      if ((flags & 0x40) != 0) {
+        run = run << 8 | (at < runs.len ? runs[at] : 0)
+        at++
+      }
+      if ((flags & 0x80) != 0) {
+        color = at < runs.len ? runs[at] : 0
+        at++
+      }
+    }
+    if (run == 0) {
+      if (isStrict && filled % width != 0) return .Ok({ made, false })
+      rows++
+    } else if (filled + run <= all) {
+      for (var k: usize = 0; k < run; k++) to[filled + k] = color
+      filled += run
+    }
+  }
+  return .Ok({ made, filled == all })
+}
+
+impl PgsDecoder {
+  /// `parse_palette_segment`.
+  fn takePalette(self: &mut Self, s: &mut Segment) -> Result<void, Error> {
+    const id = s.byte()
+    var at: usize = 0
+    while (at < self.paletteCount && self.palettes.asSlice()[at].id != id) at++
+    if (at == self.paletteCount) {
+      if (at >= MOST_PALETTES) return .Err(.InvalidData)
+      if (at == self.palettes.len()) _ = try (self.palettes.push({ 0, {} }) |> Result.mapErr(noMemory))
+      self.paletteCount++
+      self.palettes.asMutSlice()[at].id = id
+    }
+    const p = &mut self.palettes.asMutSlice()[at]
+    _ = s.byte()
+    const isBt709 = self.params.height == 0 || self.params.height > 576
+    while (s.at < s.end) {
+      const n = s.byte()
+      const y = @cast<u8>(s.byte())
+      const cr = @cast<u8>(s.byte())
+      const cb = @cast<u8>(s.byte())
+      p.colors[n] = s.byte() << 24 | toRgb(y, cb, cr, isBt709)
+    }
+    return .Ok()
+  }
+
+  /// `parse_object_segment`.
+  fn takePicture(self: &mut Self, a: SyncAllocRef, s: &mut Segment) -> Result<void, Error> {
+    if (s.left() <= 4) return .Err(.InvalidData)
+    const id = s.be16()
+    var at: usize = 0
+    while (at < self.pictureCount && self.pictures.asSlice()[at].id != id) at++
+    if (at == self.pictureCount) {
+      if (at >= MOST_OBJECTS) return .Err(.InvalidData)
+      if (at == self.pictures.len()) {
+        _ = try (self.pictures.push({ .id = 0, .width = 0, .height = 0, .runs = .None, .left = 0 }) |> Result.mapErr(noMemory))
+      }
+      self.pictureCount++
+      self.pictures.asMutSlice()[at].id = id
+    }
+    const p = &mut self.pictures.asMutSlice()[at]
+    _ = s.byte()
+    if ((s.byte() & 0x80) == 0) {
+      // More of the runs.
+      const n = @cast<usize>(s.left())
+      if (n > p.left) return .Err(.InvalidData)
+      if let .Some(r) = &mut p.runs { _ = try (r.pushSlice(s.all[s.at..s.end]) |> Result.mapErr(noMemory)) }
+      p.left -= @cast<u32>(n)
+      return .Ok()
+    }
+    if (s.left() <= 7) return .Err(.InvalidData)
+    // The size of the picture counts too.
+    const all = @cast<i64>(s.byte() << 16 | s.be16()) - 4
+    const width = s.be16()
+    const height = s.be16()
+    const n = s.left()
+    if (n > all) return .Err(.InvalidData)
+    if (self.params.width < width || self.params.height < height || width == 0 || height == 0) return .Err(.InvalidData)
+    p.width = width
+    p.height = height
+    var r = Vec<u8>.new(a.asAllocRef())
+    _ = try (r.pushSlice(s.all[s.at..s.end]) |> Result.mapErr(noMemory))
+    p.runs = .Some(r)
+    p.left = @cast<u32>(all - n)
+    return .Ok()
+  }
+
+  /// `flush_cache`: a new epoch.
+  fn forget(self: &mut Self) {
+    for (var i: usize = 0; i < self.pictureCount; i++) {
+      const p = &mut self.pictures.asMutSlice()[i]
+      p.runs = .None
+      p.left = 0
+    }
+    self.pictureCount = 0
+    self.paletteCount = 0
+  }
+
+  /// `parse_presentation_segment`.
+  fn takePlaces(self: &mut Self, s: &mut Segment, pts: i64) -> Result<void, Error> {
+    const width = s.be16()
+    const height = s.be16()
+    self.pts = pts
+    try self.params.setSize(width, height, 0, self.mostPixels)
+    // The rate, and the number of the composition.
+    _ = s.byte()
+    _ = s.be16()
+    if (s.byte() >> 6 != 0) self.forget()
+    _ = s.byte()
+    self.palette = s.byte()
+    self.shown = s.byte()
+    if (self.shown > MOST_SHOWN) {
+      self.shown = MOST_SHOWN
+      if (self.isStrict) return .Err(.InvalidData)
+    }
+    for (var i: usize = 0; i < self.shown; i++) {
+      if (s.left() < 8) {
+        self.shown = i
+        return .Err(.InvalidData)
+      }
+      const p = &mut self.places[i]
+      p.id = s.be16()
+      _ = s.byte()
+      p.flags = s.byte()
+      p.x = s.be16()
+      p.y = s.be16()
+      if ((p.flags & IS_CROPPED) != 0) for (var k = 0; k < 4; k++) _ = s.be16()
+      if (p.x > self.params.width || p.y > self.params.height) {
+        p.x = 0
+        p.y = 0
+        if (self.isStrict) return .Err(.InvalidData)
+      }
+    }
+    return .Ok()
+  }
+
+  /// `display_end_segment`. There is no end: a subtitle stays until the next one, which can be empty.
+  fn show(self: &mut Self, a: SyncAllocRef, pts: i64) -> Result<Subtitle, Error> {
+    const at = self.pts != NO_TIME ? self.pts : pts
+    self.pts = NO_TIME
+    var rects = Vec<SubtitleRect>.new(a.asAllocRef())
+    if (self.shown != 0) {
+      var k: usize = 0
+      while (k < self.paletteCount && self.palettes.asSlice()[k].id != self.palette) k++
+      if (k == self.paletteCount) return .Err(.InvalidData)
+      const colors = &self.palettes.asSlice()[k].colors
+      for (var i: usize = 0; i < self.shown; i++) {
+        const place = &self.places[i]
+        const isForced = (place.flags & IS_FORCED) != 0
+        var palette = try Buffer.zeroed(a, 1024)
+        if (!self.onlyForced || isForced) {
+          const to = try palette.own(a)
+          for (var c: usize = 0; c < 256; c++) for (var b: usize = 0; b < 4; b++) to[4 * c + b] = @cast<u8>(colors[c] >> @cast<u32>(8 * b))
+        }
+        var n: usize = 0
+        while (n < self.pictureCount && self.pictures.asSlice()[n].id != place.id) n++
+        // A picture that is not there or has an error is one without a size.
+        var r: SubtitleRect = {
+          .isForced = false, .content = .Bitmap({
+            .x = 0, .y = 0, .width = 0, .height = 0, .colors = 256, .pixels = try Buffer.zeroed(a, 0), .palette = palette.share(),
+          })
+        }
+        if (n == self.pictureCount) {
+          if (self.isStrict) return .Err(.InvalidData)
+        } else {
+          const p = &self.pictures.asSlice()[n]
+          var width: u32 = 0
+          var height: u32 = 0
+          var pixels = try Buffer.zeroed(a, 0)
+          if let .Some(runs) = &p.runs {
+            if (self.isStrict && p.left != 0) return .Err(.InvalidData)
+            const b = try paint(a, runs.asSlice(), p.width, p.height, self.isStrict)
+            if (b.isFull) {
+              width = p.width
+              height = p.height
+            } else if (self.isStrict) return .Err(.InvalidData)
+            // Without a size, but an encoder sees that there was one.
+            pixels = b.pixels
+          }
+          r = {
+            .isForced = isForced, .content = .Bitmap({
+              .x = @cast<i32>(place.x), .y = @cast<i32>(place.y), .width = width, .height = height, .colors = 256, .pixels = pixels, .palette = palette,
+            })
+          }
+        }
+        _ = try (rects.push(r) |> Result.mapErr(noMemory))
+      }
+    }
+    var s = try Subtitle.new(a, 0, rects)
+    s.pts = someTime(at)
+    s.end = 0xFFFFFFFF
+    return .Ok(s)
+  }
+}
+
+impl Decoder for PgsDecoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const all = data.bytes()
+    if (all.len == 0) return .Ok(0)
+    if (all.len < 3) return .Err(.InvalidArgument)
+    const pts = self.unit.num != 0 ? scaledTime(rawTime(packet.pts), self.unit, MICROSECONDS) : NO_TIME
+    var shown: Option<Subtitle> = .None
+    var at: usize = 0
+    while (at < all.len) {
+      var head: Segment = { all, at, at + 3 }
+      const kind = head.byte()
+      const len: usize = head.be16()
+      at += 3
+      // The end of a display set may have a wrong length.
+      if (kind != 0x80 && at + len > all.len) break
+      var s: Segment = { all, at, at + len }
+      var r: Result<void, Error> = .Ok()
+      if (kind == 0x14) r = self.takePalette(&mut s)
+      else if (kind == 0x15) r = self.takePicture(env.alloc, &mut s)
+      else if (kind == 0x16) r = self.takePlaces(&mut s, pts)
+      else if (kind == 0x80) {
+        if let .Some(_) = shown { r = .Err(.InvalidData) }
+        else {
+          match self.show(env.alloc, pts) { .Ok(t) => { shown = .Some(t) }, .Err(e) => { r = .Err(e) }, }
+        }
+      } else if (kind != 0x17) r = .Err(.InvalidData)
+      if let .Err(e) = r { if (self.isStrict || e.isKind(.OutOfMemory)) return .Err(e) }
+      at += len
+    }
+    if let .Some(s) = shown { try out.frame(.Subtitle(s)) }
+    return .Ok(all.len)
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn flush(self: &mut Self) {}
+}
+
+pub const PGSSUB_DECODER: DecoderDesc = { .name = "pgssub", .codec = .HdmvPgsSubtitle, .options = OPTIONS[..], .open = open }
