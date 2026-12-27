@@ -799,7 +799,7 @@ test "short codes, a long one and one without an end" {
 
 - `silk test -m conformance --filter WORD` runs the tests of all packages whose name contains the word. A package needs no `tasks.silk` for that. Tests in a file of their own are found when
   `src/lib.silk` has a line `test import that_file`. Such a file imports the modules it tests, not `lib`.
-- Add `--leak-check` for everything that allocates, and give `testAlloc()` to the code. Run `-O0`, where slices are checked, and `-O3 --no-cache` (item 24).
+- Add `--leak-check` for everything that allocates, and give `testAlloc()` to the code. Run `-O0`, where slices are checked, and `-O3`.
 - A test in a package reads no files, since it runs in another directory. Tests with files are cases of FATE, or stand in `tests/conformance`.
 - `expectOk`, `expectErr` and `expectSome` return what is inside. `expectEqual` compares two values of the same type, so write `3u32`.
 - One test for one promise: a value from the standard or from FATE, the largest and the smallest input, and damaged input. Compare whole files in the comparison with C, not in unit tests.

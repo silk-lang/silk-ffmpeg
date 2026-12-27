@@ -27,8 +27,7 @@ For people and programs. [docs/PORTING.md](docs/PORTING.md) has the forms, [docs
    comment says what is expected and what happens, run it with `sh compiler-items/run.sh NAME`, and mark the detour in the port with `TODO(silk NAME)`. An item in
    [docs/COMPILER.md](docs/COMPILER.md) and its number come later, in a change that collects several.
 9. **Say only what ran.** Text and commit messages give results that somebody produced, with the command. Everything else is called unverified.
-10. **Optimized builds need `--no-cache`** until item 24 of [docs/COMPILER.md](docs/COMPILER.md) is fixed. Without it `-O3` can keep code from before an edit.
-11. **Generated files** are changed by their generator: `silk.work.toml`, `docs/PACKAGES.md`, `packages/all_*`, the package list of `tests/conformance` and stubs by `tools/scaffold/scaffold.py`, tables by `tools/tables`,
+10. **Generated files** are changed by their generator: `silk.work.toml`, `docs/PACKAGES.md`, `packages/all_*`, the package list of `tests/conformance` and stubs by `tools/scaffold/scaffold.py`, tables by `tools/tables`,
     `tests/samples` by `tools/reference/samples.py`, `tests/fate/cases.json` by `tools/oracle/gen.sh`.
 
 ## Before a merge

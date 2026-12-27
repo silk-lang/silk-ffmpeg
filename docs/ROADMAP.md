@@ -39,7 +39,7 @@ WAV read, written and sought, 33 PCM decoders and 29 encoders, `framecrc`, `crc`
 - Bit readers and VLC tables, transforms, DSP tables, hashes, parsers and bitstream filters, shared parts of demuxers and muxers, tags, options, frame metadata.
 - One component of each other kind through the interfaces: Matroska with FFV1, FLAC, a filter graph with a few filters, a bitstream filter. **Then the interfaces are frozen.**
 - `ffprobe` for what exists, and the seek program that FATE uses.
-- Compiler: **24 before anything else**, then 25, 1, 3, 10, 11, 14, 20, 21, 23.
+- Compiler: 25, 1, 3, 10, 11, 14, 20, 21, 23.
 
 Done when FFV1 in Matroska is equal to FFmpeg on native and wasm, and a new package merges without touching another file.
 

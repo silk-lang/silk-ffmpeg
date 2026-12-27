@@ -28,7 +28,6 @@ for name in ${@:-$(ls -d */)}; do
     wasm_*|no_memory_grow) wasm $name main.silk ;;
     test_on_wasm) sh $name/repro.sh 2>&1 | grep -v '^$' | head -4 | cut -c1-150 | sed "s/^/$name  /" ;;
     test_target_ignored) say $name direct "$(cd $name && silk test --root . --backend=direct --target wasm32-unknown-unknown t.silk 2>&1 | tail -1)" ;;
-    stale_inline) sh $name/repro.sh | sed "s/^/$name  /" ;;
     build_flags) for o in "-O0" "-O3 -fbounds-checks" "--bogus"; do
         rm -rf $name/.silk-cache; m=$(cd $name && silk build $o 2>&1 >/dev/null | grep -i 'error\|unknown' | first)
         if [ -z "$m" ]; then ($name/.silk-cache/out/build_flags >/dev/null 2>&1) 2>/dev/null; m="exit $?"; fi; say $name build "$o: $m"; done ;;

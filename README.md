@@ -20,7 +20,7 @@ A port of [FFmpeg](https://ffmpeg.org) 9.1 to [Silk](https://github.com/silk-lan
 
 ## Build
 
-You need [Silk](https://github.com/silk-lang/silk), version 12363 or later.
+You need [Silk](https://github.com/silk-lang/silk), release 12510 or later (`install.sh --latest`).
 
 ```sh
 silk build -j 2

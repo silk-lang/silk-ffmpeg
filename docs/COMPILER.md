@@ -4,8 +4,8 @@ Where Silk lacks something, is wrong or is slow, it is fixed in Silk. The port m
 place, where N is an item below. The table is in the order of what the items hold up: wrong results first, then what a
 milestone of [ROADMAP.md](ROADMAP.md) cannot do without, then speed, then comfort. A number is a name for `TODO(silk N)` and never changes.
 
-- **The port builds with the compiler of today**, version 12363-952ecb15c3dd, which all results here are from. No item stops the next milestone, but item 24 makes optimized builds
-  wrong without a word until it is fixed: use `--no-cache` with `-O3`.
+- **The port builds with the compiler of today**, release 12510-3a453827c733. Every reproducer was run on it. No item stops the next milestone. The sizes and timings below
+  are from 12363-952ecb15c3dd unless they say otherwise.
 - `sh compiler-items/run.sh [NAME...]` runs every reproducer and prints what it does now. Run it after an update of the compiler. When an
   item is fixed, search for its `TODO(silk N)`, take the detour out, and delete the reproducer and the item.
 - "Likely place" comes from reading the compiler, below `compiler/src` unless it starts with `stdlib`. Only the fixes that say "tried" were
@@ -14,7 +14,6 @@ milestone of [ROADMAP.md](ROADMAP.md) cannot do without, then speed, then comfor
 
 | # | Item | Reproducer in `compiler-items/` | Kind | Milestone | Blocks it? |
 | -: | - | - | - | - | - |
-| 24 | **An edit does not reach modules that took in the function, at `-O3`** | `stale_inline` | wrong code, silent | now | no, `--no-cache` works |
 | 1 | A zeroed `const` array of atomics is read-only memory | `const_atomic` | wrong code, crash | 1 | no, `var` works |
 | 2 | Float to integer depends on the backend | `float_to_int` | wrong or unspecified | 2 | **yes**, exact float codecs |
 | 25 | `silk build` and `silk test` ignore options that they do not know, and `-fbounds-checks` | `build_flags` | wrong, silent | 1 | no, `-O0` has the checks |
@@ -40,22 +39,8 @@ milestone of [ROADMAP.md](ROADMAP.md) cannot do without, then speed, then comfor
 | 22 | Size of programs and small copies | `llvm_data_sections`, `wasm_dependency_exports`, `wasm_fill` | speed, size | 2 | no |
 | 23 | Messages and profiles | `method_missing`, `zeroable_place`, `array_len` | tools | 1 | no |
 
-**Order of work.** 24 comes first: it is silent, it hits every package, since each has a facade, and it stays in a cache that all checkouts share. 25 hides the checks that
-fuzzing relies on. 1 and 2 give wrong results, and 1 is a crash. 3, 4 and 5 are small and decide how good the wasm module is. Then 11, 14 and
+**Order of work.** 25 comes first: it hides the checks that fuzzing relies on. Item 24, stale code at `-O3` behind a facade, is fixed since release 12510. 1 and 2 give wrong results, and 1 is a crash. 3, 4 and 5 are small and decide how good the wasm module is. Then 11, 14 and
 20, which every person who ports a package meets. 6, 7 and 8 belong together and have to be ready when milestone 4 starts.
-
-## 24. An edit does not reach modules that took in the function
-
-`main` calls `f`, which it imports from `lib`, and `lib` is only `pub import x { f }`. At `-O3` the short body of `f` goes into `main`. After an edit of `f` in `x.silk`:
-
-- **Expected:** the program does what the new `f` says. **Actual:** `x` is compiled again and `main` comes from the cache with the old body, on Direct and LLVM. Every later build says that all is reused.
-  The same source in another directory gets the old code as well, since the cache of `SILK_HOME` is shared. `-O0`, `-O1`, `-O2` and `-Os` gave the right result, and so did wasm and an import of
-  `x` without the facade.
-- **Found** by comparing with FFmpeg: after a fix in `av_riff`, the wasm module and the `-O0` program were right and the `-O3` program kept the bug.
-- **Likely place:** `importHashes` in `lang/driver.silk`, near 4077. It adds `scalarDigest()`, the hash of the bodies that a module hands out, for each module that is imported directly. The bodies that
-  code generation takes in (`nativeImports` in `compile_unit/mod.silk`, near 3957) also come from modules behind a `pub import`, and their hashes are not in the key. The test that came with commit
-  ef25828 edits such a function, but not through a facade. The names of the cache keys must change with the fix, so that wrong entries are not used again.
-- **In the port:** every package has a facade, so every edit can be hit. All sizes and timings of `-O3` are from builds with `--no-cache`.
 
 ## 25. `silk build` ignores options
 

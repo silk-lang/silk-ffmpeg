@@ -14,7 +14,7 @@ The reference is FFmpeg 9.1, built in plain C. Where C gives exact output, the p
 
 ## Results of the first version
 
-Compiler 12363-952ecb15c3dd, x86-64 Linux, node 22.24, Chrome 159, December 2026.
+Compiler 12363-952ecb15c3dd, x86-64 Linux, node 22.24, Chrome 159, December 2026. The build, `silk test` and `test.mjs` were run again on 12510-3a453827c733, with the same counts.
 
 ```text
 $ silk build -j 2
@@ -88,7 +88,7 @@ Those that belong to one package will stand in its `src/lib.silk`. These are of 
 ## Fuzzing
 
 There is no fuzzer in the repository yet. Before a component is listed: change bytes of its headers, cut the files, and compare the exit code and output with C. Use the program of `silk build`
-without options: it is `-O0`, and an index out of bounds ends it with exit code 134. `silk build -fbounds-checks` is ignored (COMPILER item 25). Run the same files on `silk build -O3 --no-cache`, which has no
+without options: it is `-O0`, and an index out of bounds ends it with exit code 134. `silk build -fbounds-checks` is ignored (COMPILER item 25). Run the same files on `silk build -O3`, which has no
 checks: its results must be the same.
 
 For WAV, 3,400 files were made: 16 formats of 8 to 64 bits, 1 to 65 channels, rates from 1 to 2^31 - 1, odd and cut-off sizes, wrong `fact`, `ds64`, `bext` and masks, and up to 8 changed places in the header.
