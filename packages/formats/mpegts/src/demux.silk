@@ -1,0 +1,443 @@
+/*
+ * MPEG-2 transport stream (aka DVB) demuxer
+ * Copyright (c) 2002-2003 Fabrice Bellard
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of the demuxers of libavformat/mpegts.c (FFmpeg 9.1).
+//! MPEG transport streams, also with 4 bytes in front of each packet (M2TS) or 16 behind it, and their packets as they are.
+import av_core {
+  AGAIN, AnyDemuxer, CodecParams, Container, copyBytes, Demuxer, DEMUXER_PREFERS_CODEC_RATE, DEMUXER_SEARCHES_FRAMES, DEMUXER_SHOWS_IDS,
+  DEMUXER_TIME_JUMPS, DemuxerDesc, Env, Error, FileOpening, findDemuxer, isSome, linkedSets, OptionDesc, Packet, PACKET_CORRUPT, Probing, Reader, SeekMode, setOptions, Stream,
+  TimeFinder
+}
+import numbers {
+  CLOCK, EIT_PID, NULL_PID, PAT_PID, PIDS, SDT_PID, SYNC, TS_FEC_PACKET, TS_M2TS_PACKET, TS_PACKET
+}
+import pes { finishPes, pushPes }
+import state { say, State, Ts }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { take }
+import tables { pushSection }
+
+/// `MAX_RESYNC_SIZE`.
+const RESYNC: f64 = 65536.0
+const INT_MAX: f64 = 2147483647.0
+/// `PROBE_PACKET_MAX_BUF` and `PROBE_PACKET_MARGIN`.
+const PROBED: usize = 8192
+const MARGIN: i32 = 5
+/// `TS_MAX_PACKET_SIZE`.
+const MOST: usize = 204
+/// `MAX_PACKET_READAHEAD`.
+const AHEAD: u32 = 128 * 1024 / 188
+
+const fn flag(name: &'static [u8], field: &'static [u8], help: &'static [u8], usual: i64) -> OptionDesc {
+  return {
+    .name = name, .field = field, .help = help, .kind = .Bool, .usual = .Number(usual), .min = usual < 0 ? -1.0 : 0.0, .max = 1.0
+  }
+}
+const RESYNC_OPTION: OptionDesc = {
+  .name = "resync_size", .field = "resyncSize", .help = "set size limit for looking up a new synchronization", .usual = .Number(65536), .max = INT_MAX
+}
+const OPTIONS: [6]OptionDesc = {
+  RESYNC_OPTION, flag("fix_teletext_pts", "fixTeletextPts", "try to fix pts values of dvb teletext streams", 1),
+  flag("scan_all_pmts", "scanAllPmts", "scan and combine all PMTs", -1),
+  flag("skip_unknown_pmt", "skipUnknownPmt", "skip PMTs for programs not advertised in the PAT", 0),
+  flag("merge_pmt_versions", "mergePmtVersions", "reuse streams when PMT's version/pids change", 0),
+  {
+    .name = "max_packet_size", .field = "maxPacketSize", .help = "maximum size of emitted packet", .usual = .Number(204800), .min = 184.0,
+    .max = 1073741823.0
+  },
+}
+const RAW_OPTIONS: [2]OptionDesc = {
+  RESYNC_OPTION, flag("compute_pcr", "computePcr", "compute exact PCR for each transport stream packet", 0)
+}
+
+/// `analyze`: how many sync bytes are where they are in packets of this size.
+fn countSync(b: &[u8], size: usize, probes: bool) -> i32 {
+  var stat: [MOST]i32 = {}
+  var all: i32 = 0
+  var best: i32 = 0
+  if (b.len < 3) return 0
+  // As in C, the PID is always that of the first packet.
+  const isEmpty = ((@cast<u32>(b[1]) << 8 | b[2]) & 0x1FFF) == NULL_PID
+  for (var i: usize = 0; i < b.len - 3; i++) {
+    if (b[i] != SYNC || probes && !isEmpty && (b[i + 3] & 0x30) == 0) continue
+    const x = i % size
+    stat[x]++
+    all++
+    if (stat[x] > best) best = stat[x]
+  }
+  return best - (all > 10 * best ? all - 10 * best : 0) / 10
+}
+fn max(a: i32, b: i32) -> i32 { return a > b ? a : b }
+
+/// `mpegts_probe`.
+fn probe(p: &Probing) -> u32 {
+  const count = p.head.len / TS_FEC_PACKET
+  if (count == 0) return 0
+  var most: i32 = 0
+  var sum: i32 = 0
+  for (var i: usize = 0; i < count; i += 100) {
+    const left = count - i < 100 ? count - i : 100
+    var score: i32 = 0
+    const sizes: [3]usize = { TS_PACKET, TS_M2TS_PACKET, TS_FEC_PACKET }
+    for (var k: usize = 0; k < 3; k++) score = max(score, countSync(p.head[sizes[k] * i..][..sizes[k] * left], sizes[k], true))
+    sum += score
+    most = max(most, score)
+  }
+  sum = sum * 10 / @cast<i32>(count)
+  most = most * 10 / 100
+  if (count > 10 && sum > 6) return @cast<u32>(100 + sum - 10)
+  if (count >= 10 && (sum > 6 || most > 6)) return @cast<u32>(50 + sum - 10)
+  return sum > 6 ? 2 : 0
+}
+
+/// `get_packet_size`: whether the packets have more than 188 bytes, or `None` when it cannot be seen.
+fn findPacketSize(a: SyncAllocRef, io: &mut Reader) -> Result<Option<usize>, Error> {
+  var b: [PROBED]u8 = {}
+  var n: usize = 0
+  for (var i: u32 = 0; i < 16 && n < PROBED; i++) {
+    const p = match io.part(a, PROBED - n) {
+      .Ok(p) => p,
+      .Err(e) => { return e.isKind(.OutOfMemory) ? .Err(e) : .Ok(.None) },
+    }
+    copyBytes(b[n..], p.bytes())
+    n += p.bytes().len
+    const plain = countSync(b[..n], TS_PACKET, false)
+    const m2ts = countSync(b[..n], TS_M2TS_PACKET, false)
+    const fec = countSync(b[..n], TS_FEC_PACKET, false)
+    const low = plain < fec ? plain : fec
+    const high = max(plain, fec)
+    const margin = max(low, m2ts < high ? m2ts : high) + (n < PROBED ? MARGIN : 0)
+    if (plain > margin) return .Ok(.Some(TS_PACKET))
+    if (m2ts > margin) return .Ok(.Some(TS_M2TS_PACKET))
+    if (fec > margin) return .Ok(.Some(TS_FEC_PACKET))
+  }
+  return .Ok(.None)
+}
+
+/// `parse_pcr`: the clock of a packet, in units of 27 MHz.
+fn clockOf(b: &[u8]) -> Option<i64> {
+  if ((b[3] >> 4 & 3) <= 1 || b[4] < 7 || (b[5] & 0x10) == 0) return .None
+  const high = @cast<i64>(b[6]) << 25 | @cast<i64>(b[7]) << 17 | @cast<i64>(b[8]) << 9 | @cast<i64>(b[9]) << 1 | b[10] >> 7
+  return .Some(high * CLOCK + (@cast<i64>(b[10] & 1) << 8 | b[11]))
+}
+
+/// `mpegts_resync`: goes to the next sync byte. `current` is the packet that has none.
+fn findSync(t: &mut Ts, file: &mut Container, io: &mut Reader, current: &[u8]) -> Result<void, Error> {
+  const at = io.position()
+  // Some files have 12 bytes of something else in front of each packet.
+  if (current[0] == 0x80 && current[12] == SYNC && at >= TS_PACKET) {
+    _ = io.trySeek(at + 12 - TS_PACKET)
+    return .Ok()
+  }
+  _ = io.trySeek(at < t.packetSize ? 0u64 : at - t.packetSize)
+  for (var i: i32 = 0; i < t.resyncSize; i++) {
+    const c = io.byte()
+    if (io.isEnd()) return .Err(.EndOfFile)
+    if (c != SYNC) continue
+    const start = io.position() - 1
+    io.seek(start)
+    try io.keepBack(@cast<u32>(PROBED))
+    if let .Some(size) = try findPacketSize(t.a, io) {
+      t.packetSize = size
+      try say(t, file)
+    }
+    io.seek(start)
+    return .Ok()
+  }
+  return .Err(.InvalidData)
+}
+
+/// `read_packet`: the next packet that starts with a sync byte.
+fn readPiece(t: &mut Ts, file: &mut Container, io: &mut Reader, b: &mut [u8]) -> Result<void, Error> {
+  if (t.packetSize == TS_M2TS_PACKET) io.skip(4)
+  while (true) {
+    if (io.read(b[..TS_PACKET]) != TS_PACKET) {
+      try io.check()
+      return .Err(.EndOfFile)
+    }
+    if (b[0] == SYNC) return .Ok()
+    if let .Err(e) = findSync(t, file, io, b) { return .Err(e.isKind(.OutOfMemory) ? e : AGAIN) }
+  }
+}
+/// `finished_reading_packet`.
+fn finishPiece(t: &Ts, io: &mut Reader) { if (t.packetSize == TS_FEC_PACKET) io.skip(TS_FEC_PACKET - TS_PACKET) }
+
+/// `handle_packet`. `end` is where the packet of the transport stream ends.
+fn handle(t: &mut Ts, file: &mut Container, b: &[u8], end: u64) -> Result<void, Error> {
+  const pid = (@cast<u32>(b[1]) << 8 | b[2]) & 0x1FFF
+  const isStart = (b[1] & 0x40) != 0
+  if (!t.has(pid)) {
+    if (!t.guesses || !isStart) return .Ok()
+    _ = try t.addPes(pid)
+  }
+  const isUnwanted = isStart && t.isUnwanted(file, pid)
+  const f = match t.filter(pid) { .Some(f) => f, .None => { return .Ok() }, }
+  if (isStart) f.isDiscarded = isUnwanted
+  if (f.isDiscarded) return .Ok()
+  const use = b[3] >> 4 & 3
+  const hasField = (use & 2) != 0
+  const hasData = (use & 1) != 0
+  const last = f.lastCounter
+  const counter: i32 = b[3] & 15
+  var isNext = true
+  if (use != 0) {
+    const jumps = hasField && b[4] != 0 && (b[5] & 0x80) != 0
+    isNext = pid == NULL_PID || jumps || last < 0 || counter == (hasData ? (last + 1) & 15 : last)
+    f.lastCounter = counter
+    if (!isNext || (b[1] & 0x80) != 0) { if let .Pes(p) = &mut f.what { p.flags |= PACKET_CORRUPT } }
+    if (hasField) if let .Some(c) = clockOf(b) { f.lastPcr = c }
+  }
+  const isPes = match &f.what { .Pes(_) => true, _ => false, }
+  const isSection = match &f.what { .Section(_) => true, _ => false, }
+  t.pid = pid
+  const at: usize = hasField ? 5 + @cast<usize>(b[4]) : 4
+  if (at >= TS_PACKET || !hasData) return .Ok()
+  t.syncAt = end - TS_PACKET
+  if (isPes) return pushPes(t, file, pid, b[at..TS_PACKET], isStart, @cast<i64>(end) - @cast<i64>(t.packetSize))
+  if (!isSection) return .Ok()
+
+  if (isStart) {
+    const from = at + 1
+    const rest: usize = b[at]
+    if (from + rest > TS_PACKET) return .Ok()
+    if (rest != 0 && isNext) {
+      try pushSection(t, file, pid, b[from..][..rest], false)
+      if (!t.has(pid)) return .Ok()
+    }
+    if (from + rest < TS_PACKET) try pushSection(t, file, pid, b[from + rest..TS_PACKET], true)
+  } else if (isNext) try pushSection(t, file, pid, b[at..TS_PACKET], false)
+
+  // Nobody waits for more streams when all programs have a PMT.
+  if (file.mayGrow && t.scanAllPmts <= 0) {
+    const all = t.programs.asSlice()
+    var isWhole = all.len > 0
+    for (var i: usize = 0; i < all.len; i++) if (!all[i].hasMap) isWhole = false
+    if (isWhole) file.mayGrow = false
+  }
+  return .Ok()
+}
+
+/// `handle_packets`: goes on until a packet is there, or for `most` packets of the transport stream when that is not 0.
+fn handleAll(t: &mut Ts, file: &mut Container, io: &mut Reader, most: i64) -> Result<void, Error> {
+  t.skipChanges = file.skipsChanges |> Option.unwrapOr(t.skipChanges)
+  t.skipClear = file.skipsClear |> Option.unwrapOr(t.skipClear)
+  if (io.position() != t.lastPosition) {
+    // The driver went somewhere else.
+    for (var pid: u32 = 0; pid < PIDS; pid++) if let .Some(f) = t.filter(pid) {
+      match &mut f.what {
+        .Pes(p) => {
+          p.buffer = .None
+          p.filled = 0
+          p.state = .Skip
+        },
+        .Section(s) => { s.lastVersion = -1 },
+        .Clock => {},
+      }
+      f.lastCounter = -1
+      f.lastPcr = -1
+    }
+  }
+  t.stop = 0
+  var b: [TS_PACKET]u8 = {}
+  var r: Result<void, Error> = .Ok()
+  for (var n: i64 = 1; ; n++) {
+    if (most != 0 && n >= most || t.stop > 1) {
+      r = .Err(AGAIN)
+      break
+    }
+    if (t.stop > 0) break
+    r = readPiece(t, file, io, b[..])
+    if let .Err(_) = r { break }
+    r = handle(t, file, b[..], io.position())
+    finishPiece(t, io)
+    if let .Err(_) = r { break }
+  }
+  t.lastPosition = io.position()
+  return r
+}
+
+/// A place where a packet can start, at `from` or behind it.
+fn alignedPlace(t: &Ts, from: u64) -> u64 {
+  const size: u64 = t.packetSize
+  const sync = t.syncAt % size
+  if (from + size - 1 < sync) return sync
+  return (from + size - 1 - sync) / size * size + sync
+}
+
+/// `mpegts`.
+owned struct Streams { t: Ts }
+impl Demuxer for Streams {
+  /// `mpegts_read_packet`.
+  fn next(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader) -> Result<Option<Packet>, Error> {
+    const t = &mut self.t
+    t.isReading = true
+    t.out = .None
+    const r = handleAll(t, file, io, 0)
+    if let .Err(e) = r {
+      t.out = .None
+      if (e.isKind(.OutOfMemory)) return .Err(e)
+      var isThere = false
+      // What is left at the end.
+      for (var pid: u32 = 0; pid < PIDS && !isThere; pid++) if let .Some(p) = t.pes(pid) {
+        if (p.state != State.Payload || p.filled == 0) continue
+        try finishPes(t, file, pid)
+        if let .Some(q) = t.pes(pid) { q.state = .Skip }
+        isThere = true
+      }
+      if (!isThere) return e.isKind(.EndOfFile) ? .Ok(.None) : .Err(e)
+    }
+    return match take(&mut t.out) { .Some(p) => .Ok(.Some(p)), .None => .Err(.InvalidData), }
+  }
+  fn seek(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader, stream: u32, time: i64, mode: SeekMode) -> Result<Option<i64>, Error> {
+    return .Err(.NotSeekable)
+  }
+}
+impl TimeFinder for Streams {
+  /// `mpegts_get_dts`. The driver reads the packets.
+  fn timeAt(
+    self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader, stream: u32, position: &mut u64, limit: u64
+  ) -> Result<Option<i64>, Error> {
+    *position = alignedPlace(&self.t, *position)
+    return .Ok(.None)
+  }
+}
+
+/// `mpegtsraw`: the packets of the transport stream.
+owned struct Pieces { t: Ts }
+impl Demuxer for Pieces {
+  /// `mpegts_raw_read_packet`.
+  fn next(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader) -> Result<Option<Packet>, Error> {
+    const t = &mut self.t
+    var b: [TS_PACKET]u8 = {}
+    if let .Err(e) = readPiece(t, file, io, b[..]) { return e.isKind(.EndOfFile) ? .Ok(.None) : .Err(e) }
+    var p = try Packet.new(t.a, TS_PACKET)
+    if let .Some(out) = p.data.bytesMut() { copyBytes(out, b[..]) }
+    p.position = .Some(io.position())
+    finishPiece(t, io)
+    if (!t.computePcr) return .Ok(.Some(p))
+    if let .Some(c) = clockOf(b[..]) {
+      const at = io.position()
+      for (var i: u32 = 0; i < AHEAD; i++) {
+        var next: [12]u8 = {}
+        if (!io.trySeek(at + i * t.packetSize) || io.read(next[..]) != 12) break
+        if let .Some(n) = clockOf(next[..]) {
+          t.clockStep = (n - c) / (@cast<i64>(i) + 1)
+          break
+        }
+      }
+      io.seek(at)
+      t.clock = c
+    }
+    p.pts = .Some(t.clock)
+    p.duration = t.clockStep
+    t.clock += t.clockStep
+    return .Ok(.Some(p))
+  }
+  fn seek(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader, stream: u32, time: i64, mode: SeekMode) -> Result<Option<i64>, Error> {
+    return .Err(.NotSeekable)
+  }
+}
+impl TimeFinder for Pieces {
+  fn timeAt(
+    self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader, stream: u32, position: &mut u64, limit: u64
+  ) -> Result<Option<i64>, Error> {
+    *position = alignedPlace(&self.t, *position)
+    return .Ok(.None)
+  }
+}
+
+/// The part of `mpegts_read_header` that both have. The answer is where the file starts.
+fn begin(t: &mut Ts, io: &mut Reader, probeSize: i64) -> Result<u64, Error> {
+  const least = @cast<i64>(t.resyncSize) + @cast<i64>(PROBED)
+  const back = probeSize > least ? probeSize : least
+  try io.keepBack(back > 0x7FFFFFFF ? 0x7FFFFFFFu32 : @cast<u32>(back))
+  const start = io.position()
+  t.packetSize = try findPacketSize(t.a, io) |> Option.unwrapOr(TS_PACKET)
+  return .Ok(start)
+}
+
+fn open(env: &Env, io: &mut Reader, o: &mut FileOpening) -> Result<AnyDemuxer, Error> {
+  const a = env.alloc
+  var own: Streams = { try Ts.new(a) }
+  try setOptions<Ts>(a, &mut own.t, OPTIONS[..], o.options)
+  const t = &mut own.t
+  t.tags = o.tags
+  t.findsLatm = isSome(&findDemuxer(linkedSets(o.linked), "loas"))
+  const start = try begin(t, io, o.probeSize)
+  try say(t, o.file)
+  // The first look only finds the programs.
+  _ = io.trySeek(start)
+  try t.listenTo(SDT_PID, .Services)
+  try t.listenTo(PAT_PID, .Programs)
+  try t.listenTo(EIT_PID, .Events)
+  if let .Err(e) = handleAll(t, o.file, io, o.probeSize / @cast<i64>(t.packetSize)) { if (e.isKind(.OutOfMemory)) return .Err(e) }
+  t.guesses = true
+  o.file.mayGrow = true
+  _ = io.trySeek(start)
+  return AnyDemuxer.withFinder<Streams>(a, own)
+}
+
+fn openRaw(env: &Env, io: &mut Reader, o: &mut FileOpening) -> Result<AnyDemuxer, Error> {
+  const a = env.alloc
+  var own: Pieces = { try Ts.new(a) }
+  try setOptions<Ts>(a, &mut own.t, RAW_OPTIONS[..], o.options)
+  const t = &mut own.t
+  const start = try begin(t, io, o.probeSize)
+  try say(t, o.file)
+  var s = Stream.new(CodecParams.new(.Mpegts), { 1, 27000000 })
+  s.wrapBits = 60
+  // The time between two clocks of a PID gives the bit rate.
+  var b: [TS_PACKET]u8 = {}
+  var clockPid: Option<u32> = .None
+  var first: i64 = 0
+  var count: i64 = 0
+  while (true) {
+    try readPiece(t, o.file, io, b[..])
+    finishPiece(t, io)
+    const pid = (@cast<u32>(b[1]) << 8 | b[2]) & 0x1FFF
+    const isOther = match clockPid { .Some(p) => p != pid, .None => false, }
+    if (!isOther) if let .Some(c) = clockOf(b[..]) {
+      const isSecond = isSome(&clockPid)
+      clockPid = .Some(pid)
+      if (isSecond && c > first) {
+        t.clockStep = c - first
+        break
+      }
+      first = c
+    }
+    count++
+  }
+  t.clock = first - t.clockStep * (count - 1)
+  o.file.bitRate = 188i64 * 8 * 27000000 / t.clockStep
+  s.params.bitRate = o.file.bitRate
+  s.start = .Some(t.clock)
+  _ = try o.file.add(s)
+  _ = io.trySeek(start)
+  return AnyDemuxer.withFinder<Pieces>(a, own)
+}
+
+const FLAGS: u32 = DEMUXER_SHOWS_IDS | DEMUXER_TIME_JUMPS | DEMUXER_PREFERS_CODEC_RATE | DEMUXER_SEARCHES_FRAMES
+pub const MPEGTS_DEMUXER: DemuxerDesc = {
+  .name = "mpegts", .license = 0, .flags = FLAGS, .options = OPTIONS[..], .extensions = "", .probe = .Some(probe), .open = open
+}
+pub const MPEGTSRAW_DEMUXER: DemuxerDesc = {
+  .name = "mpegtsraw", .license = 0, .flags = FLAGS, .options = RAW_OPTIONS[..], .extensions = "", .probe = .None, .open = openRaw
+}
