@@ -1,0 +1,436 @@
+/*
+ * Copyright (C) 2024 Niklas Haas
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libswscale/cms.c (FFmpeg 9.1): what a color of one display is on another, whose primaries, white and brightness differ.
+import av_core { atan2F32, ColorPrimaries, ColorTransfer, cosF32, noMemory, Error, Rational, sinF32 }
+import color_math {
+  apply, asReal, compare, conesFromRgb, holds, isSameGamut, limited, Matrix, mixed, pqLight, pqSignal, rgbFromCones, smooth, whiteChange
+}
+import light { Curve, curveOf, Gamut, Primaries, primariesOf, toLight, toSignal }
+import std.collections.vec { Vec }
+import std.math.single
+import std.mem.allocator { SyncAllocRef }
+
+/// `SwsColor`: what a signal means.
+pub struct Look {
+  pub primaries: ColorPrimaries,
+  pub transfer: ColorTransfer,
+  /// What the picture was made on, which can be less than the primaries allow.
+  pub gamut: Gamut,
+  /// The light of black and of white, in nits.
+  pub least: Rational,
+  pub most: Rational,
+  /// The same for one picture, and its average. A denominator of 0 is for what is not known.
+  pub peak: Rational,
+  pub average: Rational,
+}
+
+/// `SwsIntent`.
+pub const INTENT_PERCEPTUAL: i32 = 0
+pub const INTENT_RELATIVE: i32 = 1
+pub const INTENT_SATURATION: i32 = 2
+pub const INTENT_ABSOLUTE: i32 = 3
+
+/// `SwsColorMap`.
+pub struct ColorMap { pub from: Look, pub to: Look, pub intent: i32 }
+
+/// `ff_sws_color_map_noop`.
+pub fn changesNothing(m: &ColorMap) -> bool {
+  if (m.from.primaries != m.to.primaries || m.from.transfer != m.to.transfer) return false
+  if (compare(m.from.least, m.to.least) != 0) return false
+  if (m.intent == INTENT_ABSOLUTE || m.intent == INTENT_RELATIVE) {
+    return holds(&m.to.gamut, &m.from.gamut) && compare(m.from.most, m.to.most) <= 0
+  }
+  return isSameGamut(&m.to.gamut, &m.from.gamut) && compare(m.from.most, m.to.most) == 0
+}
+
+// The numbers of cms.h.
+const KNEE_LEAST: f32 = 0.10
+const KNEE_MOST: f32 = 0.80
+const KNEE_USUAL: f32 = 0.40
+const ADAPTATION: f32 = 0.40
+const DEAD_ZONE: f32 = 0.30
+const CONTRAST: f32 = 0.50
+const SLOPE_TUNING: f32 = 1.50
+const SLOPE_OFFSET: f32 = 0.20
+const STRENGTH: f32 = 0.80
+const SOFT_KNEE: f32 = 0.70
+const CLIP_GAMMA: f32 = 1.80
+/// `maxDelta`.
+const STEP: f32 = 5e-5
+
+/// A color as intensity and two differences, `IPT`, and as intensity, chroma and hue, `ICh`.
+struct Ipt { i: f32, p: f32, t: f32 }
+struct Hued { i: f32, c: f32, h: f32 }
+
+fn hued(c: Ipt) -> Hued { return { c.i, single.sqrt(c.p * c.p + c.t * c.t), atan2F32(c.t, c.p) } }
+fn plain(c: Hued) -> Ipt { return { c.i, c.c * cosF32(c.h), c.c * sinF32(c.h) } }
+/// `hull`: about how far a gamut goes at an intensity.
+fn hull(i: f32) -> f32 { return ((i - 6.0f32) * i + 9.0f32) * i }
+
+/// `Gamut` of cms.c.
+struct Space {
+  conesOfCode: Matrix,
+  codeOfCones: Matrix,
+  contentOfCones: Matrix,
+  conesOfContent: Matrix,
+  curve: Curve,
+  average: f32,
+  framePeak: f32,
+  /// The ends as intensity.
+  first: f32,
+  last: f32,
+  /// The ends in nits.
+  least: f32,
+  most: f32,
+  white: [2]Rational,
+  /// The strongest color of the hue that is looked at.
+  peak: Hued,
+}
+
+/// `gamut_from_colorspace`.
+fn spaceOf(l: &Look) -> Result<Space, Error> {
+  const code = match primariesOf(l.primaries) { .Some(p) => p, .None => { return .Err(.InvalidArgument) } }
+  const curve = match curveOf(l.transfer) { .Some(c) => c, .None => { return .Err(.InvalidArgument) } }
+  const most = @cast<f32>(asReal(l.most))
+  const least = @cast<f32>(asReal(l.least))
+  const last = pqSignal(most)
+  return .Ok({
+    .conesOfCode = conesFromRgb(&code), .codeOfCones = rgbFromCones(&code),
+    .contentOfCones = rgbFromCones(&Primaries { .gamut = l.gamut, .white = code.white }),
+    .conesOfContent = conesFromRgb(&Primaries { .gamut = l.gamut, .white = code.white }), .curve = curve,
+    .average = l.average.den != 0 ? pqSignal(@cast<f32>(asReal(l.average))) : 0.0,
+    .framePeak = l.peak.den != 0 ? pqSignal(@cast<f32>(asReal(l.peak))) : last, .first = pqSignal(least), .last = last, .least = least,
+    .most = most, .white = code.white, .peak = { 0.0, 0.0, 0.0 },
+  })
+}
+
+/// `rgb2ipt`.
+fn iptOf(c: &[3]f32, m: &Matrix) -> Ipt {
+  const v = apply(m, c)
+  const l = pqSignal(v[0])
+  const n = pqSignal(v[1])
+  const s = pqSignal(v[2])
+  return {
+    0.4000f32 * l + 0.4000f32 * n + 0.2000f32 * s, 4.4550f32 * l - 4.8510f32 * n + 0.3960f32 * s,
+    0.8056f32 * l + 0.3572f32 * n - 1.1628f32 * s
+  }
+}
+
+fn conesOf(c: Ipt) -> [3]f32 {
+  return {
+    c.i + 0.0975689f32 * c.p + 0.205226f32 * c.t, c.i - 0.1138760f32 * c.p + 0.133217f32 * c.t, c.i + 0.0326151f32 * c.p - 0.676887f32 * c.t
+  }
+}
+fn rgbOfCones(v: &[3]f32, m: &Matrix) -> [3]f32 {
+  return apply(m, &[3]f32 { pqLight(v[0]), pqLight(v[1]), pqLight(v[2]) })
+}
+/// `ipt2rgb`.
+fn rgbOf(c: Ipt, m: &Matrix) -> [3]f32 { return rgbOfCones(&conesOf(c), m) }
+
+/// `ingamut`.
+fn isInside(c: Ipt, s: &Space) -> bool {
+  const v = conesOf(c)
+  if (v[0] < s.first || v[0] > s.last || v[1] < s.first || v[1] > s.last || v[2] < s.first || v[2] > s.last) return false
+  const least = s.least - 1e-4f32
+  const most = s.most + 1e-2f32
+  const rgb = rgbOfCones(&v, &s.contentOfCones)
+  return rgb[0] >= least && rgb[0] <= most && rgb[1] >= least && rgb[1] <= most && rgb[2] >= least && rgb[2] <= most
+}
+
+/// `desat_bounded`: the edge of a gamut for one intensity and hue, with a chroma from `least` to `most`.
+fn edge(i: f32, h: f32, least: f32, most: f32, s: &Space) -> Hued {
+  if (i <= s.first) return { s.first, 0.0, h }
+  if (i >= s.last) return { s.last, 0.0, h }
+  const step = i * STEP
+  var low = least
+  var high = most
+  var c: Hued = { i, (low + high) / 2.0f32, h }
+  while (true) {
+    const width = high - low
+    if (isInside(plain(c), s)) low = c.c
+    else high = c.c
+    c.c = (low + high) / 2.0f32
+    // For a very dark color `step` can be less than one bit of the chroma, and C then does not end.
+    if (!(high - low > step) || high - low == width) break
+  }
+  return c
+}
+
+/// `saturate`: the color of a hue with the most chroma.
+fn strongest(hue: f32, s: &Space) -> Hued {
+  const part: f32 = 0.6180339887498948
+  const rest: f32 = 0.38196601125010515
+  var low: Hued = { s.first, 0.0, hue }
+  var high: Hued = { s.last, 0.0, hue }
+  var d = high.i - low.i
+  var a = edge(low.i + rest * d, hue, 0.0, 0.5, s)
+  var b = edge(low.i + part * d, hue, 0.0, 0.5, s)
+  while (d > STEP) {
+    d *= part
+    if (a.c > b.c) {
+      high = b
+      b = a
+      a = edge(low.i + rest * d, hue, low.c - STEP, 0.5, s)
+    } else {
+      low = a
+      a = b
+      b = edge(low.i + part * d, hue, high.c - STEP, 0.5, s)
+    }
+  }
+  return a.c > b.c ? a : b
+}
+
+/// `softclip`.
+fn soft(value: f32, from: f32, to: f32) -> f32 {
+  if (to == 0.0) return 0.0
+  const j = SOFT_KNEE
+  const peak = from / to
+  const x = single.min(value / to, peak)
+  if (x <= j || peak <= 1.0) return value
+  const a = -j * j * (peak - 1.0f32) / (j * j - 2.0f32 * j + peak)
+  const b = (j * j - 2.0f32 * j * peak + peak) / single.max(1e-6f32, peak - 1.0f32)
+  const scale = (b * b + 2.0f32 * b * j + j * j) / (b - a)
+  return scale * (x + a) / (x + b) * to
+}
+
+/// `mix_exp`.
+fn along(c: Hued, x: f32, gamma: f32, base: f32) -> Hued { return { base + (c.i - base) * single.pow(x, gamma), c.c * x, c.h } }
+
+/// `clip_gamma`: brings a color into a gamut along a curve.
+fn clipped(c: Ipt, s: &Space) -> Ipt {
+  if (c.i <= s.first) return { s.first, 0.0, 0.0 }
+  if (isInside(c, s)) return c
+  const step = single.max(c.i * STEP, 1e-7f32)
+  const h = hued(c)
+  // `scale_gamma`.
+  const place = single.max((h.i - s.first) / (s.peak.i - s.first), 0.0)
+  const gamma = CLIP_GAMMA * single.pow(place, 3.0) * single.min(h.c / s.peak.c, 1.0)
+  var low: f32 = 0.0
+  var high: f32 = 1.0
+  var x: f32 = 0.5
+  while (true) {
+    if (isInside(plain(along(h, x, gamma, s.peak.i)), s)) low = x
+    else high = x
+    x = (low + high) / 2.0f32
+    if (!(high - low > step)) break
+  }
+  return plain(along(h, x, gamma, s.peak.i))
+}
+
+/// How intensity changes: the parts of `CmsCtx` that `tone_map_setup` sets.
+struct Tone {
+  isCurve: bool, qa: f32, qb: f32, qc: f32, pa: f32, pb: f32, from: f32, to: f32, scale: f32, offset: f32
+}
+
+/// `tone_map_setup`. `isFrame` takes the brightness of one picture.
+fn toneFor(from: &Space, to: &Space, intent: i32, isFrame: bool) -> Tone {
+  const toLeast = to.first
+  const toMost = to.last
+  const least = from.first
+  const most = isFrame ? from.framePeak : from.last
+  const average: f32 = isFrame ? from.average : 0.0
+  var t: Tone = {}
+  if (intent == INTENT_PERCEPTUAL) {
+    // `st2094_pick_knee`.
+    const knee = limited(
+      average != 0.0 ? average : mixed(least, most, KNEE_USUAL), mixed(least, most, KNEE_LEAST), mixed(least, most, KNEE_MOST)
+    )
+    const target = (knee - least) / (most - least)
+    const tuning = smooth(KNEE_MOST, KNEE_USUAL, target) * smooth(KNEE_LEAST, KNEE_USUAL, target)
+    const toKnee = limited(
+      mixed(knee, mixed(toLeast, toMost, target), mixed(1.0, ADAPTATION, tuning)), mixed(toLeast, toMost, KNEE_LEAST),
+      mixed(toLeast, toMost, KNEE_MOST)
+    )
+    const ratio = limited(SLOPE_TUNING * (most / toMost - 1.0f32), SLOPE_OFFSET, 1.0f32 + SLOPE_OFFSET)
+    const slope = single.pow((toKnee - toLeast) / (knee - least), (1.0f32 - CONTRAST) * ratio)
+    const inLeast = least - knee
+    const inMost = most - knee
+    const outLeast = toLeast - toKnee
+    const outMost = toMost - toKnee
+    const d = 2.0f32 * inMost * inMost
+    t.isCurve = true
+    t.pa = (outLeast - slope * inLeast) / (inLeast * inLeast)
+    t.pb = slope
+    t.qa = (slope * inMost - outMost) / (inMost * d)
+    t.qb = -3.0f32 * (slope * inMost - outMost) / d
+    t.qc = slope
+    t.from = knee
+    t.to = toKnee
+  } else if (intent == INTENT_SATURATION) {
+    t.scale = (toMost - toLeast) / (most - least)
+    t.offset = toLeast - least * t.scale
+  } else if (intent == INTENT_RELATIVE) {
+    t.scale = most / (most - least) / (toMost / (toMost - toLeast))
+    t.offset = toLeast - least * t.scale
+  } else t.scale = 1.0
+  return t
+}
+
+/// `tone_map_apply`.
+fn toned(t: &Tone, c: Ipt) -> Ipt {
+  var i = c.i
+  if (t.isCurve) {
+    i -= t.from
+    i = i > 0.0 ? ((t.qa * i + t.qb) * i + t.qc) * i : (t.pa * i + t.pb) * i
+    i += t.to
+  } else i = t.scale * i + t.offset
+  const less = single.min(c.i / i, hull(i) / hull(c.i))
+  return { i, c.p * less, c.t * less }
+}
+
+/// `CmsCtx`.
+struct Work { from: Space, middle: Space, to: Space, white: Matrix, tone: Tone, intent: i32 }
+
+impl Work {
+  fn new(m: &ColorMap) -> Result<Work, Error> {
+    const from = try spaceOf(&m.from)
+    const to = try spaceOf(&m.to)
+    var white: Matrix = {}
+    if (m.intent == INTENT_ABSOLUTE) white = whiteChange(&m.to.gamut, &to.white, &from.white)
+    // The space between the change of brightness and that of the gamut.
+    var middle = from
+    middle.least = to.least
+    middle.most = to.most
+    middle.first = to.first
+    middle.last = to.last
+    return .Ok({
+      .from = from, .middle = middle, .to = to, .tone = toneFor(&from, &to, m.intent, false), .intent = m.intent,
+      .white = white,
+    })
+  }
+
+  /// `update_hue_peaks`.
+  fn setHue(self: &mut Self, p: f32, t: f32) {
+    if (self.intent == INTENT_SATURATION) return
+    const hue = atan2F32(t, p)
+    if (self.intent == INTENT_PERCEPTUAL) self.middle.peak = strongest(hue, &self.middle)
+    self.to.peak = strongest(hue, &self.to)
+  }
+
+  /// `perceptual`, `relative`, `saturation` and `absolute`: `adapt_colors`.
+  fn adapt(self: &Self, given: Ipt) -> Ipt {
+    const to = &self.to
+    if (self.intent == INTENT_RELATIVE) return clipped(given, to)
+    if (self.intent == INTENT_ABSOLUTE) {
+      return clipped(iptOf(&apply(&self.white, &rgbOf(given, &to.codeOfCones)), &to.conesOfCode), to)
+    }
+    const mapped = iptOf(&rgbOf(given, &self.middle.contentOfCones), &to.conesOfContent)
+    if (self.intent == INTENT_SATURATION) return mapped
+    const chroma = hued(given).c / single.max(self.middle.peak.c, to.peak.c)
+    const k = smooth(DEAD_ZONE, 1.0, chroma) * STRENGTH
+    var c = rgbOf({
+      mixed(given.i, mapped.i, k), mixed(given.p, mapped.p, k), mixed(given.t, mapped.t, k)
+    }, &to.contentOfCones)
+    const most = single.max(c[0], single.max(c[1], c[2]))
+    for (var i: usize = 0; i < 3; i++) c[i] = single.max(soft(c[i], most, to.most), to.least)
+    return iptOf(&c, &to.conesOfContent)
+  }
+
+  fn signal(self: &Self, c: Ipt) -> Color16 {
+    const rgb = rgbOf(c, &self.to.codeOfCones)
+    var v: [3]f64 = { @cast<f64>(rgb[0]), @cast<f64>(rgb[1]), @cast<f64>(rgb[2]) }
+    toSignal(self.to.curve, @cast<f64>(self.to.most), @cast<f64>(self.to.least), &mut v)
+    return {
+      part16(@cast<f32>(v[0])), part16(@cast<f32>(v[1])), part16(@cast<f32>(v[2]))
+    }
+  }
+
+  /// The color of a place of the first table.
+  fn source(self: &Self, r: f32, g: f32, b: f32) -> Ipt {
+    var v: [3]f64 = { @cast<f64>(r), @cast<f64>(g), @cast<f64>(b) }
+    toLight(self.from.curve, @cast<f64>(self.from.most), @cast<f64>(self.from.least), &mut v)
+    return iptOf(&[3]f32 { @cast<f32>(v[0]), @cast<f32>(v[1]), @cast<f32>(v[2]) }, &self.from.conesOfCode)
+  }
+}
+
+/// `v3u16_t` and `v2u16_t`.
+pub struct Color16 { pub x: u16, pub y: u16, pub z: u16 }
+pub struct Tone16 { pub light: u16, pub chroma: u16 }
+
+/// A number in C that is too large for an `int` becomes the least one.
+fn whole(x: f32) -> u16 {
+  if (!(x > 0.0 && x < 2147483648.0f32)) return 0
+  const v = @cast<i32>(x)
+  return v > 65535 ? 65535 : @cast<u16>(v)
+}
+/// `round_unorm16` and `round_pt16`.
+fn part16(x: f32) -> u16 { return whole(x * 65535.0f32 + 0.5f32) }
+fn difference16(x: f32) -> u16 { return whole(x * 65536.0f32 + 0.5f32) }
+
+/// `generate_slice` without an output table: from a signal to a signal. Red is the fastest, and there are `size` steps for each color.
+pub fn fillStatic(a: SyncAllocRef, m: &ColorMap, size: usize) -> Result<Vec<Color16>, Error> {
+  var work = try Work.new(m)
+  var out = try (Vec<Color16>.withCapacity(a.asAllocRef(), size * size * size) |> Result.mapErr(noMemory))
+  const scale = 1.0f32 / @cast<f32>(size - 1)
+  for (var b: usize = 0; b < size; b++) for (var g: usize = 0; g < size; g++) for (var r: usize = 0; r < size; r++) {
+    const c = work.source(scale * @cast<f32>(r), scale * @cast<f32>(g), scale * @cast<f32>(b))
+    work.setHue(c.p, c.t)
+    _ = try (out.push(work.signal(work.adapt(toned(&work.tone, c)))) |> Result.mapErr(noMemory))
+  }
+  return .Ok(out)
+}
+
+/// `generate_slice` with one: from a signal to intensity and differences.
+pub fn fillInput(a: SyncAllocRef, m: &ColorMap, size: usize) -> Result<Vec<Color16>, Error> {
+  const work = try Work.new(m)
+  var out = try (Vec<Color16>.withCapacity(a.asAllocRef(), size * size * size) |> Result.mapErr(noMemory))
+  const scale = 1.0f32 / @cast<f32>(size - 1)
+  const by = 1.0f32 / (work.from.last - work.from.first)
+  const offset = -work.from.first * by
+  for (var b: usize = 0; b < size; b++) for (var g: usize = 0; g < size; g++) for (var r: usize = 0; r < size; r++) {
+    const c = work.source(scale * @cast<f32>(r), scale * @cast<f32>(g), scale * @cast<f32>(b))
+    _ = try (out.push({
+      part16(by * c.i + offset), difference16(c.p + 0.5f32), difference16(c.t + 0.5f32)
+    }) |> Result.mapErr(noMemory))
+  }
+  return .Ok(out)
+}
+
+/// The rest of `generate_slice`: from there to a signal. Intensity is the fastest and has `count` steps, the others have `size`.
+pub fn fillOutput(a: SyncAllocRef, m: &ColorMap, count: usize, size: usize) -> Result<Vec<Color16>, Error> {
+  var work = try Work.new(m)
+  var out = try (Vec<Color16>.withCapacity(a.asAllocRef(), count * size * size) |> Result.mapErr(noMemory))
+  const scale = 1.0f32 / @cast<f32>(size - 1)
+  const by = (work.middle.last - work.middle.first) / @cast<f32>(count - 1)
+  for (var t: usize = 0; t < size; t++) for (var p: usize = 0; p < size; p++) {
+    const c: Ipt = { 0.0, scale * @cast<f32>(p) - 0.5f32, scale * @cast<f32>(t) - 0.5f32 }
+    work.setHue(c.p, c.t)
+    for (var i: usize = 0; i < count; i++) {
+      _ = try (out.push(work.signal(work.adapt({ by * @cast<f32>(i) + work.middle.first, c.p, c.t }))) |> Result.mapErr(noMemory))
+    }
+  }
+  return .Ok(out)
+}
+
+/// `ff_sws_tone_map_generate`.
+pub fn fillTone(m: &ColorMap, out: &mut [Tone16]) -> Result<void, Error> {
+  const from = try spaceOf(&m.from)
+  const to = try spaceOf(&m.to)
+  const tone = toneFor(&from, &to, m.intent, true)
+  const scale = (from.last - from.first) / @cast<f32>(out.len - 1)
+  const by = 1.0f32 / (to.last - to.first)
+  const offset = -to.first * by
+  for (var i: usize = 0; i < out.len; i++) {
+    const c = toned(&tone, { scale * @cast<f32>(i) + from.first, 1.0, 0.0 })
+    out[i] = { part16(by * c.i + offset), whole(c.p * 32768.0f32 + 0.5f32) }
+  }
+  return .Ok()
+}
