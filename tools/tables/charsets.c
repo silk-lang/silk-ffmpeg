@@ -5,7 +5,7 @@
 /* The character that `n` bytes of a set stand for, or 0. */
 static unsigned convert(const char *set, unsigned char *bytes, size_t n)
 {
-  unsigned char out[8] = {0};
+  unsigned char out[8] = { 0 };
   char *from = (char *)bytes, *to = (char *)out;
   size_t left = 2;
   iconv_t cd = iconv_open("UCS-2BE", set);
