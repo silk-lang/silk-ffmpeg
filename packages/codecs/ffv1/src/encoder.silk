@@ -20,21 +20,22 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
-// Port of libavcodec/ffv1enc.c, ffv1enc.h and ffv1.c (FFmpeg 9.1), without its two passes.
+// Port of libavcodec/ffv1enc.c, ffv1enc.h and ffv1.c (FFmpeg 9.1). The two passes are in `two_passes.silk`.
 //! The encoder: what a file is like, its headers, and pictures from slices that are coded side by side.
 import av_bits { BigEndian, BitWriter, RangeEncoder }
 import av_core {
-  AnyEncoder, Buffer, CodecParams, ColorRange, copyBytes, Encoder, ENCODER_DELAY, ENCODER_ENDS, ENCODER_FRAME_DURATION, EncoderDesc, EncoderOpening, Env, Error,
-  forEachOf, Frame, noMemory, OptionDesc, Packet, PACKET_KEY, PacketSink, PixelFormat, pixelInfo, setOptions, VideoFrame
+  AnyEncoder, Buffer, CodecParams, ColorRange, copyBytes, Encoder, ENCODER_DELAY, ENCODER_ENDS, ENCODER_FRAME_DURATION, EncoderDesc, EncodeSettings, EncoderOpening, Env, Error,
+  FIRST_PASS, forEachOf, Frame, noMemory, OptionDesc, Packet, PACKET_KEY, PacketSink, PixelFormat, pixelInfo, SECOND_PASS, setOptions, signExtend, Statistics, VideoFrame
 }
 import av_hash { crc, CrcId }
 import header {
-  CODER_RANGE, CODER_RANGE_CUSTOM, CODER_RICE, FRESH, Header, MAX_SLICES, QuantTable, SymbolStates, USUAL_STATES
+  CODER_RANGE, CODER_RANGE_CUSTOM, CODER_RICE, CONTEXT_SIZE, FRESH, Header, MAX_SLICES, QuantTable, SymbolStates, USUAL_STATES
 }
 import line_writer { putSignedSymbol, putSymbol, Target }
 import remap_writer { LAST_OPTIMIZER }
 import slice { Slice }
 import slice_writer { Colors, encodeSlice, Job, Workspace }
+import two_passes { readCounts, startCounts, writeCounts }
 import std.collections.vec { Vec }
 import std.encoding.endian { writeU32Le }
 import std.mem.allocator { SyncAllocRef }
@@ -123,6 +124,9 @@ owned struct Ffv1Encoder {
   /// Where the slices are written before they are put together. It has the size that C takes, since that decides what fits.
   room: Vec<u8>,
   workspaces: Vec<Workspace>,
+  /// `gob_count`, and what the first pass says at its end.
+  groups: u32,
+  statistics: Vec<u8>,
 }
 
 fn addLevels(t: &mut QuantTable, i: usize, starts: &[u8]) {
@@ -244,8 +248,11 @@ fn describe(h: &mut Header, format: PixelFormat, depth: u32, remap: &mut i32) ->
 }
 
 /// The first half of `ff_ffv1_encode_init`: the version, checksums and tables.
-fn choose(h: &mut Header, s: &Settings, slices: u32, isExperimental: bool) -> Result<void, Error> {
-  if (slices > 1 && h.version < 2) h.version = 2
+fn choose(h: &mut Header, s: &Settings, all: &EncodeSettings) -> Result<void, Error> {
+  const slices = all.slices
+  if ((slices > 1 || all.passes != 0) && h.version < 2) h.version = 2
+  // "2 Pass mode is not possible with golomb coding".
+  if (all.passes != 0 && h.coder == CODER_RICE) return .Err(.InvalidArgument)
   if (slices == 0 && s.level < 0 && @cast<u64>(h.width) * h.height > 720 * 576 && h.version < 2) h.version = 2
   if (s.level <= 0 && h.version == 2) h.version = 3
   if (s.level >= 0 && s.level <= 4) {
@@ -259,7 +266,7 @@ fn choose(h: &mut Header, s: &Settings, slices: u32, isExperimental: bool) -> Re
     h.checksum = 0x7A8C4079
   }
   h.hasChecksums = ec != 0
-  if ((h.version == 2 || h.version > 3) && !isExperimental) return .Err(.InvalidData)
+  if ((h.version == 2 || h.version > 3) && !all.isExperimental) return .Err(.InvalidData)
   h.fullVersion = h.version << 16 | (h.version == 3 ? 4 : h.version == 4 ? 10 : 0)
   for (var i: usize = 1; i < 256; i++) h.transitions[i] = h.coder == CODER_RANGE_CUSTOM ? CUSTOM[i] : USUAL_STATES.one[i]
 
@@ -292,12 +299,18 @@ fn putTransitions(h: &Header, c: &mut RangeEncoder, s: &mut SymbolStates) {
   for (var i: usize = 1; i < 256; i++) putSignedSymbol(c, s, @cast<i32>(h.transitions[i]) - USUAL_STATES.one[i])
 }
 
+/// The room that C takes for the extradata.
+const MOST_EXTRA: usize = 10004 + (11 * 11 * 5 * 5 * 5 + 11 * 11 * 11) * CONTEXT_SIZE
+
 /// `ff_ffv1_write_extradata`.
 fn globalHeader(a: SyncAllocRef, h: &Header) -> Result<Buffer, Error> {
-  var bytes: [10004]u8 = {}
+  var all = Vec<u8>.new(a.asAllocRef())
+  _ = try (all.pushRepeated(0u8, MOST_EXTRA) |> Result.mapErr(noMemory))
+  const bytes = all.asMutSlice()
   var n: usize = 0
+
   {
-    var c = RangeEncoder.new(bytes[..10000], &USUAL_STATES)
+    var c = RangeEncoder.new(bytes[..MOST_EXTRA - 4], &USUAL_STATES)
     var s = FRESH
     putSymbol(&mut c, &mut s, h.version)
     if (h.version > 2) putSymbol(&mut c, &mut s, h.fullVersion & 0xFFFF)
@@ -314,8 +327,19 @@ fn globalHeader(a: SyncAllocRef, h: &Header) -> Result<Buffer, Error> {
     putSymbol(&mut c, &mut s, h.slicesY - 1)
     putSymbol(&mut c, &mut s, @cast<i32>(h.tables.len()))
     for (var i: usize = 0; i < h.tables.len(); i++) putTable(&mut c, &h.tables.asSlice()[i])
-    // No table has states to start from. They come from a first pass.
-    for (var i: usize = 0; i < h.tables.len(); i++) c.put(&mut s.at[0], false)
+    var deep: [CONTEXT_SIZE]SymbolStates = {}
+    for (var k: usize = 0; k < CONTEXT_SIZE; k++) deep[k] = FRESH
+    for (var i: usize = 0; i < h.tables.len(); i++) {
+      const starts: &[SymbolStates] = i < h.starts.len() ? h.starts.asSlice()[i].asSlice() : {}
+      c.put(&mut s.at[0], starts.len != 0)
+      for (var j: usize = 0; j < starts.len; j++) {
+        for (var k: usize = 0; k < CONTEXT_SIZE; k++) {
+          const guess = j != 0 ? starts[j - 1].at[k] : 128
+          putSignedSymbol(&mut c, &mut deep[k], signExtend(@cast<u32>(starts[j].at[k]) - guess, 8))
+        }
+      }
+    }
+
     if (h.version > 2) {
       putSymbol(&mut c, &mut s, h.checksum != 0 ? 2 : @cast<i32>(h.hasChecksums))
       putSymbol(&mut c, &mut s, @cast<i32>(h.isIntra))
@@ -324,7 +348,7 @@ fn globalHeader(a: SyncAllocRef, h: &Header) -> Result<Buffer, Error> {
     n = c.finish(0)
   }
   const sum = checksumOf(h, bytes[..n])
-  writeU32Le(bytes[..], n, sum)
+  writeU32Le(bytes, n, sum)
   return Buffer.from(a, bytes[..n + 4])
 }
 
@@ -347,7 +371,8 @@ fn open(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> {
   if (h.bits == 32 && s.remapOptimizer > LAST_OPTIMIZER) return .Err(.PatchWelcome)
   const gop = o.settings.gop == -1 ? USUAL_GOP : o.settings.gop
   h.isIntra = gop < 2
-  try choose(&mut h, &s, o.settings.slices, o.settings.isExperimental)
+  try choose(&mut h, &s, &o.settings)
+  if ((o.settings.passes & SECOND_PASS) != 0) try readCounts(o.alloc, &mut h, o.statistics)
   if (h.version > 1) {
     try chooseSlices(&mut h, o.settings.slices)
     params.extradata = .Some(try globalHeader(o.alloc, &h))
@@ -356,12 +381,17 @@ fn open(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> {
   var slices = Vec<Slice>.new(a)
   for (var i = 0; i < h.slicesX * h.slicesY; i++) {
     var one = Slice.new(o.alloc, &h, i)
-    for (var p: usize = 0; p < h.planeCount; p++) try one.setTable(&h, p, @cast<u32>(s.context))
+    for (var p: usize = 0; p < h.planeCount; p++) {
+      try one.setTable(&h, p, @cast<u32>(s.context))
+      if ((o.settings.passes & FIRST_PASS) != 0) try startCounts(&mut one.contexts[p])
+    }
+
     _ = try (slices.push(one) |> Result.mapErr(noMemory))
   }
-  return AnyEncoder.new<Ffv1Encoder>(o.alloc, {
+  return AnyEncoder.withStatistics<Ffv1Encoder>(o.alloc, {
     .params = params, .header = h, .slices = slices, .colors = colors, .remap = remap, .optimizer = @cast<usize>(s.remapOptimizer), .gop = gop,
     .count = 0, .room = Vec<u8>.new(a), .workspaces = Vec<Workspace>.new(a),
+    .groups = 0, .statistics = Vec<u8>.new(a),
   })
 }
 
@@ -534,12 +564,35 @@ impl Encoder for Ffv1Encoder {
         at += end
       }
     }
-    if (isKey) p.flags |= PACKET_KEY
+    if (isKey) {
+      p.flags |= PACKET_KEY
+      self.groups++
+    }
+
     self.count++
     return out.packet(p)
   }
 
-  fn drain(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> { return .Ok() }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const all = self.slices.asMutSlice()
+    const first = &mut all[0].contexts[0]
+    if (first.counts.len() == 0) return .Ok()
+    // `rc_stat` and `rc_stat2` of all slices.
+    var sum = Vec<u64>.new(env.alloc.asAllocRef())
+    _ = try (sum.pushRepeated(0u64, first.counts.len()) |> Result.mapErr(noMemory))
+    const to = sum.asMutSlice()
+    for (var i: usize = 0; i < all.len; i++) {
+      for (var p: usize = 0; p < self.header.planeCount; p++) {
+        const n = all[i].contexts[p].counts.asSlice()
+        for (var k: usize = 0; k < n.len && k < to.len; k++) to[k] += n[k]
+      }
+    }
+    self.statistics = try writeCounts(env.alloc, &self.header, to, all[0].contexts[0].table, self.groups)
+    return .Ok()
+  }
+}
+impl Statistics for Ffv1Encoder {
+  fn statistics(self: &Self) -> &[u8] { return self.statistics.asSlice() }
 }
 
 /// The headers cannot say that the range is full.
