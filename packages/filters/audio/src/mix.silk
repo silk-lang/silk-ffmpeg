@@ -1,0 +1,316 @@
+/*
+ * Audio Mix Filter
+ * Copyright (c) 2012 Justin Ruggles <justin.ruggles@gmail.com>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavfilter/af_amix.c (FFmpeg 9.1), without its commands.
+//! `amix`: the sum of several inputs. When one of them ends the others become louder, slowly.
+import av_core {
+  AnyFilter, AudioFrame, Env, Error, Fifo, Filter, FilterCreation, FilterDesc, FilterSetup, FormatQuery, isPlanar, Link, noMemory, OptionDesc,
+  packedFormat, Pads, parseQuantity, rescaleTime, SampleFormat, setOptions
+}
+import av_graph { newSound, ONE_AUDIO }
+import common { soundOf }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+
+struct MixOptions {
+  inputs: i32, duration: i32, dropout: f32, weights: Option<Vec<u8>>, normalize: bool
+}
+const OPTIONS: [8]OptionDesc = {
+  {
+    .name = "inputs", .kind = .Int, .usual = .Number(2), .min = 1.0, .max = 32767.0, .help = "Number of inputs."
+  },
+  {
+    .name = "duration", .kind = .Int, .max = 2.0, .unit = "duration", .help = "How to determine the end-of-stream."
+  },
+  {
+    .name = "longest", .kind = .Constant, .unit = "duration", .help = "Duration of longest input."
+  },
+  {
+    .name = "shortest", .kind = .Constant, .usual = .Number(1), .unit = "duration", .help = "Duration of shortest input."
+  },
+  {
+    .name = "first", .kind = .Constant, .usual = .Number(2), .unit = "duration", .help = "Duration of first input."
+  },
+  {
+    .name = "dropout_transition", .field = "dropout", .kind = .Float, .usual = .Real(2.0), .max = 2147483647.0, .help = "Transition time, in seconds, for volume renormalization when an input stream ends."
+  },
+  {
+    .name = "weights", .kind = .Text, .usual = .Text("1 1"), .isRuntime = true, .help = "Set weight for each input."
+  },
+  {
+    .name = "normalize", .kind = .Bool, .usual = .Number(1), .isRuntime = true, .help = "Scale inputs"
+  },
+}
+pub const AMIX_FILTER: FilterDesc = {
+  .name = "amix", .license = 0, .flags = 0, .inputs = {}, .outputs = ONE_AUDIO[..], .options = OPTIONS[..], .inOrder = {}, .open = open
+}
+const SHORTEST: i32 = 1
+const FIRST: i32 = 2
+
+/// `AVAudioFifo`: the samples of an input that wait. `gone` samples of the first frame are used.
+owned struct Input {
+  frames: Fifo<AudioFrame>,
+  gone: u32,
+  count: u32,
+  isOn: bool,
+  isOver: bool,
+  weight: f32,
+  norm: f32,
+  scale: f32,
+}
+/// `FrameInfo`: the frames of the first input as they came, for the times of the output.
+struct Info { samples: u32, pts: Option<i64> }
+
+owned struct Mix {
+  options: MixOptions,
+  inputs: Vec<Input>,
+  sum: f32,
+  rate: f32,
+  next: Option<i64>,
+  infos: Fifo<Info>,
+  /// The samples of all `infos`.
+  listed: u32,
+}
+
+fn absolute(v: f32) -> f32 { return v >= 0.0f32 ? v : -v }
+
+fn open(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
+  var o: MixOptions = {}
+  try setOptions(c.alloc, &mut o, OPTIONS[..], c.options)
+  var inputs = Vec<Input>.new(c.alloc.asAllocRef())
+  var sum: f32 = 0.0f32
+  {
+    // `parse_weights`: the last weight is that of all inputs behind it.
+    const s: &[u8] = match &o.weights { .Some(t) => t.asSlice(), .None => "", }
+    var at: usize = 0
+    var weight: f32 = 1.0f32
+    var isMore = true
+    for (var i: i32 = 0; i < o.inputs; i++) {
+      if (isMore) {
+        const n = parseQuantity(s[at..]) |> Result.unwrapOr({ 0.0, 0 })
+        weight = @cast<f32>(n.value)
+        at += n.used
+        isMore = at < s.len
+        if (isMore) at++
+      }
+      sum += absolute(weight)
+      _ = try (c.inputs.push(.Audio) |> Result.mapErr(noMemory))
+      _ = try (inputs.push({ Fifo<AudioFrame>.new(c.alloc), 0, 0, true, false, weight, 0.0f32, 0.0f32 }) |> Result.mapErr(noMemory))
+    }
+  }
+  return AnyFilter.active<Mix>(c.alloc, { o, inputs, sum, 0.0f32, .None, Fifo<Info>.new(c.alloc), 0 })
+}
+
+impl Input {
+  /// Adds `count` samples, times the scale, to `out`.
+  fn addTo<T>(self: &mut Self, out: &mut AudioFrame, count: u32) -> Result<void, Error> {
+    const channels: usize = isPlanar(out.format) ? 1 : out.layout.channels
+    var done: u32 = 0
+    while (done < count) {
+      const f = match self.frames.at(0) { .Some(f) => f, .None => { return .Err(.InvalidArgument) }, }
+      const left = f.samples - self.gone
+      const n = left < count - done ? left : count - done
+      const factor = @cast<T>(self.scale)
+      const length = @cast<usize>(n) * channels
+      for (var p: u32 = 0; p < out.planeCount(); p++) {
+        const from = f.plane(p)[self.gone * channels * Type.sizeOf<T>()..][..length * Type.sizeOf<T>()]
+        if let .Some(b) = out.planeMut(p) {
+          const to = b[done * channels * Type.sizeOf<T>()..][..length * Type.sizeOf<T>()]
+          // SAFETY: both slices have `length` samples, and planes are aligned.
+          const o: &mut [T] = unsafe { { .ptr = @cast<*T>(to.ptr), .len = length } }
+          const s: &[T] = unsafe { { .ptr = @cast<*const T>(from.ptr), .len = length } }
+          for (var i: usize = 0; i < length; i++) o[i] += s[i] * factor
+        }
+      }
+      done += n
+      self.gone += n
+      if (n == left) {
+        _ = self.frames.pop()
+        self.gone = 0
+      }
+    }
+    self.count -= count
+    return .Ok()
+  }
+}
+
+impl Mix {
+  /// `calculate_scales`.
+  fn updateScales(self: &mut Self, count: u32) {
+    const all = self.inputs.asMutSlice()
+    var sum: f32 = 0.0f32
+    for (var i: usize = 0; i < all.len; i++) if (all[i].isOn) sum += absolute(all[i].weight)
+    for (var i: usize = 0; i < all.len; i++) {
+      const s = &mut all[i]
+      if (!s.isOn) {
+        s.scale = 0.0f32
+        continue
+      }
+      const w = absolute(s.weight)
+      if (s.norm > sum / w) {
+        s.norm -= self.sum / w / @cast<f32>(@cast<i32>(all.len)) * @cast<f32>(@cast<i32>(count)) / (self.options.dropout * self.rate)
+        s.norm = s.norm > sum / w ? s.norm : sum / w
+      }
+      const sign: f32 = s.weight > 0.0f32 ? 1.0f32 : -1.0f32
+      s.scale = self.options.normalize ? 1.0f32 / s.norm * sign : w
+    }
+  }
+
+  /// `frame_list_remove_samples`.
+  fn forget(self: &mut Self, count: u32) -> Result<void, Error> {
+    if (count >= self.listed) {
+      self.infos.clear()
+      self.listed = 0
+      return .Ok()
+    }
+    self.listed -= count
+    var left = count
+    while (left > 0) {
+      const info = match self.infos.pop() { .Some(i) => i, .None => { return .Ok() }, }
+      if (info.samples > left) {
+        return self.infos.unpop({
+          info.samples - left, match info.pts { .Some(t) => .Some(t + left), .None => .None, }
+        })
+      }
+      left -= info.samples
+    }
+    return .Ok()
+  }
+
+  /// `output_frame`.
+  fn output(self: &mut Self, env: &Env, pads: &mut dyn Pads) -> Result<void, Error> {
+    var count: u32 = 0x7FFFFFFF
+    const seen = self.inputs.asSlice()
+    if (seen[0].isOn) {
+      var pts: Option<i64> = .None
+      count = 0
+      if let .Some(i) = self.infos.at(0) {
+        count = i.samples
+        pts = i.pts
+      }
+      for (var i: usize = 1; i < seen.len; i++) {
+        if (!seen[i].isOn || seen[i].count >= count) continue
+        if (!seen[i].isOver) return .Ok()
+        count = seen[i].count
+      }
+      self.next = pts
+    } else {
+      for (var i: usize = 1; i < seen.len; i++) if (seen[i].isOn && seen[i].count < count) count = seen[i].count
+      if (count == 0x7FFFFFFF) {
+        pads.end(0, { .EndOfFile, self.next })
+        return .Ok()
+      }
+    }
+    try self.forget(count)
+    self.updateScales(count)
+    if (count == 0) return .Ok()
+    const l: Link = *pads.output(0)
+    var out = try newSound(env.alloc, &l, count)
+    const all = self.inputs.asMutSlice()
+    for (var i: usize = 0; i < all.len; i++) {
+      if (!all[i].isOn) continue
+      if (packedFormat(l.sampleFormat) == SampleFormat.Flt) try all[i].addTo<f32>(&mut out, count)
+      else try all[i].addTo<f64>(&mut out, count)
+    }
+    out.pts = self.next
+    out.duration = count
+    if let .Some(t) = self.next { self.next = .Some(t + count) }
+    return pads.give(0, .Audio(out))
+  }
+
+  /// `request_samples`: asks the first of the other inputs that has too few.
+  fn request(self: &mut Self, env: &Env, given: u32, pads: &mut dyn Pads) -> Result<void, Error> {
+    const least = given == 1 && self.options.duration == FIRST ? self.inputs.asSlice()[0].count : given
+    for (var i: u32 = 1; i < self.inputs.len(); i++) {
+      const s = &self.inputs.asSlice()[i]
+      if (!s.isOn || s.isOver || s.count >= least) continue
+      pads.ask(i)
+      return .Ok()
+    }
+    return self.output(env, pads)
+  }
+}
+
+impl Filter for Mix {
+  fn formats(self: &mut Self, q: &mut dyn FormatQuery) -> Result<bool, Error> {
+    const all: [4]i32 = { 3, 8, 4, 9 }
+    try q.allow(.Common, .Samples, all[..])
+    return .Ok(true)
+  }
+  fn configure(self: &mut Self, env: &Env, i: u32, links: &mut dyn FilterSetup) -> Result<void, Error> {
+    const l = links.output(0)
+    l.timeUnit = { 1, @cast<i32>(l.sampleRate) }
+    self.rate = @cast<f32>(l.sampleRate)
+    const all = self.inputs.asMutSlice()
+    for (var k: usize = 0; k < all.len; k++) all[k].norm = self.sum / absolute(all[k].weight)
+    self.updateScales(0)
+    return .Ok()
+  }
+  fn activate(self: &mut Self, env: &Env, pads: &mut dyn Pads) -> Result<void, Error> {
+    const inputs = pads.inputCount()
+    if let .Some(e) = pads.refused(0) {
+      for (var i: u32 = 0; i < inputs; i++) pads.refuse(i, e)
+      return .Ok()
+    }
+    for (var i: u32 = 0; i < inputs; i++) {
+      const f = match soundOf(pads.take(i)) { .Some(f) => f, .None => { continue }, }
+      if (i == 0) {
+        var t: Option<i64> = .None
+        if let .Some(x) = f.pts {
+          t = rescaleTime(x, pads.input(0).timeUnit, pads.output(0).timeUnit, .NearInf)
+        }
+        try self.infos.push({ f.samples, t })
+        self.listed += f.samples
+      }
+      const s = &mut self.inputs.asMutSlice()[i]
+      s.count += f.samples
+      if (f.samples != 0) try s.frames.push(f)
+      try self.output(env, pads)
+    }
+    for (var i: u32 = 0; i < inputs; i++) {
+      const e = match pads.ended(i) { .Some(e) => e, .None => { continue }, }
+      if (!e.reason.isKind(.EndOfFile)) continue
+      const s = &mut self.inputs.asMutSlice()[i]
+      s.isOver = true
+      if (s.count != 0) continue
+      s.isOn = false
+      if (inputs == 1) {
+        pads.end(0, e)
+        return .Ok()
+      }
+    }
+    var active: u32 = 0
+    for (var i: usize = 0; i < inputs; i++) if (self.inputs.asSlice()[i].isOn) active++
+    const isFirstOn = self.inputs.asSlice()[0].isOn
+    if (active == 0 || self.options.duration == FIRST && !isFirstOn || self.options.duration == SHORTEST && active != inputs) {
+      pads.end(0, { .EndOfFile, self.next })
+      return .Ok()
+    }
+    if (!pads.isWanted(0)) return .Ok()
+    if (!isFirstOn) return self.request(env, 1, pads)
+    if let .Some(i) = self.infos.at(0) {
+      const least = i.samples
+      return self.request(env, least, pads)
+    }
+    pads.ask(0)
+    return .Ok()
+  }
+}

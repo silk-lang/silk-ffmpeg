@@ -1,0 +1,1027 @@
+/*
+ * Copyright (C) 2001-2012 Michael Niedermayer <michaelni@gmx.at>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libswscale/output.c (FFmpeg 9.1): from lines of numbers with 15 or 19 bits, each with its taps, to a row of a picture.
+//
+// C has three functions for each packed format: for one line, for two, and for any number. Here `weigh` makes numbers of the same
+// size from all of them, with the rounding that the function of C has, and then one function writes the pixels.
+import av_core {
+  clip, clipI16, clipSigned, clipU8, clipUnsigned, Error, isSome, PixelFormat
+}
+import dither { DITHER_2X2_4, DITHER_2X2_8, DITHER_4X4_16, DITHER_8X8_220, DITHER_8X8_32, DITHER_8X8_73 }
+import formats {
+  depthOf, hasAlpha, infoOf, hasSwappedChroma, is16Bits, isBigEndian, isInHighBits, isMoreThan8Bits, isSemiPlanarYuv
+}
+import image { ImageMut }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import view { Big, filled, Little, numbersMut, order, order32 }
+import yuv_to_rgb { Factors, RgbTables }
+
+/// `SWS_DITHER_*`.
+pub const DITHER_NONE: i32 = 0
+pub const DITHER_AUTO: i32 = 1
+pub const DITHER_BAYER: i32 = 2
+pub const DITHER_ED: i32 = 3
+pub const DITHER_ARITHMETIC: i32 = 4
+pub const DITHER_XOR: i32 = 5
+
+/// The lines of one plane that make a row, and their weights. The lines are a ring, and `filter` has a weight for each from `first` on.
+pub struct Lines<'a, T> {
+  pub data: &'a [T], pub length: usize, pub count: usize, pub first: usize, pub filter: &'a [i16]
+}
+
+impl<'a, T> Lines<'a, T> {
+  [[gnu::always_inline]]
+  pub fn at(self: &Self, i: usize) -> &'a [T] {
+    const from = (self.first + i) % self.count * self.length
+    return self.data[from..from + self.length]
+  }
+}
+
+/// The lines for a row. `a` has no lines when there is no alpha.
+pub struct RowLines<'a, T> {
+  pub y: Lines<'a, T>, pub u: Lines<'a, T>, pub v: Lines<'a, T>, pub a: Lines<'a, T>, pub hasAlpha: bool
+}
+
+/// The sum of the lines from `from` on, each times its weight, on top of what `out` has.
+pub fn _addTaps<T>(out: &mut [i32], l: &Lines<T>, from: usize, filter: &[i16]) {
+  var j = from
+  const n = out.len
+  for (; j + 4 <= filter.len; j += 4) {
+    const a = l.at(j)[..n]
+    const b = l.at(j + 1)[..n]
+    const c = l.at(j + 2)[..n]
+    const d = l.at(j + 3)[..n]
+    const fa: i32 = filter[j]
+    const fb: i32 = filter[j + 1]
+    const fc: i32 = filter[j + 2]
+    const fd: i32 = filter[j + 3]
+    for (var i: usize = 0; i < n; i++) out[i] += a[i] * fa + b[i] * fb + c[i] * fc + d[i] * fd
+  }
+  for (; j < filter.len; j++) {
+    const a = l.at(j)[..n]
+    const fa: i32 = filter[j]
+    for (var i: usize = 0; i < n; i++) out[i] += a[i] * fa
+  }
+}
+
+/// `(sum of line * weight + round) >> shift`.
+pub fn weigh<T>(out: &mut [i32], l: &Lines<T>, filter: &[i16], round: i32, shift: u32) {
+  const n = out.len
+  const a = l.at(0)[..n]
+  const fa: i32 = filter[0]
+  if (filter.len == 1) {
+    for (var i: usize = 0; i < n; i++) out[i] = (a[i] * fa + round) >> shift
+    return
+  }
+  const b = l.at(1)[..n]
+  const fb: i32 = filter[1]
+  if (filter.len == 2) {
+    for (var i: usize = 0; i < n; i++) out[i] = (a[i] * fa + b[i] * fb + round) >> shift
+    return
+  }
+  for (var i: usize = 0; i < n; i++) out[i] = a[i] * fa + b[i] * fb + round
+  _addTaps<T>(out, l, 2, filter)
+  for (var i: usize = 0; i < n; i++) out[i] = out[i] >> shift
+}
+
+[[gnu::always_inline]]
+fn ordered(isBig: bool, v: u16) -> u16 { return isBig ? order<Big>(v) : v }
+
+/// What a row of a plane is made of.
+pub enum PlaneKind {
+  /// 8 bits, with a dither.
+  Bytes,
+  /// `yuv2planeX_9` to `_14`, `yuv2msbplane`, `yuv2p010`, `yuv2nv20`: so many bits, which `up` moves.
+  Shorts { bits: u32, up: u32 },
+  /// 16 bits from lines with 19.
+  Full,
+  /// `yuv2planeX_floatLE`.
+  Floats,
+}
+
+/// How the Y, U, V and A of a packed format come from the lines, in the words of C: the functions with these names have the same rounding.
+pub enum _Family {
+  Mono, Yuv422, Ya16, Rgba64, Rgb, FullRgb, Ya8, Ayuv, Ayuv64, V30, Xv36, Y21, Gbrp, Gbrp16
+}
+
+/// How many lines the row has.
+pub enum _Way { One, Two, Many }
+
+/// `yuv2plane1`, `yuv2planeX`, `yuv2nv12cX`, `yuv2packed1`, `yuv2packed2`, `yuv2packedX` and `yuv2anyX` for one format.
+pub owned struct Painter {
+  _format: PixelFormat,
+  _isBig: bool,
+  _hasAlpha: bool,
+  _family: Option<_Family>,
+  _plane: PlaneKind,
+  _isSwapped: bool,
+  /// Whether one pair of U and V is for two pixels.
+  _isHalf: bool,
+  _dither: i32,
+  _factors: Factors,
+  _tables: Option<RgbTables>,
+  /// Whether the taps are so large that a number can lie outside of the tables. C reads what is behind them.
+  _isWild: bool,
+  /// `dither_error`.
+  _redErrors: Vec<i32>,
+  _greenErrors: Vec<i32>,
+  _blueErrors: Vec<i32>,
+  _y: Vec<i32>,
+  _u: Vec<i32>,
+  _v: Vec<i32>,
+  _a: Vec<i32>,
+}
+
+fn familyOf(f: PixelFormat, isFull: bool) -> Option<_Family> {
+  return match f {
+    .Monob | .Monow => .Some(.Mono),
+    .Yuyv422 | .Yvyu422 | .Uyvy422 => .Some(.Yuv422),
+    .Ya16le | .Ya16be => .Some(.Ya16),
+    .Rgba64le | .Rgba64be | .Bgra64le | .Bgra64be | .Rgb48le | .Rgb48be | .Bgr48le | .Bgr48be => .Some(.Rgba64),
+    .Argb | .Rgba | .Abgr | .Bgra | .Rgb24 | .Bgr24 | .Rgb8 | .Bgr8 | .Rgb4Byte | .Bgr4Byte | .X2rgb10le | .X2bgr10le =>
+    isFull ? .Some(.FullRgb) : .Some(.Rgb),
+    .Rgb565le | .Rgb565be | .Bgr565le | .Bgr565be | .Rgb555le | .Rgb555be | .Bgr555le | .Bgr555be | .Rgb444le | .Rgb444be | .Bgr444le |
+      .Bgr444be | .Rgb4 | .Bgr4 | .X2rgb10be | .X2bgr10be => .Some(.Rgb),
+    .Ya8 => .Some(.Ya8),
+    .Ayuv | .Vuya | .Vuyx | .Uyva | .Vyu444 => .Some(.Ayuv),
+    .Ayuv64le | .Ayuv64be | .Xv48le | .Xv48be | .Y216le => .Some(.Ayuv64),
+    .Xv30le | .V30xle => .Some(.V30),
+    .Xv36le | .Xv36be => .Some(.Xv36),
+    .Y210le | .Y212le => .Some(.Y21),
+    .Gbrp | .Gbrp9be | .Gbrp9le | .Gbrp10be | .Gbrp10le | .Gbrp12be | .Gbrp12le | .Gbrp14be | .Gbrp14le | .Gbrap | .Gbrap10be | .Gbrap10le |
+      .Gbrap12be | .Gbrap12le | .Gbrap14be | .Gbrap14le | .Gbrp10msbbe | .Gbrp10msble | .Gbrp12msbbe | .Gbrp12msble => .Some(.Gbrp),
+    .Gbrp16be | .Gbrp16le | .Gbrap16be | .Gbrap16le | .Gbrpf32be | .Gbrpf32le | .Gbrapf32be | .Gbrapf32le => .Some(.Gbrp16),
+    _ => .None,
+  }
+}
+
+/// Where Y, U, V and alpha are in a pixel, or red, green, blue and alpha.
+fn placesOf(f: PixelFormat) -> [4]u8 {
+  match f {
+    .Ayuv | .Ayuv64le | .Ayuv64be | .Argb => { return { 1, 2, 3, 0 } },
+    .Uyva | .Xv48le | .Xv48be => { return { 1, 0, 2, 3 } },
+    .Vuya | .Vuyx | .Bgra | .Bgr24 => { return { 2, 1, 0, 3 } },
+    .Abgr => { return { 3, 2, 1, 0 } },
+    _ => { return { 0, 1, 2, 3 } },
+  }
+}
+
+fn planeKindOf(f: PixelFormat) -> PlaneKind {
+  const bits = depthOf(f)
+  if (f == PixelFormat.Grayf32le || f == PixelFormat.Grayf32be) return .Floats
+  if (is16Bits(f)) return .Full
+  if (!isMoreThan8Bits(f)) return .Bytes
+  return .Shorts { .bits = bits, .up = isInHighBits(f) ? 16 - bits : 0 }
+}
+
+/// `x` when it has no bit of 256, as the functions of C do that look at this bit first.
+[[gnu::always_inline]]
+fn soft(x: i32) -> i32 { return (x & 0x100) != 0 ? clipU8(x) : x }
+
+/// `yuv2plane1` and `yuv2planeX` for 8 bits. `offset` is 3 for V.
+fn paintBytes(d: &mut [u8], l: &Lines<i16>, dither: &[8]u8, offset: usize, sum: &mut [i32]) {
+  const n = d.len
+  if (l.filter.len == 1) {
+    const a = l.at(0)[..n]
+    for (var i: usize = 0; i < n; i++) d[i] = clipU8((a[i] + dither[(i + offset) & 7]) >> 7)
+    return
+  }
+  sumBytes(sum[..n], l, dither, offset)
+  for (var i: usize = 0; i < n; i++) d[i] = clipU8(sum[i] >> 19)
+}
+
+fn sumBytes(sum: &mut [i32], l: &Lines<i16>, dither: &[8]u8, offset: usize) {
+  for (var i: usize = 0; i < sum.len; i++) sum[i] = @cast<i32>(dither[(i + offset) & 7]) << 12
+  _addTaps<i16>(sum, l, 0, l.filter)
+}
+
+fn putShorts<O>(d: &mut [u16], step: usize, from: usize, v: &[i32], bits: u32, up: u32) {
+  for (var i: usize = 0; i < v.len; i++) d[i * step + from] = order<O>(@cast<u16>(clipUnsigned(v[i], bits) << up))
+}
+
+/// `output_pixel` for 16 bits from a sum with `0x40000000` taken away.
+fn putFull<O>(d: &mut [u16], step: usize, from: usize, v: &[i32]) {
+  for (var i: usize = 0; i < v.len; i++) d[i * step + from] = order<O>(@cast<u16>(0x8000 + clipI16(v[i])))
+}
+
+const PER_SHORT: f32 = 1.0f32 / 65535.0f32
+
+fn putFloats<O>(d: &mut [u32], v: &[i32]) {
+  for (var i: usize = 0; i < v.len; i++) d[i] = order32<O>(@bitcast<u32>(PER_SHORT * @cast<f32>(v[i])))
+}
+
+pub const _ONE: [1]i16 = { 1 }
+pub const _BOTH: [2]i16 = { 1, 1 }
+pub const _FOUR: [1]i16 = { 4 }
+pub const _TO_30: [1]i16 = { 2048 }
+pub const _BY_255: [1]i16 = { 255 }
+
+impl Painter {
+  /// `ff_sws_init_output_funcs`. `isFull` is `SWS_FULL_CHR_H_INT`, `hasAlpha` is `needAlpha`, and `isWild` says that a sum of
+  /// weights is more than 2.
+  pub fn new(a: SyncAllocRef, f: PixelFormat, width: usize, isFull: bool, hasAlpha: bool, dither: i32, isWild: bool) -> Result<Self, Error> {
+    const family = familyOf(f, isFull)
+    const isHalf = match family {
+      .Some(k) => match k {
+        .Yuv422 | .Rgb | .Y21 => true,
+        .Rgba64 => !isFull,
+        .Ayuv64 => f == PixelFormat.Y216le,
+        _ => false,
+      },
+      .None => false,
+    }
+    const room = width + 16
+    return .Ok({
+      ._format = f, ._isBig = isBigEndian(f), ._hasAlpha = hasAlpha, ._family = family, ._plane = planeKindOf(f),
+      ._isSwapped = isSemiPlanarYuv(f) && hasSwappedChroma(f), ._isHalf = isHalf, ._dither = dither, ._factors = {}, ._tables = .None,
+      ._isWild = isWild, ._redErrors = try filled(a, width + 4, 0),
+      ._greenErrors = try filled(a, width + 4, 0), ._blueErrors = try filled(a, width + 4, 0),
+      ._y = try filled(a, room, 0), ._u = try filled(a, room, 0), ._v = try filled(a, room, 0), ._a = try filled(a, room, 0),
+    })
+  }
+
+  pub fn setColors(self: &mut Self, factors: Factors, tables: Option<RgbTables>) {
+    self._factors = factors
+    self._tables = tables
+  }
+
+  /// The errors of the last row of a picture do not go into the next picture.
+  pub fn forget(self: &mut Self) {
+    const r = self._redErrors.asMutSlice()
+    const g = self._greenErrors.asMutSlice()
+    const b = self._blueErrors.asMutSlice()
+    for (var i: usize = 0; i < r.len; i++) {
+      r[i] = 0
+      g[i] = 0
+      b[i] = 0
+    }
+  }
+
+  /// Whether rows are written by `paintPacked`.
+  pub fn isPacked(self: &Self) -> bool { return isSome(&self._family) }
+
+  /// `yuv2plane1` and `yuv2planeX`.
+  pub fn paintPlane16(self: &mut Self, d: &mut [u8], l: &Lines<i16>, dither: &[8]u8, offset: usize) {
+    match self._plane {
+      .Shorts { bits, up } => {
+        const out = numbersMut<u16>(d)
+        const sum = self._y.asMutSlice()[..out.len]
+        const isOne = l.filter.len == 1
+        const shift: u32 = isOne ? 15 - bits : 27 - bits
+        weigh<i16>(sum, l, isOne ? _ONE[..] : l.filter, 1 << (shift - 1), shift)
+        if (self._isBig) {
+          putShorts<Big>(out, 1, 0, sum, bits, up)
+        } else {
+          putShorts<Little>(out, 1, 0, sum, bits, up)
+        }
+      },
+      _ => paintBytes(d, l, dither, offset, self._y.asMutSlice()),
+    }
+  }
+
+  pub fn paintPlane32(self: &mut Self, d: &mut [u8], l: &Lines<i32>) {
+    const isFloats = match self._plane { .Floats => true, _ => false }
+    const n = isFloats ? d.len / 4 : d.len / 2
+    const sum = self._y.asMutSlice()[..n]
+    if (l.filter.len == 1) {
+      const a = l.at(0)[..n]
+      for (var i: usize = 0; i < n; i++) sum[i] = clip((a[i] + 4) >> 3, 0, 65535)
+    } else {
+      weigh<i32>(sum, l, l.filter, (1 << 14) - 0x40000000, 15)
+      for (var i: usize = 0; i < n; i++) sum[i] = 0x8000 + clipI16(sum[i])
+    }
+    if (isFloats) {
+      const out = numbersMut<u32>(d)
+      if (self._isBig) {
+        putFloats<Big>(out, sum)
+      } else {
+        putFloats<Little>(out, sum)
+      }
+    } else {
+      const out = numbersMut<u16>(d)
+      if (self._isBig) {
+        putWhole<Big>(out, sum)
+      } else {
+        putWhole<Little>(out, sum)
+      }
+    }
+  }
+
+  /// `yuv2nv12cX`: U and V next to each other.
+  pub fn paintPairs16(self: &mut Self, d: &mut [u8], u: &Lines<i16>, v: &Lines<i16>, dither: &[8]u8) {
+    match self._plane {
+      .Shorts { bits, up } => {
+        const out = numbersMut<u16>(d)
+        const n = out.len / 2
+        const shift = 27 - bits
+        weigh<i16>(self._u.asMutSlice()[..n], u, u.filter, 1 << (shift - 1), shift)
+        weigh<i16>(self._v.asMutSlice()[..n], v, v.filter, 1 << (shift - 1), shift)
+        if (self._isBig) {
+          putShorts<Big>(out, 2, 0, self._u.asMutSlice()[..n], bits, up)
+          putShorts<Big>(out, 2, 1, self._v.asMutSlice()[..n], bits, up)
+        } else {
+          putShorts<Little>(out, 2, 0, self._u.asMutSlice()[..n], bits, up)
+          putShorts<Little>(out, 2, 1, self._v.asMutSlice()[..n], bits, up)
+        }
+      },
+      _ => {
+        const n = d.len / 2
+        const us = self._u.asMutSlice()[..n]
+        const vs = self._v.asMutSlice()[..n]
+        sumBytes(us, u, dither, 0)
+        sumBytes(vs, v, dither, 3)
+        const first = self._isSwapped ? 1usize : 0usize
+        for (var i: usize = 0; i < n; i++) {
+          d[2 * i + first] = clipU8(us[i] >> 19)
+          d[2 * i + 1 - first] = clipU8(vs[i] >> 19)
+        }
+      },
+    }
+  }
+
+  pub fn paintPairs32(self: &mut Self, d: &mut [u8], u: &Lines<i32>, v: &Lines<i32>) {
+    const out = numbersMut<u16>(d)
+    const n = out.len / 2
+    weigh<i32>(self._u.asMutSlice()[..n], u, u.filter, (1 << 14) - 0x40000000, 15)
+    weigh<i32>(self._v.asMutSlice()[..n], v, v.filter, (1 << 14) - 0x40000000, 15)
+    if (self._isBig) {
+      putFull<Big>(out, 2, 0, self._u.asMutSlice()[..n])
+      putFull<Big>(out, 2, 1, self._v.asMutSlice()[..n])
+    } else {
+      putFull<Little>(out, 2, 0, self._u.asMutSlice()[..n])
+      putFull<Little>(out, 2, 1, self._v.asMutSlice()[..n])
+    }
+  }
+
+  /// `packed_vscale` and `any_vscale`: row `y` of a packed or planar RGB format.
+  pub fn paintPacked<T>(self: &mut Self, out: &mut ImageMut, y: usize, width: usize, l: &RowLines<T>) {
+    const family = match self._family { .Some(k) => k, .None => { return } }
+    const yf = l.y.filter
+    const cf = l.u.filter
+    const hasOnlyMany = match family { .Ayuv64 | .V30 | .Xv36 | .Y21 | .Gbrp | .Gbrp16 => true, _ => false }
+    const isMix = cf.len == 2 && @cast<i32>(cf[0]) + cf[1] == 4096 && cf[1] >= 0 && cf[1] <= 4096
+    const isPair = yf.len == 2 && @cast<i32>(yf[0]) + yf[1] == 4096 && yf[1] >= 0 && yf[1] <= 4096
+    const way: _Way = hasOnlyMany ? .Many : yf.len == 1 && (cf.len == 1 || isMix) ? .One : isPair && isMix ? .Two : .Many
+    // `uvalpha`.
+    const second: i32 = cf.len == 2 ? cf[1] : 0
+    self._gather<T>(family, way, second, width, l)
+    if (self._isWild && family == _Family.Rgb) self._tame()
+    const hasAlpha = self._hasAlpha && l.hasAlpha
+    match family {
+      .Gbrp | .Gbrp16 => self._paintPlanes(out, y, width, family == _Family.Gbrp),
+      _ => self._paintRow(out.row(0, y), y, width, family, way, hasAlpha),
+    }
+  }
+
+  /// The numbers of one row, as the loops of C make them before they write a pixel.
+  pub fn _gather<T>(self: &mut Self, family: _Family, way: _Way, second: i32, width: usize, l: &RowLines<T>) {
+    const n = family == _Family.Mono ? (width + 7) & ~7usize : (width + 1) & ~1usize
+    const c = self._isHalf ? (width + 1) / 2 : width
+    const ys = self._y.asMutSlice()[..n]
+    const us = self._u.asMutSlice()[..c]
+    const vs = self._v.asMutSlice()[..c]
+    const as = self._a.asMutSlice()[..n]
+    const yf = l.y.filter
+    const cf = l.u.filter
+    const hasAlpha = self._hasAlpha && l.hasAlpha
+    match family {
+      .Mono | .Yuv422 | .Rgb | .Ya8 | .Ayuv => {
+        match way {
+          .One => weigh<T>(ys, &l.y, _ONE[..], 64, 7),
+          .Two => weigh<T>(ys, &l.y, yf, 0, 19),
+          .Many => weigh<T>(ys, &l.y, yf, 1 << 18, 19),
+        }
+        if (hasAlpha) {
+          match way {
+            .One => {
+              if (family == _Family.Rgb && second == 0) {
+                weigh<T>(as, &l.a, _BY_255[..], 16384, 15)
+              } else {
+                weigh<T>(as, &l.a, _ONE[..], 64, 7)
+              }
+            },
+            .Two => weigh<T>(as, &l.a, yf, 0, 19),
+            .Many => weigh<T>(as, &l.a, yf, 1 << 18, 19),
+          }
+        }
+        if (family == _Family.Mono || family == _Family.Ya8) return
+        const round: i32 = way == _Way.Two ? 0 : 1 << 18
+        if (way != _Way.One || family == _Family.Rgb && second != 0) {
+          weigh<T>(us, &l.u, cf, round, 19)
+          weigh<T>(vs, &l.v, cf, round, 19)
+        } else if (second < 2048) {
+          weigh<T>(us, &l.u, _ONE[..], 64, 7)
+          weigh<T>(vs, &l.v, _ONE[..], 64, 7)
+        } else {
+          weigh<T>(us, &l.u, _BOTH[..], 128, 8)
+          weigh<T>(vs, &l.v, _BOTH[..], 128, 8)
+        }
+      },
+      .FullRgb | .Gbrp => {
+        const round: i32 = way == _Way.Many ? 1 << 9 : 0
+        if (way == _Way.One) {
+          weigh<T>(ys, &l.y, _FOUR[..], 0, 0)
+        } else {
+          weigh<T>(ys, &l.y, yf, round, 10)
+        }
+        if (way == _Way.One && second == 0) {
+          weigh<T>(us, &l.u, _FOUR[..], -(128 << 9), 0)
+          weigh<T>(vs, &l.v, _FOUR[..], -(128 << 9), 0)
+        } else {
+          weigh<T>(us, &l.u, cf, round - (128 << 19), 10)
+          weigh<T>(vs, &l.v, cf, round - (128 << 19), 10)
+        }
+        if (!hasAlpha) return
+        if (family == _Family.Gbrp) weigh<T>(as, &l.a, yf, 1 << 18, 0)
+        else if (way == _Way.One) weigh<T>(as, &l.a, _ONE[..], 64, 7)
+        else weigh<T>(as, &l.a, yf, 1 << 18, 19)
+      },
+      .Rgba64 | .Gbrp16 => {
+        match way {
+          .One => weigh<T>(ys, &l.y, _ONE[..], 0, 2),
+          .Two => weigh<T>(ys, &l.y, yf, 0, 14),
+          .Many => {
+            weigh<T>(ys, &l.y, yf, -0x40000000, 14)
+            for (var i: usize = 0; i < ys.len; i++) ys[i] += 0x10000
+          },
+        }
+        if (way == _Way.One && second == 0) {
+          weigh<T>(us, &l.u, _ONE[..], -(128 << 11), 2)
+          weigh<T>(vs, &l.v, _ONE[..], -(128 << 11), 2)
+        } else {
+          weigh<T>(us, &l.u, cf, -(128 << 23), 14)
+          weigh<T>(vs, &l.v, cf, -(128 << 23), 14)
+          // `yuv2rgba64_full_1_c_template` shifts an unsigned number.
+          if (way == _Way.One && !self._isHalf) {
+            for (var i: usize = 0; i < c; i++) {
+              us[i] = us[i] & 0x3FFFF
+              vs[i] = vs[i] & 0x3FFFF
+            }
+          }
+        }
+        if (!hasAlpha) return
+        match way {
+          .One => weigh<T>(as, &l.a, _TO_30[..], 1 << 13, 0),
+          .Two => {
+            weigh<T>(as, &l.a, yf, 0, 1)
+            for (var i: usize = 0; i < as .len; i++) as [i]+= 1 << 13
+          },
+          .Many => {
+            weigh<T>(as, &l.a, yf, -0x40000000, 1)
+            for (var i: usize = 0; i < as .len; i++) as [i]+= 0x20002000
+          },
+        }
+      },
+      .Ya16 => {
+        match way {
+          .One => weigh<T>(ys, &l.y, _ONE[..], 0, 3),
+          .Two => weigh<T>(ys, &l.y, yf, 0, 15),
+          .Many => {
+            weigh<T>(ys, &l.y, yf, -0x40000000, 15)
+            for (var i: usize = 0; i < ys.len; i++) ys[i] += (1 << 3) + 0x8000
+          },
+        }
+        if (!hasAlpha) return
+        match way {
+          .One => weigh<T>(as, &l.a, _ONE[..], 0, 3),
+          .Two => weigh<T>(as, &l.a, yf, 0, 15),
+          .Many => {
+            weigh<T>(as, &l.a, yf, (1 << 14) - 0x40000000, 15)
+            for (var i: usize = 0; i < as .len; i++) as [i]+= 0x8000
+          },
+        }
+      },
+      .Ayuv64 | .Xv36 => {
+        const round: i32 = (1 << 14) - (family == _Family.Xv36 ? 0 : 0x40000000)
+        weigh<T>(ys, &l.y, yf, round, 15)
+        weigh<T>(us, &l.u, cf, round, 15)
+        weigh<T>(vs, &l.v, cf, round, 15)
+        if (hasAlpha) weigh<T>(as, &l.a, yf, round, 15)
+      },
+      .V30 | .Y21 => {
+        const shift: u32 = family == _Family.V30 ? 17 : 27 - depthOf(self._format)
+        weigh<T>(ys, &l.y, yf, 1 << (shift - 1), shift)
+        weigh<T>(us, &l.u, cf, 1 << (shift - 1), shift)
+        weigh<T>(vs, &l.v, cf, 1 << (shift - 1), shift)
+      },
+    }
+  }
+
+  /// Keeps numbers inside of the tables.
+  pub fn _tame(self: &mut Self) {
+    const ys = self._y.asMutSlice()
+    const us = self._u.asMutSlice()
+    const vs = self._v.asMutSlice()
+    for (var i: usize = 0; i < ys.len; i++) {
+      ys[i] = clip(ys[i], -512, 511)
+      us[i] = clip(us[i], -512, 767)
+      vs[i] = clip(vs[i], -512, 767)
+    }
+  }
+
+  pub fn _paintRow(self: &mut Self, d: &mut [u8], y: usize, width: usize, family: _Family, way: _Way, hasAlpha: bool) {
+    match family {
+      .Mono => self._paintMono(d, y, width, way),
+      .Yuv422 => self._paint422(d),
+      .Rgb => self._paintTables(d, y, width, hasAlpha, way),
+      .FullRgb => self._paintFull(d, y, width, hasAlpha),
+      .Rgba64 => {
+        if (self._isBig) {
+          self._paint64<Big>(numbersMut<u16>(d), width, hasAlpha)
+        } else {
+          self._paint64<Little>(numbersMut<u16>(d), width, hasAlpha)
+        }
+      },
+      .Ya8 => {
+        for (var i: usize = 0; i < width; i++) {
+          d[2 * i] = @cast<u8>(way == _Way.Many ? soft(self._y.asMutSlice()[i]) : clipU8(self._y.asMutSlice()[i]))
+          d[2 * i + 1] = @cast<u8>(!hasAlpha ? 255 : way == _Way.Two ? clipU8(self._a.asMutSlice()[i]) : soft(self._a.asMutSlice()[i]))
+        }
+      },
+      .Ayuv => self._paintAyuv(d, width, hasAlpha, way),
+      .Ya16 => {
+        const out = numbersMut<u16>(d)
+        for (var i: usize = 0; i < width; i++) {
+          const a = self._a.asMutSlice()[i]
+          const alpha = !hasAlpha ? 65535 : way == _Way.One && (a & 0x100) == 0 ? a : clip(a, 0, 65535)
+          out[2 * i] = ordered(self._isBig, @cast<u16>(clip(self._y.asMutSlice()[i], 0, 65535)))
+          out[2 * i + 1] = ordered(self._isBig, @cast<u16>(alpha))
+        }
+      },
+      .Ayuv64 => {
+        if (self._isBig) {
+          self._paintAyuv64<Big>(numbersMut<u16>(d), width, hasAlpha)
+        } else {
+          self._paintAyuv64<Little>(numbersMut<u16>(d), width, hasAlpha)
+        }
+      },
+      .Xv36 => {
+        const out = numbersMut<u16>(d)
+        for (var i: usize = 0; i < width; i++) {
+          out[4 * i] = ordered(self._isBig, @cast<u16>(clipUnsigned(self._u.asMutSlice()[i], 12) << 4))
+          out[4 * i + 1] = ordered(self._isBig, @cast<u16>(clipUnsigned(self._y.asMutSlice()[i], 12) << 4))
+          out[4 * i + 2] = ordered(self._isBig, @cast<u16>(clipUnsigned(self._v.asMutSlice()[i], 12) << 4))
+          out[4 * i + 3] = ordered(self._isBig, 4095 << 4)
+        }
+      },
+      .V30 => {
+        const out = numbersMut<u32>(d)
+        const shift: u32 = self._format == PixelFormat.V30xle ? 2 : 0
+        const alpha: u32 = shift != 0 ? 3 : 3u32 << 30
+        for (var i: usize = 0; i < width; i++) {
+          out[i] = @cast<u32>(clipUnsigned(self._u.asMutSlice()[i], 10)) << shift | @cast<u32>(clipUnsigned(self._y.asMutSlice()[i], 10)) << (shift + 10) |
+            @cast<u32>(clipUnsigned(self._v.asMutSlice()[i], 10)) << (shift + 20) | alpha
+        }
+      },
+      .Y21 => {
+        const out = numbersMut<u16>(d)
+        const bits = depthOf(self._format)
+        for (var i: usize = 0; i < out.len / 4; i++) {
+          out[4 * i] = @cast<u16>(clipUnsigned(self._y.asMutSlice()[2 * i], bits) << (16 - bits))
+          out[4 * i + 1] = @cast<u16>(clipUnsigned(self._u.asMutSlice()[i], bits) << (16 - bits))
+          out[4 * i + 2] = @cast<u16>(clipUnsigned(self._y.asMutSlice()[2 * i + 1], bits) << (16 - bits))
+          out[4 * i + 3] = @cast<u16>(clipUnsigned(self._v.asMutSlice()[i], bits) << (16 - bits))
+        }
+      },
+      _ => {},
+    }
+  }
+
+  fn _paint422(self: &mut Self, d: &mut [u8]) {
+    const ys = self._y.asMutSlice()
+    const us = self._u.asMutSlice()
+    const vs = self._v.asMutSlice()
+    const isUyvy = self._format == PixelFormat.Uyvy422
+    const isYvyu = self._format == PixelFormat.Yvyu422
+    for (var i: usize = 0; i < d.len / 4; i++) {
+      var y1 = ys[2 * i]
+      var y2 = ys[2 * i + 1]
+      var u = us[i]
+      var v = vs[i]
+      if (((y1 | y2 | u | v) & 0x100) != 0) {
+        y1 = clipU8(y1)
+        y2 = clipU8(y2)
+        u = clipU8(u)
+        v = clipU8(v)
+      }
+      if (isUyvy) {
+        d[4 * i] = @cast<u8>(u)
+        d[4 * i + 1] = @cast<u8>(y1)
+        d[4 * i + 2] = @cast<u8>(v)
+        d[4 * i + 3] = @cast<u8>(y2)
+      } else {
+        d[4 * i] = @cast<u8>(y1)
+        d[4 * i + 1] = @cast<u8>(isYvyu ? v : u)
+        d[4 * i + 2] = @cast<u8>(y2)
+        d[4 * i + 3] = @cast<u8>(isYvyu ? u : v)
+      }
+    }
+  }
+
+  fn _paintAyuv(self: &mut Self, d: &mut [u8], width: usize, hasAlpha: bool, way: _Way) {
+    if (self._format == PixelFormat.Vyu444) {
+      for (var i: usize = 0; i < width; i++) {
+        d[3 * i] = @cast<u8>(soft(self._v.asMutSlice()[i]))
+        d[3 * i + 1] = @cast<u8>(soft(self._y.asMutSlice()[i]))
+        d[3 * i + 2] = @cast<u8>(soft(self._u.asMutSlice()[i]))
+      }
+      return
+    }
+    const at = placesOf(self._format)
+    for (var i: usize = 0; i < width; i++) {
+      d[4 * i + at[0]] = @cast<u8>(soft(self._y.asMutSlice()[i]))
+      d[4 * i + at[1]] = @cast<u8>(soft(self._u.asMutSlice()[i]))
+      d[4 * i + at[2]] = @cast<u8>(soft(self._v.asMutSlice()[i]))
+      d[4 * i + at[3]] = @cast<u8>(!hasAlpha ? 255 : way == _Way.Two ? clipU8(self._a.asMutSlice()[i]) : soft(self._a.asMutSlice()[i]))
+    }
+  }
+
+  fn _paintAyuv64<O>(self: &mut Self, d: &mut [u16], width: usize, hasAlpha: bool) {
+    if (self._format == PixelFormat.Y216le) {
+      for (var i: usize = 0; i < d.len / 4; i++) {
+        d[4 * i] = @cast<u16>(0x8000 + clipI16(self._y.asMutSlice()[2 * i]))
+        d[4 * i + 1] = @cast<u16>(0x8000 + clipI16(self._u.asMutSlice()[i]))
+        d[4 * i + 2] = @cast<u16>(0x8000 + clipI16(self._y.asMutSlice()[2 * i + 1]))
+        d[4 * i + 3] = @cast<u16>(0x8000 + clipI16(self._v.asMutSlice()[i]))
+      }
+      return
+    }
+    const at = placesOf(self._format)
+    for (var i: usize = 0; i < width; i++) {
+      d[4 * i + at[0]] = order<O>(@cast<u16>(0x8000 + clipI16(self._y.asMutSlice()[i])))
+      d[4 * i + at[1]] = order<O>(@cast<u16>(0x8000 + clipI16(self._u.asMutSlice()[i])))
+      d[4 * i + at[2]] = order<O>(@cast<u16>(0x8000 + clipI16(self._v.asMutSlice()[i])))
+      d[4 * i + at[3]] = hasAlpha ? order<O>(@cast<u16>(0x8000 + clipI16(self._a.asMutSlice()[i]))) : 65535
+    }
+  }
+
+  /// `yuv2rgba64_*_c_template`.
+  fn _paint64<O>(self: &mut Self, d: &mut [u16], width: usize, hasAlpha: bool) {
+    const f = self._factors
+    const half: usize = self._isHalf ? 1 : 0
+    const isBgr = match self._format { .Bgr48le | .Bgr48be | .Bgra64le | .Bgra64be => true, _ => false }
+    const has4 = infoOf(self._format).componentCount == 4
+    const step: usize = has4 ? 4 : 3
+    const red: usize = isBgr ? 2 : 0
+    for (var i: usize = 0; i < width; i++) {
+      const u = self._u.asMutSlice()[i >> half]
+      const v = self._v.asMutSlice()[i >> half]
+      const y = (self._y.asMutSlice()[i] - f.offset) * f.y + (1 << 13) - (1 << 29)
+      const o = d[step * i..step * i + step]
+      o[red] = order<O>(@cast<u16>(clip(((v * f.vr + y) >> 14) + (1 << 15), 0, 65535)))
+      o[1] = order<O>(@cast<u16>(clip(((v * f.vg + u * f.ug + y) >> 14) + (1 << 15), 0, 65535)))
+      o[2 - red] = order<O>(@cast<u16>(clip(((u * f.ub + y) >> 14) + (1 << 15), 0, 65535)))
+      if (has4) o[3] = hasAlpha ? order<O>(@cast<u16>(clipUnsigned(self._a.asMutSlice()[i], 30) >> 14)) : 65535
+    }
+  }
+
+  /// `yuv2gbrp_full_X_c`, `yuv2gbrpmsb_full_X_c`, `yuv2gbrp16_full_X_c` and `yuv2gbrpf32_full_X_c`.
+  pub fn _paintPlanes(self: &mut Self, out: &mut ImageMut, y: usize, width: usize, isShort: bool) {
+    const f = self._factors
+    const format = self._format
+    const isBig = self._isBig
+    const bits = depthOf(format)
+    const ys = self._y.asMutSlice()[..width]
+    const us = self._u.asMutSlice()[..width]
+    const vs = self._v.asMutSlice()[..width]
+    const as = self._a.asMutSlice()[..width]
+    const alpha = self._hasAlpha && hasAlpha(self._format)
+    if (isShort) {
+      const shift = 30 - bits
+      for (var i: usize = 0; i < width; i++) {
+        const u = us[i]
+        const v = vs[i]
+        const base = (ys[i] - f.offset) * f.y + (1 << (shift - 1))
+        var r = base + v * f.vr
+        var g = base + v * f.vg + u * f.ug
+        var b = base + u * f.ub
+        if (((r | g | b) & @bitcast<i32>(0xC0000000u32)) != 0) {
+          r = @cast<i32>(clipUnsigned(r, 30))
+          g = @cast<i32>(clipUnsigned(g, 30))
+          b = @cast<i32>(clipUnsigned(b, 30))
+        }
+        ys[i] = g >> shift
+        us[i] = b >> shift
+        vs[i] = r >> shift
+        if (alpha) {
+          const a = as [i]
+          as [i] = ((a & @bitcast<i32>(0xF8000000u32)) != 0 ? @cast<i32>(clipUnsigned(a, 27)) : a) >> (shift - 3)
+        }
+      }
+    } else {
+      for (var i: usize = 0; i < width; i++) {
+        const u = us[i]
+        const v = vs[i]
+        const base: i64 = (ys[i] - f.offset) * f.y + (1 << 13) - (1 << 29)
+        ys[i] = clip(@cast<i32>((base + (v * f.vg + u * f.ug)) >> 14) + (1 << 15), 0, 65535)
+        us[i] = clip(@cast<i32>((base + u * f.ub) >> 14) + (1 << 15), 0, 65535)
+        vs[i] = clip(@cast<i32>((base + v * f.vr) >> 14) + (1 << 15), 0, 65535)
+        if (alpha) as [i] = @cast<i32>(clipUnsigned(as [i], 30) >> 14)
+      }
+    }
+    putPlane(format, isBig, out.row(0, y), ys)
+    putPlane(format, isBig, out.row(1, y), us)
+    putPlane(format, isBig, out.row(2, y), vs)
+    if (alpha) putPlane(format, isBig, out.row(3, y), as)
+  }
+
+  /// `yuv2mono_*_c_template`.
+  fn _paintMono(self: &mut Self, d: &mut [u8], y: usize, width: usize, way: _Way) {
+    const d220 = &DITHER_8X8_220[y & 7]
+    const flip: u8 = self._format == PixelFormat.Monow ? 255 : 0
+    const ys = self._y.asMutSlice()
+    if (way == _Way.Many) {
+      // Two pixels get clipped together.
+      for (var i: usize = 0; i < width; i += 2) {
+        if (((ys[i] | ys[i + 1]) & 0x100) != 0) {
+          ys[i] = clipU8(ys[i])
+          ys[i + 1] = clipU8(ys[i + 1])
+        }
+      }
+    }
+    var acc: u32 = 0
+    if (self._dither == DITHER_ED) {
+      const e = self._redErrors.asMutSlice()
+      var err = 0
+      var at: usize = 0
+      var i: usize = 0
+      for (; i < width; i += 2) {
+        var v = ys[i] + ((7 * err + e[i] + 5 * e[i + 1] + 3 * e[i + 2] + 8 - 256) >> 4)
+        e[i] = err
+        acc = 2 * acc + (v >= 128 ? 1 : 0)
+        v -= 220 * @cast<i32>(acc & 1)
+        err = ys[i + 1] + ((7 * v + e[i + 1] + 5 * e[i + 2] + 3 * e[i + 3] + 8 - 256) >> 4)
+        e[i + 1] = v
+        acc = 2 * acc + (err >= 128 ? 1 : 0)
+        err -= 220 * @cast<i32>(acc & 1)
+        if ((i & 7) == 6) {
+          d[at] = @cast<u8>(acc) ^ flip
+          at++
+        }
+      }
+      e[i] = err
+      // `output_pixel` turns the bits before the shift.
+      if ((i & 6) != 0) d[at] = @cast<u8>((acc ^ flip) << (way == _Way.Many ? 0 : @cast<u32>(8 - (i & 7))))
+      return
+    }
+    // The function for many lines stops at the last pair and leaves its bits where they are.
+    const n = way == _Way.Many ? (width + 1) & ~1usize : (width + 7) & ~7usize
+    for (var i: usize = 0; i < n; i++) {
+      acc = 2 * acc + (ys[i] + d220[i & 7] >= 234 ? 1 : 0)
+      if ((i & 7) == 7) d[i >> 3] = @cast<u8>(acc) ^ flip
+    }
+    if ((n & 7) != 0) d[n >> 3] = @cast<u8>(acc) ^ flip
+  }
+
+  /// `yuv2rgb_write`: pixels by the tables.
+  fn _paintTables(self: &mut Self, d: &mut [u8], y: usize, width: usize, hasAlpha: bool, way: _Way) {
+    const t = match &self._tables { .Some(t) => t, .None => { return } }
+    const ys = self._y.asMutSlice()
+    const us = self._u.asMutSlice()
+    const vs = self._v.asMutSlice()
+    match self._format {
+      .Argb | .Rgba | .Abgr | .Bgra | .X2rgb10le | .X2rgb10be | .X2bgr10le | .X2bgr10be => {
+        const out = numbersMut<u32>(d)
+        const w = t.words.asSlice()
+        const isX2 = infoOf(self._format).componentCount == 3
+        if (!hasAlpha || isX2) {
+          for (var i: usize = 0; i < width / 2; i++) {
+            const p = t.at(us[i], vs[i])
+            const y1 = ys[2 * i]
+            const y2 = ys[2 * i + 1]
+            out[2 * i] = w[p.r + y1] + w[p.g + y1] + w[p.b + y1]
+            out[2 * i + 1] = w[p.r + y2] + w[p.g + y2] + w[p.b + y2]
+          }
+          return
+        }
+        const as = self._a.asMutSlice()
+        const up: u32 = self._format == PixelFormat.Argb || self._format == PixelFormat.Abgr ? 0 : 24
+        for (var i: usize = 0; i < width / 2; i++) {
+          const p = t.at(us[i], vs[i])
+          const y1 = ys[2 * i]
+          const y2 = ys[2 * i + 1]
+          var a1 = as [2 * i]
+          var a2 = as [2 * i + 1]
+          if (way != _Way.Many || ((a1 | a2) & 0x100) != 0) {
+            a1 = clipU8(a1)
+            a2 = clipU8(a2)
+          }
+          out[2 * i] = w[p.r + y1] + w[p.g + y1] + w[p.b + y1] + (@cast<u32>(a1) << up)
+          out[2 * i + 1] = w[p.r + y2] + w[p.g + y2] + w[p.b + y2] + (@cast<u32>(a2) << up)
+        }
+      },
+      .Rgb24 | .Bgr24 => {
+        const b = t.bytes.asSlice()
+        const red: usize = self._format == PixelFormat.Rgb24 ? 0 : 2
+        for (var i: usize = 0; i < width / 2; i++) {
+          const p = t.at(us[i], vs[i])
+          const y1 = ys[2 * i]
+          const y2 = ys[2 * i + 1]
+          const o = d[6 * i..6 * i + 6]
+          o[red] = b[p.r + y1]
+          o[1] = b[p.g + y1]
+          o[2 - red] = b[p.b + y1]
+          o[3 + red] = b[p.r + y2]
+          o[4] = b[p.g + y2]
+          o[5 - red] = b[p.b + y2]
+        }
+      },
+      .Rgb8 | .Bgr8 | .Rgb4Byte | .Bgr4Byte | .Rgb4 | .Bgr4 => {
+        const b = t.bytes.asSlice()
+        const is8 = self._format == PixelFormat.Rgb8 || self._format == PixelFormat.Bgr8
+        const isNibble = self._format == PixelFormat.Rgb4 || self._format == PixelFormat.Bgr4
+        const d73 = &DITHER_8X8_73[y & 7]
+        const dr = is8 ? &DITHER_8X8_32[y & 7] : &DITHER_8X8_220[y & 7]
+        const dg = is8 ? dr : d73
+        const db = is8 ? d73 : dr
+        for (var i: usize = 0; i < (width + 1) / 2; i++) {
+          const p = t.at(us[i], vs[i])
+          const k = 2 * i & 7
+          const y1 = ys[2 * i]
+          const y2 = ys[2 * i + 1]
+          const one = b[p.r + y1 + dr[k]] + b[p.g + y1 + dg[k]] + b[p.b + y1 + db[k]]
+          const two = b[p.r + y2 + dr[k + 1]] + b[p.g + y2 + dg[k + 1]] + b[p.b + y2 + db[k + 1]]
+          if (isNibble) d[i] = @cast<u8>(one + (two << 4))
+          else {
+            d[2 * i] = @cast<u8>(one)
+            if (2 * i + 1 < d.len) d[2 * i + 1] = @cast<u8>(two)
+          }
+        }
+      },
+      _ => {
+        const out = numbersMut<u16>(d)
+        const s = t.shorts.asSlice()
+        const e = shortDither(self._format, y)
+        for (var i: usize = 0; i < (width + 1) / 2; i++) {
+          const p = t.at(us[i], vs[i])
+          const y1 = ys[2 * i]
+          const y2 = ys[2 * i + 1]
+          out[2 * i] = @cast<u16>(s[p.r + y1 + e[0]] + s[p.g + y1 + e[1]] + s[p.b + y1 + e[2]])
+          if (2 * i + 1 < width) out[2 * i + 1] = @cast<u16>(s[p.r + y2 + e[3]] + s[p.g + y2 + e[4]] + s[p.b + y2 + e[5]])
+        }
+      },
+    }
+  }
+
+  /// `yuv2rgb_write_full`.
+  fn _paintFull(self: &mut Self, d: &mut [u8], y: usize, width: usize, hasAlpha: bool) {
+    const f = self._factors
+    const ys = self._y.asMutSlice()[..width]
+    const us = self._u.asMutSlice()[..width]
+    const vs = self._v.asMutSlice()[..width]
+    const at = placesOf(self._format)
+    const step: usize = match self._format { .Rgb24 | .Bgr24 => 3, .Argb | .Rgba | .Abgr | .Bgra => 4, _ => 0 }
+    for (var i: usize = 0; i < width; i++) {
+      const u = us[i]
+      const v = vs[i]
+      const base = (ys[i] - f.offset) * f.y + (1 << 21)
+      var r = base + v * f.vr
+      var g = base + v * f.vg + u * f.ug
+      var b = base + u * f.ub
+      if (((r | g | b) & @bitcast<i32>(0xC0000000u32)) != 0) {
+        r = @cast<i32>(clipUnsigned(r, 30))
+        g = @cast<i32>(clipUnsigned(g, 30))
+        b = @cast<i32>(clipUnsigned(b, 30))
+      }
+      if (step != 0) {
+        const o = d[step * i..step * i + step]
+        o[at[0]] = @cast<u8>(r >> 22)
+        o[at[1]] = @cast<u8>(g >> 22)
+        o[at[2]] = @cast<u8>(b >> 22)
+        if (step == 4) o[at[3]] = @cast<u8>(hasAlpha ? soft(self._a.asMutSlice()[i]) : 255)
+      } else {
+        ys[i] = r
+        us[i] = g
+        vs[i] = b
+      }
+    }
+    if (step != 0) return
+    match self._format {
+      .X2rgb10le => putX2(numbersMut<u32>(d), ys, us, vs),
+      .X2bgr10le => putX2(numbersMut<u32>(d), vs, us, ys),
+      _ => self._ditherFull(d, y, width),
+    }
+  }
+
+  /// The end of `yuv2rgb_write_full` for one byte: red, green and blue are in `_y`, `_u` and `_v`.
+  fn _ditherFull(self: &mut Self, d: &mut [u8], y: usize, width: usize) {
+    const is8 = self._format == PixelFormat.Rgb8 || self._format == PixelFormat.Bgr8
+    const isRgb = self._format == PixelFormat.Rgb8 || self._format == PixelFormat.Rgb4Byte
+    const er = self._redErrors.asMutSlice()
+    const eg = self._greenErrors.asMutSlice()
+    const eb = self._blueErrors.asMutSlice()
+    var last: [3]i32 = {}
+    for (var i: usize = 0; i < width; i++) {
+      const r0 = self._y.asMutSlice()[i]
+      const g0 = self._u.asMutSlice()[i]
+      const b0 = self._v.asMutSlice()[i]
+      var r = 0
+      var g = 0
+      var b = 0
+      if (self._dither == DITHER_NONE) {
+        r = r0 >> (is8 ? 27 : 29)
+        g = g0 >> (is8 ? 27 : 28)
+        b = b0 >> (is8 ? 28 : 29)
+      } else if (self._dither == DITHER_ARITHMETIC || self._dither == DITHER_XOR) {
+        const isXor = self._dither == DITHER_XOR
+        const k = @cast<i32>(i)
+        const line = @cast<i32>(y)
+        const less = is8 ? 96 : 256
+        r = ((r0 >> (is8 ? 19 : 21)) + pattern(isXor, k, line) - less) >> 8
+        g = ((g0 >> 19) + pattern(isXor, k + 17, line) - less) >> 8
+        b = ((b0 >> (is8 ? 20 : 21)) + pattern(isXor, k + 34, line) - less) >> 8
+      } else {
+        const rs = (r0 >> 22) + ((7 * last[0] + er[i] + 5 * er[i + 1] + 3 * er[i + 2]) >> 4)
+        const gs = (g0 >> 22) + ((7 * last[1] + eg[i] + 5 * eg[i + 1] + 3 * eg[i + 2]) >> 4)
+        const bs = (b0 >> 22) + ((7 * last[2] + eb[i] + 5 * eb[i + 1] + 3 * eb[i + 2]) >> 4)
+        er[i] = last[0]
+        eg[i] = last[1]
+        eb[i] = last[2]
+        r = clip(rs >> (is8 ? 5 : 7), 0, is8 ? 7 : 1)
+        g = clip(gs >> (is8 ? 5 : 6), 0, is8 ? 7 : 3)
+        b = clip(bs >> (is8 ? 6 : 7), 0, is8 ? 3 : 1)
+        last[0] = rs - r * (is8 ? 36 : 255)
+        last[1] = gs - g * (is8 ? 36 : 85)
+        last[2] = bs - b * (is8 ? 85 : 255)
+      }
+      r = clip(r, 0, is8 ? 7 : 1)
+      g = clip(g, 0, is8 ? 7 : 3)
+      b = clip(b, 0, is8 ? 3 : 1)
+      d[i] = @cast<u8>(is8 ? (isRgb ? b + 4 * g + 32 * r : r + 8 * g + 64 * b) : isRgb ? b + 2 * g + 8 * r : r + 2 * g + 8 * b)
+    }
+    er[width] = last[0]
+    eg[width] = last[1]
+    eb[width] = last[2]
+  }
+}
+
+/// A row of a plane of RGB.
+fn putPlane(f: PixelFormat, isBig: bool, d: &mut [u8], v: &[i32]) {
+  const bits = depthOf(f)
+  if (bits == 8) {
+    for (var i: usize = 0; i < v.len; i++) d[i] = @cast<u8>(v[i])
+  } else if (bits == 32) {
+    const out = numbersMut<u32>(d)
+    if (isBig) {
+      putFloats<Big>(out, v)
+    } else {
+      putFloats<Little>(out, v)
+    }
+  } else {
+    const up: u32 = isInHighBits(f) ? 16 - bits : 0
+    const out = numbersMut<u16>(d)
+    for (var i: usize = 0; i < v.len; i++) out[i] = ordered(isBig, @cast<u16>(v[i] << up))
+  }
+}
+
+/// `A_DITHER` and `X_DITHER`.
+fn pattern(isXor: bool, u: i32, v: i32) -> i32 { return isXor ? (((u ^ (v * 237)) * 181) & 0x1ff) / 2 : ((u + v * 236) * 119) & 0xff }
+
+fn putX2(d: &mut [u32], high: &[i32], middle: &[i32], low: &[i32]) {
+  for (var i: usize = 0; i < high.len; i++) {
+    d[i] = (3u32 << 30) + (@cast<u32>(high[i] >> 20) << 20) + (@cast<u32>(middle[i] >> 20) << 10) + @cast<u32>(low[i] >> 20)
+  }
+}
+
+fn putWhole<O>(d: &mut [u16], v: &[i32]) {
+  for (var i: usize = 0; i < v.len; i++) d[i] = order<O>(@cast<u16>(v[i]))
+}
+
+/// The dither of red, green and blue for the first and for the second pixel of a pair.
+fn shortDither(f: PixelFormat, y: usize) -> [6]i32 {
+  const bits = infoOf(f).components[1].depth
+  const row = y & 1
+  if (bits == 6) {
+    return {
+      DITHER_2X2_8[row][0], DITHER_2X2_4[row][0], DITHER_2X2_8[row ^ 1][0], DITHER_2X2_8[row][1], DITHER_2X2_4[row][1], DITHER_2X2_8[row ^ 1][1]
+    }
+  }
+  if (bits == 5) {
+    return {
+      DITHER_2X2_8[row][0], DITHER_2X2_8[row][1], DITHER_2X2_8[row ^ 1][0], DITHER_2X2_8[row][1], DITHER_2X2_8[row][0], DITHER_2X2_8[row ^ 1][1]
+    }
+  }
+  const k = y & 3
+  return {
+    DITHER_4X4_16[k][0], DITHER_4X4_16[k][1], DITHER_4X4_16[k ^ 3][0], DITHER_4X4_16[k][1], DITHER_4X4_16[k][0], DITHER_4X4_16[k ^ 3][1]
+  }
+}

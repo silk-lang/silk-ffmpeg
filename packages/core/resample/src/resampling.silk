@@ -1,0 +1,632 @@
+/*
+ * Copyright (C) 2011-2013 Michael Niedermayer (michaelni@gmx.at)
+ *
+ * This file is part of libswresample
+ *
+ * libswresample is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * libswresample is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with libswresample; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libswresample/swresample.c (FFmpeg 9.1).
+//! Sound with another rate, other channels and other samples, and with times that fit: `SwrContext`.
+import av_core {
+  AudioFrame, bytesPerSample, ChannelLayout, clip, Error, isPlanar, packedFormat, rescale, SampleFormat, setDefaults
+}
+import av_dsp { truncate32 }
+import convert { Converting }
+import dither { Dithering }
+import options { Dither, RESAMPLE_ALWAYS, RESAMPLE_OPTIONS, ResampleOptions }
+import rematrix { buildMatrix, isLayout, isMixing, Matrix, MatrixEncoding, Mixer, MixLevels, newMatrix }
+import resampler { Prepared, ResampleFilter, Resampler, ResamplerSettings }
+import samples { Channels, MOST_CHANNELS, Store }
+import std.math
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { replace }
+
+const NO_TIME: i64 = -0x7FFFFFFFFFFFFFFF - 1
+const FLOAT_MAX: f32 = 0x1.fffffep127f32
+
+/// What goes in: samples, none yet, or none any more.
+enum Given { Samples(Channels, i32), Nothing, End }
+
+/// Where the samples are between two steps.
+const IN: usize = 0
+const POSTIN: usize = 1
+const MIDDLE: usize = 2
+const PREOUT: usize = 3
+const OUT: usize = 4
+
+pub owned struct Resampling {
+  _alloc: SyncAllocRef,
+  pub options: ResampleOptions,
+  _inner: SampleFormat,
+  _isRematrixed: bool,
+  _ownMatrix: Option<Matrix>,
+  _map: Option<[64]i32>,
+  _mixer: Option<Mixer>,
+  _dither: Dithering,
+  _resampler: Option<Resampler>,
+  _resamplesFirst: bool,
+  /// `full_convert`: one step does everything.
+  _whole: Option<Converting>,
+  _first: Option<Converting>,
+  _last: Option<Converting>,
+  _in: Channels,
+  _out: Channels,
+  _postin: Store,
+  _middle: Store,
+  _preout: Store,
+  _waiting: Store,
+  _silence: Store,
+  _dropped: Store,
+  _noise: Store,
+  _noisy: Store,
+  _index: i32,
+  _count: i32,
+  /// `resample_in_constraint`.
+  _isStarved: bool,
+  _isFlushed: bool,
+  _outTime: i64,
+  _firstTime: i64,
+  _drop: i32,
+  /// A new start can fail in the middle. Then nothing works any more.
+  _isReady: bool,
+}
+
+fn dithers(v: i32) -> Dither { return Type.enumFrom<Dither>(v) |> Option.unwrapOr(.None) }
+
+fn isWhole(f: SampleFormat) -> bool { return @cast<i32>(packedFormat(f)) < @cast<i32>(SampleFormat.Flt) }
+
+impl Resampling {
+  /// `swr_alloc` and `swr_init`. The formats, rates and layouts of both sides are options too.
+  pub fn new(a: SyncAllocRef, options: &ResampleOptions) -> Result<Self, Error> {
+    return Self.mapped(a, options, .None, .None)
+  }
+  /// The usual options for a conversion.
+  pub fn usual(a: SyncAllocRef) -> Result<ResampleOptions, Error> {
+    var o: ResampleOptions = {}
+    try setDefaults(a, &mut o, RESAMPLE_OPTIONS[..])
+    return .Ok(o)
+  }
+  /// The same with a matrix from `newMatrix`, or with a map: which channel of the input each channel is, -1 for silence. Then the option
+  /// `usedLayout` says how many there are. `swr_set_matrix` and `swr_set_channel_mapping`.
+  pub fn mapped(a: SyncAllocRef, options: &ResampleOptions, matrix: Option<Matrix>, map: Option<[64]i32>) -> Result<Self, Error> {
+    const empty = Channels.new(0, .None)
+    var s: Resampling = {
+      ._alloc = a, .options = *options, ._inner = .None, ._isRematrixed = false, ._ownMatrix = matrix, ._map = map, ._mixer = .None,
+      ._dither = Dithering.none(a), ._resampler = .None, ._resamplesFirst = false, ._whole = .None, ._first = .None, ._last = .None, ._in = empty,
+      ._out = empty, ._postin = Store.new(a, empty), ._middle = Store.new(a, empty), ._preout = Store.new(a, empty), ._waiting = Store.new(a, empty),
+      ._silence = Store.new(a, empty), ._dropped = Store.new(a, empty), ._noise = Store.new(a, empty), ._noisy = Store.new(a, empty), ._index = 0,
+      ._count = 0, ._isStarved = false, ._isFlushed = false, ._outTime = 0, ._firstTime = NO_TIME, ._drop = 0, ._isReady = false,
+    }
+    try s.start()
+    return .Ok(s)
+  }
+
+  fn autoMatrix(self: &Self, from: ChannelLayout, to: ChannelLayout) -> Result<Matrix, Error> {
+    const o = &self.options
+    const most: f64 = o.mostSum > 0.0f32 ? @cast<f64>(o.mostSum)
+    : isWhole(o.outFormat) || o.innerFormat != SampleFormat.None && isWhole(o.innerFormat) ? 1.0 : 2147483647.0
+    var m = try newMatrix(self._alloc)
+    try buildMatrix(from, to, &MixLevels {
+      .center = @cast<f64>(o.center), .surround = @cast<f64>(o.surround), .lfe = @cast<f64>(o.lfe), .most = most, .volume = @cast<f64>(o.volume),
+      .encoding = Type.enumFrom<MatrixEncoding>(o.encoding) |> Option.unwrapOr(.None),
+    }, &mut m)
+    return .Ok(m)
+  }
+
+  /// `swr_init`.
+  fn start(self: &mut Self) -> Result<void, Error> {
+    self._isReady = false
+    try self.prepare()
+    self._isReady = true
+    return .Ok()
+  }
+  fn prepare(self: &mut Self) -> Result<void, Error> {
+    const a = self._alloc
+    const o = self.options
+    self._index = 0
+    self._count = 0
+    self._isStarved = false
+    self._isFlushed = false
+    self._mixer = .None
+    self._whole = .None
+    self._first = .None
+    self._last = .None
+    if (o.inFormat == SampleFormat.None || o.outFormat == SampleFormat.None || o.inRate <= 0 || o.outRate <= 0) return .Err(.InvalidArgument)
+    const isResampled = o.outRate != o.inRate || (o.flags & RESAMPLE_ALWAYS) != 0
+    if (o.outFormat == SampleFormat.Dsd && (o.inFormat != SampleFormat.Dsd || isResampled)) return .Err(.InvalidArgument)
+    if (!isLayout(o.inLayout) || o.inLayout.channels > MOST_CHANNELS || !isLayout(o.outLayout) || o.outLayout.channels > MOST_CHANNELS) return .Err(.InvalidArgument)
+    // The other engine, soxr, is a library of its own.
+    if (o.engine != 0) return .Err(.InvalidArgument)
+    var from = o.inLayout
+    var to = o.outLayout
+    var used = o.usedLayout
+    if (!isLayout(used)) used = ChannelLayout.usual(from.channels)
+    if (used.channels > MOST_CHANNELS) return .Err(.InvalidArgument)
+    if (used.channels != from.channels) from = ChannelLayout.unspecified(0)
+    if (used.order == .Unspecified) used = ChannelLayout.usual(used.channels)
+    if (from.order == .Unspecified) from = used
+    if (to.order == .Unspecified) to = ChannelLayout.usual(to.channels)
+    var hasMatrix = false
+    if let .Some(_) = &self._ownMatrix { hasMatrix = true }
+    self._isRematrixed = !to.isSame(from) || o.volume != 1.0f32 || hasMatrix
+    if ((to.order == .Unspecified || from.order == .Unspecified) && used.channels != to.channels && !hasMatrix) return .Err(.InvalidArgument)
+    const ins = used.channels
+    const outs = to.channels
+
+    // A matrix that only copies channels leaves the samples as they are.
+    var isMixed = false
+    var matrix: Option<Matrix> = .None
+    if (self._isRematrixed) {
+      const m = match &self._ownMatrix {
+        .Some(own) => {
+          var copy = try newMatrix(a)
+          for (var i: usize = 0; i < own.len() && i < copy.len(); i++) copy.asMutSlice()[i] = own.asSlice()[i]
+          copy
+        },
+        .None => try self.autoMatrix(from, to),
+      }
+      isMixed = isMixing(&m, ins, outs)
+      matrix = .Some(m)
+    }
+
+    var inner = o.innerFormat
+    if (inner == SampleFormat.None) {
+      const inBytes = bytesPerSample(o.inFormat)
+      const outBytes = bytesPerSample(o.outFormat)
+      if (o.inFormat == SampleFormat.Dsd && o.outFormat != SampleFormat.Dsd) inner = .Fltp
+      else if (inBytes <= 2 && outBytes <= 2 && o.outRate == o.inRate || inBytes + outBytes <= 3 || inBytes <= 2 && !isMixed && !isResampled) inner = .S16p
+      else if (packedFormat(o.inFormat) == SampleFormat.S32 && packedFormat(o.outFormat) == SampleFormat.S32 && !isMixed && !isResampled) inner = .S32p
+      else inner = inBytes <= 4 ? .Fltp : .Dblp
+    }
+    if (inner != SampleFormat.S16p && inner != SampleFormat.S32p && inner != SampleFormat.S64p && inner != SampleFormat.Fltp && inner != SampleFormat.Dblp) {
+      return .Err(.InvalidArgument)
+    }
+    self._inner = inner
+
+    self._in = Channels.new(o.inLayout.channels, o.inFormat)
+    self._out = Channels.new(outs, o.outFormat)
+    if (o.firstTime != NO_TIME) {
+      if (o.async == 0.0f32 && o.leastDrift >= FLOAT_MAX / 2.0f32) self.options.async = 1.0f32
+      if (self._firstTime == NO_TIME) {
+        self._outTime = o.firstTime * o.outRate
+        self._firstTime = self._outTime
+      }
+    } else self._firstTime = NO_TIME
+    if (self.options.async != 0.0f32) {
+      if (o.leastDrift >= FLOAT_MAX / 2.0f32) self.options.leastDrift = 0.001f32
+      const async = @cast<f64>(self.options.async)
+      if (async > 1.0001) self.options.mostSoft = @cast<f32>(async / @cast<f64>(o.inRate))
+    }
+
+    self._resampler = .None
+    if (isResampled) {
+      if (inner == SampleFormat.S64p) return .Err(.InvalidArgument)
+      self._resampler = .Some(try Resampler.new(a, &ResamplerSettings {
+        .outRate = o.outRate, .inRate = o.inRate, .filterSize = o.filterSize, .phaseShift = @cast<u32>(o.phaseShift), .isLinear = o.isLinear,
+        .cutoff = o.cutoff, .format = inner, .filter = Type.enumFrom<ResampleFilter>(o.filter) |> Option.unwrapOr(.Kaiser), .kaiserBeta = o.kaiserBeta,
+        .isExact = o.isExact,
+      }))
+    }
+    if (from.order != .Unspecified && used.channels != from.channels) return .Err(.InvalidArgument)
+    const more = @cast<f64>(@cast<i32>(outs / ins) - 1)
+    self._resamplesFirst = more < @cast<f64>(@cast<f32>(o.outRate) / @cast<f32>(o.inRate)) - 1.0
+
+    self._waiting = Store.new(a, self._in)
+    self._silence = Store.new(a, self._in)
+    self._dropped = Store.new(a, self._out)
+    try self._dither.start(dithers(o.dither), o.ditherScale, o.sampleBits, o.outFormat, inner, o.outRate)
+    var hasMap = false
+    if let .Some(_) = &self._map { hasMap = true }
+    if (!isResampled && !self._isRematrixed && !hasMap && self._dither.method == Dither.None) {
+      self._whole = Converting.new(o.outFormat, o.inFormat)
+      if let .Some(_) = &self._whole { return .Ok() }
+    }
+    self._first = Converting.new(inner, o.inFormat)
+    self._last = Converting.new(o.outFormat, inner)
+    if let .None = &self._first { return .Err(.InvalidArgument) }
+    if let .None = &self._last { return .Err(.InvalidArgument) }
+
+    var waiting = self._in.count
+    var middle = self._in.count
+    var postin = self._in.count
+    if (hasMap) {
+      postin = ins
+      middle = ins
+      if (isResampled) waiting = ins
+    }
+    if (!self._resamplesFirst) {
+      middle = outs
+      if (isResampled) waiting = outs
+    }
+    self._postin = Store.new(a, Channels.new(postin, inner))
+    self._middle = Store.new(a, Channels.new(middle, inner))
+    self._preout = Store.new(a, Channels.new(outs, inner))
+    if (isResampled) self._waiting = Store.new(a, Channels.new(waiting, inner))
+    const isShaping = self._dither.isShaping()
+    self._noise = Store.new(a, Channels.new(outs, isShaping ? .Fltp : inner))
+    self._noisy = Store.new(a, Channels.new(outs, inner))
+    if (isShaping) self._dither.scale = 1.0f32
+
+    if (self._isRematrixed || self._dither.method != Dither.None) {
+      const m = match matrix { .Some(m) => m, .None => try self.autoMatrix(from, to), }
+      self._mixer = .Some(try Mixer.new(a, m, inner, ins, outs, from, to))
+    }
+    return .Ok()
+  }
+
+  /// `resample`.
+  fn resample(self: &mut Self, r: &mut Resampler, given: &Channels, room: i32, from: &Channels, count: i32) -> Result<i32, Error> {
+    var out = *given
+    var in = *from
+    var left = count
+    var free = room
+    var sum: i32 = 0
+    var border: i32 = 0
+    // C on x86 keeps 7 samples back, even without vectors.
+    var spare: i32 = 7
+    match try r.prepare(&mut self._waiting, from, count, &mut self._index, &mut self._count) {
+      .NeedsMore => { return .Ok(0) },
+      .Used(n) => { border = n },
+    }
+    if (border != 0) {
+      in.setTo(from, border)
+      left -= border
+      self._isStarved = false
+    }
+    while (true) {
+      if (!self._isStarved && self._count != 0) {
+        var t = self._waiting.view
+        t.setTo(&self._waiting.view, self._index)
+        const did = r.run(&out, free, &t, self._count)
+        free -= did.made
+        sum += did.made
+        const before = out
+        out.setTo(&before, did.made)
+        self._count -= did.used
+        self._index += did.used
+        if (left == 0) break
+        if (self._count <= border) {
+          const at = in
+          in.setTo(&at, -self._count)
+          left += self._count
+          self._count = 0
+          self._index = 0
+          border = 0
+        }
+      }
+      if ((self._isFlushed || left > spare) && self._count == 0) {
+        self._index = 0
+        const did = r.run(&out, free, &in, left > spare ? left - spare : 0)
+        free -= did.made
+        sum += did.made
+        const before = out
+        out.setTo(&before, did.made)
+        left -= did.used
+        const at = in
+        in.setTo(&at, did.used)
+      }
+      try self.makeRoom(self._index + self._count + left, self._count + left)
+      if (left != 0) {
+        var n = left
+        if (self._count != 0 && self._count + 2 < n && free != 0) n = self._count + 2
+        self.keep(&in, n)
+        left -= n
+        border += n
+        const at = in
+        in.setTo(&at, n)
+        self._isStarved = false
+        if (self._count != n || left != 0) continue
+        if (spare != 0) {
+          spare = 0
+          continue
+        }
+      }
+      break
+    }
+    self._isStarved = free != 0
+    return .Ok(sum)
+  }
+
+  /// The first `count` samples wait behind those that wait already. A resampler with one tap can use more samples than there are. C forgets that
+  /// in part and writes in front of its memory; here the samples that are used already are left out.
+  fn keep(self: &mut Self, from: &Channels, count: i32) {
+    const at = self._index + self._count
+    const skipped: i32 = at < 0 ? -at : 0
+    self._count += count
+    if (count <= skipped) return
+    var t = self._waiting.view
+    t.setTo(&self._waiting.view, at + skipped)
+    var in = *from
+    in.setTo(from, skipped)
+    t.copyFrom(&in, count - skipped)
+  }
+
+  /// The samples that wait move to the front when `size` does not fit and `needed` do not reach them, or else get more memory.
+  fn makeRoom(self: &mut Self, size: i32, needed: i32) -> Result<void, Error> {
+    if (size > self._waiting.view.room && needed <= self._index) {
+      var t = self._waiting.view
+      t.setTo(&self._waiting.view, self._index)
+      self._waiting.view.copyFrom(&t, self._count)
+      self._index = 0
+      return .Ok()
+    }
+    _ = try self._waiting.reserve(size)
+    return .Ok()
+  }
+
+  /// `resample` with the resampler, which is a part of `self`.
+  fn change(self: &mut Self, out: &Channels, room: i32, from: &Channels, count: i32) -> Result<i32, Error> {
+    var r = match replace<Option<Resampler>>(&mut self._resampler, .None) { .Some(r) => r, .None => { return .Err(.InvalidArgument) }, }
+    const n = self.resample(&mut r, out, room, from, count)
+    self._resampler = .Some(r)
+    return n
+  }
+
+  /// `swr_convert_internal`: all steps, each of them only when it does something.
+  fn step(self: &mut Self, out: &Channels, room: i32, from: &Channels, count: i32) -> Result<i32, Error> {
+    var made = room
+    if let .Some(c) = &mut self._whole {
+      c.run(out, from, count, .None)
+      return .Ok(made)
+    }
+    const first = self._resamplesFirst
+    const isResampled = self.isResampled()
+    _ = try self._postin.reserve(count)
+    _ = try self._middle.reserve(first ? made : count)
+    _ = try self._preout.reserve(made)
+    var at: [5]Channels = { *from, self._postin.view, self._middle.view, self._preout.view, *out }
+    var postin = POSTIN
+    var middle = MIDDLE
+    var preout = PREOUT
+    var hasMap = false
+    if let .Some(_) = &self._map { hasMap = true }
+    if (self._inner == self.options.inFormat && self._in.isPlanar && !hasMap) postin = IN
+    if (first ? !isResampled : !self._isRematrixed) middle = postin
+    if (first ? !self._isRematrixed : !isResampled) preout = middle
+    if (self._inner == self.options.outFormat && self._out.isPlanar && (self._inner != SampleFormat.S32p || (self.options.sampleBits & 31) == 0)) {
+      if (preout == IN) {
+        if (count < made) made = count
+        out.copyFrom(from, made)
+        return .Ok(made)
+      }
+      if (preout == postin) {
+        postin = OUT
+        middle = OUT
+      } else if (preout == middle) middle = OUT
+      preout = OUT
+    }
+    if (postin != IN) if let .Some(c) = &mut self._first {
+      c.run(&at[postin], from, count, match &self._map { .Some(m) => .Some(m), .None => .None })
+    }
+    if (first) {
+      if (postin != middle) made = try self.change(&at[middle], made, &at[postin], count)
+      if (middle != preout && made != 0) {
+        const source = at[middle]
+        if let .Some(m) = &self._mixer { m.mix(&mut at[preout], &source, made, preout == OUT) }
+      }
+    } else {
+      if (postin != middle && count != 0) {
+        const source = at[postin]
+        if let .Some(m) = &self._mixer { m.mix(&mut at[middle], &source, count, middle == OUT) }
+      }
+      if (middle != preout) made = try self.change(&at[preout], made, &at[middle], count)
+    }
+    if (preout == OUT || made == 0) return .Ok(made)
+    var source = at[preout]
+    if (self._dither.method != Dither.None) {
+      const most: i32 = made > 65536 ? made : 65536
+      if (preout == IN) {
+        _ = try self._noisy.reserve(most)
+        source = self._noisy.view
+      }
+      if (try self._noise.reserve(most)) {
+        for (var c: usize = 0; c < self._noise.view.count; c++) try self._dither.fillNoise(self._alloc, &self._noise.view, c)
+      }
+      if (self._dither.at + made > self._noise.view.room) self._dither.at = 0
+      if (self._dither.isShaping()) self._dither.shape(&source, &at[preout], &self._noise.view, made)
+      else if let .Some(m) = &self._mixer { m.addNoise(&source, &at[preout], &self._noise.view, self._dither.at, made) }
+      self._dither.at += made
+    }
+    if let .Some(c) = &mut self._last { c.run(out, &source, made, .None) }
+    return .Ok(made)
+  }
+
+  fn isResampled(self: &Self) -> bool { return match &self._resampler { .Some(_) => true, .None => false, } }
+
+  /// `swr_convert`.
+  fn run(self: &mut Self, target: &Channels, room: i32, given: &Given) -> Result<i32, Error> {
+    if (!self._isReady) return .Err(.InvalidArgument)
+    if (self._drop > 0) {
+      // Samples that nobody shall get.
+      var now: Given = match given { .Samples(c, n) => .Samples(*c, *n), .Nothing => .Nothing, .End => .End, }
+      while (self._drop > 0) {
+        const n = self._drop < 16384 ? self._drop : 16384
+        _ = try self._dropped.reserve(n)
+        self._drop = -self._drop
+        const view = self._dropped.view
+        const made = self.run(&view, n, &now)
+        self._drop = -self._drop
+        match now { .Samples(c, _) => { now = .Samples(c, 0) }, _ => {}, }
+        const m = match made { .Ok(m) => m, .Err(_) => 0, }
+        if (m <= 0) return .Ok(0)
+        self._drop -= m
+        if (self._drop == 0 && room < 0) return .Ok(0)
+      }
+      return self.run(target, room, &now)
+    }
+    var in = self._in
+    var count: i32 = 0
+    match given {
+      .Samples(c, n) => {
+        in = *c
+        count = *n
+      },
+      .Nothing => {},
+      .End => {
+        if (self.isResampled()) {
+          if (!self._isFlushed) if let .Some(r) = &self._resampler {
+            if let .Err(e) = r.flush(&mut self._waiting, self._index, &mut self._count) {
+              // After other errors C goes on without the mirrored samples.
+              if (e.isKind(.OutOfMemory)) return .Err(e)
+            }
+          }
+          self._isStarved = false
+          self._isFlushed = true
+        } else if (self._count == 0) return .Ok(0)
+      },
+    }
+    const inRate: i64 = self.options.inRate
+    if (self.isResampled()) {
+      const made = try self.step(target, room, &in, count)
+      if (made > 0 && self._drop == 0) self._outTime += made * inRate
+      return .Ok(made)
+    }
+    var out = *target
+    var free = room
+    var sum: i32 = 0
+    const early = free < self._count ? free : self._count
+    if (early != 0) {
+      var t = self._waiting.view
+      t.setTo(&self._waiting.view, self._index)
+      const made = try self.step(&out, early, &t, early)
+      sum = made
+      self._count -= made
+      self._index += made
+      out.setTo(target, made)
+      free -= made
+      if (self._count == 0) self._index = 0
+    }
+    if (count != 0) {
+      if (count > free) try self.makeRoom(self._index + self._count + count - free, self._count + count - free)
+      if (free != 0) {
+        const n = count < free ? count : free
+        const made = try self.step(&out, n, &in, n)
+        const at = in
+        in.setTo(&at, made)
+        count -= made
+        sum += made
+      }
+      if (count != 0) {
+        self.keep(&in, count)
+      }
+    }
+    if (sum > 0 && self._drop == 0) self._outTime += sum * inRate
+    return .Ok(sum)
+  }
+
+  fn fits(self: &Self, f: &AudioFrame, format: SampleFormat, channels: u32) -> bool { return f.format == format && f.layout.channels == channels }
+
+  /// Converts a frame, and says how many samples are in `out` now, which must have a writable buffer. What does not fit waits.
+  pub fn convert(self: &mut Self, out: &mut AudioFrame, from: &AudioFrame) -> Result<u32, Error> {
+    if (!self.fits(from, self.options.inFormat, self.options.inLayout.channels)) return .Err(.InvalidArgument)
+    return self.into(out, &Given.Samples(Channels.ofFrame(from), @cast<i32>(from.samples)))
+  }
+  /// What waits from frames before, as far as it fits.
+  pub fn rest(self: &mut Self, out: &mut AudioFrame) -> Result<u32, Error> { return self.into(out, &Given.Nothing) }
+  /// The end of the sound. Call it until nothing comes.
+  pub fn finish(self: &mut Self, out: &mut AudioFrame) -> Result<u32, Error> { return self.into(out, &Given.End) }
+  fn into(self: &mut Self, out: &mut AudioFrame, given: &Given) -> Result<u32, Error> {
+    if (!self.fits(out, self.options.outFormat, self.options.outLayout.channels)) return .Err(.InvalidArgument)
+    const room = @cast<i32>(out.samples)
+    const o = match Channels.ofFrameMut(out) { .Some(c) => c, .None => { return .Err(.InvalidArgument) }, }
+    return .Ok(@cast<u32>(try self.run(&o, room, given)))
+  }
+
+  /// `swr_drop_output`: the next `count` samples are lost.
+  pub fn dropOutput(self: &mut Self, count: i32) -> Result<void, Error> {
+    self._drop += count
+    if (self._drop <= 0) return .Ok()
+    const none = Channels.new(0, .None)
+    _ = try self.run(&none, -1, &Given.Samples(self._in, 0))
+    return .Ok()
+  }
+
+  /// `swr_inject_silence`: `count` samples of silence come next.
+  pub fn addSilence(self: &mut Self, given: i32) -> Result<void, Error> {
+    var left = given
+    while (left > 0) {
+      const n = left > 16384 ? 16384 : left
+      _ = try self._silence.reserve(n)
+      const v = self._silence.view
+      v.fill(v.format == SampleFormat.Dsd ? 0x69 : v.size == 1 ? 0x80 : 0, n)
+      var none = self._out
+      none.room = 0
+      _ = try self.run(&none, 0, &Given.Samples(v, n))
+      left -= n
+    }
+    return .Ok()
+  }
+
+  /// `swr_get_delay`: how much sound waits, in units of 1/`base` seconds.
+  pub fn delay(self: &Self, base: i64) -> i64 {
+    const rate = self.options.inRate
+    return match &self._resampler {
+      .Some(r) => r.delay(self._count, rate, base),
+      .None => (@cast<i64>(self._count) * base + (rate >> 1)) / rate,
+    }
+  }
+
+  /// `swr_get_out_samples`: at most this many samples come for `count` more.
+  pub fn mostSamples(self: &Self, count: u32) -> Result<u32, Error> {
+    if (count > 0x7FFFFFFF) return .Err(.InvalidArgument)
+    const n = match &self._resampler {
+      .Some(r) => r.most(self._count, @cast<i32>(count), self.options.inRate, self.options.outRate) |> Option.unwrapOr(-1i64),
+      .None => @cast<i64>(self._count) + count,
+    }
+    return n < 0 || n > 0x7FFFFFFF ? .Err(.InvalidArgument) : .Ok(@cast<u32>(n))
+  }
+
+  /// `swr_set_compensation`.
+  pub fn compensate(self: &mut Self, delta: i32, distance: i32) -> Result<void, Error> {
+    if (distance < 0 || distance == 0 && delta != 0) return .Err(.InvalidArgument)
+    if (!self.isResampled()) {
+      self.options.flags |= RESAMPLE_ALWAYS
+      try self.start()
+    }
+    if let .Some(r) = &mut self._resampler { return r.setCompensation(delta, distance) }
+    return .Err(.InvalidArgument)
+  }
+
+  /// `swr_next_pts`: the time of the next sample when the next input has the time `pts`, in units of 1 / (rate in * rate out) seconds. With the
+  /// options for it the sound becomes longer or shorter, so that it fits. Without a time, only what the time is.
+  pub fn nextTime(self: &mut Self, given: Option<i64>) -> i64 {
+    const pts = match given { .Some(t) => t, .None => { return self._outTime }, }
+    const inRate: i64 = self.options.inRate
+    const outRate: i64 = self.options.outRate
+    if (self._firstTime == NO_TIME) {
+      self._firstTime = pts
+      self._outTime = pts
+    }
+    const o = &self.options
+    if (o.leastDrift >= FLOAT_MAX) {
+      self._outTime = pts - self.delay(inRate * outRate)
+      return self._outTime
+    }
+    const delta = pts - self.delay(inRate * outRate) - self._outTime + self._drop * inRate
+    const drift = @cast<f64>(delta) / @cast<f64>(inRate * outRate)
+    if (math.abs(drift) <= @cast<f64>(o.leastDrift)) return self._outTime
+    if (self._outTime == self._firstTime || math.abs(drift) > @cast<f64>(o.leastHardDrift)) {
+      // C says that it did not work, and goes on.
+      _ = delta > 0 ? self.addSilence(@cast<i32>(delta / outRate)) : self.dropOutput(@cast<i32>(-delta / inRate))
+    } else if (o.softDuration != 0.0f32 && o.mostSoft != 0.0f32) {
+      const duration = truncate32(@cast<f64>(@cast<f32>(o.outRate) * o.softDuration))
+      const most: f32 = o.mostSoft / @cast<f32>(o.mostSoft < 0.0f32 ? -o.inRate : 1)
+      const part = clip(@cast<f32>(drift), -most, most) * @cast<f32>(duration)
+      _ = self.compensate(truncate32(@cast<f64>(part)), duration)
+    }
+    return self._outTime
+  }
+}

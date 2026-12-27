@@ -1,0 +1,420 @@
+/*
+ * Copyright (C) 2001-2011 Michael Niedermayer <michaelni@gmx.at>
+ * Copyright (C) 2015 Pedro Arthur <bygrandao@gmail.com>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of `ff_swscale` of libswscale/swscale.c, of libswscale/slice.c and of libswscale/vscale.c (FFmpeg 9.1): scales a picture with
+// weights, line by line.
+import av_core { clip, copyBytes, Error, PixelFormat }
+import dither { DITHER_8X8_128 }
+import formats {
+  depthOf, hasAlpha, is16Bits, isAnyRgb, isBigEndian, isFloat, isGray, isMoreThan8Bits, isPacked, isPlanar, isPlanarRgb, isSemiPlanarYuv
+}
+import horizontal { changeRange, RangeChange, scaleFast, scaleLine }
+import image { Image, ImageMut }
+import input { Reader }
+import output { Lines, Painter, RowLines }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import view { Big, filled, numbers, numbersMut, order, order32 }
+import weights { Weights }
+
+/// `MAX_LINES_AHEAD`.
+const AHEAD: usize = 4
+
+/// The sizes and weights of a scaler: `src_w`, `chrSrcW` and so on.
+pub owned struct Plan {
+  pub from: PixelFormat,
+  pub to: PixelFormat,
+  pub sourceWidth: usize,
+  pub sourceHeight: usize,
+  pub width: usize,
+  pub height: usize,
+  pub sourceChromaWidth: usize,
+  pub sourceChromaHeight: usize,
+  pub chromaWidth: usize,
+  pub chromaHeight: usize,
+  /// `chrSrcVSubSample`, with the lines that `vChrDrop` leaves out.
+  pub sourceVertical: u32,
+  pub drop: u32,
+  pub vertical: u32,
+  pub sourceBits: u32,
+  pub bits: u32,
+  /// `hyscale_fast`, with the steps for luma and chroma.
+  pub isFast: bool,
+  pub byLuma: i32,
+  pub byChroma: i32,
+  pub acrossLuma: Weights,
+  pub acrossChroma: Weights,
+  pub downLuma: Weights,
+  pub downChroma: Weights,
+  pub needsAlpha: bool,
+  pub needsChroma: bool,
+}
+
+/// The lines between the two directions. Numbers behind the width of a line stay as they are made here, and formats with several pixels in
+/// one number show them.
+owned struct Ring<T> {
+  luma: Vec<T>, alpha: Vec<T>, u: Vec<T>, v: Vec<T>, length: usize, lumaCount: usize, chromaCount: usize
+}
+
+fn newRing<T>(a: SyncAllocRef, p: &Plan, usual: T) -> Result<Ring<T>, Error> {
+  const length = p.width + 34
+  const luma = p.downLuma.size
+  const chroma = p.downChroma.size
+  return .Ok({
+    try filled(a, length * luma, usual), try filled(a, p.needsAlpha ? length * luma : 0, usual), try filled(a, length * chroma, usual),
+    try filled(a, length * chroma, usual), length, luma, chroma
+  })
+}
+
+fn noRing<T>(a: SyncAllocRef) -> Ring<T> {
+  return {
+    Vec<T>.new(a.asAllocRef()), Vec<T>.new(a.asAllocRef()), Vec<T>.new(a.asAllocRef()), Vec<T>.new(a.asAllocRef()), 0, 1, 1
+  }
+}
+
+/// Lines of the source after `lumToYV12` and `chrToYV12`.
+owned struct Scratch {
+  bytes: Vec<u8>, moreBytes: Vec<u8>, shorts: Vec<u16>, moreShorts: Vec<u16>, wide: Vec<u16>, curved: Vec<u8>, curves: Vec<u32>, chromaCurves: Vec<u32>
+}
+
+/// One conversion with weights.
+pub owned struct LineScaler {
+  pub plan: Plan, pub reader: Reader, pub painter: Painter, pub range: RangeChange, _narrow: Ring<i16>, _wide: Ring<i32>, _scratch: Scratch
+}
+
+const FLAT_DITHER: [8]u8 = { 64, 64, 64, 64, 64, 64, 64, 64 }
+
+impl LineScaler {
+  pub fn new(a: SyncAllocRef, plan: Plan, reader: Reader, painter: Painter, range: RangeChange) -> Result<Self, Error> {
+    const isWide = plan.bits > 14
+    const w = plan.sourceWidth + 16
+    const is8 = plan.sourceBits == 8
+    const narrow = isWide ? noRing<i16>(a) : try newRing<i16>(a, &plan, 1i16 << 14)
+    const wide = isWide ? try newRing<i32>(a, &plan, 1 << 18) : noRing<i32>(a)
+    const isLight = plan.from == PixelFormat.Rgba64le && plan.to == PixelFormat.Rgba64le
+    const scratch: Scratch = {
+      try filled(a, is8 ? w : 0, 0u8), try filled(a, is8 ? w : 0, 0u8), try filled(a, is8 ? 0 : w, 0u16), try filled(a, is8 ? 0 : w, 0u16),
+      try filled(a, is8 ? 0 : 4 * w, 0u16), try filled(a, isLight ? 8 * plan.sourceWidth : 0, 0u8),
+      try filled(a, isLight ? plan.sourceHeight : 0, 0u32), try filled(a, isLight ? plan.sourceHeight : 0, 0u32)
+    }
+    return .Ok({ plan, reader, painter, range, ._narrow = narrow, ._wide = wide, ._scratch = scratch })
+  }
+
+  /// Scales a whole picture.
+  pub fn run(self: &mut Self, from: &Image, out: &mut ImageMut, gamma: Option<&Curves>) {
+    if (self.plan.bits > 14) {
+      scaleAll<i32>(&self.plan, &self.reader, &mut self.painter, &mut self._wide, &mut self._scratch, &self.range, from, out, gamma)
+    } else scaleAll<i16>(&self.plan, &self.reader, &mut self.painter, &mut self._narrow, &mut self._scratch, &self.range, from, out, gamma)
+  }
+}
+
+/// Tables for the numbers of RGBA64 before and after they are scaled.
+pub owned struct Curves { pub before: Vec<u16>, pub after: Vec<u16> }
+
+/// The order in which C makes the lines of luma, as many at once as fit in its ring. It makes some of them again.
+struct Ahead { next: i32, seen: i32, hasHoles: bool }
+
+impl Ahead {
+  /// Goes to the next row, and counts in `made` the lines that C makes for it.
+  fn move (self: &mut Self, first: i32, size: i32, room: i32, made: &mut [u32]) {
+    const lines = @cast<i32>(made.len)
+    if (first > self.seen) {
+      self.hasHoles = self.seen != first - 1
+      if (self.hasHoles) self.next = first
+      self.seen = first - 1
+    }
+    const last = clip(first + size, 0, lines) - 1
+    if (self.next <= last) {
+      const end = self.hasHoles ? last : clip(first + room, 0, lines) - 1
+      for (var i = self.next > first ? self.next : first; i <= end; i++) if (i >= 0) made[i]++
+      self.next = end + 1
+    }
+    self.seen = last
+  }
+}
+
+/// `get_min_buffer_size`, for luma of a packed format.
+fn lumaRoom(p: &Plan) -> i32 {
+  const size = @cast<i32>(p.downLuma.size)
+  var most = size + @cast<i32>(AHEAD)
+  for (var y: usize = 0; y < p.height; y++) {
+    const luma = p.downLuma.places.asSlice()[y]
+    const c = @cast<usize>(@cast<u64>(y) * p.chromaHeight / p.height)
+    const last = luma + size - 1
+    const chroma = (p.downChroma.places.asSlice()[c] + @cast<i32>(p.downChroma.size) - 1) << p.sourceVertical
+    const next = (last > chroma ? last : chroma) >> p.sourceVertical << p.sourceVertical
+    if (next - luma > most) most = next - luma
+  }
+  return most
+}
+
+/// `get_min_buffer_size`, for chroma: how many lines C makes at once.
+fn chromaRoom(p: &Plan) -> i32 {
+  var most = @cast<i32>(p.downChroma.size)
+  for (var y: usize = 0; y < p.height; y++) {
+    const c = @cast<usize>(@cast<u64>(y) * p.chromaHeight / p.height)
+    const luma = p.downLuma.places.asSlice()[y] + @cast<i32>(p.downLuma.size) - 1
+    const chroma = (p.downChroma.places.asSlice()[c] + @cast<i32>(p.downChroma.size) - 1) << p.sourceVertical
+    const next = (luma > chroma ? luma : chroma) >> p.sourceVertical
+    if (next - p.downChroma.places.asSlice()[c] > most) most = next - p.downChroma.places.asSlice()[c]
+  }
+  const least = @cast<i32>(p.downChroma.size + AHEAD)
+  return most > least ? most : least
+}
+
+/// `hScale16To15_c` and `hScale16To19_c` find the shift from the format.
+fn shiftFor(p: &Plan, isWide: bool) -> u32 {
+  if (p.sourceBits == 8) return isWide ? 3 : 7
+  const depth = depthOf(p.from)
+  const isRgb = p.sourceBits == 16 && (isAnyRgb(p.from) || p.from == PixelFormat.Pal8)
+  if (isWide) return isRgb && depth < 16 ? 9 : isFloat(p.from) ? 11 : depth - 5
+  return depth - 1 < 15 ? (isRgb ? 13 : depth - 1) : 15
+}
+
+/// The number of a row that makes `line` of the ring.
+fn slot<T>(line: usize, count: usize, length: usize, width: usize, all: &mut Vec<T>) -> &mut [T] { return all.asMutSlice()[line % count * length..][..width] }
+
+fn hscale<S, T>(p: &Plan, out: &mut [T], row: &[S], isChroma: bool, shift: u32) {
+  static if (Type.same<S, u8>()) {
+    static if (Type.same<T, i16>()) {
+      if (p.isFast) {
+        scaleFast<T>(out, row, isChroma ? p.byChroma : p.byLuma, isChroma)
+        return
+      }
+    }
+  }
+  const most: i32 = Type.same<T, i16>() ? (1 << 15) - 1 : (1 << 19) - 1
+  scaleLine<S, T>(out, row, isChroma ? &p.acrossChroma : &p.acrossLuma, shift, most)
+}
+
+/// The rows that the line `y` of luma is made of. Planes of RGB are like chroma for the lines that `drop` leaves out.
+fn lumaRows<'a>(p: &Plan, from: &Image<'a>, y: usize) -> [4]&'a [u8] {
+  const c = y >> p.sourceVertical << p.drop
+  return {
+    from.row(0, y), from.row(1, isPlanarRgb(p.from) ? c : y), from.row(2, isPlanarRgb(p.from) ? c : y), from.row(3, y)
+  }
+}
+
+/// The same for the line `y` of chroma, which C makes together with those from `first` on.
+fn chromaRows<'a>(p: &Plan, from: &Image<'a>, y: usize, first: usize) -> [4]&'a [u8] {
+  if (isPacked(p.from)) return { from.row(0, y << p.drop), {}, {}, {} }
+  return {
+    from.row(0, (first << p.sourceVertical) + (y - first)), from.row(1, y << p.drop), from.row(2, y << p.drop), {}
+  }
+}
+
+fn lumaLine<T>(p: &Plan, r: &Reader, ring: &mut Ring<T>, s: &mut Scratch, range: &RangeChange, from: &Image, y: usize, shift: u32, curve: Option<&[u16]>, times: u32) {
+  var rows = lumaRows(p, from, y)
+  if let .Some(t) = curve {
+    const c = s.curved.asMutSlice()
+    copyBytes(c, rows[0])
+    // C changes the numbers in the source, and those that it reads again change once more.
+    for (var i: u32 = 0; i < times; i++) curveInPlace(c, t)
+    rows[0] = s.curved.asSlice()
+  }
+  const n = p.sourceWidth
+  const out = slot<T>(y, ring.lumaCount, ring.length, p.width, &mut ring.luma)
+  if (p.sourceBits == 8) {
+    if (r.isPlain8(0)) hscale<u8, T>(p, out, rows[r.planeOf(0)][..n], false, shift)
+    else {
+      r.single8(s.bytes.asMutSlice()[..n], &rows, 0)
+      hscale<u8, T>(p, out, s.bytes.asMutSlice()[..n], false, shift)
+    }
+  } else if (r.isPlain16(0)) hscale<u16, T>(p, out, numbers<u16>(rows[r.planeOf(0)])[..n], false, shift)
+  else {
+    // Pixels of one bit fill whole bytes.
+    r.luma16(s.shorts.asMutSlice()[..n], &rows, s.wide.asMutSlice())
+    hscale<u16, T>(p, out, s.shorts.asMutSlice()[..n], false, shift)
+  }
+  if (range.isOn) changeRange<T>(out, range.luma, range.isToFull)
+  if (!p.needsAlpha) return
+  const alpha = slot<T>(y, ring.lumaCount, ring.length, p.width, &mut ring.alpha)
+  const c: usize = r.alphaComponent()
+  if (p.sourceBits == 8) {
+    if (r.isPlain8(c)) hscale<u8, T>(p, alpha, rows[r.planeOf(c)][..n], false, shift)
+    else {
+      r.single8(s.bytes.asMutSlice()[..n], &rows, c)
+      hscale<u8, T>(p, alpha, s.bytes.asMutSlice()[..n], false, shift)
+    }
+  } else if (r.isPlain16(c)) hscale<u16, T>(p, alpha, numbers<u16>(rows[r.planeOf(c)])[..n], false, shift)
+  else {
+    r.alpha16(s.shorts.asMutSlice()[..n], &rows)
+    hscale<u16, T>(p, alpha, s.shorts.asMutSlice()[..n], false, shift)
+  }
+}
+
+fn chromaLine<T>(p: &Plan, r: &Reader, ring: &mut Ring<T>, s: &mut Scratch, range: &RangeChange, from: &Image, y: usize, first: usize, shift: u32, curve: Option<&[u16]>, times: u32) {
+  var rows = chromaRows(p, from, y, first)
+  if let .Some(t) = curve {
+    const c = s.curved.asMutSlice()
+    copyBytes(c, rows[0])
+    // C changes the numbers in the source, and those that it reads again change once more.
+    for (var i: u32 = 0; i < times; i++) curveInPlace(c, t)
+    rows[0] = s.curved.asSlice()
+  }
+  const n = p.sourceChromaWidth
+  const u = slot<T>(y, ring.chromaCount, ring.length, p.chromaWidth, &mut ring.u)
+  const v = slot<T>(y, ring.chromaCount, ring.length, p.chromaWidth, &mut ring.v)
+  if (p.sourceBits == 8) {
+    if (r.isPlain8(1)) {
+      hscale<u8, T>(p, u, rows[r.planeOf(1)][..n], true, shift)
+      hscale<u8, T>(p, v, rows[r.planeOf(2)][..n], true, shift)
+    } else {
+      r.chroma8(s.bytes.asMutSlice()[..n], s.moreBytes.asMutSlice()[..n], &rows)
+      hscale<u8, T>(p, u, s.bytes.asMutSlice()[..n], true, shift)
+      hscale<u8, T>(p, v, s.moreBytes.asMutSlice()[..n], true, shift)
+    }
+  } else if (r.isPlain16(1)) {
+    hscale<u16, T>(p, u, numbers<u16>(rows[r.planeOf(1)])[..n], true, shift)
+    hscale<u16, T>(p, v, numbers<u16>(rows[r.planeOf(2)])[..n], true, shift)
+  } else {
+    r.chroma16(s.shorts.asMutSlice()[..n], s.moreShorts.asMutSlice()[..n], &rows, s.wide.asMutSlice())
+    hscale<u16, T>(p, u, s.shorts.asMutSlice()[..n], true, shift)
+    hscale<u16, T>(p, v, s.moreShorts.asMutSlice()[..n], true, shift)
+  }
+  if (range.isOn) {
+    changeRange<T>(u, range.chroma, range.isToFull)
+    changeRange<T>(v, range.chroma, range.isToFull)
+  }
+}
+
+fn linesOf<'a, T>(all: &'a Vec<T>, length: usize, count: usize, w: &'a Weights, y: usize) -> Lines<'a, T> {
+  return {
+    .data = all.asSlice(), .length = length, .count = count, .first = @cast<usize>(w.places.asSlice()[y]), .filter = w.of(y)
+  }
+}
+
+fn scaleAll<T>(
+  p: &Plan, r: &Reader, painter: &mut Painter, ring: &mut Ring<T>, s: &mut Scratch, range: &RangeChange, from: &Image, out: &mut ImageMut,
+  gamma: Option<&Curves>,
+) {
+  const isWide = Type.same<T, i32>()
+  const shift = shiftFor(p, isWide)
+  const isDithered = is16Bits(p.from) || isMoreThan8Bits(p.from)
+  const hasGamma = match gamma { .Some(_) => true, .None => false }
+  const before: Option<&[u16]> = match gamma { .Some(g) => .Some(g.before.asSlice()), .None => .None }
+  const room = p.drop == 0 && !hasGamma ? 1 : chromaRoom(p)
+  const roomForLuma = hasGamma ? lumaRoom(p) : 0
+  var ahead: Ahead = { 0, -1, true }
+  if (hasGamma) for (var i: usize = 0; i < p.sourceHeight; i++) s.curves.asMutSlice()[i] = 0
+  const lastSource = @cast<i32>(p.sourceHeight) - 1
+  const lastChroma = @cast<i32>(p.sourceChromaHeight) - 1
+  // The next line that nobody made, and the last one that a row needed.
+  var nextLuma: i32 = 0
+  var nextChroma: i32 = 0
+  var seen: i32 = -1
+  var hasHoles = true
+  var first: i32 = 0
+  var end: i32 = -1
+  const isPainted = painter.isPacked()
+  const isPaired = isSemiPlanarYuv(p.to)
+  const hasPlanes = !isPainted && !isGray(p.to)
+  for (var y: usize = 0; y < p.height; y++) {
+    const c = y >> p.vertical
+    const l0 = p.downLuma.places.asSlice()[y]
+    if (hasGamma) ahead.move (l0, @cast<i32>(p.downLuma.size), roomForLuma, s.curves.asMutSlice())
+    const l1 = clip(l0 + @cast<i32>(p.downLuma.size) - 1, 0, lastSource)
+    for (var i = l0 > nextLuma ? l0 : nextLuma; i <= l1; i++) {
+      const times: u32 = hasGamma ? s.curves.asSlice()[i] : 0
+      lumaLine<T>(p, r, ring, s, range, from, @cast<usize>(i), shift, before, times)
+      nextLuma = i + 1
+    }
+    const c0 = p.downChroma.places.asSlice()[c]
+    const c1 = clip(c0 + @cast<i32>(p.downChroma.size) - 1, 0, lastChroma)
+    if (p.needsChroma) {
+      if (c0 > seen) {
+        hasHoles = seen != c0 - 1
+        if (hasHoles && nextChroma < c0) {
+          nextChroma = c0
+          end = c0 - 1
+        }
+        seen = c0 - 1
+      }
+      for (var i = c0 > nextChroma ? c0 : nextChroma; i <= c1; i++) {
+        if (i > end) {
+          first = i
+          end = hasHoles ? c1 : clip(c0 + room - 1, i, lastChroma)
+          if (hasGamma) for (var k = i; k <= end; k++) s.chromaCurves.asMutSlice()[k] = s.curves.asSlice()[k << p.drop]
+        }
+        const times: u32 = hasGamma ? s.chromaCurves.asSlice()[i] : 0
+        chromaLine<T>(p, r, ring, s, range, from, @cast<usize>(i), @cast<usize>(first), shift, before, times)
+        nextChroma = i + 1
+      }
+      seen = c1
+    }
+    const luma = linesOf<T>(&ring.luma, ring.length, ring.lumaCount, &p.downLuma, y)
+    const alpha = linesOf<T>(p.needsAlpha ? &ring.alpha : &ring.luma, ring.length, ring.lumaCount, &p.downLuma, y)
+    if (isPainted) {
+      const u = linesOf<T>(&ring.u, ring.length, ring.chromaCount, &p.downChroma, c)
+      const v = linesOf<T>(&ring.v, ring.length, ring.chromaCount, &p.downChroma, c)
+      painter.paintPacked<T>(out, y, p.width, &RowLines<T> { luma, u, v, alpha, p.needsAlpha })
+      if let .Some(g) = gamma { curveInPlace(out.row(0, y), g.after.asSlice()) }
+      continue
+    }
+    const dither: &[8]u8 = isDithered ? &DITHER_8X8_128[y & 7] : &FLAT_DITHER
+    paintPlane<T>(painter, out.row(0, y), &luma, dither, 0)
+    if (p.needsAlpha) paintPlane<T>(painter, out.row(3, y), &alpha, dither, 0)
+    if (!hasPlanes || (y & ((1usize << p.vertical) - 1)) != 0) continue
+    const u = linesOf<T>(&ring.u, ring.length, ring.chromaCount, &p.downChroma, c)
+    const v = linesOf<T>(&ring.v, ring.length, ring.chromaCount, &p.downChroma, c)
+    const other: &[8]u8 = isDithered ? &DITHER_8X8_128[c & 7] : &FLAT_DITHER
+    if (isPaired) {
+      static if (Type.same<T, i16>()) { painter.paintPairs16(out.row(1, c), &u, &v, other) } else { painter.paintPairs32(out.row(1, c), &u, &v) }
+    } else {
+      paintPlane<T>(painter, out.row(1, c), &u, other, 0)
+      paintPlane<T>(painter, out.row(2, c), &v, other, 3)
+    }
+  }
+  if (isPlanar(p.to) && hasAlpha(p.to) && !p.needsAlpha) fillAlpha(out, p.to)
+}
+
+fn paintPlane<T>(painter: &mut Painter, d: &mut [u8], l: &Lines<T>, dither: &[8]u8, offset: usize) {
+  static if (Type.same<T, i16>()) { painter.paintPlane16(d, l, dither, offset) } else { painter.paintPlane32(d, l) }
+}
+
+/// `fillPlane`, `fillPlane16` and `fillPlane32` for alpha that nothing shines through.
+pub fn fillAlpha(out: &mut ImageMut, f: PixelFormat) {
+  const bits = depthOf(f)
+  const isBig = isBigEndian(f)
+  for (var y: usize = 0; y < out.height; y++) {
+    const row = out.row(3, y)
+    if (bits == 8) for (var i: usize = 0; i < row.len; i++) row[i] = 255
+    else if (bits == 32) {
+      const d = numbersMut<u32>(row)
+      const v = @bitcast<u32>(1.0f32)
+      for (var i: usize = 0; i < d.len; i++) d[i] = isBig ? order32<Big>(v) : v
+    } else {
+      const d = numbersMut<u16>(row)
+      const v = @cast<u16>(0xFFFFu32 >> (16 - bits))
+      for (var i: usize = 0; i < d.len; i++) d[i] = isBig ? order<Big>(v) : v
+    }
+  }
+}
+
+/// `gamma_convert`: red, green and blue of a row of RGBA64.
+pub fn curveInPlace(row: &mut [u8], table: &[u16]) {
+  const d = numbersMut<u16>(row)
+  for (var i: usize = 0; i + 4 <= d.len; i += 4) {
+    d[i] = table[d[i]]
+    d[i + 1] = table[d[i + 1]]
+    d[i + 2] = table[d[i + 2]]
+  }
+}

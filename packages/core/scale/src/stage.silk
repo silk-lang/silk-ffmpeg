@@ -1,0 +1,644 @@
+/*
+ * Copyright (C) 2024 Niklas Haas
+ * Copyright (C) 2001-2003 Michael Niedermayer <michaelni@gmx.at>
+ * Copyright (C) 2001-2011 Michael Niedermayer <michaelni@gmx.at>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of `ff_sws_init_single_context`, `sws_setColorspaceDetails` and what they need in libswscale/utils.c, and of `scale_internal` of
+// libswscale/swscale.c (FFmpeg 9.1): chooses how a picture gets from one format and size to another. That can take several steps.
+import av_core { copyBytes, Error, isPictureSize, noMemory, PixelFormat, pixelFormatNamed, VideoFrame }
+import formats {
+  depthOf, hasAlpha, infoOf, is16Bits, isAnyRgb, isBayer, isBayer16, isFloat, isGray, isMono, isMoreThan8Bits, isPlanarRgb, isPlanarYuv,
+  isScalerInput, isScalerOutput, isScalerSwap, isYuv, usesPalette
+}
+import horizontal { RangeChange, rangeChange }
+import image { Image, ImageMut }
+import input { Reader }
+import output { DITHER_ARITHMETIC, DITHER_AUTO, DITHER_BAYER, DITHER_ED, DITHER_NONE, DITHER_XOR, Painter }
+import scaler { Curves, LineScaler, Plan }
+import setup {
+  ACCURATE_ROUND, BIT_EXACT, BLEND_NONE, ERROR_DIFFUSION, FULL_CHROMA_INPUT, FULL_CHROMA_OUTPUT, NO_PLACE, Setup
+}
+import std.collections.vec { Vec }
+import std.math
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { replace }
+import unscaled { blendWay, Direct, directFor, runDirect }
+import view { filled, numbers }
+import weights {
+  dividedRound, PARAMETER_DEFAULT, SCALE_AREA, SCALE_BICUBIC, SCALE_BICUBLIN, SCALE_BILINEAR, SCALE_EXPERIMENTAL, SCALE_FAST_BILINEAR, SCALE_GAUSS, SCALE_LANCZOS,
+  SCALE_POINT, SCALE_SINC, SCALE_SPLINE, Scaling, Weights, weightsFor
+}
+import xyz { rgbFromXyz, xyzFromRgb, XyzTables }
+import yuv_to_rgb { coefficientsOf, factorsOf, RgbTables }
+
+/// Every way to scale.
+const WAYS: u32 = SCALE_POINT | SCALE_AREA | SCALE_BILINEAR | SCALE_FAST_BILINEAR | SCALE_BICUBIC | SCALE_EXPERIMENTAL | SCALE_GAUSS |
+  SCALE_LANCZOS | SCALE_SINC | SCALE_SPLINE | SCALE_BICUBLIN
+
+/// How a step does its work.
+enum Work {
+  /// `cascaded_context`: other steps do it.
+  Steps,
+  /// `convert_unscaled`.
+  Direct(Direct),
+  Lines(LineScaler),
+}
+
+/// `SwsContext` after `sws_init_context`.
+pub owned struct Stage {
+  setup: Setup,
+  /// `src0Alpha`: 1 more than the place of the byte that is no alpha, or 0.
+  _fromUnused: usize,
+  _toUnused: bool,
+  _isFromXyz: bool,
+  _isToXyz: bool,
+  _hasColors: bool,
+  _fromMatrix: [4]i32,
+  _toMatrix: [4]i32,
+  _work: Work,
+  _steps: Vec<Stage>,
+  /// The step that gets the matrices.
+  _main: usize,
+  /// The pictures between the steps.
+  _middles: Vec<VideoFrame>,
+  /// `gamma` and `inv_gamma`: tables for the numbers of the source, and for those of the output.
+  _curves: Option<Curves>,
+  _xyz: Option<XyzTables>,
+  /// The source without its unused byte, or in RGB instead of XYZ.
+  _changed: Option<VideoFrame>,
+}
+
+/// A format, and whether it was another one that says more.
+pub struct Plain { pub format: PixelFormat, pub isOther: bool }
+
+/// The same for a format with a byte that is no alpha: 1 more than the place of the byte, or 0.
+struct Opaque { format: PixelFormat, unused: usize }
+
+/// `handle_jpeg`: whether a format always has the full range, and which format it is without that.
+pub fn withoutRange(f: PixelFormat) -> Plain {
+  match f {
+    .Yuvj420p => { return { .Yuv420p, true } },
+    .Yuvj411p => { return { .Yuv411p, true } },
+    .Yuvj422p => { return { .Yuv422p, true } },
+    .Yuvj444p => { return { .Yuv444p, true } },
+    .Yuvj440p => { return { .Yuv440p, true } },
+    .Gray | .Ya8 | .Gray9le | .Gray9be | .Gray10le | .Gray10be | .Gray12le | .Gray12be | .Gray14le | .Gray14be | .Gray16le | .Gray16be |
+      .Ya16be | .Ya16le => { return { f, true } },
+    _ => { return { f, false } },
+  }
+}
+
+/// `handle_0alpha`.
+fn withoutUnused(f: PixelFormat) -> Opaque {
+  match f {
+    .N0bgr => { return { .Abgr, 1usize } },
+    .Bgr0 => { return { .Bgra, 4usize } },
+    .N0rgb => { return { .Argb, 1usize } },
+    .Rgb0 => { return { .Rgba, 4usize } },
+    _ => { return { f, 0usize } },
+  }
+}
+
+/// `handle_xyz`.
+fn withoutXyz(f: PixelFormat) -> Plain {
+  match f {
+    .Xyz12be => { return { .Rgb48be, true } }, .Xyz12le => { return { .Rgb48le, true } }, _ => { return { f, false } }
+  }
+}
+
+/// `alphaless_fmt`.
+pub fn withoutAlpha(f: PixelFormat) -> PixelFormat {
+  return match f {
+    .Argb | .Rgba => .Rgb24,
+    .Abgr | .Bgra => .Bgr24,
+    .Ya8 => .Gray,
+    .Yuva420p => .Yuv420p,
+    .Yuva422p => .Yuv422p,
+    .Yuva444p => .Yuv444p,
+    .Gbrap => .Gbrp,
+    .Gbrap10le | .Gbrap10be => .Gbrp10le,
+    .Gbrap12le | .Gbrap12be => .Gbrp12le,
+    .Gbrap14le | .Gbrap14be => .Gbrp14le,
+    .Gbrap16le | .Gbrap16be => .Gbrp16le,
+    .Rgba64le | .Rgba64be => .Rgb48le,
+    .Bgra64le | .Bgra64be => .Bgr48le,
+    .Ya16be | .Ya16le => .Gray16le,
+    .Yuva420p9be | .Yuva420p9le => .Yuv420p9le,
+    .Yuva422p9be | .Yuva422p9le => .Yuv422p9le,
+    .Yuva444p9be | .Yuva444p9le => .Yuv444p9le,
+    .Yuva420p10be | .Yuva420p10le => .Yuv420p10le,
+    .Yuva422p10be | .Yuva422p10le => .Yuv422p10le,
+    .Yuva444p10be | .Yuva444p10le => .Yuv444p10le,
+    .Yuva420p16be | .Yuva420p16le => .Yuv420p16le,
+    .Yuva422p16be | .Yuva422p16le => .Yuv422p16le,
+    .Yuva444p16be | .Yuva444p16le => .Yuv444p16le,
+    _ => .None,
+  }
+}
+
+/// `scaler_flag`.
+fn wayOf(scaler: i32, fallback: u32) -> u32 {
+  return match scaler {
+    1 => SCALE_BILINEAR,
+    2 => SCALE_BICUBIC,
+    3 => SCALE_POINT,
+    4 => SCALE_AREA,
+    5 => SCALE_GAUSS,
+    6 => SCALE_SINC,
+    7 => SCALE_LANCZOS,
+    8 => SCALE_SPLINE,
+    _ => fallback,
+  }
+}
+
+/// `get_local_pos`.
+fn placeOf(shift: u32, place: i32) -> i32 { return ((place == -1 || place <= NO_PLACE ? (128 << shift) - 128 : place) + 128) >> shift }
+
+/// `get_center_offset`.
+fn centerOf(shift: u32, place: i32) -> i32 { return (placeOf(shift, place) - 128) * (1 << shift) }
+
+fn keepsHalfChroma(f: PixelFormat) -> bool {
+  return match f {
+    .Rgb8 | .Bgr8 | .Rgb4 | .Bgr4 | .Rgb4Byte | .Bgr4Byte => false,
+    _ => f == PixelFormat.Gbrp || f == PixelFormat.Gbrap || !isPlanarRgb(f),
+  }
+}
+
+/// The formats of RGB that can have chroma for each pixel.
+fn canHaveFullChroma(f: PixelFormat) -> bool {
+  return isPlanarRgb(f) || match f {
+    .Rgba64le | .Rgba64be | .Bgra64le | .Bgra64be | .Rgb48le | .Rgb48be | .Bgr48le | .Bgr48be | .Rgba | .Argb | .Bgra | .Abgr | .Rgb24 |
+      .Bgr24 | .Bgr4Byte | .Rgb4Byte | .Bgr8 | .Rgb8 | .X2rgb10le | .X2bgr10le => true,
+    _ => false,
+  }
+}
+
+fn up(v: u32, shift: u32) -> u32 { return (v + (1u32 << shift) - 1) >> shift }
+
+fn stepOf(from: u32, to: u32) -> i64 { return ((@cast<i64>(from) << 16) + (to >> 1)) / to }
+
+/// `alloc_gamma_tbl`.
+fn curveOf(a: SyncAllocRef, power: f64) -> Result<Vec<u16>, Error> {
+  var t = try filled(a, 65536, 0u16)
+  for (var i: usize = 0; i < 65536; i++) t.asMutSlice()[i] = @cast<u16>(@cast<i32>(math.pow(@cast<f64>(i) / 65535.0, power) * 65535.0))
+  return .Ok(t)
+}
+
+/// `fill_rgb2yuv_table`: the factors of red, green and blue for Y, U and V.
+pub fn rgbFactors(matrix: &[4]i32) -> [9]i32 {
+  // The usual matrix has numbers of its own.
+  const usual = coefficientsOf(5)
+  if (matrix[0] == usual[0] && matrix[1] == usual[1] && matrix[2] == usual[2] && matrix[3] == usual[3]) {
+    return { 8414, 16519, 3208, -4865, -9528, 14392, 14392, -12061, -2332 }
+  }
+  const one: i64 = 65536
+  const vr: i64 = matrix[0]
+  const ub: i64 = matrix[1]
+  const w = dividedRound(one * one * -@cast<i64>(matrix[2]), ub)
+  const v = dividedRound(one * one * -@cast<i64>(matrix[3]), vr)
+  const z = one * one - w - v
+  const cy = dividedRound(one * 255 / 219 * z, one)
+  const cu = dividedRound(ub * z, one)
+  const cv = dividedRound(vr * z, one)
+  const unit: i64 = 1 << 15
+  return {
+    @cast<i32>(-dividedRound(unit * v, cy)), @cast<i32>(dividedRound(unit * one * one, cy)), @cast<i32>(-dividedRound(unit * w, cy)),
+    @cast<i32>(dividedRound(unit * v, cu)), @cast<i32>(-dividedRound(unit * one * one, cu)), @cast<i32>(dividedRound(unit * (z + w), cu)),
+    @cast<i32>(dividedRound(unit * (v + z), cv)), @cast<i32>(-dividedRound(unit * one * one, cv)), @cast<i32>(dividedRound(unit * w, cv)),
+  }
+}
+
+fn sameMatrix(a: &[4]i32, b: &[4]i32) -> bool { return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3] }
+
+/// `av_image_alloc`.
+fn middleOf(a: SyncAllocRef, s: &Setup) -> Result<VideoFrame, Error> { return VideoFrame.new(a, s.to, s.width, s.height) }
+
+impl Stage {
+  fn _empty(a: SyncAllocRef, setup: Setup) -> Self {
+    return {
+      .setup = setup, ._fromUnused = 0, ._toUnused = false, ._isFromXyz = false, ._isToXyz = false, ._hasColors = false, ._fromMatrix = {},
+      ._toMatrix = {}, ._work = .Steps, ._steps = Vec<Stage>.new(a.asAllocRef()), ._main = 0,
+      ._middles = Vec<VideoFrame>.new(a.asAllocRef()), ._curves = .None, ._xyz = .None, ._changed = .None,
+    }
+  }
+
+  /// `sws_init_context`.
+  pub fn new(a: SyncAllocRef, setup: Setup) -> Result<Self, Error> {
+    var s = setup
+    const from = withoutRange(s.from)
+    const to = withoutRange(s.to)
+    s.from = from.format
+    s.to = to.format
+    s.isFromFull = s.isFromFull || from.isOther
+    s.isToFull = s.isToFull || to.isOther
+    var t = Self._empty(a, s)
+    // The first call of `sws_setColorspaceDetails`.
+    t._fromMatrix = *coefficientsOf(5)
+    t._toMatrix = t._fromMatrix
+    try t._takeFormats(a)
+    t._limitRanges()
+    try t._plan(a)
+    try t._fillColors(a)
+    return .Ok(t)
+  }
+
+  /// `handle_formats`.
+  fn _takeFormats(self: &mut Self, a: SyncAllocRef) -> Result<void, Error> {
+    const from = withoutUnused(self.setup.from)
+    const to = withoutUnused(self.setup.to)
+    self._fromUnused = from.unused
+    self._toUnused = to.unused != 0
+    const source = withoutXyz(from.format)
+    const output = withoutXyz(to.format)
+    self._isFromXyz = source.isOther
+    self._isToXyz = output.isOther
+    self.setup.from = source.format
+    self.setup.to = output.format
+    if (source.isOther || output.isOther) self._xyz = .Some(try XyzTables.new(a))
+    return .Ok()
+  }
+
+  /// `range_override_needed`: RGB has no range.
+  fn _limitRanges(self: &mut Self) {
+    const s = &mut self.setup
+    if (!isYuv(s.from) && !isGray(s.from)) s.isFromFull = false
+    if (!isYuv(s.to) && !isGray(s.to)) s.isToFull = false
+  }
+
+  /// Adds a step. All but the last one get a picture for their output.
+  fn _step(self: &mut Self, a: SyncAllocRef, s: Setup) -> Result<void, Error> {
+    _ = try (self._steps.push(try Stage.new(a, s)) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+  fn _stepWithMiddle(self: &mut Self, a: SyncAllocRef, s: Setup) -> Result<void, Error> {
+    _ = try (self._middles.push(try middleOf(a, &s)) |> Result.mapErr(noMemory))
+    return self._step(a, s)
+  }
+
+  /// `ff_sws_init_single_context` after the formats are known.
+  fn _plan(self: &mut Self, a: SyncAllocRef) -> Result<void, Error> {
+    const from = self.setup.from
+    const to = self.setup.to
+    const sw = self.setup.sourceWidth
+    const sh = self.setup.sourceHeight
+    const dw = self.setup.width
+    const dh = self.setup.height
+    var isSameSize = sw == dw && sh == dh
+    if (self._fromUnused != 0) self.setup.blend = BLEND_NONE
+    if (!(isSameSize && isScalerSwap(from) && swapped(from) == to) && (!isScalerInput(from) || !isScalerOutput(to))) return .Err(.InvalidArgument)
+    var flags = self.setup.flags
+    var way = flags & WAYS
+    if (way == 0) {
+      way = SCALE_BICUBIC
+      flags |= way
+    } else if ((way & (way - 1)) != 0) return .Err(.InvalidArgument)
+    if (way == SCALE_FAST_BILINEAR && (sw < 8 || dw <= 8 || sw >= 65536)) {
+      way = SCALE_BILINEAR
+      flags ^= SCALE_FAST_BILINEAR | way
+    }
+    const isMixed = way == SCALE_BICUBLIN
+    const lumaWay = wayOf(self.setup.scaler, isMixed ? SCALE_BICUBIC : way)
+    const chromaWay = wayOf(self.setup.chromaScaler != 0 ? self.setup.chromaScaler : self.setup.scaler, isMixed ? SCALE_BILINEAR : way)
+    if (sw == 0 || sh == 0 || dw == 0 || dh == 0) return .Err(.InvalidArgument)
+    if (!isPictureSize(sw, sh, 0x7FFFFFFFFFFFFFFF) || !isPictureSize(dw, dh, 0x7FFFFFFFFFFFFFFF)) return .Err(.InvalidArgument)
+    const fromInfo = infoOf(from)
+    const toInfo = infoOf(to)
+    var fromHorizontal: u32 = fromInfo.log2ChromaWidth
+    var fromVertical: u32 = fromInfo.log2ChromaHeight
+    var toHorizontal: u32 = toInfo.log2ChromaWidth
+    const toVertical: u32 = toInfo.log2ChromaHeight
+
+    if (isAnyRgb(to) && (flags & FULL_CHROMA_OUTPUT) == 0) {
+      if ((dw & 1) != 0) flags |= FULL_CHROMA_OUTPUT
+      if (fromHorizontal == 0 && fromVertical == 0 && self.setup.dither != DITHER_BAYER && (flags & SCALE_FAST_BILINEAR) == 0) {
+        flags |= FULL_CHROMA_OUTPUT
+      }
+    }
+    var dither = self.setup.dither
+    if (dither == DITHER_AUTO && (flags & ERROR_DIFFUSION) != 0) dither = DITHER_ED
+    if (match to { .Bgr4Byte | .Rgb4Byte | .Bgr8 | .Rgb8 => true, _ => false }) {
+      if (dither == DITHER_AUTO) dither = (flags & FULL_CHROMA_OUTPUT) != 0 ? DITHER_ED : DITHER_BAYER
+      if (dither == DITHER_ED || dither == DITHER_ARITHMETIC || dither == DITHER_XOR || dither == DITHER_NONE) flags |= FULL_CHROMA_OUTPUT
+      if ((flags & FULL_CHROMA_OUTPUT) != 0 && dither == DITHER_BAYER) dither = DITHER_ED
+    }
+    if (isPlanarRgb(to)) flags |= FULL_CHROMA_OUTPUT
+    if (isAnyRgb(to) && !canHaveFullChroma(to)) flags &= ~FULL_CHROMA_OUTPUT
+    if (isAnyRgb(to) && (flags & FULL_CHROMA_OUTPUT) == 0) toHorizontal = 1
+    self.setup.flags = flags
+    self.setup.dither = dither
+    const drop = (flags >> 16) & 3
+    fromVertical += drop
+    if (
+      isAnyRgb(from) && (sw & 1) == 0 && (flags & FULL_CHROMA_INPUT) == 0 && keepsHalfChroma(from) &&
+      ((dw >> toHorizontal) <= sw >> 1 || (flags & SCALE_FAST_BILINEAR) != 0)
+    ) fromHorizontal = 1
+
+    const fromBits = depthOf(from) < 8 ? 8 : depthOf(from)
+    var sourceBits = isAnyRgb(from) || from == PixelFormat.Pal8 ? 16 : fromBits
+    const bits = depthOf(to) < 8 ? 8 : depthOf(to)
+    const chromaSourceWidth = up(sw, fromHorizontal)
+    const chromaSourceHeight = up(sh, fromVertical)
+    const chromaWidth = up(dw, toHorizontal)
+    const chromaHeight = up(dh, toVertical)
+    const by: [4]i64 = {
+      stepOf(sw, dw), stepOf(sh, dh), stepOf(chromaSourceWidth, chromaWidth), stepOf(chromaSourceHeight, chromaHeight)
+    }
+    for (var i: usize = 0; i < 4; i++) if (by[i] < 10 || by[i] > 0x7FFFFFFF) return .Err(.PatchWelcome)
+
+    if (!isSameSize && self.setup.hasGamma && (from != PixelFormat.Rgba64le || to != PixelFormat.Rgba64le)) return self._planGamma(a)
+    const fromPlace = self.setup.fromPlace
+    const toPlace = self.setup.toPlace
+    if (
+      !isGray(from) && (toInfo.log2ChromaWidth != 0 && centerOf(fromInfo.log2ChromaWidth, fromPlace[0]) != centerOf(toInfo.log2ChromaWidth, toPlace[0]) ||
+      toInfo.log2ChromaHeight != 0 && centerOf(fromInfo.log2ChromaHeight, fromPlace[1]) != centerOf(toInfo.log2ChromaHeight, toPlace[1]))
+    ) isSameSize = false
+    const p = self.setup.parameters
+    if (isBayer(from) && (!isSameSize || to != PixelFormat.Rgb24 && to != PixelFormat.Yuv420p && to != PixelFormat.Rgb48le)) {
+      const middle: PixelFormat = isBayer16(from) ? .Rgb48le : .Rgb24
+      try self._stepWithMiddle(a, Setup.new(from, sw, sh, middle, sw, sh, flags, &p))
+      var next = Setup.new(middle, sw, sh, to, dw, dh, flags, &p)
+      next.toPlace = toPlace
+      return self._step(a, next)
+    }
+    if (
+      isFloat(from) && !isAnyRgb(from) &&
+      (!isSameSize || to != from && (from != PixelFormat.Grayf32le || to != PixelFormat.Gray))
+    ) sourceBits = 16
+    const isSameRange = self.setup.isFromFull == self.setup.isToFull
+    if (hasAlpha(from) && !hasAlpha(to) && self.setup.blend != BLEND_NONE) {
+      const middle = withoutAlpha(from)
+      if (middle != PixelFormat.None) {
+        if (!isSameSize || to != middle || !isSameRange) {
+          self._main = 1
+          var one = Setup.new(from, sw, sh, middle, sw, sh, flags, &p)
+          one.blend = self.setup.blend
+          try self._stepWithMiddle(a, one)
+          var two = Setup.new(middle, sw, sh, to, dw, dh, flags, &p)
+          two.isFromFull = self.setup.isFromFull
+          two.isToFull = self.setup.isToFull
+          two.fromPlace = fromPlace
+          two.toPlace = toPlace
+          return self._step(a, two)
+        }
+        self._work = .Direct(blendWay(a))
+        return .Ok()
+      }
+    }
+    if (isSameSize && (isSameRange || isAnyRgb(to) || isFloat(from) || isFloat(to) || isBayer(from))) {
+      if let .Some(d) = try directFor(a, &self.setup, drop) {
+        self._work = .Direct(d)
+        return .Ok()
+      }
+    }
+
+    const isAccurate = (flags & ACCURATE_ROUND) != 0
+    const mostly: Scaling = {
+      .by = @cast<i32>(by[0]), .from = @cast<i32>(sw), .to = @cast<i32>(dw), .one = 1 << 14, .scaler = lumaWay, .isAccurate = isAccurate,
+      .parameters = p, .fromPlace = placeOf(0, 0), .toPlace = placeOf(0, 0)
+    }
+    const acrossLuma = match try weightsFor(a, &mostly) { .Some(w) => w, .None => { return self._planTwice(a) } }
+    var other = mostly
+    other.by = @cast<i32>(by[2])
+    other.from = @cast<i32>(chromaSourceWidth)
+    other.to = @cast<i32>(chromaWidth)
+    other.scaler = chromaWay
+    other.fromPlace = placeOf(fromHorizontal, fromPlace[0])
+    other.toPlace = placeOf(toHorizontal, toPlace[0])
+    const acrossChroma = match try weightsFor(a, &other) { .Some(w) => w, .None => { return self._planTwice(a) } }
+    var lumaDown = mostly
+    lumaDown.by = @cast<i32>(by[1])
+    lumaDown.from = @cast<i32>(sh)
+    lumaDown.to = @cast<i32>(dh)
+    lumaDown.one = 1 << 12
+    const down = try weightsFor(a, &lumaDown)
+    other.by = @cast<i32>(by[3])
+    other.from = @cast<i32>(chromaSourceHeight)
+    other.to = @cast<i32>(chromaHeight)
+    other.one = 1 << 12
+    other.fromPlace = placeOf(fromVertical, fromPlace[1])
+    other.toPlace = placeOf(toVertical, toPlace[1])
+    const downChroma = match try weightsFor(a, &other) { .Some(w) => w, .None => { return self._planTwice(a) } }
+    const downLuma = match down { .Some(w) => w, .None => { return self._planTwice(a) } }
+    const isWild = downLuma.isWild() || downChroma.isWild()
+    const needsAlpha = hasAlpha(from) && hasAlpha(to)
+    const plan: Plan = {
+      .from = from, .to = to, .sourceWidth = sw, .sourceHeight = sh, .width = dw, .height = dh, .sourceChromaWidth = chromaSourceWidth,
+      .sourceChromaHeight = chromaSourceHeight, .chromaWidth = chromaWidth, .chromaHeight = chromaHeight, .sourceVertical = fromVertical,
+      .drop = drop, .vertical = toVertical, .sourceBits = sourceBits, .bits = bits,
+      .isFast = (flags & SCALE_FAST_BILINEAR) != 0 && sourceBits == 8 && bits <= 14, .byLuma = @cast<i32>(by[0]),
+      .byChroma = @cast<i32>(by[2]), .acrossLuma = acrossLuma, .acrossChroma = acrossChroma, .downLuma = downLuma, .downChroma = downChroma,
+      .needsAlpha = needsAlpha, .needsChroma = !(isGray(from) || isGray(to) || isMono(from)),
+    }
+    const reader = Reader.new(from, isAnyRgb(from) && fromHorizontal != 0, &rgbFactors(coefficientsOf(5)))
+    const painter = try Painter.new(a, to, dw, (flags & FULL_CHROMA_OUTPUT) != 0, needsAlpha, dither, isWild)
+    self._work = .Lines(try LineScaler.new(a, plan, reader, painter, self._rangeChange()))
+    return .Ok()
+  }
+
+  /// `ff_sws_init_range_convert`.
+  fn _rangeChange(self: &Self) -> RangeChange {
+    const s = &self.setup
+    const bits = depthOf(s.to) < 8 ? 8 : depthOf(s.to)
+    var r = rangeChange(s.isFromFull, bits)
+    r.isOn = s.isFromFull != s.isToFull && !isAnyRgb(s.to) && bits < 32
+    return r
+  }
+
+  /// `gamma_flag`: scales the light and not the numbers for it, in RGBA64.
+  fn _planGamma(self: &mut Self, a: SyncAllocRef) -> Result<void, Error> {
+    const s = self.setup
+    var one = Setup.new(s.from, s.sourceWidth, s.sourceHeight, .Rgba64le, s.sourceWidth, s.sourceHeight, s.flags, &s.parameters)
+    one.fromPlace = s.fromPlace
+    try self._stepWithMiddle(a, one)
+    const two = Setup.new(.Rgba64le, s.sourceWidth, s.sourceHeight, .Rgba64le, s.width, s.height, s.flags, &s.parameters)
+    var middle = try Stage.new(a, two)
+    middle._curves = .Some({ try curveOf(a, 1.0 / 2.2), try curveOf(a, 2.2) })
+    _ = try (self._steps.push(middle) |> Result.mapErr(noMemory))
+    if (s.to == PixelFormat.Rgba64le) return .Ok()
+    _ = try (self._middles.push(try middleOf(a, &two)) |> Result.mapErr(noMemory))
+    var three = Setup.new(.Rgba64le, s.width, s.height, s.to, s.width, s.height, s.flags, &s.parameters)
+    three.toPlace = s.toPlace
+    return self._step(a, three)
+  }
+
+  /// `RETCODE_USE_CASCADE`: too many weights for one step.
+  fn _planTwice(self: &mut Self, a: SyncAllocRef) -> Result<void, Error> {
+    const s = self.setup
+    const w = @cast<u32>(math.sqrt(@cast<f64>(@cast<i64>(s.sourceWidth) * s.width)))
+    const h = @cast<u32>(math.sqrt(@cast<f64>(@cast<i64>(s.sourceHeight) * s.height)))
+    if (@cast<i64>(s.sourceWidth) * s.sourceHeight <= 4 * @cast<i64>(s.width) * s.height) return .Err(.InvalidArgument)
+    const middle: PixelFormat = hasAlpha(s.from) ? .Yuva420p : .Yuv420p
+    var one = Setup.new(s.from, s.sourceWidth, s.sourceHeight, middle, w, h, s.flags, &s.parameters)
+    one.fromPlace = s.fromPlace
+    try self._stepWithMiddle(a, one)
+    var two = Setup.new(middle, w, h, s.to, s.width, s.height, s.flags, &s.parameters)
+    two.toPlace = s.toPlace
+    return self._step(a, two)
+  }
+
+  /// `sws_setColorspaceDetails` with the ranges that the stage has.
+  pub fn setMatrices(self: &mut Self, a: SyncAllocRef, from: &[4]i32, to: &[4]i32) -> Result<void, Error> {
+    return self._setDetails(a, from, self.setup.isFromFull, to, self.setup.isToFull)
+  }
+
+  fn _setDetails(self: &mut Self, a: SyncAllocRef, from: &[4]i32, isFromFull: bool, to: &[4]i32, isToFull: bool) -> Result<void, Error> {
+    const oldFrom = self.setup.isFromFull
+    const oldTo = self.setup.isToFull
+    self.setup.isFromFull = isFromFull
+    self.setup.isToFull = isToFull
+    self._limitRanges()
+    const isNew = oldFrom != self.setup.isFromFull || oldTo != self.setup.isToFull || !sameMatrix(from, &self._fromMatrix) ||
+      !sameMatrix(to, &self._toMatrix)
+    self._fromMatrix = *from
+    self._toMatrix = *to
+    if (self._steps.len() != 0) return self._steps.asMutSlice()[self._main]._setDetails(a, from, self.setup.isFromFull, to, self.setup.isToFull)
+    if (!isNew) return .Ok()
+    const s = self.setup
+    if ((isYuv(s.to) || isGray(s.to)) && (isYuv(s.from) || isGray(s.from)) && !sameMatrix(from, to)) {
+      const isDeep = isMoreThan8Bits(s.to) || is16Bits(s.to)
+      const hasBoth = hasAlpha(s.from) && hasAlpha(s.to)
+      const middle: PixelFormat = isDeep ? (hasBoth ? .Bgra64le : .Bgr48le) : hasBoth ? .Bgra : .Bgr24
+      const isSmaller = @cast<i64>(s.sourceWidth) * s.sourceHeight > @cast<i64>(s.width) * s.height
+      const w = isSmaller ? s.width : s.sourceWidth
+      const h = isSmaller ? s.height : s.sourceHeight
+      var one = Setup.new(s.from, s.sourceWidth, s.sourceHeight, middle, w, h, s.flags, &s.parameters)
+      one.blend = s.blend
+      one.fromPlace = s.fromPlace
+      try self._stepWithMiddle(a, one)
+      try self._steps.asMutSlice()[0]._setDetails(a, from, s.isFromFull, to, s.isToFull)
+      var two = Setup.new(middle, w, h, s.to, s.width, s.height, s.flags, &s.parameters)
+      two.isFromFull = s.isFromFull
+      two.isToFull = s.isToFull
+      two.toPlace = s.toPlace
+      try self._step(a, two)
+      try self._steps.asMutSlice()[1]._setDetails(a, from, s.isFromFull, to, s.isToFull)
+      self._work = .Steps
+      return .Ok()
+    }
+    return self._fillColors(a)
+  }
+
+  /// The tables that the matrices make.
+  fn _fillColors(self: &mut Self, a: SyncAllocRef) -> Result<void, Error> {
+    const s = self.setup
+    const range = self._rangeChange()
+    const isRgb = !isYuv(s.to) && !isGray(s.to)
+    const factors = factorsOf(&self._fromMatrix, s.isFromFull)
+    match &mut self._work {
+      .Lines(l) => {
+        l.range = range
+        l.reader.setFactors(&rgbFactors(&self._toMatrix))
+        if (isRgb) l.painter.setColors(factors, try RgbTables.new(a, s.to, s.from, &self._fromMatrix, s.isFromFull))
+      },
+      .Direct(d) => try d.setColors(a, &s, &self._fromMatrix, &rgbFactors(&self._toMatrix)),
+      .Steps => {},
+    }
+    return .Ok()
+  }
+
+  /// Converts a whole picture. `from` and `out` have the sizes of the setup.
+  pub fn run(self: &mut Self, a: SyncAllocRef, from: &Image, out: &mut ImageMut) -> Result<void, Error> {
+    const count = self._steps.len()
+    if (count != 0) {
+      var first = try ImageMut.new(&mut self._middles.asMutSlice()[0], .None)
+      try self._steps.asMutSlice()[0].run(a, from, &mut first)
+      for (var i: usize = 1; i < count; i++) {
+        if (i + 1 == count) {
+          try self._steps.asMutSlice()[i].run(a, &try Image.new(&self._middles.asSlice()[i - 1], .None), out)
+        } else {
+          // Two pictures of the list at once.
+          var next = match self._middles.pop() { .Some(f) => f, .None => { return .Err(.InvalidArgument) } }
+          const result = runInto(&mut self._steps.asMutSlice()[i], a, &self._middles.asSlice()[i - 1], &mut next)
+          _ = try (self._middles.push(next) |> Result.mapErr(noMemory))
+          try result
+        }
+      }
+      return .Ok()
+    }
+    const s = self.setup
+    const isSameSize = s.sourceWidth == s.width && s.sourceHeight == s.height
+    const isHidden = self._fromUnused != 0 && !self._toUnused && hasAlpha(s.to)
+    const isChanged = self._isFromXyz && !(self._isToXyz && isSameSize)
+    if (isHidden || isChanged) {
+      var f = match replace<Option<VideoFrame>>(&mut self._changed, .None) {
+        .Some(f) => f,
+        .None => try VideoFrame.new(a, s.from, s.sourceWidth, s.sourceHeight),
+      }
+      {
+        var m = try ImageMut.new(&mut f, .None)
+        if (isHidden) hideUnused(&mut m, from, self._fromUnused - 1)
+        else if let .Some(t) = &self._xyz { rgbFromXyz(&mut m, from, t) }
+      }
+      try self._convert(&try Image.new(&f, .None), out)
+      self._changed = .Some(f)
+    } else try self._convert(from, out)
+    if (self._isToXyz && !(self._isFromXyz && isSameSize)) {
+      if let .Some(t) = &self._xyz { xyzFromRgb(out, t) }
+    }
+    return .Ok()
+  }
+
+  fn _convert(self: &mut Self, from: &Image, out: &mut ImageMut) -> Result<void, Error> {
+    const isExact = (self.setup.flags & BIT_EXACT) != 0
+    const curve: Option<&Curves> = match &self._curves { .Some(c) => .Some(c), .None => .None }
+    match &mut self._work {
+      .Lines(l) => {
+        if (isExact && self.setup.dither == DITHER_ED) l.painter.forget()
+        if (usesPalette(self.setup.from)) l.reader.setPalette(paletteOf(from))
+        l.run(from, out, curve)
+      },
+      .Direct(d) => runDirect(d, &self.setup, from, out),
+      .Steps => {},
+    }
+    return .Ok()
+  }
+}
+
+fn runInto(step: &mut Stage, a: SyncAllocRef, from: &VideoFrame, out: &mut VideoFrame) -> Result<void, Error> {
+  var m = try ImageMut.new(out, .None)
+  return step.run(a, &try Image.new(from, .None), &mut m)
+}
+
+/// The colours of a picture that has them.
+pub fn paletteOf(from: &Image) -> &[u32] { return numbers<u32>(from.row(1, 0)) }
+
+/// `run_rgb0`: the byte that is no alpha says that nothing shines through.
+fn hideUnused(out: &mut ImageMut, from: &Image, at: usize) {
+  for (var y: usize = 0; y < out.height; y++) {
+    const d = out.row(0, y)
+    const row = from.row(0, y)
+    copyBytes(d, row)
+    for (var x = at; x < d.len; x += 4) d[x] = 255
+  }
+}
+
+/// `av_pix_fmt_swap_endianness`.
+pub fn swapped(f: PixelFormat) -> PixelFormat {
+  const name = infoOf(f).name
+  const n = name.len
+  if (n < 2) return .None
+  var other: [32]u8 = {}
+  if (n > 32) return .None
+  for (var i: usize = 0; i < n; i++) other[i] = name[i]
+  if (name[n - 2..] == "le") other[n - 2] = 98
+  else if (name[n - 2..] == "be") other[n - 2] = 108
+  else return .None
+  return pixelFormatNamed(other[..n])
+}

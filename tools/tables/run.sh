@@ -42,3 +42,6 @@ aac_tables windows libavcodec/aactab.c
 aac_tables usac libavcodec/aactab.c libavcodec/aac/aacdec_tab.c
 aac_tables sbr libavcodec/aacsbrdata.h libavcodec/aac/aacdec_tab.c libavcodec/sbrdsp_template.c libavutil/softfloat_tables.h
 aac_tables ps libavcodec/aacpsdata.c libavcodec/aacps_tablegen.h libavcodec/aacps_fixed_tablegen.h
+
+python3 -I "$here/resample.py" "$1" "$here/../../packages/core/resample/src"
+silk fmt "$here"/../../packages/core/resample/src/noise_table.silk
