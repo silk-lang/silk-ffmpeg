@@ -1,0 +1,574 @@
+/*
+ * MPEG-2 transport stream (aka DVB) muxer
+ * Copyright (c) 2003 Fabrice Bellard
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of the options, the start and the packets of libavformat/mpegtsenc.c (FFmpeg 9.1).
+//! Several programs in small packets that can start anywhere: broadcasts, HLS and Blu-ray.
+import av_core {
+  AnyMuxer, CodecId, CodecParams, Container, Dictionary, Env, Error, findMuxer, linkedSets, matchName, MediaKind, Muxer, MuxerDesc, MuxerOpening, MUXER_NO_SIZE, MUXER_VARIABLE_RATE,
+  NO_TIME, noMemory, Packet, PACKET_KEY, PacketCheck, Rational, rawTime, rescaleTime, scaled, setOptions, soundDuration, StartTime, Stream, Writer
+}
+import av_headers {
+  findStartCode, H264_NAL_AUD, H264_NAL_IDR_SLICE, H264_NAL_SLICE, H264_NAL_SPS, HEVC_NAL_AUD, HEVC_NAL_BLA_W_LP, HEVC_NAL_RSV_VCL24, HEVC_NAL_VPS,
+  readAc3Header, VVC_AUD_NUT, VVC_OPI_NUT, VVC_VPS_NUT
+}
+import av_mux_headers { MemoryWriter }
+import mux_pes { writeNull, writePes }
+import mux_state { FLAG_LATM, FLAG_MARKED, HZ, Inner, Line, Options, OPTIONS, Section, Service, TsMuxer }
+import mux_tables { SECTION }
+import numbers {
+  CLOCK, FIRST_PID, LAST_PID, M2TS_AUDIO_PID, M2TS_PGS_PID, M2TS_PMT_PID, M2TS_TEXT_PID, M2TS_VIDEO_PID, NIT_PID, PAT_PID, SDT_PID, TS_M2TS_PACKET
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { replace }
+
+/// `encode_str8`: a name with its length in front, and a mark when it is UTF-8 with more than ASCII.
+fn named(a: SyncAllocRef, text: &[u8]) -> Result<Vec<u8>, Error> {
+  var v = Vec<u8>.new(a.asAllocRef())
+  // A first byte below a space is a mark already.
+  const isMarked = text.len != 0 && text[0] >= 0x20 && hasWide(text)
+  const size = text.len + (isMarked ? 1usize : 0usize)
+  if (size > 255) return .Err(.InvalidArgument)
+  _ = try (v.push(@cast<u8>(size)) |> Result.mapErr(noMemory))
+  if (isMarked) _ = try (v.push(0x15) |> Result.mapErr(noMemory))
+  _ = try (v.pushSlice(text) |> Result.mapErr(noMemory))
+  return .Ok(v)
+}
+/// Whether all of it is what `GET_UTF8` takes, and something is no ASCII.
+fn hasWide(b: &[u8]) -> bool {
+  var i: usize = 0
+  var isWide = false
+  while (i < b.len) {
+    var v: u32 = b[i]
+    i++
+    var top = (v & 128) >> 1
+    if ((v & 0xC0) == 0x80 || v >= 0xFE) return false
+    while ((v & top) != 0) {
+      const next = (i < b.len ? @cast<u32>(b[i]) : 0) - 128
+      i++
+      if (next >> 6 != 0) return false
+      v = (v << 6) + next
+      top <<= 5
+    }
+    v &= (top << 1) - 1
+    if (v > 127) isWide = true
+  }
+  return isWide
+}
+
+/// `mpegts_add_service`.
+fn addService(m: &mut TsMuxer, file: &Container, program: Option<usize>, room: &mut i64) -> Result<void, Error> {
+  const a = m.alloc
+  const n = m.services.len()
+  const tags = match program { .Some(i) => &file.programs.asSlice()[i].metadata, .None => &file.metadata, }
+  var usual: [9]u8 = { 'S', 'e', 'r', 'v', 'i', 'c', 'e', '0', '0' }
+  usual[7] = @cast<u8>('0' + (n + 1) / 10 % 10)
+  usual[8] = @cast<u8>('0' + (n + 1) % 10)
+  const title: &[u8] = match tags.get("service_name") {
+    .Some(v) => v, .None => match tags.get("title") { .Some(v) => v, .None => usual[..], },
+  }
+  const provider: &[u8] = match tags.get("service_provider") { .Some(v) => v, .None => "FFmpeg", }
+  // C has only this number for all of it.
+  const p = match named(a, provider) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory) }, }
+  const t = match named(a, title) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory) }, }
+  *room -= 10 + @cast<i64>(p.asSlice()[0]) + t.asSlice()[0]
+  if (*room < 0) return .Err(.OutOfMemory)
+  const s: Service = {
+    .map = Section.new(@cast<u32>(m.options.mapPid) + @cast<u32>(n), (m.options.flags & FLAG_MARKED) != 0),
+    .id = match program { .Some(i) => file.programs.asSlice()[i].id, .None => m.options.serviceId, }, .name = t, .provider = p, .clockPid = 0x1FFF,
+    .program = program,
+  }
+  _ = try (m.services.push(s) |> Result.mapErr(noMemory))
+  return .Ok()
+}
+
+/// How many streams of each kind a Blu-ray has got its numbers for.
+struct Taken { video: u32, sound: u32, pictures: u32, text: u32 }
+
+/// The number of a stream that has none of its own.
+fn pidOf(m: &TsMuxer, p: &CodecParams, i: usize, t: &mut Taken) -> Result<u32, Error> {
+  if (!m.isBluray) return .Ok(@cast<u32>(m.options.firstPid) + @cast<u32>(i))
+  var pid: u32 = 0
+  match p.kind {
+    .Video => {
+      pid = M2TS_VIDEO_PID + t.video
+      t.video++
+    },
+    .Audio => {
+      pid = M2TS_AUDIO_PID + t.sound
+      t.sound++
+    },
+    .Subtitle => {
+      if (p.codec == CodecId.HdmvPgsSubtitle) {
+        pid = M2TS_PGS_PID + t.pictures
+        t.pictures++
+      } else if (p.codec == CodecId.HdmvTextSubtitle) {
+        pid = M2TS_TEXT_PID + t.text
+        t.text++
+      }
+    },
+    _ => {},
+  }
+  if (t.video > 1 || t.sound > 32 || t.pictures > 32 || t.text > 1 || pid < 16) return .Err(.InvalidArgument)
+  return .Ok(pid)
+}
+
+/// `amux`: AAC without headers gets them from the muxer of a format that has them.
+fn openInner(o: &MuxerOpening, s: &Stream, name: &'static [u8]) -> Result<Inner, Error> {
+  const a = o.alloc
+  const desc = match findMuxer(linkedSets(o.linked), name) { .Some(d) => d, .None => { return .Err(.InvalidArgument) }, }
+  var file = Container.new(a)
+  const own = Stream.new(s.params.share(), s.timeUnit)
+  _ = try (file.streams.push(own) |> Result.mapErr(noMemory))
+  var options = Dictionary.new()
+  var start = StartTime.Auto
+  var starts = false
+  var looks = false
+  var filters = true
+  var inner: MuxerOpening = {
+    .alloc = a, .file = &mut file, .options = &mut options, .isBitexact = false, .startTime = &mut start, .startsAtPts = &mut starts, .now = .None,
+    .seed = 0, .headerPadding = .None, .compliance = 0, .maxDelay = 0, .linked = o.linked, .looksAhead = &mut looks, .hasAutoFilters = &mut filters,
+  }
+  const muxer = try desc.open(&mut inner)
+  return .Ok({ .muxer = muxer, .file = file })
+}
+
+/// `enable_pcr_generation_for_stream`.
+fn addClock(m: &mut TsMuxer, s: &Stream, at: usize) {
+  var period: i64 = 1
+  if (m.options.muxRate > 1 || m.options.clockPeriod >= 0) period = clockPeriod(&m.options)
+  else {
+    // The most frames that are not longer than 100 ms.
+    const p = &s.params
+    var frame: i64 = 0
+    if (p.kind == MediaKind.Audio) {
+      const n = soundDuration(p, 0)
+      frame = rawTime(rescaleTime(n == 0 ? 512i64 : n, { 1, @cast<i32>(p.sampleRate) }, UNIT, .Up))
+    } else if (s.averageRate.num != 0) frame = rawTime(rescaleTime(s.averageRate.den, { 1, s.averageRate.num }, UNIT, .Up))
+    if (frame > 0 && frame <= HZ / 10) period = frame * (HZ / 10 / frame)
+  }
+  const l = &mut m.lines.asMutSlice()[at]
+  l.clockPeriod = period
+  // The first one as soon as possible.
+  l.lastClock = m.firstClock - period
+}
+const UNIT: Rational = { 1, 27000000 }
+fn clockPeriod(o: &Options) -> i64 { return scaled(o.clockPeriod == -1 ? 20 : o.clockPeriod, HZ, 1000) }
+
+/// `select_pcr_streams`: the first video of each program has its clock, or its first stream.
+fn chooseClocks(m: &mut TsMuxer, file: &Container) {
+  const all = file.streams.asSlice()
+  for (var i: usize = 0; i < m.services.len(); i++) {
+    var best: Option<usize> = .None
+    const program = m.services.asSlice()[i].program
+    const count = match program { .Some(n) => file.programs.asSlice()[n].streams.len(), .None => all.len, }
+    for (var k: usize = 0; k < count; k++) {
+      const at: usize = match program { .Some(n) => file.programs.asSlice()[n].streams.asSlice()[k], .None => k, }
+      const isBetter = match best {
+        .Some(b) => all[b].params.kind != MediaKind.Video && all[at].params.kind == MediaKind.Video, .None => true,
+      }
+      if (isBetter) best = .Some(at)
+    }
+    if (m.options.clockPid >= @cast<i32>(FIRST_PID)) {
+      m.services.asMutSlice()[i].clockPid = @cast<u32>(m.options.clockPid)
+      m.clockPeriod = clockPeriod(&m.options)
+      m.lastClock = m.firstClock - m.clockPeriod
+    } else if let .Some(b) = best {
+      m.services.asMutSlice()[i].clockPid = m.lines.asSlice()[b].pid
+      addClock(m, &all[b], b)
+    }
+  }
+}
+
+/// `mpegts_init`.
+fn open(o: &mut MuxerOpening) -> Result<AnyMuxer, Error> {
+  const a = o.alloc
+  var own: Options = {}
+  try setOptions<Options>(a, &mut own, OPTIONS[..], o.options)
+  const isBluray = own.bluray == -1 ? hasEnding(o.file.name.asSlice(), "m2ts") : own.bluray != 0
+  if (isBluray) {
+    own.mapPid = @cast<i32>(M2TS_PMT_PID)
+    if (o.file.programs.len() > 1) return .Err(.InvalidArgument)
+  }
+  if (own.clockPid != -1 && own.clockPid < @cast<i32>(FIRST_PID)) return .Err(.InvalidArgument)
+  const isMarked = (own.flags & FLAG_MARKED) != 0
+  const delay = o.maxDelay < 0 ? 0i64 : o.maxDelay
+  var m: TsMuxer = {
+    .alloc = a, .options = own, .isBluray = isBluray, .delay = delay, .compliance = o.compliance, .pat = Section.new(PAT_PID, isMarked),
+    .sdt = Section.new(SDT_PID, isMarked), .nit = Section.new(NIT_PID, isMarked), .services = Vec<Service>.new(a.asAllocRef()),
+    .lines = Vec<Line>.new(a.asAllocRef()), .provider = Vec<u8>.new(a.asAllocRef()),
+    // Whole packets, with a header of 14 bytes in the first one.
+    .payloadSize = @cast<usize>((@cast<i64>(own.payloadSize) + 14 + 183) / 184 * 184 - 14), .total = 0, .firstClock = 0, .hasFirst = false,
+    .nextClock = 0, .clockPeriod = 0, .lastClock = 0, .patPeriod = scaled(own.patPeriod, HZ, 1000000), .sdtPeriod = scaled(own.sdtPeriod, HZ, 1000000),
+    .nitPeriod = scaled(own.nitPeriod, HZ, 1000000), .lastPat = NO_TIME, .lastSdt = NO_TIME, .lastNit = NO_TIME,
+  }
+  // What the table of services has room for.
+  var room: i64 = @cast<i64>(SECTION) - 3
+  if (o.file.programs.len() == 0) try addService(&mut m, o.file, .None, &mut room)
+  for (var i: usize = 0; i < o.file.programs.len(); i++) try addService(&mut m, o.file, .Some(i), &mut room)
+
+  var taken: Taken = { 0, 0, 0, 0 }
+  for (var i: usize = 0; i < o.file.streams.len(); i++) {
+    {
+      const s = &mut o.file.streams.asMutSlice()[i]
+      s.timeUnit = { 1, 90000 }
+      s.wrapBits = 33
+    }
+    const s = &o.file.streams.asSlice()[i]
+    // Numbers below 16 are not free.
+    const pid = s.id < 16 ? try pidOf(&m, &s.params, i, &mut taken) : @cast<u32>(s.id)
+    if (pid >= 0x1FFF) return .Err(.InvalidArgument)
+    for (var k: usize = 0; k < m.services.len(); k++) {
+      const map = m.services.asSlice()[k].map.pid
+      if (map > LAST_PID || map == pid) return .Err(.InvalidArgument)
+    }
+    for (var k: usize = 0; k < i; k++) if (m.lines.asSlice()[k].pid == pid) return .Err(.InvalidArgument)
+    var inner: Option<Inner> = .None
+    if (s.params.codec == CodecId.Aac && !s.params.extra().isEmpty()) inner = .Some(try openInner(o, s, (own.flags & FLAG_LATM) != 0 ? "latm" : "adts"))
+    const l: Line = {
+      .pid = pid, .count = 15, .isMarked = isMarked, .payload = Vec<u8>.new(a.asAllocRef()), .pts = NO_TIME, .dts = NO_TIME, .isKey = false,
+      .hasTime = false, .wasKey = false, .inner = inner, .clockPeriod = 0, .lastClock = 0, .samples = 0,
+      .skipped = s.params.codec == CodecId.Opus ? @cast<u32>(s.params.initialPadding) * 48000 / s.params.sampleRate : 0, .hasAc3 = false, .ac3 = {},
+      .groups = Vec<u32>.new(a.asAllocRef()),
+    }
+    _ = try (m.lines.push(l) |> Result.mapErr(noMemory))
+  }
+  for (var i: usize = 0; i < o.file.groups.len(); i++) {
+    const g = &o.file.groups.asSlice()[i]
+    const isLayered = match &g.kind { .Lcevc(_) => true, _ => false, }
+    if (!isLayered) continue
+    if (g.entries.len() != 2) return .Err(.InvalidArgument)
+    for (var k: usize = 0; k < 2; k++) {
+      match g.entries.asSlice()[k] {
+        .Stream(n) => {
+          _ = try (m.lines.asMutSlice()[n].groups.push(@cast<u32>(i)) |> Result.mapErr(noMemory))
+        },
+        _ => { return .Err(.InvalidArgument) },
+      }
+    }
+  }
+  if (own.copiesTimes < 1) m.firstClock = scaled(delay, HZ, 1000000)
+  chooseClocks(&mut m, o.file)
+  m.provider = try named(a, match o.file.metadata.get("service_provider") { .Some(v) => v, .None => "FFmpeg", })
+  return AnyMuxer.new<Tables>(a, { m })
+}
+
+/// `av_match_ext`.
+fn hasEnding(name: &[u8], ending: &'static [u8]) -> bool {
+  var i = name.len
+  while (i > 0 && name[i - 1] != '.') i--
+  return i > 0 && matchName(name[i..], ending)
+}
+
+fn hasStartCode(b: &[u8]) -> bool {
+  return b.len >= 5 && b[0] == 0 && b[1] == 0 && (b[2] == 1 || b[2] == 0 && b[3] == 1)
+}
+
+/// Whether the extradata has start codes and not a box, by its first bytes.
+fn headersOf<'a>(p: &'a CodecParams, isKey: bool) -> &'a [u8] {
+  const x = p.extra().bytes()
+  if (!isKey || x.len == 0) return ""
+  const at = x[0] != 0 || x.len > 1 && x[1] != 0 || x.len > 2 && x[2] > 1
+  return at ? "" : x
+}
+
+/// `h26x_prefix_aud`.
+fn withDelimiter(a: SyncAllocRef, aud: &[u8], headers: &[u8], b: &[u8]) -> Result<Vec<u8>, Error> {
+  var v = try (Vec<u8>.withCapacity(a.asAllocRef(), 4 + aud.len + headers.len + b.len) |> Result.mapErr(noMemory))
+  const code: [4]u8 = { 0, 0, 0, 1 }
+  _ = try (v.pushSlice(code[..]) |> Result.mapErr(noMemory))
+  _ = try (v.pushSlice(aud) |> Result.mapErr(noMemory))
+  _ = try (v.pushSlice(headers) |> Result.mapErr(noMemory))
+  _ = try (v.pushSlice(b) |> Result.mapErr(noMemory))
+  return .Ok(v)
+}
+
+/// Every picture starts with an access unit delimiter, and one where decoding starts has its parameter sets behind that. `None` when it is so.
+fn framedH264(a: SyncAllocRef, s: &Stream, b: &[u8], isKey: bool) -> Result<Option<Vec<u8>>, Error> {
+  var headers = headersOf(&s.params, isKey)
+  var state: u32 = 0xFFFFFFFF
+  var at: usize = 0
+  var kind: u32 = 0
+  var isFound = false
+  var from: usize = 0
+  var to: usize = 0
+  while (true) {
+    at = findStartCode(b, at, &mut state)
+    kind = state & 0x1F
+    if (kind == H264_NAL_SPS) headers = ""
+    if (kind == H264_NAL_AUD) {
+      isFound = true
+      from = at < 4 ? 0usize : at - 4
+      to = at + 1 > b.len ? b.len : at + 1
+    }
+    if (at >= b.len || kind == H264_NAL_IDR_SLICE || kind == H264_NAL_SLICE || headers.len == 0 && isFound) break
+  }
+  if (kind != H264_NAL_IDR_SLICE) headers = ""
+  if (!isFound) {
+    const aud: [2]u8 = { 9, 0xF0 }
+    return .Ok(.Some(try withDelimiter(a, aud[..], headers, b)))
+  }
+  if (headers.len == 0) return .Ok(.None)
+  // The delimiter goes to the front, and the parameter sets behind it.
+  var v = try (Vec<u8>.withCapacity(a.asAllocRef(), b.len + 1 + headers.len) |> Result.mapErr(noMemory))
+  _ = try (v.push(0) |> Result.mapErr(noMemory))
+  _ = try (v.pushSlice(b[from..to]) |> Result.mapErr(noMemory))
+  _ = try (v.pushSlice(headers) |> Result.mapErr(noMemory))
+  _ = try (v.pushSlice(b[..from]) |> Result.mapErr(noMemory))
+  _ = try (v.pushSlice(b[to..]) |> Result.mapErr(noMemory))
+  return .Ok(.Some(v))
+}
+fn framedHevc(a: SyncAllocRef, s: &Stream, b: &[u8], isKey: bool) -> Result<Option<Vec<u8>>, Error> {
+  var headers = headersOf(&s.params, isKey)
+  var state: u32 = 0xFFFFFFFF
+  var at: usize = 0
+  var kind: u32 = 0
+  while (true) {
+    at = findStartCode(b, at, &mut state)
+    kind = (state & 0x7E) >> 1
+    if (kind == HEVC_NAL_VPS) headers = ""
+    if (at >= b.len || kind == HEVC_NAL_AUD || kind < HEVC_NAL_VPS) break
+  }
+  if (kind < HEVC_NAL_BLA_W_LP || kind >= HEVC_NAL_RSV_VCL24) headers = ""
+  if (kind == HEVC_NAL_AUD) return .Ok(.None)
+  const aud: [3]u8 = { 70, 1, 0x50 }
+  return .Ok(.Some(try withDelimiter(a, aud[..], headers, b)))
+}
+fn framedVvc(a: SyncAllocRef, s: &Stream, b: &[u8], isKey: bool) -> Result<Option<Vec<u8>>, Error> {
+  var headers = headersOf(&s.params, isKey)
+  var state: u32 = 0xFFFFFFFF
+  var at: usize = 0
+  var kind: u32 = 0
+  while (true) {
+    at = findStartCode(b, at, &mut state)
+    // The byte behind the start code is the last one of `state`, and this is what C takes from it.
+    kind = state >> 11 & 0x1F
+    if (kind == VVC_VPS_NUT) headers = ""
+    if (at >= b.len || kind == VVC_AUD_NUT || kind < VVC_OPI_NUT) break
+  }
+  if (kind >= VVC_OPI_NUT) headers = ""
+  if (kind == VVC_AUD_NUT) return .Ok(.None)
+  const aud: [3]u8 = { 0, @cast<u8>(VVC_AUD_NUT << 3 | 1), isKey ? 0xA8 : 0x28 }
+  return .Ok(.Some(try withDelimiter(a, aud[..], headers, b)))
+}
+
+/// `opus_get_packet_samples`, at 48 kHz.
+fn opusSamples(b: &[u8]) -> u32 {
+  if (b.len < 1) return 0
+  const kind = @cast<u32>(b[0]) >> 3
+  const tenths = b[0] >> 3 & 3
+  const size: u32 = kind < 12 ? (tenths == 3 ? 2880u32 : 480u32 << tenths) : kind < 16 ? 480u32 << (kind & 1) : 120u32 << tenths
+  const code = b[0] & 3
+  if (code == 3 && b.len < 2) return 0
+  const n = size * (code == 0 ? 1u32 : code < 3 ? 2u32 : @cast<u32>(b[1] & 63))
+  return n > 5760 ? 0 : n
+}
+
+/// The control header in front of a packet of Opus.
+fn framedOpus(m: &mut TsMuxer, at: usize, s: &Stream, p: &Packet, samples: u32) -> Result<Vec<u8>, Error> {
+  const b = p.bytes()
+  const l = &mut m.lines.asMutSlice()[at]
+  var end: u32 = 0
+  if let .Some(x) = p.side.data(.SkipSamples) {
+    const d = x.bytes()
+    if (d.len >= 10) end = (@cast<u32>(d[4]) | @cast<u32>(d[5]) << 8 | @cast<u32>(d[6]) << 16 | @cast<u32>(d[7]) << 24) * 48000 / s.params.sampleRate
+  }
+  var v = try (Vec<u8>.withCapacity(m.alloc.asAllocRef(), b.len + b.len / 255 + 7) |> Result.mapErr(noMemory))
+  var head: [2]u8 = { 0x7F, 0xE0 }
+  if (l.skipped != 0) head[1] |= 0x10
+  if (end != 0) head[1] |= 8
+  _ = try (v.pushSlice(head[..]) |> Result.mapErr(noMemory))
+  var n = b.len
+  while (true) {
+    _ = try (v.push(@cast<u8>(n < 255 ? n : 255)) |> Result.mapErr(noMemory))
+    if (n < 255) break
+    n -= 255
+  }
+  var start: u32 = 0
+  if (l.skipped != 0) {
+    start = l.skipped < samples ? l.skipped : samples
+    const x: [2]u8 = { @cast<u8>(start >> 8), @cast<u8>(start & 0xFF) }
+    _ = try (v.pushSlice(x[..]) |> Result.mapErr(noMemory))
+    l.skipped -= start
+  }
+  if (end != 0) {
+    if (@cast<i32>(end) > @cast<i32>(samples - start)) end = samples - start
+    const x: [2]u8 = { @cast<u8>(end >> 8 & 0xFF), @cast<u8>(end & 0xFF) }
+    _ = try (v.pushSlice(x[..]) |> Result.mapErr(noMemory))
+  }
+  _ = try (v.pushSlice(b) |> Result.mapErr(noMemory))
+  return .Ok(v)
+}
+
+/// What the descriptor of AC-3 says, from the first header that can be read.
+fn describeAc3(m: &mut TsMuxer, at: usize, p: &Packet) {
+  const l = &mut m.lines.asMutSlice()[at]
+  if (l.hasAc3) return
+  const h = match readAc3Header(p.data.padded()) { .Ok(h) => h, .Err(_) => { return }, }
+  const channels: u32 = match h.mode { 0 => 1, 1 => 0, 2 => h.surround == 2 ? 3 : 2, _ => 4, }
+  const isFull = !(h.service == 1 || h.service == 4 || h.service == 7 && channels == 0)
+  l.ac3 = {
+    @cast<u8>((isFull ? 0x40u32 : 0u32) | (h.service & 7) << 3 | channels), @cast<u8>(h.id)
+  }
+  l.hasAc3 = true
+}
+
+/// Writes what waits of a stream.
+fn flush(m: &mut TsMuxer, file: &Container, out: &mut Writer, at: usize, streamId: i32) {
+  const l = &mut m.lines.asMutSlice()[at]
+  if (l.payload.len() == 0) return
+  const pts = l.pts
+  const dts = l.dts
+  const isKey = l.isKey
+  l.samples = 0
+  var held = Vec<u8>.new(m.alloc.asAllocRef())
+  const all = replace(&mut l.payload, held)
+  writePes(m, file, out, at, all.asSlice(), pts, dts, isKey, streamId)
+  // The memory comes again.
+  held = all
+  held.clear()
+  m.lines.asMutSlice()[at].payload = held
+}
+
+/// `mpegts_write_flush`.
+fn finish(m: &mut TsMuxer, file: &Container, out: &mut Writer) {
+  for (var i: usize = 0; i < m.lines.len(); i++) flush(m, file, out, i, -1)
+  // Blu-ray has units of 32 packets.
+  if (m.isBluray) for (var n = out.position() / TS_M2TS_PACKET % 32; n < 32; n++) writeNull(m, out)
+}
+
+owned struct Tables { t: TsMuxer }
+impl Muxer for Tables {
+  fn begin(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> { return .Ok() }
+
+  /// `mpegts_write_packet_internal`.
+  fn packet(self: &mut Self, env: &Env, file: &Container, p: &Packet, out: &mut Writer) -> Result<void, Error> {
+    const m = &mut self.t
+    const at: usize = p.stream
+    const s = &file.streams.asSlice()[at]
+    const c = s.params.codec
+    const isKey = (p.flags & PACKET_KEY) != 0
+    const delay = scaled(m.delay, 90000, 1000000)
+    var pts = rawTime(p.pts)
+    var dts = rawTime(p.dts)
+    var streamId: i32 = -1
+    if let .Some(x) = p.side.data(.MpegtsStreamId) { if (x.len() != 0) streamId = x.bytes()[0] }
+    if (!m.hasFirst && dts != NO_TIME) {
+      m.firstClock += dts * CLOCK
+      m.hasFirst = true
+    }
+    if (m.options.copiesTimes < 1) {
+      if (pts != NO_TIME) pts += delay * 2
+      if (dts != NO_TIME) dts += delay * 2
+    }
+    if (!m.lines.asSlice()[at].hasTime && (pts == NO_TIME || dts == NO_TIME)) return .Err(.InvalidData)
+    m.lines.asMutSlice()[at].hasTime = true
+
+    const b = p.bytes()
+    const a = env.alloc
+    var made: Option<Vec<u8>> = .None
+    var samples: u32 = 0
+    match c {
+      .H264 | .Hevc | .Vvc => {
+        // "Bitstream malformed, no startcode found". Later in a stream that is only a warning.
+        if (!hasStartCode(b) && s.frames == 0) return .Err(.InvalidData)
+        made = try (c == CodecId.H264 ? framedH264(a, s, b, isKey) : c == CodecId.Hevc ? framedHevc(a, s, b, isKey) : framedVvc(a, s, b, isKey))
+      },
+      .Aac => {
+        if (b.len < 2) return .Err(.InvalidData)
+        if (b[0] != 0xFF || b[1] < 0xF0) {
+          if let .Some(i) = &mut m.lines.asMutSlice()[at].inner {
+            var w = MemoryWriter.new(a.asAllocRef())
+            var plain = Packet.over(p.data.share())
+            plain.dts = p.dts
+            {
+              var o = w.writer()
+              try i.muxer.get().packet(env, &i.file, &plain, &mut o)
+            }
+            var v = Vec<u8>.new(a.asAllocRef())
+            _ = try (v.pushSlice(try w.bytes()) |> Result.mapErr(noMemory))
+            made = .Some(v)
+          }
+        }
+      },
+      .Opus => {
+        if (b.len < 2) return .Err(.InvalidData)
+        // One that has the control header already stays as it is.
+        if (b[0] != 0x7F || b[1] < 0xE0) {
+          samples = opusSamples(b)
+          made = .Some(try framedOpus(m, at, s, p, samples))
+        }
+      },
+      .Ac3 => { describeAc3(m, at, p) },
+      .PcmBluray => {
+        if (m.isBluray) {
+          writePes(m, file, out, at, b, pts, dts, isKey, streamId)
+          return .Ok()
+        }
+      },
+      _ => {},
+    }
+    const all = match &made { .Some(v) => v.asSlice(), .None => b, }
+    {
+      const l = &m.lines.asSlice()[at]
+      const isLate = dts != NO_TIME && l.dts != NO_TIME && dts - l.dts >= delay / 2
+      if (l.payload.len() != 0 && (l.payload.len() + all.len > m.payloadSize || isLate || l.samples + samples >= 5760)) flush(m, file, out, at, streamId)
+    }
+    if (s.params.kind != MediaKind.Audio || all.len > m.payloadSize) {
+      writePes(m, file, out, at, all, pts, dts, isKey, streamId)
+      m.lines.asMutSlice()[at].samples = 0
+      return .Ok()
+    }
+    const l = &mut m.lines.asMutSlice()[at]
+    if (l.payload.len() == 0) {
+      l.pts = pts
+      l.dts = dts
+      l.isKey = isKey
+    }
+    _ = try (l.payload.pushSlice(all) |> Result.mapErr(noMemory))
+    l.samples += samples
+    return .Ok()
+  }
+
+  fn end(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    finish(&mut self.t, file, out)
+    return .Ok()
+  }
+}
+
+/// `mpegts_check_bitstream`.
+fn check(s: &Stream, p: &Packet) -> PacketCheck {
+  const b = p.bytes()
+  const name: &'static [u8] = match s.params.codec {
+    .H264 => "h264_mp4toannexb", .Hevc => "hevc_mp4toannexb", .Lcevc => "lcevc_metadata", .Vvc => "vvc_mp4toannexb", _ => "",
+  }
+  if (name.len == 0 || b.len < 5 || b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 1) return .Fine
+  const x = s.params.extra().bytes()
+  const isBox = x.len != 0 && (s.params.codec == CodecId.Vvc ? x[0] >= 0xF8 : x[0] == 1)
+  return !(b[0] == 0 && b[1] == 0 && b[2] == 1) || isBox ? .Filter(name) : .Fine
+}
+
+/// `ff_mpegts_muxer`. AAC without headers needs the muxer `adts`, or `latm` with `-mpegts_flags latm`, and H.264, HEVC, VVC and LCEVC from another
+/// container the bitstream filter for it.
+pub const MPEGTS_MUXER: MuxerDesc = {
+  .name = "mpegts", .license = 0, .flags = MUXER_NO_SIZE | MUXER_VARIABLE_RATE, .options = OPTIONS[..], .extensions = "ts,m2t,m2ts,mts", .audioCodec = .Mp2,
+  .videoCodec = .Mpeg2video, .check = .Some(check), .open = open,
+}
