@@ -1,0 +1,242 @@
+/*
+ * Matroska file demuxer
+ * Copyright (c) 2003-2008 The FFmpeg Project
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of mka_parse_audio of libavformat/matroskadec.c (FFmpeg 9.1).
+//! What an audio track says about its codec.
+import av_core {
+  Buffer, ChannelLayout, CodecId, CodecParams, Container, copyBytes, Dictionary, Error, MemoryInput, parseInteger, ReadBuffer, Reader,
+  rescale, sameText, Stream, tag
+}
+import av_headers { MPEG4_SAMPLE_RATES }
+import av_riff { readWavHeader }
+import av_tags { codecOfTag, MOV_AUDIO_TAGS, readVorbisComments, SIPR_SIZES }
+import convert { hasText, toI32, toI64, toU32 }
+import data { Binary, Track }
+import quicktime { readFourcc }
+import std.encoding.endian_be { readU16Be, readU32Be, writeU32Be }
+import std.encoding.endian_le { writeU16Le, writeU32Le }
+import std.mem.allocator { SyncAllocRef }
+
+/// `sipr_bit_rate`.
+const SIPR_RATES: [4]i64 = { 6504, 8496, 5000, 16000 }
+const NANOSECONDS: i64 = 1000000000
+
+/// What the packets of the whole file have in common, for the header of TTA.
+pub struct Times { pub scale: u64, pub duration: f64 }
+
+/// `matroska_aac_profile`.
+fn aacProfile(id: &[u8]) -> u32 { return hasText(id, "MAIN") ? 1 : hasText(id, "LC") ? 2 : hasText(id, "SSR") ? 3 : 4 }
+
+/// `matroska_aac_sri`.
+fn rateIndex(rate: f64) -> u32 {
+  const r = toI32(rate)
+  for (var i: u32 = 0; i < 16; i++) if (@cast<i32>(MPEG4_SAMPLE_RATES[i]) == r) return i
+  return 16
+}
+
+/// `matroska_parse_flac`: finds the end of the stream info, and the channels that a comment may have behind it.
+fn readFlac(a: SyncAllocRef, file: &mut Container, t: &mut Track, p: &mut CodecParams, start: &mut usize) -> Result<void, Error> {
+  const b = t.private.bytes()
+  if (b.len < 42 || (b[4] & 0x7F) != 0) {
+    t.private = Binary.new()
+    return .Ok()
+  }
+  *start = 8
+  var at: usize = 42
+  while (b.len - at >= 4) {
+    const kind = b[at] & 0x7F
+    const size = @cast<usize>(readU32Be(b, at) & 0xFFFFFF)
+    at += 4
+    if (size > b.len - at) break
+    if (kind == 4) {
+      var tags = Dictionary.new()
+      if let .Err(e) = readVorbisComments(a, file, &mut tags, b[at..at + size]) { if (e.isKind(.OutOfMemory)) return .Err(e) }
+      if let .Some(text) = tags.get("WAVEFORMATEXTENSIBLE_CHANNEL_MASK") {
+        const mask = @cast<u64>(parseInteger(text, 0).value)
+        if (mask != 0 && (mask & ~0x3FFFFu64) == 0) { if let .Some(l) = ChannelLayout.fromMask(mask) { p.layout = l } }
+      }
+    }
+    at += size
+  }
+  if let .Some(d) = &mut t.private.data { d.shorten(42) }
+  return .Ok()
+}
+
+/// The header of RealAudio, which has the numbers of the packets that are mixed.
+fn readReal(t: &mut Track, p: &mut CodecParams, start: &mut usize) -> Result<void, Error> {
+  const b = t.private.bytes()
+  if (b.len == 0) return .Ok()
+  if (b.len < 46) return .Err(.InvalidData)
+  const flavor = @cast<usize>(readU16Be(b, 22))
+  const s = &mut t.audio
+  s.codedFrameSize = @cast<i32>(readU32Be(b, 24))
+  s.rows = @cast<i32>(readU16Be(b, 40))
+  s.frameSize = @cast<i32>(readU16Be(b, 42))
+  s.subPacketSize = @cast<i32>(readU16Be(b, 44))
+  if (s.codedFrameSize <= 0 || s.rows <= 0 || s.frameSize <= 0) return .Err(.InvalidData)
+  if (p.codec == CodecId.Ra288) {
+    if ((s.rows & 1) != 0 || @cast<i64>(2 * s.frameSize) != @cast<i64>(s.rows) * s.codedFrameSize) return .Err(.InvalidData)
+    p.blockAlign = @cast<u32>(s.codedFrameSize)
+    t.private = Binary.new()
+  } else {
+    if (p.codec == CodecId.Sipr) {
+      if (flavor > 3) return .Err(.InvalidData)
+      s.subPacketSize = @cast<i32>(SIPR_SIZES[flavor])
+      p.bitRate = SIPR_RATES[flavor]
+    } else if (s.subPacketSize <= 0 || s.frameSize % s.subPacketSize != 0) return .Err(.InvalidData)
+    p.blockAlign = @cast<u32>(s.subPacketSize)
+    *start = 78
+  }
+  const total = @cast<u64>(s.rows) * @cast<u64>(s.frameSize)
+  if (p.blockAlign == 0 || total > 0x7FFFFFFF || total < p.blockAlign) return .Err(.InvalidData)
+  return .Ok()
+}
+
+/// `mka_parse_audio_codec`. False when the track is left out.
+fn readCodec(a: SyncAllocRef, file: &mut Container, t: &mut Track, p: &mut CodecParams, times: Times, explodes: bool, start: &mut usize)
+-> Result<bool, Error> {
+  const isQuickTime = sameText(t.codecId.bytes(), "A_QUICKTIME")
+  if (sameText(t.codecId.bytes(), "A_MS/ACM") && t.private.len() >= 14) {
+    var buffer = try ReadBuffer.new(a.asAllocRef())
+    var input: MemoryInput = { t.private.bytes() }
+    var io = Reader.new(&mut buffer, &mut input)
+    *p = try readWavHeader(&mut io, a, t.private.len(), false)
+    *start = t.private.len() < 18 ? t.private.len() : 18usize
+    return .Ok(true)
+  }
+  if (isQuickTime && t.private.len() >= 32) {
+    var fourcc = try readFourcc(a, t, MOV_AUDIO_TAGS[..])
+    const size = readU16Be(t.private.bytes(), 26)
+    if (fourcc == 0) {
+      if (size == 8) fourcc = tag("raw ")
+      else if (size == 16) fourcc = tag("twos")
+    }
+    p.codec = codecOfTag(MOV_AUDIO_TAGS[..], fourcc)
+    if ((fourcc == tag("twos") || fourcc == tag("sowt")) && size == 8) p.codec = .PcmS8
+    p.tag = fourcc
+    return .Ok(true)
+  }
+  const depth = t.audio.bitDepth
+  match p.codec {
+    .PcmS16be => {
+      if (depth == 8) p.codec = .PcmU8
+      else if (depth == 24) p.codec = .PcmS24be
+      else if (depth == 32) p.codec = .PcmS32be
+    },
+    .PcmS16le => {
+      if (depth == 8) p.codec = .PcmU8
+      else if (depth == 24) p.codec = .PcmS24le
+      else if (depth == 32) p.codec = .PcmS32le
+    },
+    .PcmF32le => { if (depth == 64) p.codec = .PcmF64le },
+    .Aac => {
+      if (t.private.len() == 0) {
+        const id = t.codecId.bytes()
+        const index = rateIndex(t.audio.sampleRate)
+        const channels = @cast<u32>(t.audio.channels)
+        var b: [5]u8 = {}
+        b[0] = @cast<u8>(aacProfile(id) << 3 | (index & 0x0E) >> 1)
+        b[1] = @cast<u8>((index & 1) << 7 | channels << 3)
+        const isSbr = hasText(id, "SBR")
+        if (isSbr) {
+          b[2] = 0x56
+          b[3] = 0xE5
+          b[4] = @cast<u8>(0x80 | rateIndex(t.audio.outSampleRate) << 3)
+        }
+        p.extradata = .Some(try Buffer.from(a, b[..isSbr ? 5usize : 2usize]))
+      }
+    },
+    .Alac => {
+      // The size, the name and the version of the box of MP4 in front of the cookie.
+      const n = t.private.len()
+      if (n != 0) {
+        var b = try Buffer.zeroed(a, n + 12)
+        if let .Some(out) = b.bytesMut() {
+          writeU32Be(out, 0, @cast<u32>(n + 12))
+          copyBytes(out[4..], "alac")
+          copyBytes(out[12..], t.private.bytes())
+        }
+        p.extradata = .Some(b)
+      }
+    },
+    .Tta => {
+      const rate = t.audio.outSampleRate
+      if (t.audio.channels > 0xFFFF || depth > 0xFFFF) return explodes ? .Err(.InvalidData) : .Ok(false)
+      if (rate < 0.0 || rate > 2147483647.0) return .Err(.InvalidData)
+      var b: [22]u8 = {}
+      copyBytes(b[..], "TTA1")
+      writeU16Le(b[..], 4, 1)
+      writeU16Le(b[..], 6, @cast<u32>(t.audio.channels))
+      writeU16Le(b[..], 8, @cast<u32>(depth))
+      writeU32Le(b[..], 10, toU32(rate))
+      const samples = rescale(toI64(times.duration * @cast<f64>(times.scale)), toI64(rate), NANOSECONDS, .NearInf) |> Option.unwrapOr(0i64)
+      writeU32Le(b[..], 14, @cast<u32>(samples))
+      p.extradata = .Some(try Buffer.from(a, b[..]))
+    },
+    .Ra144 => {
+      t.audio.outSampleRate = 8000.0
+      t.audio.channels = 1
+    },
+    .Ra288 | .Cook | .Atrac3 | .Sipr => { try readReal(t, p, start) },
+    .Atrac1 => {
+      if (t.audio.channels > 8) return .Err(.InvalidData)
+      p.blockAlign = @cast<u32>(t.audio.channels) * 212
+    },
+    .Flac => { if (t.private.len() != 0) try readFlac(a, file, t, p, start) },
+    .Wavpack => {
+      // Version 4.10, when nothing says another one.
+      if (t.private.len() < 2) p.extradata = .Some(try Buffer.from(a, "\x10\x04"))
+    },
+    _ => {},
+  }
+  return .Ok(true)
+}
+
+/// `mka_parse_audio`. False when the track is left out.
+pub fn readAudio(a: SyncAllocRef, file: &mut Container, t: &mut Track, s: &mut Stream, times: Times, explodes: bool, start: &mut usize)
+-> Result<bool, Error> {
+  const p = &mut s.params
+  if (!try readCodec(a, file, t, p, times, explodes, start)) return .Ok(false)
+  p.kind = .Audio
+  // A rate below 0 has no meaning.
+  const rate = toI32(t.audio.outSampleRate)
+  p.sampleRate = rate < 0 ? 0u32 : @cast<u32>(rate)
+  if (p.layout.channels == 0) {
+    if (t.audio.channels > 0x7FFFFFFF) return .Err(.PatchWelcome)
+    p.layout = ChannelLayout.unspecified(@cast<u32>(t.audio.channels))
+  }
+  if (p.bitsPerCodedSample == 0) p.bitsPerCodedSample = @cast<u32>(t.audio.bitDepth)
+  match p.codec {
+    .Mp3 | .Mlp | .Truehd => { s.parsing = .Full },
+    .Aac => {},
+    _ => { s.parsing = .Headers },
+  }
+  if (t.info.codecDelay != 0) {
+    const unit: i64 = p.codec == CodecId.Opus ? 48000 : p.sampleRate
+    const n = rescale(@cast<i64>(t.info.codecDelay), unit, NANOSECONDS, .NearInf) |> Option.unwrapOr(0i64)
+    p.initialPadding = @cast<u32>(n)
+    s.skip.now = @cast<i32>(n)
+  }
+  if (t.info.seekPreroll != 0) {
+    p.seekPreroll = @cast<u32>(rescale(@cast<i64>(t.info.seekPreroll), p.sampleRate, NANOSECONDS, .NearInf) |> Option.unwrapOr(0i64))
+  }
+  return .Ok(true)
+}
