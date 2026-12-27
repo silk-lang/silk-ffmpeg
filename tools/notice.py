@@ -18,7 +18,7 @@ def sources(text):
     """The C files of the first "Port of" sentence. A name without a directory is in the directory of the one before it."""
     found = re.search(r"^// (?:Port of|The texts are those of) (.*?)\(FFmpeg 9\.1\)", text, re.S | re.M)
     directory = ""
-    for name in re.findall(r"[\w/]+\.[ch]\b", found.group(1)) if found else []:
+    for name in re.findall(r"[\w/-]+\.[ch]\b", found.group(1)) if found else []:
         directory = os.path.dirname(name) or directory
         yield f"{directory}/{os.path.basename(name)}"
 
