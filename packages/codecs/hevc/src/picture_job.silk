@@ -1,0 +1,625 @@
+/*
+ * HEVC video Decoder
+ *
+ * Copyright (C) 2012 - 2013 Guillaume Martres
+ * Copyright (C) 2012 - 2013 Mickael Raulet
+ * Copyright (C) 2012 - 2013 Gildas Cocherel
+ * Copyright (C) 2012 - 2013 Wassim Hamidouche
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of the entry points for the blocks of a slice in libavcodec/hevc/hevcdec.c (FFmpeg 9.1).
+//! The work on the pictures of a packet, behind their headers. A `PictureJob` has all that it needs, so it can run on another thread while the next
+//! pictures begin.
+//!
+//! Rows of blocks (WPP) and tiles that have places of their own in a slice are decoded side by side where threads are free. A worker then starts where the
+//! header says that its part begins. C trusts the header. Here the part before has to end there, or the slice goes on from that place one block
+//! after the other, as it does without threads. So a damaged slice gives the same with any number of them.
+import av_bits { CabacDecoder }
+import av_core {
+  ALL_ROWS, Buffer, DecoderTask, Env, Error, Executor, forEachOf, noMemory, noWaiting, Padded, Picture, PictureWriter, Progress, Waiter
+}
+import av_dsp { videoDsp16, videoDsp8 }
+import av_hash { Md5 }
+import cabac { saveStates, startCabac }
+import context {
+  Carry, Cells, EdgeOffsets, Frame, NO_SLICE, noRows, Parent, Rows, Sao, Saved, Slice, Worker
+}
+import filter { filterBlock, filterBlocks, findTileStrengths, Reporter }
+import grain { GrainJob }
+import inter_filters { prediction16, prediction8 }
+import intra_filters { intraModes16, intraModes8 }
+import loop_filters { loopFilters16, loopFilters8 }
+import parameter_sets { PictureSet, SequenceValues }
+import references { Tables }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.sync.arc { Arc }
+import std.sync.atomic { AtomicU32, Ordering }
+import std.sync.locks { Mutex }
+import transform { residuals16, residuals8 }
+import tree { codingTree, enterBlock, Functions, readSao }
+
+/// One slice, or the first of its lists when these are broken and it is not decoded.
+pub struct SliceWork {
+  pub slice: Slice,
+  /// It is independent and refers to other pictures: `init_slice_rpl`.
+  pub hasLists: bool,
+  pub isDecoded: bool,
+  /// Where its blocks are in the data of the job.
+  pub at: usize,
+  pub len: usize,
+  /// The parts with entry points: `count` places in `PictureJob.starts`, relative to `at`.
+  pub firstPart: usize,
+  pub partCount: usize,
+}
+
+/// `pic_arrays_init`, and the contexts of workers. It has room for one picture and is used again for later ones, with what is in it.
+pub owned struct Workspace {
+  skipped: Vec<u8>,
+  depths: Vec<u8>,
+  qp: Vec<i8>,
+  modes: Vec<u8>,
+  exempt: Vec<u8>,
+  coded: Vec<u8>,
+  acrossBs: Vec<u8>,
+  downBs: Vec<u8>,
+  sao: Vec<Sao>,
+  edges: Vec<EdgeOffsets>,
+  filterEdges: Vec<u8>,
+  addresses: Vec<i32>,
+  saoRows: [3]Vec<u16>,
+  saoColumns: [3]Vec<u16>,
+  saved: Vec<Saved>,
+  /// `HEVCLocalContext` for each worker. It is too large for the stack of a small module, so it is made in place.
+  memory: Vec<u64>,
+  workerCount: usize,
+}
+
+/// What stays the same as long as the sequence of a layer does.
+pub owned struct Shared {
+  narrow: Option<Functions<u8>>,
+  wide: Option<Functions<u16>>,
+  isExact: bool,
+  _rooms: Mutex<Vec<Workspace>>,
+}
+
+fn filled<T>(a: SyncAllocRef, n: usize, v: T) -> Result<Vec<T>, Error> {
+  var all = Vec<T>.new(a.asAllocRef())
+  _ = try (all.pushRepeated(v, n) |> Result.mapErr(noMemory))
+  return .Ok(all)
+}
+
+impl Workspace {
+  fn new(a: SyncAllocRef, q: &SequenceValues) -> Result<Self, Error> {
+    const cbs: usize = q.minCbWidth * q.minCbHeight
+    const pus: usize = q.minPuWidth * q.minPuHeight
+    const bs: usize = ((q.width >> 2) + 1) * ((q.height >> 2) + 1)
+    const ctbs: usize = q.ctbWidth * q.ctbHeight
+    const planes: usize = !q.hasSao ? 0 : q.chromaFormat == 0 ? 1 : 3
+    var rows: [3]usize = {}
+    var columns: [3]usize = {}
+    for (var i: usize = 0; i < planes; i++) {
+      rows[i] = 2 * (i == 0 ? q.width : q.width >> q.shiftX) * q.ctbHeight
+      columns[i] = 2 * (i == 0 ? q.height : q.height >> q.shiftY) * q.ctbWidth
+    }
+    return .Ok({
+      .skipped = try filled<u8>(a, cbs, 0), .depths = try filled<u8>(a, cbs, 0), .qp = try filled<i8>(a, cbs, 0), .modes = try filled<u8>(a, pus, 0),
+      .exempt = try filled<u8>(a, (q.minPuWidth + 1) * (q.minPuHeight + 1), 0), .coded = try filled<u8>(a, q.minTbWidth * q.minTbHeight, 0),
+      .acrossBs = try filled<u8>(a, bs, 0), .downBs = try filled<u8>(a, bs, 0), .sao = try filled<Sao>(a, ctbs, Sao {}),
+      .edges = try filled<EdgeOffsets>(a, ctbs, EdgeOffsets {}), .filterEdges = try filled<u8>(a, ctbs, 0), .addresses = try filled<i32>(a, ctbs, NO_SLICE),
+      .saoRows = {
+        try filled<u16>(a, rows[0], 0), try filled<u16>(a, rows[1], 0), try filled<u16>(a, rows[2], 0)
+      },
+      .saoColumns = {
+        try filled<u16>(a, columns[0], 0), try filled<u16>(a, columns[1], 0), try filled<u16>(a, columns[2], 0)
+      },
+      .saved = try filled<Saved>(a, 1, Saved {}), .memory = Vec<u64>.new(a.asAllocRef()), .workerCount = 0,
+    })
+  }
+
+  /// `alloc_local_ctxs`. The first worker keeps what it has.
+  fn makeWorkers(self: &mut Self, a: SyncAllocRef, n: usize) -> Result<void, Error> {
+    if (self.workerCount >= n) return .Ok()
+    const size = Type.sizeOf<Worker>()
+    var carry: Carry = {}
+    if (self.workerCount != 0) carry = self.workers().all()[0].carry()
+    self.memory = try filled<u64>(a, (size * n + 7) / 8, 0)
+    const none = try CabacDecoder.unchecked(Padded.empty(), 0)
+    // SAFETY: zeros are a value of every other field of a worker, and nobody has seen the memory before.
+    unsafe {
+      const first = @cast<*Worker>(self.memory.asMutSlice().ptr)
+      for (var i: usize = 0; i < n; i++) (*(first + i)).cabac = none
+    }
+    self.workerCount = n
+    self.workers().all()[0].take(&carry)
+    return .Ok()
+  }
+  fn workers(self: &mut Self) -> Cells<Worker> {
+    // SAFETY: `makeWorkers` filled the memory with so many workers.
+    return Cells<Worker>.over(unsafe {
+      { .ptr = @cast<*Worker>(self.memory.asMutSlice().ptr), .len = self.workerCount }
+    })
+  }
+
+  /// What `hevc_frame_start` clears.
+  fn clear(self: &mut Self) {
+    zero(self.acrossBs.asMutSlice())
+    zero(self.downBs.asMutSlice())
+    zero(self.coded.asMutSlice())
+    zero(self.exempt.asMutSlice())
+    const all = self.addresses.asMutSlice()
+    for (var i: usize = 0; i < all.len; i++) all[i] = NO_SLICE
+  }
+  fn lend(self: &mut Self, f: &mut Frame) {
+    f.skipped = Cells<u8>.over(self.skipped.asMutSlice())
+    f.depths = Cells<u8>.over(self.depths.asMutSlice())
+    f.qp = Cells<i8>.over(self.qp.asMutSlice())
+    f.modes = Cells<u8>.over(self.modes.asMutSlice())
+    f.exempt = Cells<u8>.over(self.exempt.asMutSlice())
+    f.coded = Cells<u8>.over(self.coded.asMutSlice())
+    f.acrossBs = Cells<u8>.over(self.acrossBs.asMutSlice())
+    f.downBs = Cells<u8>.over(self.downBs.asMutSlice())
+    f.sao = Cells<Sao>.over(self.sao.asMutSlice())
+    f.edges = Cells<EdgeOffsets>.over(self.edges.asMutSlice())
+    f.filterEdges = Cells<u8>.over(self.filterEdges.asMutSlice())
+    f.addresses = Cells<i32>.over(self.addresses.asMutSlice())
+    for (var i: usize = 0; i < 3; i++) {
+      f.saoRows[i] = Cells<u16>.over(self.saoRows[i].asMutSlice())
+      f.saoColumns[i] = Cells<u16>.over(self.saoColumns[i].asMutSlice())
+    }
+    f.saved = Cells<Saved>.over(self.saved.asMutSlice())
+  }
+}
+fn zero(b: &mut [u8]) {
+  for (var i: usize = 0; i < b.len; i++) b[i] = 0
+}
+
+impl Shared {
+  /// `ff_hevc_pred_init` to `ff_videodsp_init` for a depth of samples.
+  pub fn new(a: SyncAllocRef, bits: u32, isExact: bool) -> Result<Self, Error> {
+    var s: Self = {
+      .narrow = .None, .wide = .None, .isExact = isExact, ._rooms = Mutex<Vec<Workspace>>.new(Vec<Workspace>.new(a.asAllocRef()))
+    }
+    if (bits == 8) s.narrow = .Some({
+      residuals8(), prediction8(), loopFilters8(), intraModes8(), videoDsp8().emulatedEdge
+    })
+    else {
+      s.wide = .Some({
+        residuals16(bits), prediction16(bits), loopFilters16(bits), intraModes16(bits), videoDsp16().emulatedEdge
+      })
+    }
+    return .Ok(s)
+  }
+  fn takeRoom(self: &Self) -> Option<Workspace> {
+    var g = self._rooms.lock()
+    return g.getMut().pop()
+  }
+  fn giveRoom(self: &Self, w: Workspace) {
+    var g = self._rooms.lock()
+    // Without memory for the list the room is freed, and the next picture makes another.
+    _ = g.getMut().push(w)
+  }
+}
+pub fn _functionsOf<P>(s: &Shared) -> Option<&Functions<P>> {
+  static if (Type.sizeOf<P>() == 1) { return match &s.narrow { .Some(f) => .Some(f), .None => .None, } }
+  else { return match &s.wide { .Some(f) => .Some(f), .None => .None, } }
+}
+
+/// How blocks wait for rows of other pictures.
+struct Waits<'a> { pictures: &'a [Option<Picture>], waiter: &'a dyn Waiter }
+impl<'a> Rows for Waits<'a> {
+  // What is above the picture is its first row. Vectors of a row of blocks are complete long before its samples are, so C asks for no more than
+  // the rows above a vector.
+  fn await(self: &Self, parent: u32, rows: i32) {
+    if let .Some(p) = &self.pictures[parent] { _ = p.plane<u8>(0, rows < 1 ? 1u32 : @cast<u32>(rows), self.waiter) }
+  }
+}
+
+/// The picture of one layer.
+pub owned struct LayerJob {
+  pub layer: usize,
+  pub shared: Arc<Shared>,
+  /// All but the tables of the workspace.
+  pub frame: Frame,
+  pub isWide: bool,
+  pub slices: Vec<SliceWork>,
+  pub writer: PictureWriter,
+  /// `frame.parents`, whose first one is the picture itself.
+  pub parents: Vec<Parent>,
+  /// What `frame.parents` stands for, and what keeps it.
+  pub pictures: Vec<Option<Picture>>,
+  /// The pictures that have the samples of others, and the one of this job.
+  pub held: Vec<Picture>,
+  pub tables: Vec<Arc<Tables>>,
+  pub pictureSet: Arc<PictureSet>,
+  /// The next layer writes to this picture too, so it is not finished before the job is.
+  pub isHeld: bool,
+  /// What the picture must have for a checksum: `verify_md5`.
+  pub hash: Option<[3][16]u8>,
+  /// What is done to the picture after that. The decoder takes it out and gives it to the driver.
+  pub grain: Option<GrainJob>,
+}
+
+/// The pictures of one packet: one, or one for each layer, the base layer first.
+pub owned struct PictureJob {
+  pub layers: Vec<LayerJob>,
+  /// The units of the packet without escapes, and how much of the buffer they fill.
+  pub data: Buffer,
+  pub dataLen: usize,
+  /// `sh->offset` of all slices.
+  pub starts: Vec<usize>,
+}
+
+// SAFETY: what the pointers of `frame` lead to is kept by `pictures`, `tables`, `pictureSet` and `shared`, and the rows of a picture have one writer.
+unsafe impl Send for LayerJob {}
+
+/// Parts of a slice that are decoded side by side.
+struct Batch<'a> {
+  shared: &'a Shared,
+  f: &'a Frame,
+  s: &'a Slice,
+  data: Padded<'static>,
+  /// Where each part begins in `data`.
+  starts: &'a [usize],
+  isRows: bool,
+  workers: Cells<Worker>,
+  progress: &'a [Progress],
+  waiter: &'a dyn Waiter,
+  /// The first part that did not end where the next one begins.
+  firstBad: &'a AtomicU32,
+  /// What the slice starts with, what each row starts with, and what the last part leaves.
+  before: Carry,
+  carries: Cells<Carry>,
+  after: Cells<Carry>,
+  last: Cells<u32>,
+}
+// SAFETY: each worker has a context of its own, each part its own blocks, and what a row reads of the one above is complete when `progress` says so.
+unsafe impl<'a> Sync for Batch<'a> {}
+
+impl<'a> Batch<'a> {
+  /// The first block of part `i` in the order of the stream. Behind the last part it is where the picture ends.
+  fn placeOf(self: &Self, i: usize) -> u32 {
+    const q = self.f.sequence
+    const t = self.f.tiles
+    if (self.isRows) {
+      const rs = self.s.first + @cast<u32>(i) * q.ctbWidth
+      return rs < q.ctbWidth * q.ctbHeight ? rs : q.ctbWidth * q.ctbHeight
+    }
+    return i < self.starts.len ? *t.firstOf.at(i) : q.ctbWidth * q.ctbHeight
+  }
+  fn fail(self: &Self, i: u32) {
+    var old = self.firstBad.load(Ordering.Relaxed)
+    while (i < old) {
+      match self.firstBad.compareExchangeWeak(old, i, Ordering.Release, Ordering.Relaxed) {
+        .Ok(_) => { return },
+        .Err(now) => { old = now },
+      }
+    }
+  }
+}
+
+/// What a block needs before its tree is read, in `hls_decode_entry`.
+fn noteEdges(f: &Frame, s: &Slice, rs: u32) {
+  f.edges.set(rs, s.edges)
+  f.filterEdges.set(rs, s.filtersSlices ? 1u8 : 0u8)
+}
+
+fn decodePart<P>(b: &Batch, i: u32, worker: u32) {
+  decodeBlocks<P>(b, i, worker)
+  b.progress[i].report(ALL_ROWS, b.waiter)
+}
+/// `hls_decode_entry_wpp` and `hls_decode_entry_tile`, without the filters.
+fn decodeBlocks<P>(b: &Batch, i: u32, worker: u32) {
+  const f = b.f
+  const s = b.s
+  const q = f.sequence
+  const w = &mut b.workers.all()[worker]
+  const d = match _functionsOf<P>(b.shared) { .Some(d) => d, .None => { return b.fail(i) } }
+  if (i == 0) w.take(&b.before)
+  else {
+    w.qp = b.before.qp
+    w.isFirstQpGroup = true
+  }
+  w.cuOffset = {}
+  w.isTile = !b.isRows
+  const first = b.placeOf(i)
+  const end = b.placeOf(i + 1)
+  if (!b.isRows) w.tilesEndX = ((*f.tiles.toRows.at(first) % q.ctbWidth) + *f.tiles.columnWidth.at(*f.tiles.columnOf.at(*f.tiles.toRows.at(first) % q.ctbWidth))) << q.log2Ctb
+  const data = b.data.after(b.starts[i])
+  const isLast = i + 1 == b.starts.len
+  for (var ts = first; ts < end; ts++) {
+    const rs = *f.tiles.toRows.at(ts)
+    const x = rs % q.ctbWidth << q.log2Ctb
+    const y = rs / q.ctbWidth << q.log2Ctb
+    if (b.isRows && i != 0) b.progress[i - 1].await(ts - first + 3, b.waiter)
+    if (b.firstBad.load(Ordering.Acquire) < i) return
+    enterBlock(f, s, w, x, y, ts)
+    if let .Err(_) = startCabac(f, s, w, ts, data, true) { return b.fail(i) }
+    if (ts == first) b.carries.all()[i] = w.carry()
+    readSao(f, s, w, rs % q.ctbWidth, rs / q.ctbWidth)
+    noteEdges(f, s, rs)
+    const goesOn = match codingTree<P>(f, s, w, d, x, y, q.log2Ctb, 0) { .Ok(v) => v, .Err(_) => { return b.fail(i) } }
+    saveStates(f, w, ts + 1)
+    b.progress[i].report(ts + 1 - first, b.waiter)
+    if (!goesOn) {
+      if (!isLast) return b.fail(i)
+      b.last.set(0, ts + 1)
+      b.after.set(0, w.carry())
+      return
+    }
+  }
+  if (isLast) {
+    // There is more than the header says.
+    if (end < q.ctbWidth * q.ctbHeight) return b.fail(i)
+    b.last.set(0, end)
+    b.after.set(0, w.carry())
+    return
+  }
+  if (b.isRows) _ = w.cabac.readEnd()
+  const next = match w.cabac.skipBytes(0) { .Some(p) => p, .None => { return b.fail(i) } }
+  if (next.bytes().ptr != b.data.after(b.starts[i + 1]).bytes().ptr) b.fail(i)
+}
+
+/// The filters of a row of blocks, as far behind the row above as C has them.
+struct FilterBatch<'a> {
+  shared: &'a Shared, f: &'a Frame, s: &'a Slice, workers: Cells<Worker>, progress: &'a [Progress], waiter: &'a dyn Waiter, firstRow: u32
+}
+// SAFETY: as for `Batch`.
+unsafe impl<'a> Sync for FilterBatch<'a> {}
+
+fn filterRow<P>(b: &FilterBatch, i: u32, worker: u32) {
+  filterBlocksOf<P>(b, i, worker)
+  b.progress[i].report(ALL_ROWS, b.waiter)
+}
+fn filterBlocksOf<P>(b: &FilterBatch, i: u32, worker: u32) {
+  const d = match _functionsOf<P>(b.shared) { .Some(d) => d, .None => { return } }
+  const q = b.f.sequence
+  const w = &mut b.workers.all()[worker]
+  const y = b.firstRow + i << q.log2Ctb
+  const nobody: Option<&PictureWriter> = .None
+  const r: Reporter = { nobody, b.waiter }
+  for (var x: u32 = 0; x < q.ctbWidth; x++) {
+    if (i != 0) b.progress[i - 1].await(x + 3, b.waiter)
+    filterBlocks<P>(b.f, b.s, w, &d.filters, x << q.log2Ctb, y, &r)
+    b.progress[i].report(x + 1, b.waiter)
+  }
+}
+
+impl PictureJob {
+  /// All units.
+  fn units(self: &Self) -> Padded<'static> {
+    const p = self.data.padded().first(self.dataLen)
+    // SAFETY: the job keeps the buffer longer than the contexts read from it, and nobody writes to it.
+    return unsafe { Padded.assume({ .ptr = p.bytes().ptr, .len = p.bytes().len }) }
+  }
+}
+
+impl LayerJob {
+  /// `hls_decode_entry`: blocks from `from` on, one after the other. With `resumed` the first one is the start of a part that is known already.
+  fn slice<P>(
+    self: &Self, f: &Frame, s: &Slice, w: &mut Worker, d: &Functions<P>, data: Padded<'static>, from: u32, resumed: Option<&Carry>, r: &Reporter
+  ) -> Result<void, Error> {
+    const q = f.sequence
+    const all = q.ctbWidth * q.ctbHeight
+    var ts = from
+    var goesOn = true
+    var x: u32 = 0
+    var y: u32 = 0
+    w.isTile = false
+    while (goesOn && ts < all) {
+      const rs = *f.tiles.toRows.at(ts)
+      x = rs % q.ctbWidth << q.log2Ctb
+      y = rs / q.ctbWidth << q.log2Ctb
+      enterBlock(f, s, w, x, y, ts)
+      var started: Result<void, Error> = .Ok()
+      if let .Some(c) = resumed {
+        if (ts == from) {
+          w.states = c.states
+          w.stats = c.stats
+          if let .Ok(b) = CabacDecoder.new(data) { w.cabac = b }
+        } else started = startCabac(f, s, w, ts, data, false)
+      } else started = startCabac(f, s, w, ts, data, false)
+      if let .Err(e) = started {
+        f.addresses.set(rs, NO_SLICE)
+        return .Err(e)
+      }
+      readSao(f, s, w, rs % q.ctbWidth, rs / q.ctbWidth)
+      noteEdges(f, s, rs)
+      match codingTree<P>(f, s, w, d, x, y, q.log2Ctb, 0) {
+        .Ok(v) => { goesOn = v },
+        .Err(e) => {
+          f.addresses.set(rs, NO_SLICE)
+          return .Err(e)
+        },
+      }
+      ts++
+      saveStates(f, w, ts)
+      filterBlocks<P>(f, s, w, &d.filters, x, y, r)
+    }
+    const size = 1u32 << q.log2Ctb
+    if (x + size >= q.width && y + size >= q.height) filterBlock<P>(f, s, w, &d.filters, x, y, r)
+    return .Ok()
+  }
+
+  /// `hls_slice_data_wpp` and `hls_slice_data_tiles`. `starts` are places in `data`, which is the slice.
+  fn parts<P>(
+    self: &Self, env: &Env, f: &Frame, s: &Slice, room: &mut Workspace, d: &Functions<P>, data: Padded<'static>, starts: &[usize], r: &Reporter
+  ) -> Result<void, Error> {
+    const q = f.sequence
+    const t = f.tiles
+    const n = starts.len
+    const a = env.alloc
+    const workers = room.workers()
+    const w = &mut workers.all()[0]
+    const isRows = f.set.isSynchronized
+    var progress = Vec<Progress>.new(a.asAllocRef())
+    for (var i: usize = 0; i < 2 * n; i++) _ = try (progress.push(Progress.new()) |> Result.mapErr(noMemory))
+    var carries = try filled<Carry>(a, n + 1, Carry {})
+    var ends = try filled<u32>(a, 1, 0)
+    const bad = AtomicU32.new(0xFFFFFFFF)
+    const cells = carries.asMutSlice()
+    const from = *t.toStream.at(s.first)
+    const all = q.ctbWidth * q.ctbHeight
+    if (!isRows) for (var ts = from; ts < all; ts++) f.addresses.set(*t.toRows.at(ts), s.address)
+    const b: Batch = {
+      .shared = self.shared.get(), .f = f, .s = s, .data = data, .starts = starts, .isRows = isRows, .workers = workers,
+      .progress = progress.asSlice()[..n], .waiter = env.jobs.waiter(), .firstBad = &bad, .before = w.carry(), .carries = Cells<Carry>.over(cells[..n]),
+      .after = Cells<Carry>.over(cells[n..]), .last = Cells<u32>.over(ends.asMutSlice()),
+    }
+    forEachOf<Batch>(env.jobs, @cast<u32>(n), &b, decodePart<P>)
+    for (var i: usize = 0; i < workers.all().len; i++) workers.all()[i].isTile = false
+    const failed = bad.load(Ordering.Acquire)
+    const isWhole = failed == 0xFFFFFFFF
+    const end = isWhole ? *ends.at(0) : b.placeOf(failed)
+    if (!isWhole) {
+      for (var ts = end; ts < all; ts++) forget(f, *t.toRows.at(ts))
+    }
+    if (!isRows && f.set.filtersTiles && !s.isUnfiltered) {
+      for (var ts = from; ts < end; ts++) {
+        const rs = *t.toRows.at(ts)
+        const x = rs % q.ctbWidth << q.log2Ctb
+        const y = rs / q.ctbWidth << q.log2Ctb
+        enterBlock(f, s, w, x, y, ts)
+        findTileStrengths(f, s, w, x, y)
+      }
+    }
+    const size = q.ctbWidth
+    if (isRows && end > from) {
+      // A row that is not whole has blocks behind its end that must stay as they are.
+      const rows = (end - from) / size
+      const c: FilterBatch = {
+        .shared = self.shared.get(), .f = f, .s = s, .workers = workers, .progress = progress.asSlice()[n..], .waiter = env.jobs.waiter(), .firstRow = from / size
+      }
+      forEachOf<FilterBatch>(env.jobs, rows, &c, filterRow<P>)
+      for (var rs = from + rows * size; rs < end; rs++) filterBlocks<P>(f, s, w, &d.filters, rs % size << q.log2Ctb, rs / size << q.log2Ctb, r)
+    } else {
+      for (var ts = from; ts < end; ts++) {
+        const rs = *t.toRows.at(ts)
+        filterBlocks<P>(f, s, w, &d.filters, rs % size << q.log2Ctb, rs / size << q.log2Ctb, r)
+      }
+    }
+    if (isWhole) {
+      w.take(&b.after.all()[0])
+      if (end == all) filterBlock<P>(f, s, w, &d.filters, q.ctbWidth - 1 << q.log2Ctb, q.ctbHeight - 1 << q.log2Ctb, r)
+      return .Ok()
+    }
+    w.take(&b.before)
+    if (failed == 0) return self.slice<P>(f, s, w, d, data, from, .None, r)
+    w.isFirstQpGroup = true
+    return self.slice<P>(f, s, w, d, data.after(starts[failed]), end, .Some(&b.carries.all()[failed]), r)
+  }
+
+  fn decode<P>(self: &Self, env: &Env, job: &PictureJob, room: &mut Workspace, workers: usize) -> Result<void, Error> {
+    const shared = self.shared.get()
+    const d = match _functionsOf<P>(shared) { .Some(f) => f, .None => { return .Err(.InvalidArgument) } }
+    const w = env.jobs.waiter()
+    var f = self.frame
+    try room.makeWorkers(env.alloc, workers)
+    room.clear()
+    room.lend(&mut f)
+    const waits: Waits = { .pictures = self.pictures.asSlice(), .waiter = w }
+    // SAFETY: `f` and all that copies it are gone before `waits` is.
+    f.rows = f.waits ? unsafe { &*@cast<*const Waits>(&waits) } : noRows()
+    const q = f.sequence
+    const t = f.tiles
+    const r: Reporter = { f.waits && !self.isHeld ? .Some(&self.writer) : .None, w }
+    const units = job.units()
+    if (f.set.hasTiles) room.workers().all()[0].tilesEndX = *t.columnWidth.at(0) << q.log2Ctb
+    for (var i: usize = 0; i < self.slices.len(); i++) {
+      const u = self.slices.at(i)
+      const s = &u.slice
+      const from = *t.toStream.at(s.first)
+      if (u.hasLists) for (var ts = from; ts < q.ctbWidth * q.ctbHeight; ts++) f.own.slices.set(*t.toRows.at(ts), s.lists)
+      if (!u.isDecoded) continue
+      if (s.isDependent && f.addresses.get(*t.toRows.at(from - 1)) != s.address) {
+        if (shared.isExact) return .Err(.InvalidData)
+        continue
+      }
+      {
+        const own = &mut room.workers().all()[0]
+        own.isFirstQpGroup = !s.isDependent
+        if (!f.set.hasQpDelta) own.qp = s.qp
+        own.cuOffset = {}
+      }
+      const data = units.after(u.at).first(u.len)
+      const isWhole = u.partCount > 1 && workers > 1 && !s.hasCuOffsets && (f.set.isSynchronized ? s.first % q.ctbWidth == 0 : true)
+      const done = isWhole
+        ? self.parts<P>(env, &f, s, room, d, data, job.starts.asSlice()[u.firstPart..][..u.partCount], &r)
+      : self.slice<P>(&f, s, &mut room.workers().all()[0], d, data, from, .None, &r)
+      if let .Err(e) = done { if (shared.isExact || !e.isKind(.InvalidData)) return .Err(e) }
+    }
+    if let .Some(hash) = &self.hash { try self.check<P>(&f, hash) }
+    return .Ok()
+  }
+
+  /// `verify_md5`.
+  fn check<P>(self: &Self, f: &Frame, hash: &[3][16]u8) -> Result<void, Error> {
+    const q = f.sequence
+    for (var i: u32 = 0; i < (q.chromaFormat == 0 ? 1u32 : 3u32); i++) {
+      const width: usize = i == 0 ? q.width : q.width >> q.shiftX
+      const height: usize = i == 0 ? q.height : q.height >> q.shiftY
+      const size = Type.sizeOf<P>()
+      const bytes = f.pixels.bytes(i, size)
+      var m = Md5.new()
+      for (var y: usize = 0; y < height; y++) m.update(bytes[y * f.pixels.stride[i] * size..][..width * size])
+      const digest = m.finish()
+      const sum = &digest.bytes
+      for (var k: usize = 0; k < 16; k++) if (sum[k] != hash[i][k]) return .Err(.InvalidData)
+    }
+    return .Ok()
+  }
+
+  fn run(self: &Self, env: &Env, job: &PictureJob) -> Result<void, Error> {
+    const shared = self.shared.get()
+    const workers: usize = self.frame.waits ? 1 : env.jobs.workers()
+    var room = match shared.takeRoom() { .Some(r) => r, .None => try Workspace.new(env.alloc, self.frame.sequence), }
+    const r = self.isWide ? self.decode<u16>(env, job, &mut room, workers) : self.decode<u8>(env, job, &mut room, workers)
+    shared.giveRoom(room)
+    if (!self.isHeld) self.writer.report(ALL_ROWS, env.jobs.waiter())
+    return r
+  }
+}
+
+/// Everything about a block of a part that is decoded again.
+fn forget(f: &Frame, rs: u32) {
+  const q = f.sequence
+  f.addresses.set(rs, NO_SLICE)
+  const x = rs % q.ctbWidth << q.log2Ctb
+  const y = rs / q.ctbWidth << q.log2Ctb
+  const size = 1u32 << q.log2Ctb
+  const wide = x + size < q.width ? size : q.width - x
+  const high = y + size < q.height ? size : q.height - y
+  const tb = q.log2MinTb
+  f.coded.fill((y >> tb) * q.minTbWidth + (x >> tb), q.minTbWidth, wide >> tb, high >> tb, 0)
+  const pu = q.log2MinPu
+  f.exempt.fill((y >> pu) * q.minPuWidth + (x >> pu), q.minPuWidth, wide >> pu, high >> pu, 0)
+  f.acrossBs.fill((y >> 2) * f.bsWidth + (x >> 2), f.bsWidth, wide >> 2, high >> 2, 0)
+  f.downBs.fill((y >> 2) * f.bsWidth + (x >> 2), f.bsWidth, wide >> 2, high >> 2, 0)
+}
+
+impl DecoderTask for PictureJob {
+  fn run(self: &mut Self, env: &Env) -> Result<void, Error> {
+    var done: Result<void, Error> = .Ok()
+    for (var i: usize = 0; i < self.layers.len(); i++) {
+      const r = self.layers.at(i).run(env, self)
+      if let .Err(e) = r { if let .Ok(_) = done { done = .Err(e) } }
+    }
+    return done
+  }
+}

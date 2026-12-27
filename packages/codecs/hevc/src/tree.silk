@@ -1,0 +1,703 @@
+/*
+ * HEVC video Decoder
+ *
+ * Copyright (C) 2012 - 2013 Guillaume Martres
+ * Copyright (C) 2012 - 2013 Mickael Raulet
+ * Copyright (C) 2012 - 2013 Gildas Cocherel
+ * Copyright (C) 2012 - 2013 Wassim Hamidouche
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of the coding tree blocks of libavcodec/hevc/hevcdec.c (FFmpeg 9.1).
+//! Coding tree blocks: their division into coding, prediction and transform blocks, and the samples of these.
+import av_bits { BigEndian, BitReader }
+import av_core { Error }
+import av_dsp { EdgeFn, rowAtMut }
+import cabac {
+  readBypassFlag, readCbfChroma, readCbfLuma, readChromaMode, readCrossScale, readCuOffset, readCuOffsetFlag, readDirection, readHasResidual, readIsLikely, readLikelyMode,
+  readMerge, readMergeIndex, readMvd, readOtherMode, readPartMode, readPredictor, readPredMode, readQpDelta, readReference, readResidual, readSaoBand, readSaoClass,
+  readSaoKind, readSaoMerge, readSaoOffset, readSaoSign, readSkip, readSplit, readSplitTransform, SCAN_DIAGONAL, SCAN_HORIZONTAL, SCAN_VERTICAL
+}
+import context {
+  EMULATED_STRIDE, Frame, FROM_BOTH, FROM_LIST0, FROM_LIST1, LEFT_SLICE, LEFT_TILE, MODE_INTER, MODE_INTRA, MODE_SKIP, Motion, mvX, mvY, NO_PARENT, packMv, PART_2NX2N,
+  PART_2NXN, PART_2NXND, PART_2NXNU, PART_NLX2N, PART_NRX2N, PART_NX2N, PART_NXN, Pixels, PREDICTED_INTRA, SAO_BAND, SAO_EDGE, SAO_NONE, samplesOf, Slice, SLICE_B, SLICE_I,
+  UPPER_SLICE, UPPER_TILE, Worker
+}
+import dsp_tables { MODES_422 }
+import filter { findStrengths, updateQp }
+import inter_filters { Prediction, Weighting }
+import intra { predictIntra }
+import intra_filters { DC, FROM_ABOVE, FROM_LEFT, IntraModes, PLANAR }
+import loop_filters { LoopFilters }
+import motion { findNeighbours, mergedMotion, predictedMv }
+import transform { Residuals, sumDifferences }
+
+/// `HEVCDSPContext` and what goes with it, for one depth of samples.
+pub struct Functions<P> {
+  pub residuals: Residuals<P>,
+  pub prediction: Prediction<P>,
+  pub filters: LoopFilters<P>,
+  pub modes: IntraModes<P>,
+  pub edge: EdgeFn<P>,
+}
+
+/// `hls_decode_neighbour`: what lies around the tree block `ts` with its first luma sample at `x`, `y`.
+pub fn enterBlock(f: &Frame, s: &Slice, w: &mut Worker, x: u32, y: u32, ts: u32) {
+  const q = f.sequence
+  const size = 1u32 << q.log2Ctb
+  const t = f.tiles
+  const tile = t.tile.asSlice()
+  const toStream = t.toStream.asSlice()
+  const rs = *t.toRows.at(ts)
+  const width = q.ctbWidth
+  const inSlice = @cast<i32>(rs) - s.address
+  if (!w.isTile) f.addresses.set(rs, s.address)
+  if (f.set.isSynchronized) {
+    if (x == 0) w.isFirstQpGroup = true
+    w.tilesEndX = q.width
+  } else if (f.set.hasTiles) {
+    if (ts != 0 && tile[ts] != tile[ts - 1]) {
+      w.tilesEndX = x + (*t.columnWidth.at(*t.columnOf.at(x >> q.log2Ctb)) << q.log2Ctb)
+      w.isFirstQpGroup = true
+    }
+  } else w.tilesEndX = q.width
+  w.tilesEndY = y + size < q.height ? y + size : q.height
+
+  var b: u32 = 0
+  if (f.set.hasTiles) {
+    const slices = f.addresses.all()
+    if (x > 0) {
+      if (tile[ts] != tile[toStream[rs - 1]]) b |= LEFT_TILE
+      if (slices[rs] != slices[rs - 1]) b |= LEFT_SLICE
+    }
+    if (y > 0) {
+      if (tile[ts] != tile[toStream[rs - width]]) b |= UPPER_TILE
+      if (slices[rs] != slices[rs - width]) b |= UPPER_SLICE
+    }
+  } else {
+    if (inSlice <= 0) b |= LEFT_SLICE
+    if (inSlice < @cast<i32>(width)) b |= UPPER_SLICE
+  }
+  w.boundaries = b
+  const back = @cast<i32>(width)
+  w.hasLeft = x > 0 && inSlice > 0 && (b & LEFT_TILE) == 0
+  w.hasUp = y > 0 && inSlice >= back && (b & UPPER_TILE) == 0
+  w.hasUpRight = y > 0 && inSlice + 1 >= back && tile[ts] == tile[toStream[rs + 1 - width]]
+  w.hasUpLeft = x > 0 && y > 0 && inSlice - 1 >= back && tile[ts] == tile[toStream[rs - 1 - width]]
+}
+
+/// `hls_sao_param`, for the tree block in column `x` and row `y`.
+pub fn readSao(f: &Frame, s: &Slice, w: &mut Worker, x: u32, y: u32) {
+  const q = f.sequence
+  const all = f.sao.all()
+  const at = y * q.ctbWidth + x
+  var isFromLeft = false
+  var isFromUp = false
+  if (s.hasSao[0] || s.hasSao[1]) {
+    if (x > 0 && w.hasLeft) isFromLeft = readSaoMerge(w)
+    if (y > 0 && !isFromLeft && w.hasUp) isFromUp = readSaoMerge(w)
+  }
+  const isMerged = isFromLeft || isFromUp
+  const from = isMerged ? all[isFromLeft ? at - 1 : at - q.ctbWidth] : all[at]
+  const sao = &mut all[at]
+  for (var i: usize = 0; i < (q.chromaFormat == 0 ? 1usize : 3usize); i++) {
+    if (!s.hasSao[i]) {
+      sao.kinds[i] = SAO_NONE
+      continue
+    }
+    if (i == 2) {
+      sao.kinds[2] = sao.kinds[1]
+      sao.classes[2] = sao.classes[1]
+    } else sao.kinds[i] = isMerged ? from.kinds[i] : readSaoKind(w)
+    if (sao.kinds[i] == SAO_NONE) continue
+    if (isMerged) sao.offsets[i] = from.offsets[i]
+    else for (var k: usize = 0; k < 4; k++) sao.offsets[i][k] = readSaoOffset(w, q.bitDepth)
+    if (sao.kinds[i] == SAO_BAND) {
+      for (var k: usize = 0; k < 4; k++) {
+        if (sao.offsets[i][k] == 0) sao.signs[i][k] = false
+        else sao.signs[i][k] = isMerged ? from.signs[i][k] : readSaoSign(w)
+      }
+      sao.bands[i] = isMerged ? from.bands[i] : readSaoBand(w)
+    } else if (i != 2) sao.classes[i] = isMerged ? from.classes[i] : readSaoClass(w)
+    const shift = i == 0 ? f.set.log2SaoLuma : f.set.log2SaoChroma
+    sao.values[i][0] = 0
+    for (var k: usize = 0; k < 4; k++) {
+      const v = @cast<i16>(sao.offsets[i][k]) << shift
+      const isNegative = sao.kinds[i] == SAO_EDGE ? k > 1 : sao.signs[i][k]
+      sao.values[i][k + 1] = isNegative ? -v : v
+    }
+  }
+}
+
+/// `set_deblocking_bypass`: the loop filters leave the block alone.
+pub fn _exemptBlock(f: &Frame, x: u32, y: u32, log2Size: u32) {
+  const q = f.sequence
+  const size = 1u32 << log2Size
+  const shift = q.log2MinPu
+  const endX = x + size < q.width ? x + size : q.width
+  const endY = y + size < q.height ? y + size : q.height
+  const column = x >> shift
+  const row = y >> shift
+  f.exempt.fill(row * q.minPuWidth + column, q.minPuWidth, (endX >> shift) - column, (endY >> shift) - row, 2)
+}
+
+// Residuals -------------------------------------------------------------------------------------------------------------------------
+/// Where a block of a plane begins, by its luma sample.
+[[gnu::always_inline]]
+pub fn _placeOf<P>(f: &Frame, x: u32, y: u32, plane: u32) -> usize {
+  const q = f.sequence
+  const stride = f.pixels.stride[plane]
+  if (plane == 0) return @cast<usize>(y) * stride + x
+  return @cast<usize>(y >> q.shiftY) * stride + (x >> q.shiftX)
+}
+
+/// `ff_hevc_hls_residual_coding`.
+pub fn _addResidual<P>(f: &Frame, s: &Slice, w: &mut Worker, d: &Functions<P>, x: u32, y: u32, log2Size: u32, scan: u32, plane: u32) {
+  const r = readResidual(f, s, w, log2Size, scan, plane)
+  const n: usize = 1usize << (2 * log2Size)
+  const i = log2Size - 2
+  const all: &mut [i16] = plane == 0 ? w.luma[..] : w.chroma[..]
+  match r.shape {
+    .Bypass => {},
+    .Scaled => { d.residuals.scale(all, log2Size) },
+    .Sine => { d.residuals.inverseSine(all) },
+    .Dc => { d.residuals.inverseDc[i](all) },
+    .Whole => { d.residuals.inverse[i](all, r.limit) },
+  }
+  if (r.differences != 0) sumDifferences(all, log2Size, r.differences == 2)
+  if (w.isCross) {
+    const luma = w.luma[..n]
+    const own = w.chroma[..n]
+    for (var k: usize = 0; k < n; k++) own[k] = @cast<i16>(own[k] + (w.scale * luma[k] >> 3))
+  }
+  d.residuals.add[i](f.pixels.plane<P>(plane), _placeOf<P>(f, x, y, plane), f.pixels.stride[plane], plane == 0 ? w.luma[..n] : w.chroma[..n])
+}
+
+/// The residual of a chroma block that has none of its own, from the luma block.
+pub fn _addCross<P>(f: &Frame, w: &mut Worker, d: &Functions<P>, x: u32, y: u32, log2Size: u32, plane: u32) {
+  const n: usize = 1usize << (2 * log2Size)
+  const luma = w.luma[..n]
+  const own = w.chroma[..n]
+  for (var k: usize = 0; k < n; k++) own[k] = @cast<i16>(w.scale * luma[k] >> 3)
+  d.residuals.add[log2Size - 2](f.pixels.plane<P>(plane), _placeOf<P>(f, x, y, plane), f.pixels.stride[plane], own)
+}
+
+/// One of the two chroma planes of a transform block: both blocks of it with `chroma_format_idc` 2.
+pub fn _chromaBlocks<P>(
+  f: &Frame, s: &Slice, w: &mut Worker, d: &Functions<P>, x: u32, y: u32, log2Size: u32, wide: u32, high: u32, scan: u32, plane: u32, cbf: u32
+) {
+  const q = f.sequence
+  for (var i: u32 = 0; i < (q.chromaFormat == 2 ? 2u32 : 1u32); i++) {
+    const top = y + (i << log2Size)
+    if (w.predMode == MODE_INTRA) {
+      findNeighbours(w, x, top, wide, high, q.log2Ctb)
+      predictIntra<P>(f, w, &d.modes, x, top, log2Size, plane)
+    }
+    if ((cbf >> i & 1) != 0) _addResidual<P>(f, s, w, d, x, top, log2Size, scan, plane)
+    else if (w.isCross) _addCross<P>(f, w, d, x, top, log2Size, plane)
+  }
+}
+
+pub fn _scanOf(mode: u32) -> u32 {
+  return mode >= 6 && mode <= 14 ? SCAN_VERTICAL : mode >= 22 && mode <= 30 ? SCAN_HORIZONTAL : SCAN_DIAGONAL
+}
+
+/// `hls_transform_unit`. The chroma of four luma blocks of 4x4 comes with the last of them, and begins at `baseX`, `baseY`.
+pub fn _transformUnit<P>(
+  f: &Frame, s: &Slice, w: &mut Worker, d: &Functions<P>, x: u32, y: u32, baseX: u32, baseY: u32, log2Size: u32, index: u32, cbfLuma: bool, cbfCb: u32,
+  cbfCr: u32
+) -> Result<void, Error> {
+  const q = f.sequence
+  const isIntra = w.predMode == MODE_INTRA
+  if (isIntra) {
+    const size = 1u32 << log2Size
+    findNeighbours(w, x, y, size, size, q.log2Ctb)
+    predictIntra<P>(f, w, &d.modes, x, y, log2Size, 0)
+  }
+  const hasChroma = q.chromaFormat != 0
+  const isWhole = log2Size > 2 || q.chromaFormat == 3
+  const cbfChroma = cbfCb | cbfCr
+  if (cbfLuma || cbfChroma != 0) {
+    if (f.set.hasQpDelta && !w.isQpDeltaCoded) {
+      w.qpDelta = try readQpDelta(w)
+      w.isQpDeltaCoded = true
+      if (w.qpDelta < -(26 + q.qpOffset / 2) || w.qpDelta > 25 + q.qpOffset / 2) return .Err(.InvalidData)
+      const x = w.cuX
+      const y = w.cuY
+      updateQp(f, s, w, x, y)
+    }
+    if (s.hasCuOffsets && cbfChroma != 0 && !w.isBypass && !w.isOffsetCoded) {
+      if (readCuOffsetFlag(w)) {
+        const i = f.set.offsetListLast > 0 ? readCuOffset(w, f.set.offsetListLast) : 0u32
+        w.cuOffset = { f.set.offsetLists[0][i], f.set.offsetLists[1][i] }
+      } else w.cuOffset = {}
+      w.isOffsetCoded = true
+    }
+    const hasScans = isIntra && log2Size < 4
+    const scan = hasScans ? _scanOf(w.lumaMode) : SCAN_DIAGONAL
+    const scanChroma = hasScans ? _scanOf(w.chromaMode) : SCAN_DIAGONAL
+    w.isCross = false
+    if (cbfLuma) _addResidual<P>(f, s, w, d, x, y, log2Size, scan, 0)
+    if (!hasChroma) return .Ok()
+    if (isWhole) {
+      const log2C = log2Size - q.shiftX
+      const wide = 1u32 << (log2C + q.shiftX)
+      const high = 1u32 << (log2C + q.shiftY)
+      w.isCross = f.set.hasCrossComponents && cbfLuma && (w.predMode == MODE_INTER || w.chromaChoice == 4)
+      if (w.isCross) w.scale = readCrossScale(w, 0)
+      _chromaBlocks<P>(f, s, w, d, x, y, log2C, wide, high, scanChroma, 1, cbfCb)
+      if (w.isCross) w.scale = readCrossScale(w, 1)
+      _chromaBlocks<P>(f, s, w, d, x, y, log2C, wide, high, scanChroma, 2, cbfCr)
+    } else if (index == 3) {
+      const wide = 1u32 << (log2Size + 1)
+      const high = 1u32 << (log2Size + q.shiftY)
+      _chromaBlocks<P>(f, s, w, d, baseX, baseY, log2Size, wide, high, scanChroma, 1, cbfCb)
+      _chromaBlocks<P>(f, s, w, d, baseX, baseY, log2Size, wide, high, scanChroma, 2, cbfCr)
+    }
+    return .Ok()
+  }
+  if (!hasChroma || !isIntra || !isWhole && index != 3) return .Ok()
+  const log2C = isWhole ? log2Size - q.shiftX : log2Size
+  const wide = isWhole ? 1u32 << (log2C + q.shiftX) : 1u32 << (log2Size + 1)
+  const high = 1u32 << (log2C + q.shiftY)
+  const left = isWhole ? x : baseX
+  const top = isWhole ? y : baseY
+  for (var i: u32 = 0; i < (q.chromaFormat == 2 ? 2u32 : 1u32); i++) {
+    findNeighbours(w, left, top + (i << log2C), wide, high, q.log2Ctb)
+    predictIntra<P>(f, w, &d.modes, left, top + (i << log2C), log2C, 1)
+    predictIntra<P>(f, w, &d.modes, left, top + (i << log2C), log2C, 2)
+  }
+  return .Ok()
+}
+
+/// `hls_transform_tree`. The flags for coefficients of a chroma plane are two bits, the upper block first.
+pub fn _transformTree<P>(
+  f: &Frame, s: &Slice, w: &mut Worker, d: &Functions<P>, x: u32, y: u32, baseX: u32, baseY: u32, log2Size: u32, depth: u32, index: u32, parentCb: u32,
+  parentCr: u32
+) -> Result<void, Error> {
+  const q = f.sequence
+  if (w.isSplitIntra) {
+    if (depth == 1) {
+      const i = q.chromaFormat == 3 ? index : 0u32
+      w.lumaMode = w.lumaModes[index]
+      w.chromaMode = w.chromaModes[i]
+      w.chromaChoice = w.chromaChoices[i]
+    }
+  } else {
+    w.lumaMode = w.lumaModes[0]
+    w.chromaMode = w.chromaModes[0]
+    w.chromaChoice = w.chromaChoices[0]
+  }
+  var isSplit = false
+  if (log2Size <= q.log2MaxTb && log2Size > q.log2MinTb && depth < w.mostDepth && !(w.isSplitIntra && depth == 0)) isSplit = readSplitTransform(w, log2Size)
+  else {
+    const isInterSplit = q.interDepth == 0 && w.predMode == MODE_INTER && w.partMode != PART_2NX2N && depth == 0
+    isSplit = log2Size > q.log2MaxTb || w.isSplitIntra && depth == 0 || isInterSplit
+  }
+  var cbfCb = parentCb
+  var cbfCr = parentCr
+  if (q.chromaFormat != 0 && (log2Size > 2 || q.chromaFormat == 3)) {
+    const hasTwo = q.chromaFormat == 2 && (!isSplit || log2Size == 3)
+    if (depth == 0 || (cbfCb & 1) != 0) {
+      const first = readCbfChroma(w, depth) ? 1u32 : 0u32
+      cbfCb = hasTwo ? first | (readCbfChroma(w, depth) ? 2u32 : 0u32) : cbfCb & 2 | first
+    }
+    if (depth == 0 || (cbfCr & 1) != 0) {
+      const first = readCbfChroma(w, depth) ? 1u32 : 0u32
+      cbfCr = hasTwo ? first | (readCbfChroma(w, depth) ? 2u32 : 0u32) : cbfCr & 2 | first
+    }
+  }
+  if (isSplit) {
+    const half = 1u32 << (log2Size - 1)
+    for (var i: u32 = 0; i < 4; i++) {
+      try _transformTree<P>(f, s, w, d, x + (i & 1) * half, y + (i >> 1) * half, x, y, log2Size - 1, depth + 1, i, cbfCb, cbfCr)
+    }
+    return .Ok()
+  }
+  var cbfLuma = true
+  if (w.predMode == MODE_INTRA || depth != 0 || (cbfCb | cbfCr) != 0) cbfLuma = readCbfLuma(w, depth)
+  try _transformUnit<P>(f, s, w, d, x, y, baseX, baseY, log2Size, index, cbfLuma, cbfCb, cbfCr)
+  if (cbfLuma) {
+    const shift = q.log2MinTb
+    const n = 1u32 << (log2Size - shift)
+    f.coded.fill((y >> shift) * q.minTbWidth + (x >> shift), q.minTbWidth, n, n, 1)
+  }
+  if (!s.isUnfiltered) {
+    findStrengths(f, s, w, x, y, log2Size)
+    if (f.set.hasBypass && w.isBypass) _exemptBlock(f, x, y, log2Size)
+  }
+  return .Ok()
+}
+
+/// `hls_pcm_sample`.
+pub fn _readPcm<P>(f: &Frame, s: &Slice, w: &mut Worker, x: u32, y: u32, log2Size: u32) -> Result<void, Error> {
+  const q = f.sequence
+  const size = 1u32 << log2Size
+  const luma = size * size * q.pcmDepth
+  const chroma = q.chromaFormat == 0 ? 0u32 : 2 * (size >> q.shiftX) * (size >> q.shiftY) * q.pcmChromaDepth
+  const data = w.cabac.skipBytes(luma + chroma + 7 >> 3)
+  if (!s.isUnfiltered) findStrengths(f, s, w, x, y, log2Size)
+  const from = match data { .Some(p) => p, .None => { return .Err(.InvalidData) } }
+  var r = try BitReader<BigEndian>.new(from)
+  for (var plane: u32 = 0; plane < (q.chromaFormat == 0 ? 1u32 : 3u32); plane++) {
+    const wide: usize = plane == 0 ? size : size >> q.shiftX
+    const high: usize = plane == 0 ? size : size >> q.shiftY
+    const depth = plane == 0 ? q.pcmDepth : q.pcmChromaDepth
+    const samples = f.pixels.plane<P>(plane)
+    const at = _placeOf<P>(f, x, y, plane)
+    for (var i: usize = 0; i < high; i++) {
+      const row = rowAtMut(samples, at + i * f.pixels.stride[plane], wide)
+      for (var k: usize = 0; k < wide; k++) row[k] = @cast<P>(r.read(depth) << (q.bitDepth - depth))
+    }
+  }
+  return .Ok()
+}
+
+// Prediction from other pictures ----------------------------------------------------------------------------------------------------
+/// Samples of a reference for a block and the ones around it.
+pub struct _Source<P> { pub samples: &'static [P], pub at: usize, pub stride: usize }
+
+/// A block of plane `plane` at `x`, `y` of it, moved by whole samples. Outside of the picture its border goes on, in `w.edges[i]`.
+pub fn _sourceOf<P>(f: &Frame, w: &mut Worker, d: &Functions<P>, from: &Pixels, plane: u32, x: i32, y: i32, wide: u32, high: u32, i: usize) -> _Source<P> {
+  const q = f.sequence
+  const before: i32 = plane == 0 ? 3 : 1
+  const after: i32 = plane == 0 ? 4 : 2
+  const width = @cast<i32>(plane == 0 ? q.width : q.width >> q.shiftX)
+  const height = @cast<i32>(plane == 0 ? q.height : q.height >> q.shiftY)
+  const stride = from.stride[plane]
+  const samples = from.plane<P>(plane)
+  // It wraps for a place in front of the picture, which is not read.
+  const at = @cast<usize>(@cast<isize>(y)) * stride + @cast<usize>(@cast<isize>(x))
+  if (x >= before && y >= before && x + @cast<i32>(wide) + after <= width && y + @cast<i32>(high) + after <= height) return { samples, at, stride }
+  const n = @cast<i32>(before + after)
+  const to = w.emulated<P>(i)
+  const back = @cast<usize>(before)
+  d.edge(
+    to, 0, @cast<isize>(EMULATED_STRIDE), samples, at - back * stride - back, @cast<isize>(stride), @cast<i32>(wide) + n, @cast<i32>(high) + n, x - before, y - before, width, height
+  )
+  return { to, back * EMULATED_STRIDE + back, EMULATED_STRIDE }
+}
+
+/// `luma_mc_uni` to `chroma_mc_bi`: one plane of a block with the motion `m`.
+pub fn _predictPlane<P>(f: &Frame, s: &Slice, w: &mut Worker, d: &Functions<P>, m: &Motion, refs: &[2]&Pixels, plane: u32, x0: u32, y0: u32, width: u32, height: u32) {
+  const q = f.sequence
+  const kind: usize = plane == 0 ? 0 : 1
+  const shiftX: u32 = plane == 0 ? 0 : q.shiftX
+  const shiftY: u32 = plane == 0 ? 0 : q.shiftY
+  const x = @cast<i32>(x0 >> shiftX)
+  const y = @cast<i32>(y0 >> shiftY)
+  const wide = width >> shiftX
+  const high = height >> shiftY
+  var g: Weighting = {}
+  if (s.isWeighted) {
+    const a: usize = @cast<u32>(m.refs[0]) & 15
+    const b: usize = @cast<u32>(m.refs[1]) & 15
+    const all = &s.weights
+    var v: [2]i32 = {}
+    var o: [2]i32 = {}
+    if (plane == 0) {
+      g.denominator = @cast<u32>(all.lumaDenominator)
+      v = { all.luma[0][a], all.luma[1][b] }
+      o = { all.lumaOffset[0][a], all.lumaOffset[1][b] }
+    } else {
+      g.denominator = @cast<u32>(all.chromaDenominator)
+      v = { all.chroma[0][a][plane - 1], all.chroma[1][b][plane - 1] }
+      o = { all.chromaOffset[0][a][plane - 1], all.chromaOffset[1][b][plane - 1] }
+    }
+    if (m.flags == FROM_BOTH) {
+      g.first = v[0]
+      g.second = v[1]
+      g.offset = o[0] + o[1]
+    } else {
+      const l: usize = m.flags == FROM_LIST0 ? 0 : 1
+      g.first = v[l]
+      g.offset = o[l]
+    }
+  }
+  const dst = f.pixels.plane<P>(plane)
+  const stride = f.pixels.stride[plane]
+  const at = _placeOf<P>(f, x0, y0, plane)
+  // Fractions of chroma vectors are in eighths of a sample.
+  const bitsX = 2 + shiftX
+  const bitsY = 2 + shiftY
+  const upX: u32 = plane == 0 ? 0 : 1 - shiftX
+  const upY: u32 = plane == 0 ? 0 : 1 - shiftY
+  var fractions: [2][2]u32 = {}
+  var sources: [2]_Source<P> = { { {}, 0, 0 }, { {}, 0, 0 } }
+  for (var l: usize = 0; l < 2; l++) {
+    if ((m.flags & (1u8 << l)) == 0) continue
+    const dx = mvX(m.mv[l])
+    const dy = mvY(m.mv[l])
+    fractions[l] = {
+      (@cast<u32>(dx) & (1u32 << bitsX) - 1) << upX, (@cast<u32>(dy) & (1u32 << bitsY) - 1) << upY
+    }
+    sources[l] = _sourceOf<P>(f, w, d, refs[l], plane, x + (dx >> bitsX), y + (dy >> bitsY), wide, high, l)
+  }
+  const p = &d.prediction
+  if (m.flags == FROM_BOTH) {
+    const a = &sources[0]
+    const b = &sources[1]
+    p.store[kind](w.numbers[..], a.samples, a.at, a.stride, wide, high, fractions[0][0], fractions[0][1], &mut w.between)
+    const run = s.isWeighted ? p.twoWeighted[kind] : p.two[kind]
+    run(dst, at, stride, b.samples, b.at, b.stride, wide, high, fractions[1][0], fractions[1][1], &g, w.numbers[..], &mut w.between)
+    return
+  }
+  const l: usize = m.flags == FROM_LIST0 ? 0 : 1
+  const a = &sources[l]
+  const run = s.isWeighted ? p.oneWeighted[kind] : p.one[kind]
+  run(dst, at, stride, a.samples, a.at, a.stride, wide, high, fractions[l][0], fractions[l][1], &g, w.numbers[..], &mut w.between)
+}
+
+/// `hevc_luma_mv_mvp_mode`.
+pub fn _codedMotion(f: &Frame, s: &Slice, w: &mut Worker, x: u32, y: u32, width: u32, height: u32) -> Motion {
+  var m: Motion = {}
+  findNeighbours(w, x, y, width, height, f.sequence.log2Ctb)
+  const direction = s.kind == SLICE_B ? readDirection(w, width + height == 12) : 0u32
+  for (var l: usize = 0; l < 2; l++) {
+    if (direction == 1 - @cast<u32>(l)) continue
+    if (s.refCount[l] != 0) m.refs[l] = readReference(w, s.refCount[l])
+    const mvd = l == 1 && s.isMvdL1Zero && direction == 2 ? 0u32 : readMvd(w)
+    m.flags |= 1u8 << l
+    const wanted = readPredictor(w)
+    const v = predictedMv(f, s, w, x, y, width, height, @cast<u32>(m.refs[l]), wanted, l)
+    m.mv[l] = packMv(mvX(v) + mvX(mvd), mvY(v) + mvY(mvd))
+  }
+  return m
+}
+
+/// `hls_prediction_unit`.
+pub fn _predictionUnit<P>(
+  f: &Frame, s: &Slice, w: &mut Worker, d: &Functions<P>, x: u32, y: u32, width: u32, height: u32, log2Cb: u32, isSecond: bool, isSkipped: bool
+) {
+  const q = f.sequence
+  if (!isSkipped) w.isMerged = readMerge(w)
+  var m: Motion = {}
+  if (isSkipped || w.isMerged) {
+    const wanted = s.mostMerge > 1 ? readMergeIndex(w, s.mostMerge) : 0u32
+    m = mergedMotion(f, s, w, x, y, width, height, log2Cb, isSecond, wanted)
+  } else m = _codedMotion(f, s, w, x, y, width, height)
+  const shift = q.log2MinPu
+  f.own.motion.fill((y >> shift) * q.minPuWidth + (x >> shift), q.minPuWidth, width >> shift, height >> shift, m)
+
+  const lists = &f.own.lists.all()[s.lists]
+  var refs: [2]&Pixels = { &f.pixels, &f.pixels }
+  for (var l: usize = 0; l < 2; l++) {
+    if ((m.flags & (1u8 << l)) == 0) continue
+    const parent = lists[l].parent[@cast<u32>(m.refs[l]) & 15]
+    if (parent == NO_PARENT) return
+    refs[l] = &f.parents[parent].pixels
+    if (f.waits) f.rows.await(parent, (mvY(m.mv[l]) >> 2) + @cast<i32>(y + height) + 9)
+  }
+  for (var plane: u32 = 0; plane < (q.chromaFormat == 0 ? 1u32 : 3u32); plane++) _predictPlane<P>(f, s, w, d, &m, &refs, plane, x, y, width, height)
+}
+
+// Coding units ----------------------------------------------------------------------------------------------------------------------
+/// `luma_intra_pred_mode`.
+fn lumaModeOf(f: &Frame, w: &mut Worker, x: u32, y: u32, size: u32, isLikely: bool) -> u32 {
+  const q = f.sequence
+  const shift = q.log2MinPu
+  const mask = (1u32 << q.log2Ctb) - 1
+  const at = (y >> shift) * q.minPuWidth + (x >> shift)
+  // Nothing comes from the row of tree blocks above.
+  const up: u32 = (y & mask) != 0 ? f.modes.get(at - q.minPuWidth) : DC
+  const left: u32 = w.hasLeft || (x & mask) != 0 ? f.modes.get(at - 1) : DC
+  var likely: [3]u32 = { left, up, FROM_ABOVE }
+  if (left == up) {
+    if (left < 2) likely = { PLANAR, DC, FROM_ABOVE }
+    else likely = { left, 2 + (left - 2 - 1 + 32 & 31), 2 + (left - 2 + 1 & 31) }
+  } else if (left != PLANAR && up != PLANAR) likely[2] = PLANAR
+  else if (left != DC && up != DC) likely[2] = DC
+  var mode: u32 = 0
+  if (isLikely) mode = likely[readLikelyMode(w)]
+  else {
+    mode = readOtherMode(w)
+    for (var i: usize = 0; i < 2; i++) {
+      for (var k: usize = i + 1; k < 3; k++) {
+        if (likely[i] <= likely[k]) continue
+        const v = likely[i]
+        likely[i] = likely[k]
+        likely[k] = v
+      }
+    }
+    for (var i: usize = 0; i < 3; i++) if (mode >= likely[i]) mode++
+  }
+  const wide = size >> shift
+  const n = wide == 0 ? 1u32 : wide
+  f.modes.fill(at, q.minPuWidth, n, n, @cast<u8>(mode))
+  markIntra(f, at, n)
+  return mode
+}
+/// The motion vectors stay. C leaves them too, and compares whole fields.
+fn markIntra(f: &Frame, at: u32, n: u32) {
+  const all = f.own.motion.all()
+  const stride = f.sequence.minPuWidth
+  for (var y: u32 = 0; y < n; y++) for (var x: u32 = 0; x < n; x++) all[at + y * stride + x].flags = PREDICTED_INTRA
+}
+
+/// `intra_chroma_table`.
+const CHROMA_MODES: [4]u32 = { 0, 26, 10, 1 }
+
+/// `intra_prediction_unit`.
+pub fn _readIntraModes(f: &Frame, w: &mut Worker, x: u32, y: u32, log2Cb: u32) {
+  const q = f.sequence
+  const side: u32 = w.partMode == PART_NXN ? 2 : 1
+  const size = 1u32 << log2Cb >> (side - 1)
+  var isLikely: [4]bool = {}
+  for (var i: u32 = 0; i < side; i++) for (var k: u32 = 0; k < side; k++) isLikely[2 * i + k] = readIsLikely(w)
+  for (var i: u32 = 0; i < side; i++) {
+    for (var k: u32 = 0; k < side; k++) w.lumaModes[2 * i + k] = lumaModeOf(f, w, x + size * k, y + size * i, size, isLikely[2 * i + k])
+  }
+  if (q.chromaFormat == 0) return
+  const count: u32 = q.chromaFormat == 3 ? side : 1
+  for (var i: u32 = 0; i < count; i++) {
+    for (var k: u32 = 0; k < count; k++) {
+      const at = 2 * i + k
+      const choice = readChromaMode(w)
+      const luma = w.lumaModes[at]
+      const mode = choice == 4 ? luma : luma == CHROMA_MODES[choice] ? 34u32 : CHROMA_MODES[choice]
+      w.chromaChoices[at] = choice
+      w.chromaModes[at] = q.chromaFormat == 2 ? MODES_422[mode] : mode
+    }
+  }
+}
+
+/// `intra_prediction_unit_default_value`.
+pub fn _setDefaultModes(f: &Frame, w: &Worker, x: u32, y: u32, log2Cb: u32) {
+  const q = f.sequence
+  const shift = q.log2MinPu
+  const wide = 1u32 << log2Cb >> shift
+  const n = wide == 0 ? 1u32 : wide
+  const at = (y >> shift) * q.minPuWidth + (x >> shift)
+  f.modes.fill(at, q.minPuWidth, n, n, @cast<u8>(DC))
+  if (w.predMode == MODE_INTRA) markIntra(f, at, n)
+}
+
+/// `hls_coding_unit`.
+pub fn _codingUnit<P>(f: &Frame, s: &Slice, w: &mut Worker, d: &Functions<P>, x: u32, y: u32, log2Cb: u32) -> Result<void, Error> {
+  const q = f.sequence
+  const size = 1u32 << log2Cb
+  const n = size >> q.log2MinCb
+  const width = q.minCbWidth
+  const at = (y >> q.log2MinCb) * width + (x >> q.log2MinCb)
+  w.cuX = x
+  w.cuY = y
+  w.predMode = MODE_INTRA
+  w.partMode = PART_2NX2N
+  w.isSplitIntra = false
+  w.lumaModes = { 1, 1, 1, 1 }
+  w.isBypass = f.set.hasBypass && readBypassFlag(w)
+  if (w.isBypass) _exemptBlock(f, x, y, log2Cb)
+  var isSkipped = false
+  if (s.kind != SLICE_I) {
+    const mask = (1u32 << q.log2Ctb) - 1
+    const left = (w.hasLeft || (x & mask) != 0) && f.skipped.get(at - 1) != 0
+    const up = (w.hasUp || (y & mask) != 0) && f.skipped.get(at - width) != 0
+    isSkipped = readSkip(w, left, up)
+    w.predMode = isSkipped ? MODE_SKIP : MODE_INTER
+  }
+  f.skipped.fill(at, width, n, n, isSkipped ? 1u8 : 0u8)
+  if (isSkipped) {
+    _predictionUnit<P>(f, s, w, d, x, y, size, size, log2Cb, false, true)
+    _setDefaultModes(f, w, x, y, log2Cb)
+    if (!s.isUnfiltered) findStrengths(f, s, w, x, y, log2Cb)
+  } else {
+    var isPcm = false
+    if (s.kind != SLICE_I) w.predMode = readPredMode(w)
+    if (w.predMode != MODE_INTRA || log2Cb == q.log2MinCb) {
+      w.partMode = readPartMode(w, log2Cb == q.log2MinCb, q.hasAmp, log2Cb)
+      w.isSplitIntra = w.partMode == PART_NXN && w.predMode == MODE_INTRA
+    }
+    if (w.predMode == MODE_INTRA) {
+      if (w.partMode == PART_2NX2N && q.hasPcm && log2Cb >= q.log2MinPcm && log2Cb <= q.log2MaxPcm) isPcm = w.cabac.readEnd()
+      if (isPcm) {
+        _setDefaultModes(f, w, x, y, log2Cb)
+        const done = _readPcm<P>(f, s, w, x, y, log2Cb)
+        if (q.isPcmUnfiltered) _exemptBlock(f, x, y, log2Cb)
+        try done
+      } else _readIntraModes(f, w, x, y, log2Cb)
+    } else {
+      _setDefaultModes(f, w, x, y, log2Cb)
+      const half = size / 2
+      const quarter = size / 4
+      const part = w.partMode
+      if (part == PART_2NX2N) _predictionUnit<P>(f, s, w, d, x, y, size, size, log2Cb, false, false)
+      else if (part == PART_NXN) {
+        for (var i: u32 = 0; i < 4; i++) _predictionUnit<P>(f, s, w, d, x + (i & 1) * half, y + (i >> 1) * half, half, half, log2Cb, i == 1, false)
+      } else if (part == PART_2NXN || part == PART_2NXNU || part == PART_2NXND) {
+        const first = part == PART_2NXN ? half : part == PART_2NXNU ? quarter : size - quarter
+        _predictionUnit<P>(f, s, w, d, x, y, size, first, log2Cb, false, false)
+        _predictionUnit<P>(f, s, w, d, x, y + first, size, size - first, log2Cb, true, false)
+      } else {
+        const first = part == PART_NX2N ? half : part == PART_NLX2N ? quarter : size - quarter
+        _predictionUnit<P>(f, s, w, d, x, y, first, size, log2Cb, false, false)
+        _predictionUnit<P>(f, s, w, d, x + first, y, size - first, size, log2Cb, true, false)
+      }
+    }
+    if (!isPcm) {
+      var hasResidual = true
+      if (w.predMode != MODE_INTRA && !(w.partMode == PART_2NX2N && w.isMerged)) hasResidual = readHasResidual(w)
+      if (hasResidual) {
+        w.mostDepth = w.predMode == MODE_INTRA ? q.intraDepth + (w.isSplitIntra ? 1u32 : 0u32) : q.interDepth
+        try _transformTree<P>(f, s, w, d, x, y, x, y, log2Cb, 0, 0, 0, 0)
+      } else if (!s.isUnfiltered) findStrengths(f, s, w, x, y, log2Cb)
+    }
+  }
+  if (f.set.hasQpDelta && !w.isQpDeltaCoded) updateQp(f, s, w, x, y)
+  f.qp.fill(at, width, n, n, @cast<i8>(w.qp))
+  const mask = (1u32 << (q.log2Ctb - f.set.qpDeltaDepth)) - 1
+  if ((x + size & mask) == 0 && (y + size & mask) == 0) w.predictedQp = w.qp
+  f.depths.fill(at, width, n, n, @cast<u8>(w.depth))
+  return .Ok()
+}
+
+/// `hls_coding_quadtree`. Says whether the slice goes on.
+pub fn codingTree<P>(f: &Frame, s: &Slice, w: &mut Worker, d: &Functions<P>, x: u32, y: u32, log2Cb: u32, depth: u32) -> Result<bool, Error> {
+  const q = f.sequence
+  const size = 1u32 << log2Cb
+  w.depth = depth
+  var isSplit = log2Cb > q.log2MinCb
+  if (isSplit && x + size <= q.width && y + size <= q.height) {
+    const mask = (1u32 << q.log2Ctb) - 1
+    const at = (y >> q.log2MinCb) * q.minCbWidth + (x >> q.log2MinCb)
+    var deeper: u32 = 0
+    if ((w.hasLeft || (x & mask) != 0) && f.depths.get(at - 1) > depth) deeper++
+    if ((w.hasUp || (y & mask) != 0) && f.depths.get(at - q.minCbWidth) > depth) deeper++
+    isSplit = readSplit(w, deeper)
+  }
+  if (f.set.hasQpDelta && log2Cb >= q.log2Ctb - f.set.qpDeltaDepth) {
+    w.isQpDeltaCoded = false
+    w.qpDelta = 0
+  }
+  if (s.hasCuOffsets && log2Cb >= q.log2Ctb - f.set.offsetListDepth) w.isOffsetCoded = false
+  if (!isSplit) {
+    try _codingUnit<P>(f, s, w, d, x, y, log2Cb)
+    const mask = (1u32 << q.log2Ctb) - 1
+    if (((x + size & mask) == 0 || x + size >= q.width) && ((y + size & mask) == 0 || y + size >= q.height)) return .Ok(!w.cabac.readEnd())
+    return .Ok(true)
+  }
+  const half = size >> 1
+  const isWide = x + half < q.width
+  const isHigh = y + half < q.height
+  var goesOn = try codingTree<P>(f, s, w, d, x, y, log2Cb - 1, depth + 1)
+  if (goesOn && isWide) goesOn = try codingTree<P>(f, s, w, d, x + half, y, log2Cb - 1, depth + 1)
+  if (goesOn && isHigh) goesOn = try codingTree<P>(f, s, w, d, x, y + half, log2Cb - 1, depth + 1)
+  if (goesOn && isWide && isHigh) goesOn = try codingTree<P>(f, s, w, d, x + half, y + half, log2Cb - 1, depth + 1)
+  const mask = (1u32 << (q.log2Ctb - f.set.qpDeltaDepth)) - 1
+  if ((x + size & mask) == 0 && (y + size & mask) == 0) w.predictedQp = w.qp
+  return .Ok(goesOn && (x + size < q.width || y + size < q.height))
+}
