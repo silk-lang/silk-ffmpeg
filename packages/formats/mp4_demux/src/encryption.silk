@@ -1,0 +1,460 @@
+/*
+ * MOV demuxer
+ * Copyright (c) 2001 Fabrice Bellard
+ * Copyright (c) 2009 Baptiste Coudurier <baptiste dot coudurier at gmail dot com>
+ *
+ * first version by Francois Revol <revol@free.fr>
+ * seek function by Gael Chardon <gael.dev@4now.net>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/mov.c and libavutil/encryption_info.c (FFmpeg 9.1): common encryption.
+import av_core {
+  Buffer, Container, copyBytes, Error, isSpace, Line, noMemory, Packet, PacketSide, Reader, tag
+}
+import av_hash { Aes, AesCtr, decryptCbc }
+import state {
+  append, Atom, EncryptionIndex, EncryptionInfo, INT_MAX, Mov, readAll, readBuffer, Subsample, Track
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { take }
+import text { putBe32 }
+
+const CENC: u32 = 0x63656E63
+const CENS: u32 = 0x63656E73
+const CBC1: u32 = 0x63626331
+const CBCS: u32 = 0x63626373
+
+/// Where an index is: in a stream of the selected fragment, or in a track.
+struct Place { track: u32, isInFragment: bool }
+
+fn indexAt(m: &mut Mov, p: Place) -> &mut Option<EncryptionIndex> {
+  if (p.isInFragment) { if let .Some(f) = m.fragments.selected() { return &mut f.encryption } }
+  return &mut m.track(p.track).cenc.index
+}
+
+/// `get_current_encryption_info`. Nothing is a box that is not for an encrypted track.
+fn currentIndex(m: &mut Mov) -> Result<Option<Place>, Error> {
+  var place: Place = { .track = 0, .isInFragment = false }
+  var id: Option<i32> = .None
+  if let .Some(f) = m.fragments.selected() { id = .Some(f.id) }
+  if let .Some(wanted) = id {
+    place.isInFragment = true
+    while (place.track < m.tracks.len() && m.track(place.track).id != wanted) place.track++
+    if (place.track == m.tracks.len()) return .Ok(.None)
+  } else {
+    if (m.tracks.len() == 0) return .Ok(.None)
+    place.track = m.newest()
+  }
+  const a = m.a
+  if let .None = indexAt(m, place) {
+    if let .None = m.track(place.track).cenc.usual { return .Ok(.None) }
+    *indexAt(m, place) = .Some(EncryptionIndex.new(a))
+  }
+  return .Ok(.Some(place))
+}
+
+/// `mov_read_sample_encryption_info`. A sample that says nothing itself gives nothing.
+fn readInfo(a: SyncAllocRef, io: &mut Reader, ivSize: u32, usual: &Option<EncryptionInfo>, hasSubsamples: bool) -> Result<Option<EncryptionInfo>, Error> {
+  const from = match usual { .Some(i) => i, .None => { return .Err(.InvalidData) }, }
+  if (ivSize == 0 && !hasSubsamples) return .Ok(.None)
+  var info = try from.copy(a)
+  if (ivSize != 0) try readAll(io, info.iv[..ivSize])
+  if (hasSubsamples) {
+    const count = io.be16()
+    info.subsamples = Vec<Subsample>.new(a.asAllocRef())
+    for (var i: u32 = 0; i < count && !io.isEnd(); i++) try append(&mut info.subsamples, { .clear = io.be16(), .hidden = io.be32() })
+    if (io.isEnd()) return .Err(.InvalidData)
+  }
+  return .Ok(.Some(info))
+}
+
+/// `mov_read_senc`: how each sample is encrypted.
+pub fn readSampleEncryption(m: &mut Mov, _file: &mut Container, io: &mut Reader, _atom: Atom) -> Result<void, Error> {
+  const place = match try currentIndex(m) { .Some(p) => p, .None => { return .Ok() }, }
+  if let .Some(x) = indexAt(m, place) { if (x.samples.len() != 0) return .Ok() }
+  _ = io.byte()
+  const hasSubsamples = (io.be24() & 2) != 0
+  const count = io.be32()
+  if (count >= INT_MAX / 8) return .Err(.OutOfMemory)
+  const a = m.a
+  var all = Vec<Option<EncryptionInfo>>.new(a.asAllocRef())
+  const c = &m.track(place.track).cenc
+  for (var i: u32 = 0; i < count; i++) {
+    const info = try readInfo(a, io, c.ivSize, &c.usual, hasSubsamples)
+    if (io.isEnd()) return .Err(.InvalidData)
+    try append(&mut all, info)
+  }
+  if let .Some(x) = indexAt(m, place) { x.samples = all }
+  return .Ok()
+}
+
+/// `mov_parse_auxiliary_info`: the same as in `senc`, but it can be anywhere in the file.
+fn readAuxiliary(m: &mut Mov, place: Place, io: &mut Reader) -> Result<void, Error> {
+  const a = m.a
+  var count: u32 = 0
+  var usual: u32 = 0
+  var from: u64 = 0
+  var sizes: Option<Vec<u8>> = .None
+  if let .Some(x) = indexAt(m, place) {
+    if (x.samples.len() != 0) return .Ok()
+    if (x.offsets.len() != 1) return .Err(.PatchWelcome)
+    count = x.sizeCount
+    usual = x.defaultSize
+    from = x.offsets.asSlice()[0]
+    // They are not needed any more when this works.
+    sizes = take(&mut x.sizes)
+  }
+  if (count >= INT_MAX / 8) return .Err(.OutOfMemory)
+  const before = io.position()
+  if (!io.isSeekable() || from >> 63 != 0) return .Ok()
+  io.seek(from)
+  var all = Vec<Option<EncryptionInfo>>.new(a.asAllocRef())
+  const c = &m.track(place.track).cenc
+  var failure: Option<Error> = .None
+  for (var i: u32 = 0; i < count && !io.isEnd(); i++) {
+    var size = usual
+    if (size == 0) { if let .Some(own) = &sizes { size = own.asSlice()[i] } }
+    match readInfo(a, io, c.ivSize, &c.usual, size > c.ivSize) {
+      .Ok(info) => { try append(&mut all, info) },
+      .Err(e) => {
+        failure = .Some(e)
+        break
+      },
+    }
+  }
+  if (io.isEnd()) { if let .None = failure { failure = .Some(.InvalidData) } }
+  io.seek(before)
+  if let .Some(x) = indexAt(m, place) {
+    x.sizes = sizes
+    if let .Some(e) = failure { return .Err(e) }
+    x.samples = all
+  }
+  return .Ok()
+}
+
+/// The start of `saiz` and `saio`: whether the box is about the encryption of the track.
+fn isAboutEncryption(m: &mut Mov, place: Place, io: &mut Reader, flags: u32) -> Result<bool, Error> {
+  const usual = &m.track(place.track).cenc.usual
+  if ((flags & 1) == 0) { return .Ok(match usual { .Some(_) => true, .None => false, }) }
+  const kind = io.be32()
+  const parameter = io.be32()
+  if let .Some(i) = usual { return .Ok(kind == i.scheme && parameter == 0) }
+  return (kind == CENC || kind == CENS || kind == CBC1 || kind == CBCS) && parameter == 0 ? .Err(.InvalidData) : .Ok(false)
+}
+
+/// `mov_read_saiz`.
+pub fn readAuxiliarySizes(m: &mut Mov, _file: &mut Container, io: &mut Reader, _atom: Atom) -> Result<void, Error> {
+  const place = match try currentIndex(m) { .Some(p) => p, .None => { return .Ok() }, }
+  if let .Some(x) = indexAt(m, place) {
+    if (x.samples.len() != 0) return .Ok()
+    if (x.sizeCount != 0) return .Err(.InvalidData)
+  }
+  _ = io.byte()
+  const flags = io.be24()
+  if (!(try isAboutEncryption(m, place, io, flags))) return .Ok()
+  const usual = io.byte()
+  const count = io.be32()
+  var sizes: Option<Vec<u8>> = .None
+  if (usual == 0) {
+    if (count == 0) return .Err(.InvalidData)
+    const b = try readBuffer(m.a, io, count)
+    var v = Vec<u8>.new(m.a.asAllocRef())
+    _ = try (v.pushSlice(b.bytes()) |> Result.mapErr(noMemory))
+    sizes = .Some(v)
+  }
+  var hasOffsets = false
+  if let .Some(x) = indexAt(m, place) {
+    x.defaultSize = @cast<u8>(usual)
+    if (usual == 0) x.sizes = sizes
+    x.sizeCount = count
+    hasOffsets = x.offsets.len() != 0
+  }
+  return hasOffsets ? readAuxiliary(m, place, io) : .Ok()
+}
+
+/// `mov_read_saio`.
+pub fn readAuxiliaryOffsets(m: &mut Mov, _file: &mut Container, io: &mut Reader, _atom: Atom) -> Result<void, Error> {
+  const place = match try currentIndex(m) { .Some(p) => p, .None => { return .Ok() }, }
+  if let .Some(x) = indexAt(m, place) {
+    if (x.samples.len() != 0) return .Ok()
+    if (x.offsets.len() != 0) return .Err(.InvalidData)
+  }
+  const version = io.byte()
+  const flags = io.be24()
+  if (!(try isAboutEncryption(m, place, io, flags))) return .Ok()
+  const count = io.be32()
+  if (count >= INT_MAX / 8) return .Err(.OutOfMemory)
+  const base = m.fragments.current >= 0 ? m.fragment.baseOffset : 0u64
+  var offsets = Vec<u64>.new(m.a.asAllocRef())
+  for (var i: u32 = 0; i < count && !io.isEnd(); i++) try append(&mut offsets, (version == 0 ? @cast<u64>(io.be32()) : io.be64()) + base)
+  if (io.isEnd()) return .Err(.InvalidData)
+  var hasSizes = false
+  if let .Some(x) = indexAt(m, place) {
+    x.offsets = offsets
+    hasSizes = x.sizeCount != 0
+  }
+  return hasSizes ? readAuxiliary(m, place, io) : .Ok()
+}
+
+/// `mov_read_pssh`: what a system for keys needs, which goes behind that of others.
+pub fn readProtection(m: &mut Mov, file: &mut Container, io: &mut Reader, _atom: Atom) -> Result<void, Error> {
+  if (m.tracks.len() == 0) return .Ok()
+  const a = m.a
+  const side = &mut file.stream(m.newest()).params.side
+  const version = io.byte()
+  _ = io.be24()
+  var system: [16]u8 = {}
+  try readAll(io, system[..])
+  var keys = Vec<u8>.new(a.asAllocRef())
+  if (version > 0) {
+    const count = io.be32()
+    if (count >= INT_MAX / 8) return .Err(.OutOfMemory)
+    for (var i: u32 = 0; i < count && !io.isEnd(); i++) {
+      var key: [16]u8 = {}
+      try readAll(io, key[..])
+      _ = try (keys.pushSlice(key[..]) |> Result.mapErr(noMemory))
+    }
+    if (io.isEnd()) return .Err(.InvalidData)
+  }
+  const size = io.be32()
+  const data = try readBuffer(a, io, size)
+  var all = Vec<u8>.new(a.asAllocRef())
+  if let .Some(old) = side.get(.EncryptionInitInfo) { _ = try (all.pushSlice(old) |> Result.mapErr(noMemory)) }
+  else _ = try (all.pushRepeated(0, 4) |> Result.mapErr(noMemory))
+  if (@cast<u64>(all.len()) + 32 + keys.len() + data.len() > 0xFFFFFFFF) return .Err(.InvalidArgument)
+  const b = all.asMutSlice()
+  const count = (@cast<u32>(b[0]) << 24 | @cast<u32>(b[1]) << 16 | @cast<u32>(b[2]) << 8 | b[3]) + 1
+  putBe32(b, 0, count)
+  var head: [16]u8 = {}
+  putBe32(head[..], 0, 16)
+  putBe32(head[..], 4, @cast<u32>(keys.len() / 16))
+  putBe32(head[..], 8, 16)
+  putBe32(head[..], 12, @cast<u32>(data.len()))
+  _ = try (all.pushSlice(head[..]) |> Result.mapErr(noMemory))
+  _ = try (all.pushSlice(system[..]) |> Result.mapErr(noMemory))
+  _ = try (all.pushSlice(keys.asSlice()) |> Result.mapErr(noMemory))
+  _ = try (all.pushSlice(data.bytes()) |> Result.mapErr(noMemory))
+  return side.setBytes(a, .EncryptionInitInfo, all.asSlice())
+}
+
+/// `mov_read_schm`.
+pub fn readScheme(m: &mut Mov, _file: &mut Container, io: &mut Reader, atom: Atom) -> Result<void, Error> {
+  if (m.tracks.len() == 0) return .Ok()
+  const a = m.a
+  const t = m.track(m.newest())
+  if (t.pseudoStream != 0) return .Err(.PatchWelcome)
+  if (atom.size < 8) return .Err(.InvalidData)
+  _ = io.be32()
+  if let .None = t.cenc.usual { t.cenc.usual = .Some(EncryptionInfo.new(a)) }
+  if let .Some(i) = &mut t.cenc.usual { i.scheme = io.be32() }
+  return .Ok()
+}
+
+/// `mov_read_tenc`: how samples are encrypted that do not say so themselves.
+pub fn readTrackEncryption(m: &mut Mov, _file: &mut Container, io: &mut Reader, atom: Atom) -> Result<void, Error> {
+  if (m.tracks.len() == 0) return .Ok()
+  const a = m.a
+  const t = m.track(m.newest())
+  if (t.pseudoStream != 0) return .Err(.PatchWelcome)
+  const c = &mut t.cenc
+  if let .None = c.usual { c.usual = .Some(EncryptionInfo.new(a)) }
+  if (atom.size < 20) return .Err(.InvalidData)
+  const version = io.byte()
+  io.skip(4)
+  const pattern = io.byte()
+  const isProtected = io.byte() != 0
+  const size = io.byte()
+  if (isProtected) { if let .None = c.index { c.index = .Some(EncryptionIndex.new(a)) } }
+  const i = match &mut c.usual { .Some(i) => i, .None => { return .Ok() }, }
+  if (version > 0) {
+    i.cryptBlocks = pattern >> 4
+    i.skipBlocks = pattern & 15
+  }
+  if (size != 0 && size != 8 && size != 16) return .Err(.InvalidData)
+  c.ivSize = size
+  if (io.read(i.keyId[..]) != 16) return .Err(.InvalidData)
+  if (!isProtected || size != 0) return .Ok()
+  const own = io.byte()
+  if (own != 8 && own != 16) return .Err(.InvalidData)
+  return io.read(i.iv[..own]) == own ? .Ok() : .Err(.InvalidData)
+}
+
+/// `ff_hex_to_data`.
+fn fromHexadecimal(s: &[u8], out: &mut [u8]) {
+  var have: usize = 0
+  var v: u32 = 1
+  for (var i: usize = 0; i < s.len && have < out.len; i++) {
+    const c = s[i]
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue
+    var digit: u32 = 0
+    if (c >= '0' && c <= '9') digit = c - '0'
+    else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10
+    else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10
+    else break
+    v = v << 4 | digit
+    if ((v & 0x100) == 0) continue
+    out[have] = @cast<u8>(v)
+    have++
+    v = 1
+  }
+}
+
+/// `get_key_from_kid`.
+fn keyOf(m: &Mov, info: &EncryptionInfo) -> Option<[16]u8> {
+  var key: [16]u8 = {}
+  var usual: Option<[16]u8> = .None
+  if let .Some(k) = &m.options.decryptionKey {
+    if (k.len() != 16) return .None
+    copyBytes(key[..], k.asSlice())
+    usual = .Some(key)
+  }
+  if (m.options.decryptionKeys.len() == 0) return usual
+  var name = Line.new()
+  for (var i: usize = 0; i < 16; i++) name.hex(info.keyId[i], 2)
+  const text = match m.options.decryptionKeys.get(name.asBytes()) { .Some(t) => t, .None => { return usual }, }
+  if (text.len != 32) return .None
+  fromHexadecimal(text, key[..])
+  return .Some(key)
+}
+
+/// `cenc_decrypt`. A track has one key: that of its first sample.
+fn decrypt(m: &mut Mov, i: u32, info: &EncryptionInfo, data: &mut [u8]) -> Result<void, Error> {
+  const hasPattern = info.cryptBlocks != 0 || info.skipBlocks != 0
+  const isCounter = info.scheme == CENC && !hasPattern || info.scheme == CENS
+  const usesPattern = info.scheme == CENS || info.scheme == CBCS
+  if (!isCounter && !(info.scheme == CBC1 && !hasPattern) && info.scheme != CBCS) return .Err(.InvalidData)
+  const hasCipher = isCounter ? isThere(&m.track(i).cenc.counter) : isThere(&m.track(i).cenc.blocks)
+  if (!hasCipher) {
+    const key = match keyOf(m, info) { .Some(k) => k, .None => { return .Err(.InvalidArgument) }, }
+    const c = &mut m.track(i).cenc
+    if (isCounter) c.counter = .Some(AesCtr.new(&key))
+    else c.blocks = .Some(try Aes.new(key[..]))
+  }
+  const c = &mut m.track(i).cenc
+  var iv = info.iv
+  if (isCounter) { if let .Some(x) = &mut c.counter { x.setCounter(&iv) } }
+  const parts = info.subsamples.asSlice()
+  if (parts.len == 0) {
+    if let .Some(x) = &mut c.counter { if (isCounter) x.crypt(data) }
+    if let .Some(x) = &c.blocks { if (!isCounter) decryptCbc(x, data[..data.len & ~15usize], iv[..]) }
+    return .Ok()
+  }
+  if (usesPattern && !hasPattern) return .Err(.InvalidData)
+  const crypt = 16 * @cast<i64>(info.cryptBlocks)
+  const jump = 16 * @cast<i64>(info.skipBlocks)
+  var at: i64 = 0
+  for (var k: usize = 0; k < parts.len; k++) {
+    const hidden: i64 = parts[k].hidden
+    if (parts[k].clear + hidden > @cast<i64>(data.len) - at) return .Err(.InvalidData)
+    if (info.scheme == CBC1 && hidden % 16 != 0) return .Err(.InvalidData)
+    at += parts[k].clear
+    if (info.scheme == CBCS) iv = info.iv
+    var from = at
+    at += hidden
+    while (from < at) {
+      const size = usesPattern ? crypt : at - from
+      if (at - from < size) break
+      const part = data[@cast<usize>(from)..][..@cast<usize>(size)]
+      if (isCounter) { if let .Some(x) = &mut c.counter { x.crypt(part) } }
+      else if let .Some(x) = &c.blocks { decryptCbc(x, part, iv[..]) }
+      from += size + (usesPattern ? jump : 0)
+    }
+  }
+  return at < data.len ? .Err(.InvalidData) : .Ok()
+}
+
+fn isThere<T>(v: &Option<T>) -> bool { return match v { .Some(_) => true, .None => false, } }
+
+/// `av_encryption_info_add_side_data`.
+fn describe(a: SyncAllocRef, info: &EncryptionInfo) -> Result<Buffer, Error> {
+  const parts = info.subsamples.asSlice()
+  var b = try Buffer.zeroed(a, 56 + 8 * parts.len)
+  if let .Some(out) = b.bytesMut() {
+    putBe32(out, 0, info.scheme)
+    putBe32(out, 4, info.cryptBlocks)
+    putBe32(out, 8, info.skipBlocks)
+    putBe32(out, 12, 16)
+    putBe32(out, 16, 16)
+    putBe32(out, 20, @cast<u32>(parts.len))
+    copyBytes(out[24..], info.keyId[..])
+    copyBytes(out[40..], info.iv[..])
+    for (var i: usize = 0; i < parts.len; i++) {
+      putBe32(out, 56 + 8 * i, parts[i].clear)
+      putBe32(out, 60 + 8 * i, parts[i].hidden)
+    }
+  }
+  return .Ok(b)
+}
+
+/// `get_frag_stream_info_from_pkt`: the fragment that has the packet.
+fn fragmentOf(m: &mut Mov, position: i64, id: i32) -> Option<usize> {
+  const all = m.fragments.items.asSlice()
+  if (all.len == 0) return .None
+  const now = m.fragments.current
+  if (now >= 0 && now < all.len && all[@cast<usize>(now)].moofOffset < position
+    && (now + 1 == all.len || all[@cast<usize>(now + 1)].moofOffset > position)) return m.fragments.find(now, id)
+  var found = now
+  for (var i: usize = 0; i < all.len && all[i].moofOffset <= position; i++) found = @cast<i32>(i)
+  m.fragments.current = found
+  return m.fragments.find(found, id)
+}
+
+/// `cenc_filter`: decrypts a packet, or says how it is encrypted.
+pub fn openPacket(m: &mut Mov, i: u32, p: &mut Packet, at: i64) -> Result<void, Error> {
+  const a = m.a
+  const position = match p.position { .Some(n) => @cast<i64>(n), .None => -1i64, }
+  var number = at
+  var isInFragment = false
+  const id = m.track(i).id
+  const e = fragmentOf(m, position, id)
+  const now = m.fragments.current
+  var info: Option<EncryptionInfo> = .None
+  if let .Some(place) = e {
+    const f = m.fragments.at(now, place)
+    if (f.stsdId != 1) return .Ok()
+    if let .Some(x) = &f.encryption {
+      isInFragment = true
+      number -= f.indexBase
+      info = try sampleInfo(a, x, &m.tracks.asSlice()[i].cenc.usual, number)
+    }
+  }
+  if (!isInFragment) {
+    const c = &m.track(i).cenc
+    const x = match &c.index { .Some(x) => x, .None => { return .Ok() }, }
+    info = try sampleInfo(a, x, &c.usual, number)
+  }
+  const own = match &info { .Some(s) => s, .None => { return .Err(.InvalidData) }, }
+  if (m.options.decryptionKeys.len() != 0 || isThere(&m.options.decryptionKey)) return decrypt(m, i, own, try p.data.own(a))
+  return p.side.set(a, .EncryptionInfo, try describe(a, own))
+}
+
+fn sampleInfo(a: SyncAllocRef, x: &EncryptionIndex, usual: &Option<EncryptionInfo>, number: i64) -> Result<Option<EncryptionInfo>, Error> {
+  const all = x.samples.asSlice()
+  var from: Option<&EncryptionInfo> = .None
+  if (all.len == 0) {
+    if (x.sizeCount != 0 || x.offsets.len() != 0) return .Err(.InvalidData)
+    if let .Some(i) = usual { from = .Some(i) }
+  } else if (number >= 0 && number < all.len) {
+    if let .Some(i) = &all[@cast<usize>(number)] { from = .Some(i) }
+    else if let .Some(i) = usual { from = .Some(i) }
+  }
+  if let .Some(i) = from { return .Ok(.Some(try i.copy(a))) }
+  return .Ok(.None)
+}

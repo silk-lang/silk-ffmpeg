@@ -1,0 +1,392 @@
+/*
+ * MOV demuxer
+ * Copyright (c) 2001 Fabrice Bellard
+ * Copyright (c) 2009 Baptiste Coudurier <baptiste dot coudurier at gmail dot com>
+ *
+ * first version by Francois Revol <revol@free.fr>
+ * seek function by Gael Chardon <gael.dev@4now.net>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/mov.c (FFmpeg 9.1): the tables of a track.
+//! Where the samples of a track are, how long they last and what they depend on. Memory grows with what is there, not with what a box says.
+import av_bits { BitReader }
+import av_core {
+  Container, Discard, Error, MediaKind, noMemory, Parsing, rawTime, Reader, saturatingAdd, tag
+}
+import state {
+  append, Atom, checkSize, endOfTable, I64_MAX, INT_MAX, Mov, readAll, readBuffer, seekTo, skip, Track, UINT_MAX
+}
+import std.collections.vec { Vec }
+
+/// `mov_read_stco`.
+pub fn readChunkOffsets(m: &mut Mov, _file: &mut Container, io: &mut Reader, atom: Atom) -> Result<void, Error> {
+  if (m.trakIndex < 0 || m.tracks.len() == 0) return .Ok()
+  const t = m.track(m.newest())
+  _ = io.be32()
+  const isLong = atom.kind != tag("stco")
+  var most = (atom.size - 8) / (isLong ? 8 : 4)
+  if (most < 0) most = 0
+  var count: i64 = io.be32()
+  if (count > most) count = most
+  if (count == 0 || t.chunkOffsets.len() != 0) return .Ok()
+  try checkSize(count, 8)
+  for (var i: i64 = 0; i < count && !io.isEnd(); i++) {
+    const at: i64 = isLong ? @cast<i64>(io.be64()) : @cast<i64>(io.be32())
+    try append(&mut t.chunkOffsets, at < 0 ? 0 : at)
+  }
+  t.chunkCount = @cast<i32>(t.chunkOffsets.len())
+  return endOfTable(io)
+}
+
+/// `mov_read_stsc`: how many samples the chunks have.
+pub fn readChunkRuns(m: &mut Mov, _file: &mut Container, io: &mut Reader, atom: Atom) -> Result<void, Error> {
+  if (m.trakIndex < 0 || m.tracks.len() == 0) return .Ok()
+  const t = m.track(m.newest())
+  _ = io.be32()
+  const entries = io.be32()
+  if (@cast<u64>(entries) * 12 + 4 > @cast<u64>(atom.size)) return .Err(.InvalidData)
+  if (entries == 0 || t.stsc.len() != 0) return .Ok()
+  try checkSize(entries, 12)
+  for (var i: u32 = 0; i < entries && !io.isEnd(); i++) {
+    try append(&mut t.stsc, {
+      .first = @cast<i32>(io.be32()), .count = @cast<i32>(io.be32()), .id = @cast<i32>(io.be32())
+    })
+  }
+  // Entries that cannot be are made to fit the one behind.
+  const all = t.stsc.asMutSlice()
+  var count = all.len
+  for (var k = count; k > 0; k--) {
+    const i = k - 1
+    const least: i64 = @cast<i64>(i) + 1
+    if (!(i + 1 < count && all[i].first >= all[i + 1].first || i > 0 && all[i].first <= all[i - 1].first || all[i].first < least
+      || all[i].count < 1 || all[i].id < 1)) continue
+    if (i + 1 >= count) {
+      if (all[i].count == 0 && i > 0) {
+        count--
+        continue
+      }
+      if (all[i].first < least) all[i].first = @cast<i32>(least)
+      if (i > 0 && all[i].first <= all[i - 1].first) all[i].first = all[i - 1].first == 0x7FFFFFFF ? 0x7FFFFFFF : all[i - 1].first + 1
+      if (all[i].count < 1) all[i].count = 1
+      if (all[i].id < 1) all[i].id = 1
+      continue
+    }
+    all[i].first = all[i + 1].first - 1
+    all[i].count = all[i + 1].count
+    all[i].id = all[i + 1].id
+  }
+  t.stsc.truncate(count)
+  return endOfTable(io)
+}
+
+/// `mov_get_stsc_samples`.
+pub fn samplesOfRun(t: &Track, run: usize) -> i64 {
+  const all = t.stsc.asSlice()
+  const chunks = run < all.len - 1 ? all[run +1].first - all[run].first : t.chunkCount - (all[run].first - 1)
+  return @cast<i64>(all[run].count) * chunks
+}
+
+/// `mov_read_stps`.
+pub fn readPartialKeys(m: &mut Mov, _file: &mut Container, io: &mut Reader, _atom: Atom) -> Result<void, Error> {
+  if (m.trakIndex < 0 || m.tracks.len() == 0) return .Ok()
+  const t = m.track(m.newest())
+  _ = io.be32()
+  const entries = io.be32()
+  t.stps.clear()
+  try checkSize(entries, 4)
+  for (var i: u32 = 0; i < entries && !io.isEnd(); i++) try append(&mut t.stps, io.be32())
+  return endOfTable(io)
+}
+
+/// `mov_read_stss`.
+pub fn readKeyframes(m: &mut Mov, file: &mut Container, io: &mut Reader, _atom: Atom) -> Result<void, Error> {
+  if (m.trakIndex < 0 || m.tracks.len() == 0) return .Ok()
+  const s = file.stream(m.newest())
+  const t = m.track(m.newest())
+  _ = io.be32()
+  const entries = io.be32()
+  if (entries == 0) {
+    t.hasNoKeys = true
+    if (s.parsing == Parsing.None && s.params.kind == MediaKind.Video) s.parsing = .Headers
+    return .Ok()
+  }
+  if (entries >= UINT_MAX / 4) return .Err(.InvalidData)
+  t.keyframes.clear()
+  t.hasKeyframes = true
+  try checkSize(entries, 4)
+  for (var i: u32 = 0; i < entries && !io.isEnd(); i++) try append(&mut t.keyframes, @cast<i32>(io.be32()))
+  return endOfTable(io)
+}
+
+/// `mov_read_stsz`: `stsz` and `stz2`.
+pub fn readSizes(m: &mut Mov, _file: &mut Container, io: &mut Reader, atom: Atom) -> Result<void, Error> {
+  if (m.trakIndex < 0 || m.tracks.len() == 0) return .Ok()
+  const a = m.a
+  const t = m.track(m.newest())
+  _ = io.be32()
+  var size: u32 = 0
+  var bits: u32 = 32
+  if (atom.kind == tag("stsz")) {
+    size = io.be32()
+    if (t.sampleSize == 0) t.sampleSize = size
+    t.stszSampleSize = size
+  } else {
+    _ = io.be24()
+    bits = io.byte()
+  }
+  const entries = io.be32()
+  t.sampleCount = entries
+  if (size != 0) return .Ok()
+  if (bits != 4 && bits != 8 && bits != 16 && bits != 32) return .Err(.InvalidData)
+  if (entries == 0) return .Ok()
+  if (entries >= (0x7FFFFFFFu32 - 4 - 8 * 64) / bits) return .Err(.InvalidData)
+  t.sampleCount = 0
+  t.sampleSizes.clear()
+  const b = match readBuffer(a, io, (entries * bits + 4) >> 3) { .Ok(b) => b, .Err(_) => { return .Ok() }, }
+  const from = b.bytes()
+  _ = try (t.sampleSizes.reserve(entries) |> Result.mapErr(noMemory))
+  for (var i: u32 = 0; i < entries; i++) {
+    var v: u32 = 0
+    if (bits == 4) v = @cast<u32>(from[i / 2]) >> ((i & 1) != 0 ? 0 : 4) & 15
+    else for (var k: usize = 0; k < bits / 8; k++) v = v << 8 | from[@cast<usize>(i) * (bits / 8) + k]
+    try append(&mut t.sampleSizes, v)
+    if (v > I64_MAX - t.dataSize) return .Err(.InvalidData)
+    t.dataSize += v
+  }
+  t.sampleCount = entries
+  return .Ok()
+}
+
+/// `mov_read_stts`: how long samples last.
+pub fn readDurations(m: &mut Mov, file: &mut Container, io: &mut Reader, _atom: Atom) -> Result<void, Error> {
+  if (m.trakIndex < 0 || m.tracks.len() == 0) return .Ok()
+  const most = m.options.maxSttsDelta
+  const s = file.stream(m.newest())
+  const t = m.track(m.newest())
+  _ = io.be32()
+  const entries = io.be32()
+  t.stts.clear()
+  t.sttsCount = 0
+  if (entries >= INT_MAX / 8) return .Err(.OutOfMemory)
+  var duration: i64 = 0
+  var total: i64 = 0
+  var now: i64 = 0
+  var corrected: i64 = 0
+  for (var i: u32 = 0; i < entries && !io.isEnd(); i++) {
+    const count = io.be32()
+    var each = io.be32()
+    if (each > most) {
+      // A step back in time, so that this one gets as short as it can be and later ones make up for it.
+      const back = @cast<i32>(each)
+      each = 1
+      corrected = saturatingAdd(corrected, (back < 0 ? @cast<i64>(back) : 1i64) * count)
+    } else corrected += @cast<i64>(@cast<u64>(each) * count)
+    now += @cast<i64>(@cast<u64>(each) * count)
+    if (now > corrected) {
+      const apart = corrected < 0 && now > I64_MAX + corrected ? I64_MAX : now - corrected
+      const drift = apart / (count == 0 ? 1 : count)
+      const correction = each > drift ? @cast<u32>(drift) : each - 1
+      now -= @cast<i64>(@cast<u64>(correction) * count)
+      each -= correction
+    }
+    try append(&mut t.stts, { .count = count, .value = each })
+    t.sttsCount++
+    duration += @cast<i64>(@cast<u64>(each) * count)
+    total += count
+  }
+  if (duration > 0 && duration <= I64_MAX - t.rateDuration && total <= INT_MAX - t.rateFrames) {
+    t.rateDuration += duration
+    t.rateFrames += @cast<i32>(total)
+  }
+  if (io.isEnd()) return .Err(.EndOfFile)
+  s.frames = total
+  if (duration != 0 && rawTime(s.duration) > duration) s.duration = .Some(duration)
+  if (duration == 0 && t.stts.len() != 0 && s.params.kind == MediaKind.Data) s.discard = Discard.All
+  t.trackEnd = duration
+  return .Ok()
+}
+
+/// `mov_read_sdtp`.
+pub fn readDependencies(m: &mut Mov, _file: &mut Container, io: &mut Reader, atom: Atom) -> Result<void, Error> {
+  if (m.tracks.len() == 0) return .Ok()
+  const t = m.track(m.newest())
+  _ = io.be32()
+  const entries = atom.size - 4
+  t.sdtp.clear()
+  if (entries < 0 || entries > UINT_MAX) return .Err(.OutOfRange)
+  try checkSize(entries, 1)
+  for (var i: i64 = 0; i < entries && !io.isEnd(); i++) try append(&mut t.sdtp, @cast<u8>(io.byte()))
+  return .Ok()
+}
+
+/// `mov_update_dts_shift`.
+pub fn updateShift(t: &mut Track, offset: i32) {
+  if (offset >= 0) return
+  const shift = offset == -0x7FFFFFFF - 1 ? 0x7FFFFFFF : -offset
+  if (shift > t.dtsShift) t.dtsShift = shift
+}
+
+/// `mov_read_ctts`: how much later than they are decoded samples are shown.
+pub fn readOffsets(m: &mut Mov, _file: &mut Container, io: &mut Reader, _atom: Atom) -> Result<void, Error> {
+  if (m.trakIndex < 0 || m.tracks.len() == 0) return .Ok()
+  const t = m.track(m.newest())
+  _ = io.be32()
+  const entries = io.be32()
+  if (entries == 0) return .Ok()
+  if (entries >= UINT_MAX / 8) return .Err(.InvalidData)
+  t.ctts.clear()
+  try checkSize(entries, 8)
+  t.hasCtts = true
+  for (var i: u32 = 0; i < entries && !io.isEnd(); i++) {
+    const count = @cast<i32>(io.be32())
+    const offset = @cast<i32>(io.be32())
+    if (count <= 0) continue
+    try append(&mut t.ctts, { .count = @cast<u32>(count), .offset = offset })
+    if (i + 2 < entries) updateShift(t, offset)
+  }
+  t.cttsCount = @cast<u32>(t.ctts.len())
+  return endOfTable(io)
+}
+
+/// `mov_read_sgpd`: which kinds of units HEVC starts with again.
+pub fn readGroupDescriptions(m: &mut Mov, _file: &mut Container, io: &mut Reader, atom: Atom) -> Result<void, Error> {
+  if (m.tracks.len() == 0) return .Ok()
+  const t = m.track(m.newest())
+  const version = io.byte()
+  _ = io.be24()
+  if (io.le32() != tag("sync")) return .Ok()
+  const usual = version >= 1 ? io.be32() : 0
+  if (version >= 2) _ = io.be32()
+  const entries = io.be32()
+  if (entries > atom.size) return .Err(.InvalidData)
+  t.sgpdSync.clear()
+  try checkSize(entries, 1)
+  for (var i: u32 = 0; i < entries && !io.isEnd(); i++) {
+    var length = usual
+    if (version >= 1 && usual == 0) length = io.be32()
+    try append(&mut t.sgpdSync, @cast<u8>(io.byte() & 0x3F))
+    length -= 1
+    skip(io, length)
+  }
+  return endOfTable(io)
+}
+
+/// `mov_read_sbgp`.
+pub fn readGroups(m: &mut Mov, _file: &mut Container, io: &mut Reader, _atom: Atom) -> Result<void, Error> {
+  if (m.tracks.len() == 0) return .Ok()
+  const t = m.track(m.newest())
+  const version = io.byte()
+  _ = io.be24()
+  const kind = io.le32()
+  if (kind != tag("rap ") && kind != tag("sync")) return .Ok()
+  const table = kind == tag("sync") ? &mut t.syncGroups : &mut t.rapGroups
+  if (version == 1) _ = io.be32()
+  const entries = io.be32()
+  if (entries == 0) return .Ok()
+  table.clear()
+  try checkSize(entries, 8)
+  for (var i: u32 = 0; i < entries && !io.isEnd(); i++) try append(table, { .count = io.be32(), .value = io.be32() })
+  return endOfTable(io)
+}
+
+/// `mov_read_elst`: which parts of the track are shown.
+pub fn readEdits(m: &mut Mov, _file: &mut Container, io: &mut Reader, atom: Atom) -> Result<void, Error> {
+  if (m.tracks.len() == 0 || m.options.ignoreEditlist) return .Ok()
+  const isStrict = m.isStrict
+  const t = m.track(m.newest())
+  const version = io.byte()
+  _ = io.be24()
+  var count = @cast<i32>(io.be32())
+  var left = atom.size - 8
+  const each: i64 = version == 1 ? 20 : 12
+  if (left != count * each) {
+    if (isStrict) return .Err(.InvalidData)
+    count = @cast<i32>(left / each)
+  }
+  if (count == 0) return .Ok()
+  t.edits.clear()
+  if (count < 0) return .Err(.OutOfMemory)
+  try checkSize(count, 24)
+  for (var i: i32 = 0; i < count && left > 0 && !io.isEnd(); i++) {
+    var duration: i64 = 0
+    var time: i64 = 0
+    if (version == 1) {
+      duration = @cast<i64>(io.be64())
+      time = @cast<i64>(io.be64())
+    } else {
+      duration = io.be32()
+      time = @cast<i32>(io.be32())
+    }
+    left -= each
+    const rate = @cast<f32>(@cast<f64>(io.be32()) / 65536.0)
+    if (time < 0 && time != -1 && isStrict || duration < 0) return .Err(.InvalidData)
+    try append(&mut t.edits, { .duration = duration, .time = time, .rate = rate })
+  }
+  return .Ok()
+}
+
+/// `mov_read_dref`: other files that have the samples. All that counts here is whether an entry has a path.
+pub fn readReferences(m: &mut Mov, _file: &mut Container, io: &mut Reader, atom: Atom) -> Result<void, Error> {
+  if (m.tracks.len() == 0) return .Ok()
+  const t = m.track(m.newest())
+  _ = io.be32()
+  var entries = @cast<i32>(io.be32())
+  if (entries <= 0 || entries > (atom.size - 1) / 12 + 1) return .Err(.InvalidData)
+  t.drefPaths.clear()
+  for (var i: i32 = 0; i < entries; i++) {
+    const size = io.be32()
+    var next = @cast<i64>(io.position())
+    if (size < 12 || next < 0 || next > I64_MAX - size) return .Err(.InvalidData)
+    next += size - 4
+    const kind = io.le32()
+    _ = io.be32()
+    if (kind == tag("alis") && size > 150) {
+      // The names of the volume and of the file, and how far up and down the path goes.
+      var name: [63]u8 = {}
+      io.skip(11)
+      try readAll(io, name[..27])
+      io.skip(13)
+      try readAll(io, name[..])
+      io.skip(36)
+      var hasPath = false
+      var what: i16 = 0
+      while (what != -1 && @cast<i64>(io.position()) < next) {
+        if (io.isEnd()) return .Err(.EndOfFile)
+        what = @cast<i16>(@cast<u16>(io.be16()))
+        var n = io.be16()
+        n = n + (n & 1) & 0xFFFF
+        if (what == 2 || what == 0) {
+          var part: [256]u8 = {}
+          for (var left: usize = n; left > 0;) {
+            const now: usize = left < 256 ? left : 256
+            try readAll(io, part[..now])
+            left -= now
+          }
+          if (what == 2) hasPath = true
+        } else io.skip(n)
+      }
+      if (hasPath) try append(&mut t.drefPaths, i)
+    } else {
+      entries--
+      i--
+    }
+    seekTo(io, next)
+  }
+  return .Ok()
+}

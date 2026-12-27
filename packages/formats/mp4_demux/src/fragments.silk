@@ -1,0 +1,408 @@
+/*
+ * MOV demuxer
+ * Copyright (c) 2001 Fabrice Bellard
+ * Copyright (c) 2009 Baptiste Coudurier <baptiste dot coudurier at gmail dot com>
+ *
+ * first version by Francois Revol <revol@free.fr>
+ * seek function by Gael Chardon <gael.dev@4now.net>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/mov.c (FFmpeg 9.1): fragments and the index of them.
+import av_core {
+  Container, Error, IndexEntry, NO_TIME, noMemory, rawTime, Reader, rescale, rescaleTime, Rounding, saturatingAdd, someTime, tag
+}
+import index { saturatingSub }
+import state {
+  append, Atom, FragmentItem, FragmentStream, I64_MAX, INT_MAX, Mov, seekTo, TimeToSample, TrackExtends, UINT_MAX
+}
+import std.collections.vec { Vec }
+import tables { updateShift }
+
+const MFRA_DTS: i32 = 1
+const MFRA_PTS: i32 = 2
+
+/// `update_frag_index`: the fragment that starts at `offset`, which is added when it is new. -1 is one that cannot be added.
+fn findFragment(m: &mut Mov, offset: i64) -> Result<i32, Error> {
+  const at = m.fragments.search(offset)
+  const place = @cast<usize>(at)
+  if (place < m.fragments.items.len() && m.fragments.items.asSlice()[place].moofOffset == offset) return .Ok(at)
+  const r = m.a.asAllocRef()
+  var streams = Vec<FragmentStream>.new(r)
+  _ = try (streams.reserve(m.tracks.len()) |> Result.mapErr(noMemory))
+  for (var i: usize = 0; i < m.tracks.len(); i++) {
+    const id = m.track(@cast<u32>(i)).id
+    if (id < 0) return .Ok(-1)
+    try append(&mut streams, {
+      .id = id, .sidxPts = NO_TIME, .firstTfraPts = NO_TIME, .tfdtDts = NO_TIME, .nextTrunDts = NO_TIME, .indexBase = -1, .indexEntry = -1,
+      .encryption = .None, .stsdId = -1
+    })
+  }
+  const item: FragmentItem = { .moofOffset = offset, .headersRead = false, .current = 0, .streams = streams }
+  _ = try (m.fragments.items.insert(place, item) |> Result.mapErr(noMemory))
+  if (at <= m.fragments.current) m.fragments.current++
+  return .Ok(at)
+}
+
+/// The stream of a track by its number.
+fn streamOf(m: &mut Mov, id: u32) -> Option<u32> {
+  for (var i: u32 = 0; i < m.tracks.len(); i++) if (@cast<u32>(m.track(i).id) == id) return .Some(i)
+  return .None
+}
+
+/// `mov_read_moof`.
+pub fn readFragment(m: &mut Mov, file: &mut Container, io: &mut Reader, atom: Atom) -> Result<void, Error> {
+  m.fragment.hasTfhd = false
+  if (!m.hasLookedForMfra && m.options.useMfraFor > 0) {
+    m.hasLookedForMfra = true
+    if (io.isSeekable()) _ = readRandomAccess(m, io)
+  }
+  m.fragment.moofOffset = io.position() - 8
+  m.fragment.implicitOffset = m.fragment.moofOffset
+  m.fragments.current = try findFragment(m, @cast<i64>(m.fragment.moofOffset))
+  const f = m.readBoxes
+  return f(m, file, io, atom)
+}
+
+/// `mov_read_tfhd`.
+pub fn readFragmentHeader(m: &mut Mov, _file: &mut Container, io: &mut Reader, _atom: Atom) -> Result<void, Error> {
+  _ = io.byte()
+  const flags = io.be24()
+  const id = io.be32()
+  if (id == 0) return .Err(.InvalidData)
+  const all = m.trex.asSlice()
+  var at: usize = 0
+  while (at < all.len && all[at].trackId != id) at++
+  if (at == all.len) return .Ok()
+  const usual = all[at]
+  m.fragments.select(@cast<i32>(id))
+  const g = &mut m.fragment
+  g.hasTfhd = true
+  g.trackId = id
+  g.baseOffset = (flags & 1) != 0 ? io.be64() : (flags & 0x20000) != 0 ? g.moofOffset : g.implicitOffset
+  g.stsdId = (flags & 2) != 0 ? io.be32() : usual.stsdId
+  g.duration = (flags & 8) != 0 ? io.be32() : usual.duration
+  g.size = (flags & 0x10) != 0 ? io.be32() : usual.size
+  g.flags = (flags & 0x20) != 0 ? io.be32() : usual.flags
+  if let .Some(i) = m.fragments.selected() {
+    i.nextTrunDts = NO_TIME
+    i.stsdId = @cast<i32>(g.stsdId)
+  }
+  return .Ok()
+}
+
+/// `mov_read_trex`.
+pub fn readExtends(m: &mut Mov, file: &mut Container, io: &mut Reader, _atom: Atom) -> Result<void, Error> {
+  file.duration = .None
+  _ = io.be32()
+  const t: TrackExtends = {
+    .trackId = io.be32(), .stsdId = io.be32(), .duration = io.be32(), .size = io.be32(), .flags = io.be32()
+  }
+  return append(&mut m.trex, t)
+}
+
+/// Whether a fragment with this description is not for the stream of the track: other descriptions are streams of their own, or none.
+fn isForOther(m: &mut Mov, i: u32) -> bool {
+  const wanted = @cast<i32>(m.fragment.stsdId)
+  const t = m.track(i)
+  return t.pseudoStream + 1 != wanted && t.pseudoStream != -1
+}
+
+/// `mov_read_tfdt`.
+pub fn readDecodeTime(m: &mut Mov, _file: &mut Container, io: &mut Reader, _atom: Atom) -> Result<void, Error> {
+  const i = match streamOf(m, m.fragment.trackId) { .Some(i) => i, .None => { return .Ok() }, }
+  if (isForOther(m, i)) return .Ok()
+  const version = io.byte()
+  _ = io.be24()
+  const time = version != 0 ? @cast<i64>(io.be64()) : @cast<i64>(io.be32())
+  if let .Some(f) = m.fragments.selected() { f.tfdtDts = time }
+  m.track(i).trackEnd = time
+  return .Ok()
+}
+
+/// Where the first sample of a `trun` is: its time, or the time when it is shown.
+fn startOfRun(m: &mut Mov, i: u32, pts: &mut i64) -> i64 {
+  const use = m.options.useMfraFor
+  const usesTfdt = m.options.useTfdt
+  const offset = m.track(i).timeOffset
+  const end = m.track(i).trackEnd
+  const f = match m.fragments.selected() { .Some(f) => f, .None => { return saturatingSub(end, offset) }, }
+  if (f.nextTrunDts != NO_TIME) return saturatingSub(f.nextTrunDts, offset)
+  if (f.firstTfraPts != NO_TIME && use == MFRA_PTS) {
+    *pts = f.firstTfraPts
+    return 0
+  }
+  if (f.firstTfraPts != NO_TIME && use == MFRA_DTS) return f.firstTfraPts
+  const hasTfdt = f.tfdtDts != NO_TIME
+  const hasSidx = f.sidxPts != NO_TIME
+  if (hasTfdt && (usesTfdt || !hasSidx)) return saturatingSub(f.tfdtDts, offset)
+  if (hasSidx) return f.sidxPts
+  return saturatingSub(end, offset)
+}
+
+/// `mov_read_trun`: samples of a fragment. They go behind those of the fragments before it.
+pub fn readRun(m: &mut Mov, file: &mut Container, io: &mut Reader, atom: Atom) -> Result<void, Error> {
+  if (!m.fragment.hasTfhd) return .Err(.InvalidData)
+  const g = m.fragment
+  const i = match streamOf(m, g.trackId) { .Some(i) => i, .None => { return .Ok() }, }
+  if (isForOther(m, i)) return .Ok()
+  const a = m.a
+  const s = file.stream(i)
+  const old = s.index.entries().len
+  var at = old
+  var next = -1i32
+  for (var k = m.fragments.current + 1; k < m.fragments.items.len(); k++) {
+    if (k < 0) continue
+    if let .Some(e) = m.fragments.find(k, @cast<i32>(g.trackId)) {
+      const entry = m.fragments.at(k, e).indexEntry
+      if (entry >= 0) {
+        next = k
+        at = @cast<usize>(entry)
+        break
+      }
+    }
+  }
+  if (at > old) at = old
+  _ = io.byte()
+  const flags = io.be24()
+  var count = io.be32()
+  if (count != 0 && g.size == 0 && (flags & 0x200) == 0) return .Err(.InvalidData)
+  if (@cast<i64>(count) + @cast<i64>(m.track(i).tts.len()) >= UINT_MAX / 12) return .Err(.InvalidData)
+  const hasOffset = (flags & 1) != 0
+  const dataOffset = hasOffset ? @cast<i32>(io.be32()) : 0i32
+  const hasFirst = (flags & 4) != 0
+  const firstFlags = hasFirst ? io.be32() : g.flags
+  var entrySize: i64 = 0
+  for (var b: u32 = 0x100; b <= 0x800; b <<= 1) if ((flags & b) != 0) entrySize += 4
+  const fileSize = m.track(i).isElsewhere ? -1i64 : m.fileSize
+  var most = fileSize > 0 ? fileSize - @cast<i64>(old) : I64_MAX
+  if (entrySize != 0) {
+    const size = match io.size() { .Some(n) => @cast<i64>(n), .None => -1i64, }
+    const here = @cast<i64>(io.position())
+    var left = atom.size - 8 - (hasOffset ? 4 : 0) - (hasFirst ? 4 : 0)
+    if (size >= here && size - here < left) left = size - here
+    if (left / entrySize < most) most = left / entrySize
+  }
+  if (count > most) return .Err(.InvalidData)
+  var pts = NO_TIME
+  var dts = startOfRun(m, i, &mut pts)
+  var offset = @cast<i64>(g.baseOffset + @cast<u64>(@cast<i64>(dataOffset)))
+  if (@cast<i64>(old) + count >= UINT_MAX / 24) count = @cast<u32>(UINT_MAX / 24 - @cast<i64>(old))
+  if (count == 0) return .Ok()
+  if ((@cast<i64>(old) + count) * 24 > INT_MAX) return .Err(.OutOfMemory)
+  const maxDelta = m.options.maxSttsDelta
+  // C makes room for all samples that are promised, and takes back what the file does not have.
+  var entries = Vec<IndexEntry>.new(a.asAllocRef())
+  var times = Vec<TimeToSample>.new(a.asAllocRef())
+  var before = at > 0 ? s.index.entries()[at - 1].time : NO_TIME
+  const isAhead = before != NO_TIME
+  var distance: u32 = 0
+  var isBroken = false
+  const t = m.track(i)
+  if (!isAhead) before = NO_TIME
+  for (var k: u32 = 0; k < count && !io.isEnd(); k++) {
+    var duration = (flags & 0x100) != 0 ? io.be32() : g.duration
+    const size = (flags & 0x200) != 0 ? io.be32() : g.size
+    const own = (flags & 0x400) != 0 ? io.be32() : k != 0 ? g.flags : firstFlags
+    const shift = (flags & 0x800) != 0 ? io.be32() : 0u32
+    if (duration > maxDelta) duration = 1
+    updateShift(t, @cast<i32>(shift))
+    if (pts != NO_TIME) {
+      dts = saturatingSub(pts, t.dtsShift)
+      dts = saturatingSub(dts, (flags & 0x800) != 0 ? shift : t.timeOffset)
+      pts = NO_TIME
+    }
+    const isKey = (own & 0x1010000) == 0
+    if (isKey) distance = 0
+    try append(&mut entries, {
+      .position = offset, .time = dts, .size = size, .distance = @cast<i32>(distance), .isKey = isKey, .isDiscard = before >= dts
+    })
+    try append(&mut times, { .count = 1, .duration = duration, .offset = @cast<i32>(shift) })
+    distance++
+    if (dts > I64_MAX - duration) {
+      isBroken = true
+      break
+    }
+    dts += duration
+    offset = @cast<i64>(@cast<u64>(offset) + size)
+    t.dataSize += size
+    if (duration <= I64_MAX - t.rateDuration && t.rateFrames < INT_MAX) {
+      t.rateDuration += duration
+      t.rateFrames++
+    }
+  }
+  const added = entries.len()
+  if (t.tts.len() < old) _ = try (t.tts.pushRepeated({ .count = 0, .duration = 0, .offset = 0 }, old - t.tts.len()) |> Result.mapErr(noMemory))
+  const index = try s.index.own(a)
+  try insertAll(index, at, entries.asSlice())
+  try insertAll(&mut t.tts, at, times.asSlice())
+  if (@cast<i64>(at) < t.currentSample) t.currentSample += @cast<i32>(added)
+  t.sttsCount = @cast<u32>(index.len())
+  if ((flags & 0x800) != 0) t.cttsCount = t.sttsCount
+  const all = index.asMutSlice()
+  if (!isBroken) {
+    var last = at + added > 0 ? all[at + added - 1].time : NO_TIME
+    for (var k = at + added; k < all.len && last >= all[k].time; k++) all[k].isDiscard = true
+  }
+  const end = saturatingAdd(dts, t.timeOffset)
+  if let .Some(f) = m.fragments.selected() {
+    f.indexEntry = @cast<i32>(at)
+    if (f.indexBase < 0) f.indexBase = @cast<i32>(at)
+    if (!isBroken) f.nextTrunDts = end
+  }
+  if (isBroken) return .Err(.InvalidData)
+  // `fix_frag_index_entries`.
+  if (next >= 0) for (var k = next; k < m.fragments.items.len(); k++) if let .Some(e) = m.fragments.find(k, @cast<i32>(g.trackId)) {
+    const f = m.fragments.at(k, e)
+    if (f.indexEntry >= 0) f.indexEntry += @cast<i32>(added)
+  }
+  if (io.isEnd()) return .Err(.EndOfFile)
+  m.fragment.implicitOffset = @cast<u64>(offset)
+  m.track(i).trackEnd = end
+  if (rawTime(s.duration) < end) s.duration = someTime(end)
+  return .Ok()
+}
+
+fn insertAll<T>(to: &mut Vec<T>, at: usize, what: &[T]) -> Result<void, Error> {
+  const old = to.len()
+  _ = try (to.pushSlice(what) |> Result.mapErr(noMemory))
+  if (at < old) {
+    const all = to.asMutSlice()
+    for (var i = old; i > at; i--) all[i - 1 + what.len] = all[i - 1]
+    for (var i: usize = 0; i < what.len; i++) all[at + i] = what[i]
+  }
+  return .Ok()
+}
+
+/// `mov_read_sidx`: where the fragments are.
+pub fn readSegmentIndex(m: &mut Mov, file: &mut Container, io: &mut Reader, atom: Atom) -> Result<void, Error> {
+  var offset = saturatingAdd(@cast<i64>(io.position()), atom.size)
+  const version = io.byte()
+  if (version > 1) return .Ok()
+  _ = io.be24()
+  const id = io.be32()
+  const i = match streamOf(m, id) { .Some(i) => i, .None => { return .Ok() }, }
+  const scale = @cast<i32>(io.be32())
+  if (scale <= 0) return .Err(.InvalidData)
+  var pts = version == 0 ? @cast<i64>(io.be32()) : @cast<i64>(io.be64())
+  const more = version == 0 ? @cast<i64>(io.be32()) : @cast<i64>(io.be64())
+  if (saturatingAdd(offset, more) != @cast<i64>(@cast<u64>(offset) + @cast<u64>(more))) return .Err(.InvalidData)
+  offset += more
+  _ = io.be16()
+  const count = io.be16()
+  if (count == 0) return .Err(.InvalidData)
+  const unit = file.stream(i).timeUnit
+  for (var k: u32 = 0; k < count; k++) {
+    const size = io.be32()
+    const duration = io.be32()
+    if ((size & 0x80000000) != 0) return .Err(.PatchWelcome)
+    _ = io.be32()
+    const time = rawTime(rescaleTime(pts, { 1, scale }, unit, .NearInf))
+    const f = try findFragment(m, offset)
+    if let .Some(e) = m.fragments.find(f, @cast<i32>(id)) { m.fragments.at(f, e).sidxPts = time }
+    if (offset > I64_MAX - size || pts > I64_MAX - duration) return .Err(.InvalidData)
+    offset += size
+    pts += duration
+  }
+  file.stream(i).duration = someTime(pts)
+  m.track(i).trackEnd = pts
+  m.track(i).hasSidx = true
+  const fileSize = match io.size() { .Some(n) => @cast<i64>(n), .None => -1i64, }
+  var isComplete = offset == fileSize
+  if (!isComplete && io.isSeekable() && fileSize > 0) {
+    if (!m.hasMfraSize) {
+      const here = io.position()
+      if (fileSize < 4) return .Err(.InvalidArgument)
+      seekTo(io, fileSize - 4)
+      m.mfraSize = io.be32()
+      m.hasMfraSize = true
+      io.seek(here)
+    }
+    if (offset == fileSize - m.mfraSize) isComplete = true
+  }
+  if (!isComplete) return .Ok()
+  if let .Some(ref) = streamWithSidx(m) {
+    const duration = rawTime(file.stream(ref).duration)
+    const refScale = m.track(ref).timeScale
+    for (var k: u32 = 0; k < m.tracks.len(); k++) if (!m.track(k).hasSidx) {
+      const own = rescale(duration, m.track(k).timeScale, refScale, .NearInf)
+      file.stream(k).duration = own
+      m.track(k).trackEnd = rawTime(own)
+    }
+  }
+  if (more == 0) m.fragments.isComplete = true
+  return .Ok()
+}
+
+/// The first stream that a `sidx` gives a time for.
+fn streamWithSidx(m: &Mov) -> Option<u32> {
+  const all = m.fragments.items.asSlice()
+  for (var i: usize = 0; i < all.len; i++) {
+    const streams = all[i].streams.asSlice()
+    for (var j: usize = 0; j < streams.len; j++) if (streams[j].sidxPts != NO_TIME) return .Some(@cast<u32>(j))
+  }
+  return .None
+}
+
+/// `read_tfra`. The answer is whether there was one.
+fn readFragmentTable(m: &mut Mov, io: &mut Reader) -> Result<bool, Error> {
+  const start = @cast<i64>(io.position())
+  const size = io.be32()
+  if (io.be32() != 0x74667261) return .Ok(false)
+  if (size < 24) return .Err(.InvalidData)
+  const version = io.byte()
+  _ = io.be24()
+  const id = io.be32()
+  const fields = io.be32()
+  const count = io.be32()
+  for (var i: u32 = 0; i < count; i++) {
+    if (io.isEnd()) return .Err(.InvalidData)
+    const time = version == 1 ? @cast<i64>(io.be64()) : @cast<i64>(io.be32())
+    const offset = version == 1 ? @cast<i64>(io.be64()) : @cast<i64>(io.be32())
+    const f = try findFragment(m, offset)
+    if let .Some(e) = m.fragments.find(f, @cast<i32>(id)) {
+      const s = m.fragments.at(f, e)
+      if (s.firstTfraPts == NO_TIME) s.firstTfraPts = time
+    }
+    io.skip((fields >> 4 & 3) + (fields >> 2 & 3) + (fields & 3) + 3)
+  }
+  seekTo(io, start + size)
+  return .Ok(true)
+}
+
+/// `mov_read_mfra`: the table at the end of the file with where fragments are.
+fn readRandomAccess(m: &mut Mov, io: &mut Reader) -> Result<void, Error> {
+  const here = io.position()
+  const r = readTables(m, io)
+  io.seek(here)
+  return r
+}
+
+fn readTables(m: &mut Mov, io: &mut Reader) -> Result<void, Error> {
+  const fileSize = match io.size() { .Some(n) => @cast<i64>(n), .None => { return .Err(.NotSeekable) }, }
+  if (fileSize < 4) return .Err(.InvalidArgument)
+  seekTo(io, fileSize - 4)
+  m.mfraSize = io.be32()
+  m.hasMfraSize = true
+  if (m.mfraSize == 0 || m.mfraSize > fileSize) return .Err(.InvalidData)
+  io.seek(io.position() - m.mfraSize)
+  if (io.be32() != m.mfraSize || io.be32() != 0x6D667261) return .Err(.InvalidData)
+  while (try readFragmentTable(m, io)) {}
+  m.fragments.isComplete = true
+  return .Ok()
+}

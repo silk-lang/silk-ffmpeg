@@ -1,0 +1,574 @@
+/*
+ * MOV demuxer
+ * Copyright (c) 2001 Fabrice Bellard
+ * Copyright (c) 2009 Baptiste Coudurier <baptiste dot coudurier at gmail dot com>
+ *
+ * first version by Francois Revol <revol@free.fr>
+ * seek function by Gael Chardon <gael.dev@4now.net>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/mov.c (FFmpeg 9.1): opening a file, packets and seeking.
+import audible { openAudible }
+import av_core {
+  AnyDemuxer, Buffer, CodecId, Container, copyBytes, DEMUXER_NO_BYTE_SEEK, DEMUXER_SEEKS_TO_PTS, DEMUXER_SHOWS_IDS, Demuxer, DemuxerDesc,
+  DETECT_EXPLODE, Env, Error, FileOpening, matrixToBytes, NO_TIME, noMemory, Packet, PACKET_DISCARD, PACKET_DISPOSABLE, PACKET_KEY, PacketSides,
+  Rational, rawTime, Reader, reduce, rescale, rescaleTime, saturatingAdd, SeekMode, setOptions, someTime, tag
+}
+import av_demux { setRate }
+import av_tags { readReplayGain }
+import boxes { readBoxes }
+import chapters { readCameraTime, readChapters, readTimecode }
+import encryption { openPacket }
+import groups { groupDolbyVision, groupLcevc, groupReferences, groupTimecodes }
+import headers { fixTimeScale }
+import index { nextSample, previousSample, setSample }
+import options { newOptions, OPTIONS, probe }
+import palette { PALETTE_BYTES, paletteText }
+import state { append, I64_MAX, INT_MAX, Mov, MovOptions, seekTo, Track }
+import std.collections.vec { Vec }
+import std.mem.ops { take }
+import tables { samplesOfRun }
+import text { be32 }
+
+const SECOND: i64 = 1000000
+
+/// `MOVContext` as the driver sees it.
+pub owned struct MovDemuxer { m: Mov }
+
+/// `mov_read_header`.
+fn open(env: &Env, io: &mut Reader, o: &mut FileOpening) -> Result<AnyDemuxer, Error> {
+  var given = newOptions()
+  try setOptions<MovOptions>(env.alloc, &mut given, OPTIONS[..], o.options)
+  var m = Mov.new(env.alloc, given, readBoxes)
+  m.explodes = (o.detect & DETECT_EXPLODE) != 0
+  m.isStrict = o.compliance >= 1
+  m.mostStreams = o.mostStreams
+  m.ignoresIndex = o.ignoresIndex
+  const size = io.size()
+  if let .Some(n) = size { m.fileSize = @cast<i64>(n) }
+  const isSeekable = match size { .Some(_) => true, .None => false, }
+  const file = &mut *o.file
+  while (true) {
+    if (m.moovRetry) io.seek(0)
+    try readBoxes(&mut m, file, io, { .kind = tag("root"), .size = isSeekable ? m.fileSize : I64_MAX })
+    // An unfinished file can have its movie in a box that is free.
+    if (!isSeekable || m.hasMoov || m.hasIloc && m.hasIinf || m.moovRetry) break
+    m.moovRetry = true
+  }
+  if (!m.hasMoov && !m.hasIloc && !m.hasIinf) return .Err(.InvalidData)
+  m.hasIloc = true
+  m.hasIinf = true
+  if (isSeekable) {
+    if (m.chapterTracks.len() != 0 && !m.options.ignoreChapters) try readChapters(&mut m, file, io)
+    for (var i: u32 = 0; i < file.streams.len(); i++) {
+      const name = file.stream(i).params.tag
+      if (name == tag("tmcd")) try readTimecode(&mut m, file, io, i)
+      else if (name == tag("rtmd")) try readCameraTime(&mut m, file, io, i)
+    }
+  }
+  try groupReferences(&mut m, file)
+  try groupTimecodes(&mut m, file)
+  try groupLcevc(&mut m, file)
+  try groupDolbyVision(&mut m, file)
+  for (var i: u32 = 0; i < file.streams.len(); i++) try finishStream(&mut m, file, i)
+  if (m.trex.len() != 0 || m.options.useMfraFor > 0) try setBitRates(&mut m, file)
+  for (var i: u32 = 0; i < m.bitrates.len() && i < file.streams.len(); i++) {
+    const rate = m.bitrates.asSlice()[i]
+    if (rate != 0) file.stream(i).params.bitRate = rate
+  }
+  for (var i: u32 = 0; i < file.streams.len(); i++) try addSides(&mut m, file, i)
+  const all = m.fragments.items.asMutSlice()
+  for (var i: usize = 0; i < all.len; i++) if (@cast<u64>(all[i].moofOffset) <= m.fragment.moofOffset) all[i].headersRead = true
+  const state: MovDemuxer = { m }
+  return AnyDemuxer.new<MovDemuxer>(env.alloc, state)
+}
+
+/// What the header of a stream needs when all boxes are read.
+fn finishStream(m: &mut Mov, file: &mut Container, i: u32) -> Result<void, Error> {
+  const a = m.a
+  const movieScale = m.timeScale
+  const isOldHandbrake = m.handbrake != 0 && m.handbrake <= 10002
+  const t = m.track(i)
+  const s = file.stream(i)
+  fixTimeScale(movieScale, t)
+  const runs = t.stsc.asSlice()
+  if (runs.len != 0 && t.extradata.len() != 0 && runs[0].id > 1 && runs[0].id <= t.stsdCount) {
+    t.lastStsd = runs[0].id - 1
+    s.params.extradata = shared(t, t.lastStsd)
+  }
+  const p = &mut s.params
+  if (p.kind == .Audio && p.codec == CodecId.Aac) s.skip.now = p.initialPadding
+  if (p.kind == .Video && t.rateFrames > 0 && t.rateDuration > 0) {
+    s.averageRate = reduce(@cast<i64>(t.timeScale) * t.rateFrames, t.rateDuration, INT_MAX).value
+  }
+  if (p.kind == .Subtitle) {
+    if (@cast<i32>(p.width) <= 0 || @cast<i32>(p.height) <= 0) {
+      p.width = @cast<u32>(t.width)
+      p.height = @cast<u32>(t.height)
+    }
+    if (p.codec == CodecId.DvdSubtitle) if let .Some(colors) = &p.extradata {
+      if (colors.len() == PALETTE_BYTES) p.extradata = .Some(try paletteText(a, colors.bytes()))
+    }
+  }
+  if (isOldHandbrake && p.codec == CodecId.Mp3) s.parsing = .Full
+  return .Ok()
+}
+
+/// The extradata of a description.
+fn shared(t: &Track, i: i32) -> Option<Buffer> {
+  const all = t.extradata.asSlice()
+  if (i < 0 || i >= all.len) return .None
+  if let .Some(b) = &all[@cast<usize>(i)] { if (b.len() != 0) return .Some(b.share()) }
+  return .None
+}
+
+fn setBitRates(m: &mut Mov, file: &mut Container) -> Result<void, Error> {
+  const explodes = m.explodes
+  for (var i: u32 = 0; i < file.streams.len(); i++) {
+    const t = m.track(i)
+    if (t.rateDuration <= 0) continue
+    var rate = rawTime(rescale(t.dataSize, @cast<i64>(t.timeScale) * 8, t.rateDuration, .NearInf))
+    if (rate == NO_TIME) {
+      file.stream(i).params.bitRate = 0
+      if (explodes) return .Err(.InvalidData)
+      rate = 0
+    }
+    file.stream(i).params.bitRate = rate
+  }
+  return .Ok()
+}
+
+/// The rate that the times of fragments have, and side data. A stream has them only when it is sound or pictures.
+fn addSides(m: &mut Mov, file: &mut Container, i: u32) -> Result<void, Error> {
+  const a = m.a
+  const names = file.metadata.share()
+  const t = m.track(i)
+  const s = file.stream(i)
+  const unit = s.timeUnit
+  // `tb_unreliable`, which knows no codec yet.
+  setRate(unit.den >= 101 * @cast<i64>(unit.num) || unit.den < 5 * @cast<i64>(unit.num), s, &mut t.rate)
+  if (s.params.kind == .Audio) return readReplayGain(a, s, &names)
+  if (s.params.kind != .Video) return .Ok()
+  const side = &mut s.params.side
+  if let .Some(v) = &t.matrix { try side.setBytes(a, .Displaymatrix, matrixToBytes(v).asBytes()) }
+  if let .Some(v) = t.stereo { try side.setBytes(a, .Stereo3d, v.toBytes().asBytes()) }
+  if let .Some(v) = t.spherical { try side.setBytes(a, .Spherical, v.toBytes().asBytes()) }
+  if let .Some(v) = t.mastering { try side.setBytes(a, .MasteringDisplayMetadata, v.toBytes().asBytes()) }
+  if let .Some(v) = t.light { try side.setBytes(a, .ContentLightLevel, v.toBytes().asBytes()) }
+  if let .Some(v) = t.ambient { try side.setBytes(a, .AmbientViewingEnvironment, v.toBytes().asBytes()) }
+  return .Ok()
+}
+
+/// `size` of `AVIndexEntry`, which has 30 bits with a sign.
+fn signedSize(size: u32) -> i64 { return @cast<i64>(@cast<i32>(size << 2) >> 2) }
+
+/// `mov_find_next_sample`: the stream whose turn it is. The times decide, but from a pipe, and when they are close, the places do.
+fn findNext(m: &mut Mov, file: &Container, isSeekable: bool) -> Option<u32> {
+  const isInterleaved = m.options.interleavedRead
+  const byPlace = !isInterleaved || !isSeekable
+  const all = file.streams.asSlice()
+  var found: Option<u32> = .None
+  var bestTime = I64_MAX
+  var bestPlace: i64 = 0
+  for (var i: u32 = 0; i < all.len; i++) {
+    const t = m.track(i)
+    const entries = all[i].index.entries()
+    if (t.isElsewhere || t.currentSample >= entries.len) continue
+    const e = entries[@cast<usize>(t.currentSample)]
+    const time = rawTime(rescale(e.time, SECOND, t.timeScale, .NearInf))
+    const gap = bestTime > time ? @cast<u64>(bestTime) - @cast<u64>(time) : @cast<u64>(time) - @cast<u64>(bestTime)
+    const isFirst = match found { .None => true, .Some(_) => false, }
+    if (isFirst || byPlace && e.position < bestPlace ||
+      isSeekable && time != NO_TIME && (gap <= @cast<u64>(SECOND) && e.position < bestPlace || gap > @cast<u64>(SECOND) && time < bestTime && isInterleaved)) {
+      found = .Some(i)
+      bestTime = time
+      bestPlace = e.position
+    }
+  }
+  return found
+}
+
+/// `mov_switch_root`: reads the boxes at `target`, or of the fragment `index`. `EndOfFile` when there is nothing more.
+fn switchRoot(m: &mut Mov, file: &mut Container, io: &mut Reader, target: i64, index: i32) -> Result<void, Error> {
+  var to = target
+  var i = index
+  const count = @cast<i32>(m.fragments.items.len())
+  if (i >= 0 && i < count) to = m.fragments.items.asSlice()[@cast<usize>(i)].moofOffset
+  if (to >= 0 && !goTo(io, to)) return .Err(.InvalidData)
+  m.nextRootAtom = 0
+  if (i < 0 && to >= 0 || i >= count) i = m.fragments.search(to)
+  if (i >= 0 && i < count) {
+    const items = m.fragments.items.asMutSlice()
+    const at = @cast<usize>(i)
+    if (items[at].moofOffset == to) {
+      if (at + 1 < items.len) m.nextRootAtom = items[at + 1].moofOffset
+      if (items[at].headersRead) return .Ok()
+      items[at].headersRead = true
+    }
+  }
+  m.hasMdat = false
+  m.pssh = .None
+  try readBoxes(m, file, io, { .kind = tag("root"), .size = I64_MAX })
+  return io.isEnd() ? .Err(.EndOfFile) : .Ok()
+}
+
+/// `avio_seek`, and whether it got there.
+fn goTo(io: &mut Reader, to: i64) -> bool {
+  return to >= 0 && io.trySeek(@cast<u64>(to)) && io.position() == @cast<u64>(to)
+}
+
+/// `get_eia608_packet`: the pairs of bytes in `cdat` and `cdt2` with a head for each, as in CEA-708. A packet that is wrong is an error.
+fn readCaptions(m: &Mov, io: &mut Reader, size: i64) -> Result<Packet, Error> {
+  if (size < 10) return .Err(.InvalidData)
+  var out = Vec<u8>.new(m.a.asAllocRef())
+  var left = size
+  var isWrong = false
+  while (left >= 10) {
+    const all = io.be32()
+    const kind = io.le32()
+    const n: i64 = all - 8
+    const field: u8 = kind == tag("cdat") ? 1 : kind == tag("cdt2") ? 2 : 0
+    left -= 8
+    if (n < 2 || n > left || n % 2 != 0) {
+      isWrong = true
+      break
+    }
+    left -= n
+    if (field == 0) {
+      io.skip(@cast<u64>(n))
+      continue
+    }
+    for (var i: i64 = 0; i < n; i += 2) {
+      try append<u8>(&mut out, 0xFCu8 | (field - 1))
+      try append(&mut out, @cast<u8>(io.byte()))
+      try append(&mut out, @cast<u8>(io.byte()))
+      // C goes on with zeros behind the end.
+      if (io.isEnd()) break
+    }
+  }
+  if (left > 0) io.skip(@cast<u64>(left))
+  if (isWrong) return .Err(.InvalidData)
+  return .Ok(Packet.over(try Buffer.from(m.a, out.asSlice())))
+}
+
+/// `ff_mpa_check_header`.
+fn isMpegSound(h: u32) -> bool {
+  return (h & 0xFFE00000) == 0xFFE00000 && (h & 3 << 19) != 1 << 19 && (h & 3 << 17) != 0 && (h & 15 << 12) != 15 << 12 && (h & 3 << 10) != 3 << 10
+}
+
+/// `mov_finalize_packet`: times, flags and a new description.
+fn finishPacket(m: &mut Mov, file: &mut Container, i: u32, at: usize, p: &mut Packet) -> Result<void, Error> {
+  const a = m.a
+  const hasTfhd = m.fragment.hasTfhd
+  const t = m.track(i)
+  const s = file.stream(i)
+  const entries = s.index.entries()
+  const e = entries[at]
+  const total = rawTime(s.duration)
+  p.stream = i
+  p.dts = someTime(e.time)
+  if (e.isDiscard) p.flags |= PACKET_DISCARD
+  const tts = t.tts.asSlice()
+  const has = t.ttsIndex >= 0 && t.ttsIndex < tts.len
+  if (t.sttsCount != 0 && has) p.duration = tts[@cast<usize>(t.ttsIndex)].duration
+  var pts = e.time
+  if (t.cttsCount != 0 && has) pts = saturatingAdd(e.time, saturatingAdd(t.dtsShift, tts[@cast<usize>(t.ttsIndex)].offset))
+  else if (p.duration == 0) {
+    const next = t.currentSample < entries.len ? entries[@cast<usize>(t.currentSample)].time : total
+    if (next >= e.time) p.duration = next - e.time
+  }
+  p.pts = someTime(pts)
+  if (s.params.kind == .Audio && !hasTfhd && t.currentSample >= entries.len) {
+    const samples: Rational = { 1, @cast<i32>(s.params.sampleRate) }
+    var duration: i64 = 0
+    if (total >= pts) {
+      const left = @cast<u64>(total) - @cast<u64>(pts)
+      duration = @cast<u64>(p.duration) < left ? p.duration : @cast<i64>(left)
+    }
+    duration = rawTime(rescaleTime(duration, s.timeUnit, samples, .NearInf))
+    if (s.skip.firstDiscard == 0) s.skip.firstDiscard = saturatingAdd(rawTime(rescaleTime(pts, s.timeUnit, samples, .NearInf)), duration)
+    if (s.skip.lastDiscard == 0) s.skip.lastDiscard = rawTime(rescaleTime(total, s.timeUnit, samples, .NearInf))
+  }
+  if (has) {
+    t.ttsSample++
+    if (tts[@cast<usize>(t.ttsIndex)].count == @cast<u32>(t.ttsSample)) {
+      t.ttsIndex++
+      t.ttsSample = 0
+    }
+  }
+  const depends = t.sdtp.asSlice()
+  if (t.currentSample >= 1 && t.currentSample <= depends.len && (depends[@cast<usize>(t.currentSample - 1)] >> 2 & 3) == 2) p.flags |= PACKET_DISPOSABLE
+  if (e.isKey) p.flags |= PACKET_KEY
+  p.position = e.position < 0 ? .None : .Some(@cast<u64>(e.position))
+  const runs = t.stsc.asSlice()
+  if (runs.len == 0) return .Ok()
+  const id = runs[t.stscIndex].id
+  if (id > 0 && id - 1 < t.stsdCount && id - 1 != t.lastStsd) {
+    t.lastStsd = id - 1
+    if (s.discard != .All) if let .Some(b) = shared(t, t.lastStsd) { try p.side.set(a, .NewExtradata, b) }
+  }
+  t.stscSample++
+  if (t.stscIndex + 1 < runs.len && samplesOfRun(t, t.stscIndex) == t.stscSample) {
+    t.stscIndex++
+    t.stscSample = 0
+  }
+  return .Ok()
+}
+
+/// The sample at `at` of the stream `i`, as it is in the file. `.None` for one that is not wanted.
+fn readSample(m: &mut Mov, file: &mut Container, io: &mut Reader, i: u32, position: i64, size: i64, isKey: bool) -> Result<Option<Packet>, Error> {
+  const a = m.a
+  const explodes = m.explodes
+  const s = file.stream(i)
+  if (!goTo(io, position)) {
+    if (io.isEnd()) return .Err(.EndOfFile)
+    previousSample(m.track(i))
+    return .Err(.InvalidData)
+  }
+  if (s.discard == .NonKey && !isKey) return .Ok(.None)
+  var want = size < 0 ? 0i64 : size
+  if (s.params.codec == CodecId.Apv && size > 4) {
+    const unit: i64 = io.be32()
+    want = size - 4
+    if (unit > want && explodes) return .Err(.InvalidData)
+    if (unit < want) want = unit
+  }
+  const r = s.params.codec == CodecId.Eia608 && size > 8 ? readCaptions(m, io, size) : io.packet(a, @cast<usize>(want))
+  var p = match r {
+    .Ok(p) => p,
+    .Err(e) => {
+      if (!e.isKind(.EndOfFile) && !io.isEnd()) previousSample(m.track(i))
+      return .Err(e)
+    },
+  }
+  const t = m.track(i)
+  if let .Some(colors) = take(&mut t.palette) { try p.side.set(a, .Palette, colors) }
+  if (s.params.codec == CodecId.Mp3 && s.parsing == .None && p.data.len() > 4 && !isMpegSound(be32(p.bytes(), 0))) s.parsing = .Full
+  return .Ok(.Some(p))
+}
+
+/// `mov_read_packet`.
+fn readPacket(m: &mut Mov, file: &mut Container, io: &mut Reader) -> Result<Packet, Error> {
+  const isSeekable = io.isSeekable()
+  while (true) {
+    const next = findNext(m, file, isSeekable)
+    var position: i64 = 0
+    if let .Some(i) = next {
+      position = file.stream(i).index.entries()[@cast<usize>(m.track(i).currentSample)].position
+    }
+    const i = match next { .Some(i) => i, .None => 0u32, }
+    const isNone = match next { .Some(_) => false, .None => true, }
+    if (isNone || m.nextRootAtom != 0 && position > m.nextRootAtom) {
+      if (m.nextRootAtom == 0) return .Err(.EndOfFile)
+      try switchRoot(m, file, io, m.nextRootAtom, -1)
+      continue
+    }
+    const root = m.nextRootAtom
+    const t = m.track(i)
+    const at = @cast<usize>(t.currentSample)
+    const index = t.currentIndex
+    nextSample(t)
+    const s = file.stream(i)
+    const e = s.index.entries()[at]
+    var size = signedSize(e.size)
+    if (root != 0 && size > root - position) {
+      // The next fragment starts inside of the sample.
+      size = root - position
+      const all = try s.index.own(m.a)
+      all.asMutSlice()[at].size = @cast<u32>(size)
+    }
+    const isUnwanted = s.discard == .All
+    var p = try Packet.new(m.a, 0)
+    if (!isUnwanted) p = match try readSample(m, file, io, i, position, size, e.isKey) { .Some(p) => p, .None => { continue }, }
+    try finishPacket(m, file, i, at, &mut p)
+    if (isUnwanted) continue
+    if (m.isAax) openAudible(m, try p.data.own(m.a))
+    try openPacket(m, i, &mut p, index)
+    return .Ok(p)
+  }
+}
+
+/// `get_frag_time`: when the fragment `index` starts for the stream `i`.
+fn timeOfFragment(m: &mut Mov, file: &mut Container, i: u32, index: i32) -> i64 {
+  const hasSidx = m.track(i).hasSidx
+  const id = m.track(i).id
+  if (hasSidx) {
+    const at = match m.fragments.find(index, id) { .Some(k) => k, .None => { return NO_TIME }, }
+    const f = m.fragments.at(index, at)
+    return f.sidxPts != NO_TIME ? f.sidxPts : f.firstTfraPts
+  }
+  const own = file.stream(i).id
+  const unit = file.stream(i).timeUnit
+  const count = m.fragments.items.asSlice()[@cast<usize>(index)].streams.len()
+  for (var k: usize = 0; k < count; k++) {
+    const f = m.fragments.at(index, k)
+    if (f.id != own) continue
+    const time = f.sidxPts != NO_TIME ? f.sidxPts : f.firstTfraPts != NO_TIME ? f.firstTfraPts : f.tfdtDts
+    var other: Option<u32> = .None
+    for (var j: u32 = 0; j < m.tracks.len(); j++) if (m.track(j).id == own) other = .Some(j)
+    if let .Some(j) = other {
+      if (time != NO_TIME) return rawTime(rescaleTime(time, file.stream(j).timeUnit, unit, .NearInf))
+    }
+  }
+  return NO_TIME
+}
+
+/// `mov_seek_fragment` with `search_frag_timestamp`: reads the fragment with `time` when that has not been done.
+fn seekFragment(m: &mut Mov, file: &mut Container, io: &mut Reader, i: u32, time: i64) -> Result<void, Error> {
+  const count = @cast<i32>(m.fragments.items.len())
+  if (!m.fragments.isComplete || count == 0) return .Ok()
+  var low = -1i32
+  var high = count
+  while (high - low > 1) {
+    const middle = (low + high) >> 1
+    var k = middle
+    var start = NO_TIME
+    while (k < high) {
+      start = timeOfFragment(m, file, i, k)
+      if (start != NO_TIME) break
+      k++
+    }
+    if (k < high && start <= time) low = k
+    else high = middle
+  }
+  const index = low < 0 ? 0i32 : low
+  const all = m.fragments.items.asSlice()
+  if (!all[@cast<usize>(index)].headersRead) return switchRoot(m, file, io, -1, index)
+  if (index + 1 < count) m.nextRootAtom = all[@cast<usize>(index) + 1].moofOffset
+  return .Ok()
+}
+
+/// `can_seek_to_key_sample`: pictures behind an open group of HEVC need the group before it.
+fn canStartAt(file: &mut Container, i: u32, t: &Track, sample: usize, time: i64) -> bool {
+  const s = file.stream(i)
+  if (s.params.codec != CodecId.Hevc) return true
+  var offset: Option<i32> = .None
+  var first: i64 = 0
+  const offsets = t.openOffsets.asSlice()
+  for (var k: usize = 0; k < offsets.len; k++) {
+    first += offsets[k].count
+    if (sample < first) {
+      offset = .Some(offsets[k].offset)
+      break
+    }
+  }
+  const o = match offset { .Some(o) => o, .None => { return true }, }
+  const pts = s.index.entries()[sample].time + o + t.dtsShift
+  if (pts <= time) return true
+  const keys = t.openKeys.asSlice()
+  for (var k: usize = 0; k < keys.len; k++) if (sample >= keys[k].value && sample < @cast<i64>(keys[k].value) + keys[k].count) return false
+  return true
+}
+
+/// `mov_seek_stream`: goes to the sample at `time` and returns its number.
+fn seekStream(m: &mut Mov, file: &mut Container, io: &mut Reader, i: u32, wanted: i64, mode: SeekMode) -> Result<usize, Error> {
+  var time = wanted - (m.track(i).minCorrectedPts + m.track(i).dtsShift)
+  try seekFragment(m, file, io, i, time)
+  const t = m.track(i)
+  var sample: usize = 0
+  while (true) {
+    const x = &file.stream(i).index
+    if let .Some(at) = x.find(time, mode.isBackward, mode.anyFrame) { sample = at }
+    else {
+      const all = x.entries()
+      if (all.len == 0 || time >= all[0].time) return .Err(.NotSeekable)
+      sample = 0
+    }
+    if (sample == 0 || canStartAt(file, i, t, sample, time)) break
+    const next = time - (t.minSampleDuration > 1 ? @cast<i64>(t.minSampleDuration) : 1)
+    const before = match file.stream(i).index.find(next, mode.isBackward, mode.anyFrame) { .Some(at) => at, .None => { return .Err(.NotSeekable) }, }
+    if (sample != before && !canStartAt(file, i, t, before, next)) break
+    time = next
+  }
+  setSample(t, @cast<i32>(sample))
+  var first: i64 = 0
+  const tts = t.tts.asSlice()
+  for (var k: usize = 0; k < tts.len; k++) {
+    const next = first + tts[k].count
+    if (next > t.currentSample) {
+      t.ttsIndex = @cast<i32>(k)
+      t.ttsSample = @cast<i32>(t.currentSample - first)
+      break
+    }
+    first = next
+  }
+  if (t.chunkCount == 0) return .Ok(sample)
+  first = 0
+  for (var k: usize = 0; k < t.stsc.len(); k++) {
+    const next = first + samplesOfRun(t, k)
+    if (next > t.currentSample) {
+      t.stscIndex = @cast<u32>(k)
+      t.stscSample = @cast<i32>(t.currentSample - first)
+      break
+    }
+    first = next
+  }
+  return .Ok(sample)
+}
+
+/// `mov_get_skip_samples`: what is left of the padding in front of the sound.
+fn setSkip(file: &mut Container, i: u32, sample: usize) {
+  const s = file.stream(i)
+  s.skip.now = 0
+  if (s.params.kind != .Audio) return
+  const all = s.index.entries()
+  const samples: Rational = { 1, @cast<i32>(s.params.sampleRate) }
+  const left = @cast<i64>(s.params.initialPadding) - rawTime(rescaleTime(all[sample].time - all[0].time, s.timeUnit, samples, .NearInf))
+  if (left > 0) s.skip.now = @cast<i32>(left)
+}
+
+impl Demuxer for MovDemuxer {
+  fn next(self: &mut Self, _env: &Env, file: &mut Container, io: &mut Reader) -> Result<Option<Packet>, Error> {
+    match readPacket(&mut self.m, file, io) {
+      .Ok(p) => { return .Ok(.Some(p)) },
+      .Err(e) => { return e.isKind(.EndOfFile) ? .Ok(.None) : .Err(e) },
+    }
+  }
+
+  /// `mov_read_seek`.
+  fn seek(self: &mut Self, _env: &Env, file: &mut Container, io: &mut Reader, stream: u32, time: i64, mode: SeekMode) -> Result<Option<i64>, Error> {
+    const m = &mut self.m
+    const sample = try seekStream(m, file, io, stream, time, mode)
+    if (m.options.seekStreamsIndividually) {
+      const from = file.stream(stream).timeUnit
+      const there = file.stream(stream).index.entries()[sample].time
+      setSkip(file, stream, sample)
+      for (var i: u32 = 0; i < file.streams.len(); i++) if (i != stream) {
+        const t = rawTime(rescaleTime(there, from, file.stream(i).timeUnit, .NearInf))
+        match seekStream(m, file, io, i, t, mode) {
+          .Ok(at) => setSkip(file, i, at),
+          .Err(e) => { if (e.isKind(.OutOfMemory)) return .Err(e) },
+        }
+      }
+      return .Ok(.None)
+    }
+    const isSeekable = io.isSeekable()
+    for (var i: u32 = 0; i < file.streams.len(); i++) setSample(m.track(i), 0)
+    while (true) {
+      const i = match findNext(m, file, isSeekable) { .Some(i) => i, .None => { return .Err(.NotSeekable) }, }
+      if (i == stream && m.track(i).currentSample == sample) return .Ok(.None)
+      nextSample(m.track(i))
+    }
+  }
+}
+
+pub const MOV_DEMUXER: DemuxerDesc = {
+  .name = "mov,mp4,m4a,3gp,3g2,mj2", .license = 0, .flags = DEMUXER_NO_BYTE_SEEK | DEMUXER_SEEKS_TO_PTS | DEMUXER_SHOWS_IDS, .options = OPTIONS[..],
+  .extensions = "mov,mp4,m4a,3gp,3g2,mj2,psp,m4v,m4b,ism,ismv,isma,f4v,avif,heic,heif", .probe = .Some(probe), .open = open,
+}

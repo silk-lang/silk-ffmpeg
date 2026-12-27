@@ -1,0 +1,391 @@
+/*
+ * MOV demuxer
+ * Copyright (c) 2001 Fabrice Bellard
+ * Copyright (c) 2009 Baptiste Coudurier <baptiste dot coudurier at gmail dot com>
+ *
+ * first version by Francois Revol <revol@free.fr>
+ * seek function by Gael Chardon <gael.dev@4now.net>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/mov.c (FFmpeg 9.1): the descriptions of samples.
+import av_core {
+  bitsPerSample, Buffer, ChannelLayout, CodecId, CodecParams, Container, DICT_DONT_OVERWRITE, Error, FieldOrder, Line, MediaKind, noMemory, Parsing, Reader,
+  startsWith, Stream, tag, untilZero
+}
+import av_riff { pcmCodec, wavTags }
+import av_tags {
+  avcIntraHeaders, codecOfTag, MOV_AUDIO_TAGS, MOV_DATA_TAGS, MOV_SUBTITLE_TAGS, MOV_VIDEO_TAGS, readExtradata, readQuickTimePalette, RIFF_VIDEO_TAGS
+}
+import configuration { readGlobal }
+import metadata { fourLetters, readMac }
+import state { append, Atom, endOfTable, INT_MAX, Mov, readBuffer, seekTo, skip, Track }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.num { f64FromBits, f64IsNan }
+import text { be32, has }
+
+/// `mov_codec_id`: the codec of a description with this name. It can say what kind of track it is, too.
+pub fn codecOf(s: &mut Stream, name: u32) -> CodecId {
+  const p = &mut s.params
+  p.tag = name
+  var codec = codecOfTag(MOV_AUDIO_TAGS[..], name)
+  if (codec == CodecId.None && ((name & 0xFFFF) == 0x736D || (name & 0xFFFF) == 0x5354)) {
+    // `ms` or `TS`, and then the number of WAV.
+    codec = codecOfTag(wavTags(), name >> 24 | name >> 8 & 0xFF00)
+  }
+  if (p.kind != MediaKind.Video && codec != CodecId.None) p.kind = .Audio
+  else if (p.kind != MediaKind.Audio && name != 0 && name != tag("mp4s")) {
+    codec = codecOfTag(MOV_VIDEO_TAGS[..], name)
+    if (codec == CodecId.None) codec = codecOfTag(RIFF_VIDEO_TAGS[..], name)
+    if (codec != CodecId.None) p.kind = .Video
+    else if (p.kind == MediaKind.Data || p.kind == MediaKind.Subtitle && p.codec == CodecId.None) {
+      codec = codecOfTag(MOV_SUBTITLE_TAGS[..], name)
+      if (codec == CodecId.None && (name == tag("stpp") || name == tag("dfxp"))) codec = .Ttml
+      if (codec != CodecId.None) p.kind = .Subtitle
+      else codec = codecOfTag(MOV_DATA_TAGS[..], name)
+    }
+  }
+  return codec
+}
+
+/// `mov_parse_stsd_video`.
+fn readVideo(a: SyncAllocRef, isIsom: bool, s: &mut Stream, t: &mut Track, io: &mut Reader) -> Result<void, Error> {
+  const start = @cast<i64>(io.position()) - 16
+  // A version, a revision, the vendor and two qualities.
+  if (isIsom) io.skip(16)
+  else {
+    _ = io.be32()
+    try setVendor(a, s, io.le32())
+    io.skip(8)
+  }
+  const p = &mut s.params
+  p.width = io.be16()
+  p.height = io.be16()
+  // Two resolutions, the size of the data and the number of frames.
+  _ = io.be32()
+  _ = io.be32()
+  _ = io.be32()
+  _ = io.be16()
+  var n = io.byte()
+  if (n > 31) n = 31
+  // C has a buffer of 32 bytes for it.
+  var name = Vec<u8>.new(a.asAllocRef())
+  try readMac(io, n, 31, &mut name)
+  if (n < 31) io.skip(31 - n)
+  const text = untilZero(name.asSlice())
+  if (text.len != 0) try s.metadata.set(a, "encoder", text, 0)
+  if (startsWith(text, "Planar Y'CbCr 8-bit 4:2:0")) {
+    p.tag = tag("I420")
+    p.width &= ~1u32
+    p.height &= ~1u32
+  }
+  if (p.tag == tag("H263") && startsWith(text, "Sorenson H263")) p.codec = .Flv1
+  p.bitsPerCodedSample = io.be16()
+  seekTo(io, start)
+  var palette: [256]u32 = {}
+  if (readQuickTimePalette(p.codec, io, &mut palette)) {
+    p.bitsPerCodedSample &= 0x1F
+    var b = try Buffer.zeroed(a, 1024)
+    if let .Some(out) = b.bytesMut() {
+      for (var i: usize = 0; i < 1024; i++) out[i] = @cast<u8>(palette[i / 4] >> (i % 4 * 8))
+    }
+    t.palette = .Some(b)
+  }
+  return .Ok()
+}
+
+fn setVendor(a: SyncAllocRef, s: &mut Stream, id: u32) -> Result<void, Error> {
+  var l = Line.new()
+  fourLetters(id, &mut l)
+  return s.metadata.set(a, "vendor_id", l.asBytes(), 0)
+}
+
+/// `mov_parse_stsd_audio`.
+fn readAudio(m: &mut Mov, file: &mut Container, stream: u32, io: &mut Reader) -> Result<void, Error> {
+  const mayBeLong = !m.isIsom || has(file.metadata.get("compatible_brands") |> Option.unwrapOr(""), "qt  ", false)
+  const s = file.stream(stream)
+  const isIsom = m.isIsom
+  const a = m.a
+  const t = m.track(stream)
+  const version = io.be16()
+  if (isIsom) io.skip(6)
+  else {
+    _ = io.be16()
+    try setVendor(a, s, io.le32())
+  }
+  const p = &mut s.params
+  p.layout = ChannelLayout.unspecified(io.be16())
+  p.bitsPerCodedSample = io.be16()
+  t.audioCid = @cast<i16>(@cast<u16>(io.be16()))
+  _ = io.be16()
+  p.sampleRate = io.be32() >> 16
+  if (mayBeLong || t.stsdVersion == 0 && version > 0) {
+    if (version == 1) {
+      t.samplesPerFrame = io.be32()
+      _ = io.be32()
+      t.bytesPerFrame = io.be32()
+      _ = io.be32()
+    } else if (version == 2) {
+      _ = io.be32()
+      const rate = f64FromBits(io.be64())
+      if (rate < 0.0 || rate > 2147483647.0 || f64IsNan(rate)) return .Err(.InvalidData)
+      p.sampleRate = @cast<u32>(rate)
+      p.layout = ChannelLayout.unspecified(io.be32())
+      _ = io.be32()
+      p.bitsPerCodedSample = io.be32()
+      const flags = io.be32()
+      t.bytesPerFrame = io.be32()
+      t.samplesPerFrame = io.be32()
+      if (p.tag == tag("lpcm")) p.codec = pcmCodec(p.bitsPerCodedSample, (flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0 ? 0xFFFFFFFF : 0)
+    }
+    if ((version == 0 || version == 1 && t.audioCid != -2) && (p.codec == CodecId.Mp2 || p.codec == CodecId.Mp3)) s.parsing = .Full
+  }
+  readSoundFormat(s, t)
+  return .Ok()
+}
+
+fn readSoundFormat(s: &mut Stream, t: &mut Track) {
+  if (t.format == 0) {
+    if (s.params.bitsPerCodedSample == 8) s.params.codec = codecOf(s, tag("raw "))
+    else if (s.params.bitsPerCodedSample == 16) s.params.codec = codecOf(s, tag("twos"))
+  }
+  const p = &mut s.params
+  const channels = p.layout.channels
+  match p.codec {
+    .PcmS8 | .PcmU8 => { if (p.bitsPerCodedSample == 16) p.codec = .PcmS16be },
+    .PcmS16le | .PcmS16be => {
+      const isBig = p.codec == CodecId.PcmS16be
+      if (p.bitsPerCodedSample == 8) p.codec = .PcmS8
+      else if (p.bitsPerCodedSample == 24) p.codec = isBig ? .PcmS24be : .PcmS24le
+      else if (p.bitsPerCodedSample == 32) p.codec = isBig ? .PcmS32be : .PcmS32le
+    },
+    // The description says something else, or nothing.
+    .Mace3 => {
+      t.samplesPerFrame = 6
+      t.bytesPerFrame = 2 * channels
+    },
+    .Mace6 => {
+      t.samplesPerFrame = 6
+      t.bytesPerFrame = channels
+    },
+    .AdpcmImaQt => {
+      t.samplesPerFrame = 64
+      t.bytesPerFrame = 34 * channels
+    },
+    .Gsm => {
+      t.samplesPerFrame = 160
+      t.bytesPerFrame = 33
+    },
+    _ => {},
+  }
+  const bits = bitsPerSample(p.codec)
+  if (bits != 0 && @cast<i64>(bits >> 3) * channels <= INT_MAX) {
+    p.bitsPerCodedSample = bits
+    t.sampleSize = (bits >> 3) * channels
+  }
+}
+
+/// `mov_parse_stsd_data`.
+fn readDataDescription(a: SyncAllocRef, s: &mut Stream, t: &mut Track, io: &mut Reader, size: i64) -> Result<void, Error> {
+  if (s.params.tag == tag("tmcd")) {
+    if (size != @cast<i32>(size)) return .Err(.OutOfMemory)
+    if (size < 0) return .Err(.InvalidData)
+    try readExtradata(a, &mut s.params, io, @cast<u32>(size))
+    if (size <= 16) return .Ok()
+    const holder = s.params.extra()
+    const e = holder.bytes()
+    t.tmcdFlags = be32(e, 4)
+    s.averageRate = { @cast<i32>(be32(e, 8)), @cast<i32>(be32(e, 12)) }
+    t.tmcdFrames = e[16]
+    if (size <= 30) return .Ok()
+    const n: usize = @cast<u32>(e[26]) << 8 | e[27]
+    if (be32(e, 22) == 0x6E616D65 && size >= @cast<i64>(be32(e, 18)) + 18 && n > 0 && size >= @cast<i64>(n) + 30 && e[30] != 0) {
+      try s.metadata.set(a, "reel_name", untilZero(e[30..][..n]), 0)
+    }
+    return .Ok()
+  }
+  if (s.params.codec != CodecId.ItutT35) {
+    skip(io, size)
+    return .Ok()
+  }
+  const n = io.byte()
+  if (n == 0 || n >= size) return .Err(.InvalidData)
+  try readExtradata(a, &mut s.params, io, n)
+  const rest = @cast<i32>(size - n - 1)
+  if (rest <= 0) return .Ok()
+  const b = try readBuffer(a, io, rest)
+  if (b.bytes()[0] != 0) try s.metadata.set(a, "description", untilZero(b.bytes()), DICT_DONT_OVERWRITE)
+  return .Ok()
+}
+
+/// `TAG_IS_AVCI`.
+const AVC_INTRA: [14][4]u8 = {
+  "ai5p", "ai5q", "ai52", "ai53", "ai55", "ai56", "ai1p", "ai1q", "ai12", "ai13", "ai15", "ai16", "aivx", "AVin"
+}
+
+/// `mov_skip_multiple_stsd`: one stream has one codec, but for a few names that mean the same.
+fn isOther(old: u32, name: u32) -> bool {
+  if (old == 0 || old == name || old == tag("AV1x") && name == tag("AVup")) return false
+  return old != tag("apcn") && old != tag("apch") && old != tag("dvpp") && old != tag("dvcp") && old != tag("jpeg")
+}
+
+/// `ff_mov_read_stsd_entries`. The muxer for RTP uses it, too.
+pub fn readDescriptions(m: &mut Mov, file: &mut Container, io: &mut Reader, count: u32) -> Result<void, Error> {
+  const i = m.newest()
+  const a = m.a
+  for (var at: u32 = 0; at < count && !io.isEnd(); at++) {
+    const start = @cast<i64>(io.position())
+    const size: i64 = io.be32()
+    const name = io.le32()
+    var dref: u32 = 1
+    if (size >= 16) {
+      _ = io.be32()
+      _ = io.be16()
+      dref = io.be16()
+    } else if (size <= 7) return .Err(.InvalidData)
+    if (isOther(file.stream(i).params.tag, name)) {
+      skip(io, size - (@cast<i64>(io.position()) - start))
+      m.track(i).stsdCount++
+      continue
+    }
+    try readEntry(m, file, i, io, { .kind = name, .size = size - 8 }, start, at, dref)
+    try finishEntry(a, &mut file.stream(i).params, m.track(i), at)
+    m.track(i).stsdCount++
+  }
+  return endOfTable(io)
+}
+
+fn readEntry(m: &mut Mov, file: &mut Container, i: u32, io: &mut Reader, atom: Atom, start: i64, at: u32, dref: u32) -> Result<void, Error> {
+  const a = m.a
+  const isIsom = m.isIsom
+  const end = start + 8 + atom.size
+  const left = end - @cast<i64>(io.position())
+  var kind: MediaKind = .Data
+  {
+    const s = file.stream(i)
+    const t = m.track(i)
+    t.pseudoStream = s.params.tag != 0 ? -1 : @cast<i32>(at)
+    t.drefId = @cast<i32>(dref)
+    t.format = atom.kind
+    s.params.codec = codecOf(s, atom.kind)
+    kind = s.params.kind
+    if (kind == MediaKind.Video) try readVideo(a, isIsom, s, t, io)
+    else if (kind != MediaKind.Audio && kind != MediaKind.Subtitle) try readDataDescription(a, s, t, io, left)
+  }
+  if (kind == MediaKind.Audio) {
+    try readAudio(m, file, i, io)
+    if (file.stream(i).params.layout.channels > 0x7FFFFFFF) return .Err(.InvalidData)
+  }
+  if (kind == MediaKind.Subtitle) {
+    const name = file.stream(i).params.tag
+    if (name != tag("mp4s") && name != tag("dfxp")) _ = readGlobal(m, file, io, { .kind = 0, .size = left })
+    const p = &mut file.stream(i).params
+    p.width = @cast<u32>(m.track(i).width)
+    p.height = @cast<u32>(m.track(i).height)
+  }
+  const rest = end - @cast<i64>(io.position())
+  if (rest > 8) {
+    const f = m.readBoxes
+    return f(m, file, io, { .kind = tag("stsd"), .size = rest })
+  }
+  if (rest > 0) io.skip(@cast<u64>(rest))
+  return .Ok()
+}
+
+/// `mov_finalize_stsd_entry`, and the place for the extradata of an entry.
+fn finishEntry(a: SyncAllocRef, p: &mut CodecParams, t: &mut Track, at: u32) -> Result<void, Error> {
+  if (p.codec == CodecId.H264 && p.extra().len() == 0) {
+    for (var k: usize = 0; k < AVC_INTRA[..].len; k++) if (tag(AVC_INTRA[k]) == p.tag) {
+      const b = avcIntraHeaders(p.width, p.fieldOrder == FieldOrder.Progressive)
+      if (b.len != 0) p.extradata = .Some(try Buffer.from(a, b))
+    }
+  }
+  if (at >= t.extradata.len()) return .Ok()
+  if let .Some(e) = &p.extradata { t.extradata.asMutSlice()[at] = .Some(e.share()) } else return .Ok()
+  p.extradata = .None
+  return .Ok()
+}
+
+/// `mov_finalize_stsd_codec`.
+fn finish(s: &mut Stream, t: &mut Track) {
+  const p = &mut s.params
+  if (p.kind == MediaKind.Audio && p.sampleRate == 0 && t.timeScale > 1) p.sampleRate = @cast<u32>(t.timeScale)
+  match p.codec {
+    .Qcelp => {
+      p.layout = ChannelLayout.usual(1)
+      if (p.tag != tag("Qclp")) p.sampleRate = 8000
+      t.samplesPerFrame = 160
+      if (t.bytesPerFrame == 0) t.bytesPerFrame = 35
+    },
+    .AmrNb => {
+      p.layout = ChannelLayout.usual(1)
+      p.sampleRate = 8000
+    },
+    .AmrWb => {
+      p.layout = ChannelLayout.usual(1)
+      p.sampleRate = 16000
+    },
+    .Mp2 | .Mp3 => { p.kind = .Audio },
+    .Gsm | .AdpcmMs | .AdpcmImaWav | .Ilbc | .Mace3 | .Mace6 | .Qdm2 => { p.blockAlign = t.bytesPerFrame },
+    .Alac => {
+      const e = p.extra().bytes()
+      if (e.len == 36) {
+        const channels: u32 = e[21]
+        const rate = be32(e, 32)
+        if (p.layout.channels != channels) p.layout = ChannelLayout.unspecified(channels)
+        p.sampleRate = rate
+      }
+    },
+    .Ac3 | .Eac3 | .Mpeg1video | .Vc1 | .Vp8 | .Vp9 => { s.parsing = .Full },
+    .ProresRaw | .Prores | .Apv | .Evc | .Lcevc | .Av1 | .H264 => { s.parsing = .Headers },
+    _ => {},
+  }
+}
+
+/// `mov_read_stsd`.
+pub fn readDescription(m: &mut Mov, file: &mut Container, io: &mut Reader, atom: Atom) -> Result<void, Error> {
+  const i = match m.current() { .Some(i) => i, .None => { return .Ok() }, }
+  if (m.track(i).extradata.len() != 0) return .Err(.InvalidData)
+  m.track(i).stsdVersion = @cast<i32>(io.byte())
+  _ = io.be24()
+  const count = io.be32()
+  if (count == 0 || count > atom.size / 8 || count > 1024) return .Err(.InvalidData)
+  for (var k: u32 = 0; k < count; k++) try append(&mut m.track(i).extradata, .None)
+  try readDescriptions(m, file, io, count)
+  const s = file.stream(i)
+  const t = m.track(i)
+  if let .Some(e) = &t.extradata.asSlice()[0] { s.params.extradata = e.len() == 0 ? .None : .Some(e.share()) }
+  else s.params.extradata = .None
+  finish(s, t)
+  return .Ok()
+}
+
+/// `mov_read_frma`: what an encrypted track has in it.
+pub fn readOriginalFormat(m: &mut Mov, file: &mut Container, io: &mut Reader, _atom: Atom) -> Result<void, Error> {
+  const name = io.le32()
+  const i = match m.current() { .Some(i) => i, .None => { return .Ok() }, }
+  const t = m.track(i)
+  if (t.format != tag("encv") && t.format != tag("enca")) return .Ok()
+  const s = file.stream(i)
+  const codec = codecOf(s, name)
+  if (s.params.codec != CodecId.None && s.params.codec != codec) return .Ok()
+  s.params.codec = codec
+  t.format = name
+  return .Ok()
+}
