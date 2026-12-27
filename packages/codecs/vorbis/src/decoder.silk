@@ -1,0 +1,593 @@
+/*
+ * Vorbis I decoder
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/vorbisdec.c and vorbisdsp.c (FFmpeg 9.1). The headers are in setup.silk.
+import av_bits { BitReader, LittleEndian }
+import av_core {
+  AnyDecoder, AudioFrame, ChannelLayout, CodecParams, Decoder, DECODER_CHANNEL_CONF, DecoderDesc, DecoderOpening, Env, Error, FrameSink,
+  MONO, noMemory, Packet, Padded, SampleFormat, SkipSamples, STEREO
+}
+import av_dsp { floatDsp, VectorDsp }
+import av_headers { splitXiphHeaders }
+import av_tx { Transform }
+import codes { bitsOf, FloorPoint, renderFloor }
+import setup {
+  Codebook, CurveFloor, Identity, LineFloor, LONG_TABLE, Mapping, readIdentity, readSetup, Residue, Setup, SHORT_TABLE
+}
+import std.collections.slice { splitAt }
+import std.collections.vec { Vec }
+import std.math
+import std.mem.allocator { SyncAllocRef }
+import tables { CHANNEL_PLACES, WINDOWS }
+
+const MOST_CHANNELS: usize = 255
+/// The check of a residue with one partition too many is not exact, in C neither.
+const SLACK: usize = 16
+/// `ff_vorbis_ch_layouts` behind mono and stereo.
+const LAYOUTS: [6]u64 = { 7, 0x33, 0x37, 0x3F, 0x70F, 0x63F }
+/// `range_v`: the highest value of a floor for each multiplier.
+const FLOOR_RANGES: [4]i32 = { 256, 128, 86, 64 }
+
+/// `ff_vorbis_ch_layouts`: the order of the channels follows from their number.
+pub fn vorbisLayout(channels: u32) -> ChannelLayout {
+  if (channels == 1) return MONO
+  if (channels == 2) return STEREO
+  if (channels > 8) return ChannelLayout.unspecified(channels)
+  return ChannelLayout.fromMask(LAYOUTS[channels - 3]) |> Option.unwrapOr(MONO)
+}
+
+/// What the first header makes.
+owned struct Synthesis {
+  id: Identity,
+  transforms: [2]Transform<f32>,
+  /// The residues of the channels one behind the other, and after the transform their samples.
+  residues: Vec<f32>,
+  /// The second half of the block before, a quarter of the longest block for each channel.
+  saved: Vec<f32>,
+  /// The size of the block before.
+  previous: Option<usize>,
+}
+
+/// `vorbis_context`
+owned struct VorbisDecoder {
+  params: CodecParams,
+  alloc: SyncAllocRef,
+  dsp: VectorDsp<f32>,
+  synthesis: Option<Synthesis>,
+  setup: Option<Setup>,
+  /// `classifs`: the class of each partition of each channel.
+  classes: Vec<u8>,
+  hasStarted: bool,
+}
+
+fn open(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  const a = o.alloc
+  var d: VorbisDecoder = {
+    .params = o.params.share(), .alloc = a, .dsp = floatDsp<f32>(), .synthesis = .None, .setup = .None, .classes = Vec<u8>.new(a.asAllocRef()),
+    .hasStarted = false,
+  }
+  d.params.sampleFormat = .Fltp
+  const extra = o.params.extra()
+  if (extra.isEmpty()) return .Err(.InvalidData)
+  const parts = try splitXiphHeaders(extra, 30)
+  var r = try BitReader<LittleEndian>.new(parts[0])
+  if (r.read(8) != 1) return .Err(.InvalidData)
+  try d.readFirst(&mut r)
+  r = try BitReader<LittleEndian>.new(parts[2])
+  if (r.read(8) != 5) return .Err(.InvalidData)
+  try d.readThird(&mut r)
+  return AnyDecoder.new<VorbisDecoder>(a, d)
+}
+
+/// `get_vlc2` for the tables of a book.
+[[gnu::always_inline]]
+fn readCode(r: &mut BitReader<LittleEndian>, b: &Codebook) -> i32 {
+  return b.isLong ? r.readVlc(b.codes.table(), LONG_TABLE, 3) : r.readVlc(b.codes.table(), SHORT_TABLE, 3)
+}
+
+/// The code of a vector, as the place of the vector. The error is the -1 of C.
+[[gnu::always_inline]]
+fn readVector(r: &mut BitReader<LittleEndian>, b: &Codebook) -> Result<usize, Error> {
+  const code = readCode(r, b)
+  return code < 0 ? .Err(.Io(1)) : .Ok(@cast<usize>(code) * b.dimensions)
+}
+
+/// `vorbis_floor0_decode`. Says whether the channel has a floor at all.
+fn readCurveFloor(r: &mut BitReader<LittleEndian>, f: &CurveFloor, books: &[Codebook], isLong: usize, out: &mut [f32]) -> Result<bool, Error> {
+  if (f.amplitudeBits == 0) return .Ok(false)
+  const amplitude = r.read64(f.amplitudeBits)
+  if (amplitude == 0) return .Ok(false)
+  var number: usize = r.read(bitsOf(@cast<u32>(f.bookCount)))
+  if (number >= f.bookCount) number = 0
+  const book = &books[f.books[number]]
+  const vectors = book.vectors.asSlice()
+  if (vectors.len == 0) return .Err(.InvalidData)
+  // The order, and one vector more than fits.
+  var lsp: [256 + 16]f32 = {}
+  var last: f32 = 0.0
+  for (var at: usize = 0; at < f.order; at += book.dimensions) {
+    const code = readCode(r, book)
+    if (code < 0) return .Err(.InvalidData)
+    const v = vectors[@cast<usize>(code) * book.dimensions..][..book.dimensions]
+    for (var i: usize = 0; i < v.len; i++) lsp[at + i] = v[i] + last
+    last = lsp[at + v.len - 1]
+  }
+  const order = f.order
+  for (var i: usize = 0; i < order; i++) lsp[i] = @cast<f32>(2.0 * math.cos(@cast<f64>(lsp[i])))
+  const map = f.maps[isLong].asSlice()
+  const step: f32 = @cast<f32>(math.PI / @cast<f64>(f.mapSize))
+  const all = @cast<f64>((1u64 << f.amplitudeBits) - 1)
+  const offset = f.amplitudeOffset
+  for (var i: usize = 0; i + 1 < map.len;) {
+    const point = map[i]
+    var p: f32 = 0.5
+    var q: f32 = 0.5
+    const w: f32 = @cast<f32>(2.0 * math.cos(@cast<f64>(step * @cast<f32>(point))))
+    var j: usize = 0
+    for (; j + 1 < order; j += 2) {
+      q *= lsp[j] - w
+      p *= lsp[j + 1] - w
+    }
+    if (j == order) {
+      p *= p * (2.0f32 - w)
+      q *= q * (2.0f32 + w)
+    } else {
+      q *= w - lsp[j]
+      p *= p * (4.0f32 - w * w)
+      q *= q
+    }
+    if (p + q == 0.0) return .Err(.InvalidData)
+    const level = @cast<f64>(amplitude * offset) / (all * math.sqrt(@cast<f64>(p + q))) - @cast<f64>(offset)
+    const value = @cast<f32>(math.exp(level * @cast<f64>(0.11512925f32)))
+    while (map[i] == point) {
+      out[i] = value
+      i++
+    }
+  }
+  return .Ok(true)
+}
+
+fn clipU16(v: i32) -> u16 { return @cast<u16>(v < 0 ? 0 : v > 65535 ? 65535 : v) }
+
+/// `vorbis_floor1_decode`. Says whether the channel has a floor at all.
+fn readLineFloor(r: &mut BitReader<LittleEndian>, f: &LineFloor, books: &[Codebook], out: &mut [f32]) -> Result<bool, Error> {
+  if (r.readBit() == 0) return .Ok(false)
+  const range = FLOOR_RANGES[f.multiplier - 1]
+  const bits = bitsOf(@cast<u32>(range - 1))
+  var read: [258]u16 = {}
+  read[0] = @cast<u16>(r.read(bits))
+  read[1] = @cast<u16>(r.read(bits))
+  var at: usize = 2
+  for (var i: usize = 0; i < f.partitions; i++) {
+    const c: usize = f.classes[i]
+    const count: usize = f.dimensions[c]
+    const shift: u32 = f.subclasses[c]
+    const mask = (1u32 << shift) - 1
+    // A wrong code is -1 here, which picks the last book each time.
+    var choice: u32 = shift != 0 ? @cast<u32>(readCode(r, &books[f.masterBooks[c]])) : 0
+    for (var j: usize = 0; j < count; j++) {
+      const book = f.books[c][choice & mask]
+      choice >>= shift
+      if (book < 0) continue
+      const v = readCode(r, &books[@cast<usize>(book)])
+      if (v < 0) return .Err(.InvalidData)
+      read[at + j] = @cast<u16>(v)
+    }
+    at += count
+  }
+  const points = f.points.asSlice()
+  var y: [258]u16 = {}
+  var isUsed: [258]bool = {}
+  isUsed[0] = true
+  isUsed[1] = true
+  y[0] = read[0]
+  y[1] = read[1]
+  for (var i: usize = 2; i < points.len; i++) {
+    const p = points[i]
+    const from: i32 = y[p.low]
+    const dy = @cast<i32>(y[p.high]) - from
+    const width = @cast<i32>(points[p.high].x) - @cast<i32>(points[p.low].x)
+    const off = (dy < 0 ? -dy : dy) * (@cast<i32>(p.x) - @cast<i32>(points[p.low].x)) / width
+    const predicted = dy < 0 ? from - off : from + off
+    const v: i32 = read[i]
+    if (v == 0) {
+      y[i] = clipU16(predicted)
+      continue
+    }
+    isUsed[p.low] = true
+    isUsed[p.high] = true
+    isUsed[i] = true
+    // C has these without a sign. They are negative only when the values before were out of range.
+    const high = @cast<u32>(range - predicted)
+    const low = @cast<u32>(predicted)
+    const room = (high < low ? high : low) * 2
+    if (@cast<u32>(v) >= room) y[i] = clipU16(high > low ? v : predicted - v + @cast<i32>(high) - 1)
+    else y[i] = clipU16((v & 1) != 0 ? predicted - (v + 1) / 2 : predicted + v / 2)
+  }
+  renderFloor(points, y[..], isUsed[..], f.multiplier, out, points[1].x)
+  return .Ok(true)
+}
+
+/// The channels of one submap.
+struct Group { count: usize, isSilent: [MOST_CHANNELS]bool }
+
+/// `setup_classifs`: a code with the classes of the next partitions, for each channel.
+fn readClasses(r: &mut BitReader<LittleEndian>, s: &Residue, book: &Codebook, g: &Group, used: usize, at: usize, partitions: usize, classes: &mut [u8]) -> Result<void, Error> {
+  for (var j: usize = 0; j < used; j++) {
+    if (g.isSilent[j]) continue
+    const code = readCode(r, book)
+    if (code < 0) return .Err(.InvalidData)
+    var rest = @cast<u32>(code)
+    const to = classes[j * partitions..][..partitions]
+    for (var i = at + book.dimensions; i > at;) {
+      i--
+      const next = rest / s.classes
+      if (i < partitions) to[i] = @cast<u8>(rest - next * s.classes)
+      rest = next
+    }
+  }
+  return .Ok()
+}
+
+/// `vorbis_residue_decode_internal`: adds the residues of the channels of a submap to `out`, where each has `size` numbers. The channels that
+/// are left have `room` of them.
+fn readResidue(in: &mut BitReader<LittleEndian>, s: &Residue, books: &[Codebook], g: &mut Group, out: &mut [f32], room: usize, size: usize, buffer: &mut Vec<u8>) -> Result<void, Error> {
+  var r = *in
+  if (s.kind > 2) return .Err(.InvalidData)
+  const channels = g.count
+  var used = channels
+  var end = (channels - 1) * size + s.end
+  if (s.kind == 2) {
+    // The numbers of all channels in turns, as one channel.
+    for (var j: usize = 1; j < channels; j++) if (!g.isSilent[j]) g.isSilent[0] = false
+    if (g.isSilent[0]) return .Ok()
+    used = 1
+    end = (channels - 1) * size + s.end / channels
+  }
+  var partitions = @cast<i32>(s.partitions)
+  var hasMore = false
+  if (end > room) {
+    // Old versions of libvorbis wrote files with one partition too many.
+    if (end > room + s.partitionSize * used / channels) return .Err(.InvalidData)
+    partitions--
+    hasMore = true
+  }
+  const count: usize = partitions < 0 ? 0 : @cast<usize>(partitions)
+  if (buffer.len() < count * used) _ = try (buffer.pushRepeated(0, count * used - buffer.len()) |> Result.mapErr(noMemory))
+  const classes = buffer.asMutSlice()
+  const classBook = &books[s.classBook]
+  for (var pass: usize = 0; pass <= s.lastPass; pass++) {
+    var at = s.begin
+    for (var p: usize = 0; p < count;) {
+      if (pass == 0) try readClasses(&mut r, s, classBook, g, used, p, count, classes)
+      for (var i: usize = 0; i < classBook.dimensions && p < count; i++) {
+        for (var j: usize = 0; j < used; j++) {
+          if (g.isSilent[j]) continue
+          const number = s.books[classes[j * count + p]][pass]
+          if (number < 0) continue
+          const book = &books[@cast<usize>(number)]
+          if (book.vectors.isEmpty()) continue
+          if (r.left() < 0) {
+            *in = r
+            return .Ok()
+          }
+          const steps = s.partitionSize / book.dimensions
+          if (s.kind == 2) try addInterleaved(&mut r, book, steps, at, channels, size, out)
+          else if (s.kind == 1) try addVectors(&mut r, book, out[at + j * size..], steps)
+          else try addSpread(&mut r, book, out[at + j * size..], steps)
+        }
+        p++
+        at += s.partitionSize
+      }
+    }
+    if (hasMore && pass == 0) for (var j: usize = 0; j < used; j++) if (!g.isSilent[j]) _ = readCode(&mut r, classBook)
+  }
+  *in = r
+  return .Ok()
+}
+
+/// A partition of type 0: the numbers of a vector are `steps` apart.
+fn addSpread(r: &mut BitReader<LittleEndian>, b: &Codebook, out: &mut [f32], steps: usize) -> Result<void, Error> {
+  const vectors = b.vectors.asSlice()
+  for (var k: usize = 0; k < steps; k++) {
+    const v = vectors[try readVector(r, b)..][..b.dimensions]
+    for (var l: usize = 0; l < v.len; l++) out[k + l * steps] += v[l]
+  }
+  return .Ok()
+}
+
+/// A partition of type 1: one vector behind the other.
+fn addVectors(in: &mut BitReader<LittleEndian>, b: &Codebook, out: &mut [f32], steps: usize) -> Result<void, Error> {
+  var r = *in
+  const vectors = b.vectors.asSlice()
+  const to = out[..steps * b.dimensions]
+  for (var at: usize = 0; at < to.len; at += b.dimensions) {
+    const v = vectors[try readVector(&mut r, b)..][..b.dimensions]
+    const t = to[at..][..v.len]
+    for (var l: usize = 0; l < v.len; l++) t[l] += v[l]
+  }
+  *in = r
+  return .Ok()
+}
+
+/// A partition of type 2, from number `at` of all channels on.
+fn addInterleaved(in: &mut BitReader<LittleEndian>, b: &Codebook, steps: usize, at: usize, channels: usize, size: usize, out: &mut [f32]) -> Result<void, Error> {
+  var r = *in
+  const vectors = b.vectors.asSlice()
+  const n = b.dimensions
+  const half = n / 2
+  // A wrong file can go on into the next channels, which the general case does as C.
+  if (channels == 2 && (at & 1) == 0 && (n & 1) == 0 && at / 2 + steps * half <= size) {
+    // By far the most usual case.
+    const two = splitAt<f32>(out, size)
+    const left = two.head[at / 2..][..steps * half]
+    const right = two.tail[at / 2..][..steps * half]
+    for (var k: usize = 0; k < left.len; k += half) {
+      const v = vectors[try readVector(&mut r, b)..][..n]
+      for (var l: usize = 0; l < half; l++) {
+        left[k + l] += v[2 * l]
+        right[k + l] += v[2 * l + 1]
+      }
+    }
+  } else {
+    var place = at / channels
+    var channel = at % channels
+    for (var k: usize = 0; k < steps; k++) {
+      const v = vectors[try readVector(&mut r, b)..][..n]
+      for (var l: usize = 0; l < n; l++) {
+        out[place + channel * size] += v[l]
+        channel++
+        if (channel == channels) {
+          place++
+          channel = 0
+        }
+      }
+    }
+  }
+  *in = r
+  return .Ok()
+}
+
+/// `vorbis_inverse_coupling_c`: from the larger channel and the difference to both channels.
+fn uncouple(magnitudes: &mut [f32], angles: &mut [f32]) {
+  const a = angles[..magnitudes.len]
+  for (var i: usize = 0; i < magnitudes.len; i++) {
+    const m = magnitudes[i]
+    const d = a[i]
+    if (m > 0.0) {
+      if (d > 0.0) a[i] = m - d
+      else {
+        a[i] = m
+        magnitudes[i] = m + d
+      }
+    } else if (d > 0.0) a[i] = m + d
+    else {
+      a[i] = m
+      magnitudes[i] = m - d
+    }
+  }
+}
+
+/// Channels `m` and `n` of `size` numbers each, which C also lets be the same one.
+fn uncoupleChannels(all: &mut [f32], m: usize, n: usize, size: usize) {
+  if (m == n) {
+    const one = all[m * size..][..size]
+    for (var i: usize = 0; i < size; i++) one[i] -= one[i]
+    return
+  }
+  const halves = splitAt<f32>(all, (m < n ? n : m) * size)
+  const low = halves.head[(m < n ? m : n) * size..][..size]
+  const high = halves.tail[..size]
+  if (m < n) uncouple(low, high)
+  else uncouple(high, low)
+}
+
+fn copy(to: &mut [f32], from: &[f32]) {
+  const f = from[..to.len]
+  for (var i: usize = 0; i < to.len; i++) to[i] = f[i]
+}
+
+impl VorbisDecoder {
+  /// `vorbis_parse_id_hdr` with the parameters that follow.
+  fn readFirst(self: &mut Self, r: &mut BitReader<LittleEndian>) -> Result<void, Error> {
+    self.setup = .None
+    self.synthesis = .None
+    const id = try readIdentity(r)
+    const a = self.alloc
+    var residues = Vec<f32>.new(a.asAllocRef())
+    var saved = Vec<f32>.new(a.asAllocRef())
+    _ = try (residues.pushRepeated(0.0, id.size(1) / 2 * id.channels + SLACK) |> Result.mapErr(noMemory))
+    _ = try (saved.pushRepeated(0.0, id.size(1) / 4 * id.channels) |> Result.mapErr(noMemory))
+    const small = try Transform<f32>.new(a, .Mdct, true, id.size(0) / 2, -1.0, 0)
+    const large = try Transform<f32>.new(a, .Mdct, true, id.size(1) / 2, -1.0, 0)
+    self.synthesis = .Some({
+      .id = id, .transforms = { small, large }, .residues = residues, .saved = saved, .previous = .None
+    })
+    return .Ok()
+  }
+
+  fn readThird(self: &mut Self, r: &mut BitReader<LittleEndian>) -> Result<void, Error> {
+    const id = match &self.synthesis { .Some(s) => s.id, .None => { return .Err(.InvalidData) }, }
+    self.params.layout = vorbisLayout(@cast<u32>(id.channels))
+    self.params.sampleRate = id.sampleRate
+    match readSetup(self.alloc, r, &id) {
+      .Ok(s) => { self.setup = .Some(s) },
+      .Err(e) => {
+        self.synthesis = .None
+        return .Err(e)
+      },
+    }
+    return .Ok()
+  }
+
+  /// `vorbis_parse_audio_packet`: how many samples `out` has.
+  fn readSound(self: &mut Self, r: &mut BitReader<LittleEndian>, out: &mut AudioFrame) -> Result<u32, Error> {
+    const s = match &mut self.synthesis { .Some(s) => s, .None => { return .Err(.InvalidData) }, }
+    const setup = match &self.setup { .Some(s) => s, .None => { return .Err(.InvalidData) }, }
+    var planes = match out.samplePlanesMut<f32>() { .Some(p) => p, .None => { return .Err(.InvalidData) }, }
+    const channels = s.id.channels
+    if (r.readBit() != 0) return .Err(.InvalidData)
+    const modes = setup.modes.asSlice()
+    const number: usize = modes.len == 1 ? 0 : r.read(bitsOf(@cast<u32>(modes.len - 1)))
+    if (number >= modes.len) return .Err(.InvalidData)
+    const mapping = &setup.mappings.asSlice()[modes[number].mapping]
+    const isLong: usize = modes[number].isLong ? 1 : 0
+    const block = s.id.size(isLong)
+    const size = block / 2
+    // A long block says what is before and behind it. Only the first one after a jump needs it.
+    const code: usize = isLong != 0 ? r.read(2) : 0
+    const previous = s.previous |> Option.unwrapOr(code >> 1)
+    // The plane of each channel of the file.
+    var place: [MOST_CHANNELS]u8 = {}
+    for (var i: usize = 0; i < channels; i++) {
+      if (channels > 8) place[i] = @cast<u8>(i)
+      else place[CHANNEL_PLACES[channels - 1][i]] = @cast<u8>(i)
+    }
+    const residues = s.residues.asMutSlice()
+    for (var i: usize = 0; i < channels * size; i++) residues[i] = 0.0
+
+    const books = setup.books.asSlice()
+    const mux = mapping.mux.asSlice()
+    var isSilent: [MOST_CHANNELS]bool = {}
+    for (var i: usize = 0; i < channels; i++) {
+      const to = planes.row(place[i])
+      isSilent[i] = !(match &setup.floors.asSlice()[mapping.floors[mux[i]]] {
+        .Curve(f) => try readCurveFloor(r, f, books, isLong, to),
+        .Lines(f) => match readLineFloor(r, f, books, to) { .Ok(b) => b, .Err(_) => { return .Err(.InvalidData) }, },
+      })
+    }
+    const couplings = mapping.couplings.asSlice()
+    for (var i = couplings.len; i > 0;) {
+      i--
+      const c = couplings[i]
+      if (isSilent[c[0]] && isSilent[c[1]]) continue
+      isSilent[c[0]] = false
+      isSilent[c[1]] = false
+    }
+
+    // Where in `residues` each channel is: they are there in the order of the submaps.
+    var row: [MOST_CHANNELS]u8 = {}
+    var done: usize = 0
+    for (var i: usize = 0; i < mapping.submaps; i++) {
+      var g: Group = {}
+      for (var j: usize = 0; j < channels; j++) {
+        if (mux[j] != i) continue
+        row[j] = @cast<u8>(done + g.count)
+        g.isSilent[g.count] = isSilent[j]
+        g.count++
+      }
+      if (g.count == 0) continue
+      try readResidue(r, &setup.residues.asSlice()[mapping.residues[i]], books, &mut g, residues[done * size..], (channels - done) * size, size, &mut self.classes)
+      done += g.count
+    }
+    if (done < channels) return .Err(.InvalidData)
+
+    for (var i = couplings.len; i > 0;) {
+      i--
+      uncoupleChannels(residues, row[couplings[i][0]], row[couplings[i][1]], size)
+    }
+    const small = s.id.size(0)
+    const large = s.id.size(1)
+    const w = (isLong & previous) == 0 ? small / 2 : large / 2
+    // The windows of 32, 64 and so on, one behind the other.
+    const window = WINDOWS[w - 32..][..w]
+    for (var i: usize = 0; i < channels; i++) {
+      const samples = residues[row[i] * size..][..size]
+      const to = planes.row(place[i])
+      if (isSilent[i]) for (var k: usize = 0; k < size; k++) samples[k] = 0.0
+      else {
+        const floor = to[..size]
+        self.dsp.multiplyInto(floor, samples)
+        try s.transforms[isLong].run(samples, floor, 1)
+      }
+      const saved = s.saved.asMutSlice()[i * large / 4..][..large / 4]
+      const quarter = small / 4
+      const flat = (large - small) / 4
+      if (isLong == previous) self.dsp.overlap(to[..block / 2], saved[..block / 4], samples[..block / 4], window)
+      else if (isLong > previous) {
+        self.dsp.overlap(to[..2 * quarter], saved[..quarter], samples[..quarter], window)
+        copy(to[2 * quarter..][..flat], samples[quarter..])
+      } else {
+        copy(to[..flat], saved)
+        self.dsp.overlap(to[flat..][..2 * quarter], saved[flat..][..quarter], samples[..quarter], window)
+      }
+      copy(saved[..block / 4], samples[block / 4..])
+    }
+    s.previous = .Some(isLong)
+    return .Ok(@cast<u32>((block + s.id.size(previous)) / 4))
+  }
+}
+
+impl Decoder for VorbisDecoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+
+  /// `vorbis_decode_frame`. A stream can bring its headers again as packets.
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const b = data.bytes()
+    if (b.len == 0) return .Err(.InvalidData)
+    const hasSynthesis = match &self.synthesis { .Some(_) => true, .None => false, }
+    const hasSetup = match &self.setup { .Some(_) => true, .None => false, }
+    if (b.len > 7 && b[0] == 1) {
+      var r = try BitReader<LittleEndian>.new(data.after(1))
+      try self.readFirst(&mut r)
+      if let .Some(s) = &self.synthesis {
+        self.params.layout = vorbisLayout(@cast<u32>(s.id.channels))
+        self.params.sampleRate = s.id.sampleRate
+      }
+      return .Ok(b.len)
+    }
+    if (b.len > 7 && b[0] == 3) return .Ok(b.len)
+    if (b.len > 7 && b[0] == 5 && hasSynthesis && !hasSetup) {
+      var r = try BitReader<LittleEndian>.new(data.after(1))
+      try self.readThird(&mut r)
+      return .Ok(b.len)
+    }
+    const most = match &self.synthesis { .Some(s) => @cast<u32>(s.id.size(1) / 2), .None => 0, }
+    if (most == 0 || !hasSetup) return .Err(.InvalidData)
+    var f = try AudioFrame.new(env.alloc, .Fltp, self.params.layout, self.params.sampleRate, most)
+    var r = try BitReader<LittleEndian>.new(data)
+    const count = try self.readSound(&mut r, &mut f)
+    f.samples = count
+    if (!self.hasStarted) {
+      // The first block only has its second half.
+      self.hasStarted = true
+      const s: SkipSamples = { .start = f.samples, .end = 0, .startReason = 0, .endReason = 0 }
+      try f.side.setBytes(env.alloc, .SkipSamples, s.toBytes().asBytes())
+    }
+    try out.frame(.Audio(f))
+    return .Ok(b.len)
+  }
+
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+
+  /// `vorbis_decode_flush`
+  fn flush(self: &mut Self) {
+    self.hasStarted = false
+    if let .Some(s) = &mut self.synthesis {
+      s.previous = .None
+      const saved = s.saved.asMutSlice()
+      for (var i: usize = 0; i < saved.len; i++) saved[i] = 0.0
+    }
+  }
+}
+
+pub const VORBIS_DECODER: DecoderDesc = {
+  .name = "vorbis", .codec = .Vorbis, .license = 0, .flags = DECODER_CHANNEL_CONF, .options = {}, .filters = "", .open = open,
+}
