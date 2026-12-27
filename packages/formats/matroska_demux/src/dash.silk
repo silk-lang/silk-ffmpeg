@@ -1,0 +1,288 @@
+/*
+ * Matroska file demuxer
+ * Copyright (c) 2003-2008 The FFmpeg Project
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of the end of libavformat/matroskadec.c (FFmpeg 9.1): `webm_dash_manifest`.
+//! Reads what a DASH manifest says about a WebM file, for the muxer of the same name. It gives no packets.
+import av_core {
+  AnyDemuxer, Container, Demuxer, DemuxerDesc, Dictionary, Env, Error, FileOpening, IndexEntry, Line, noMemory, OptionDesc, Packet,
+  PACKET_KEY, Reader, SeekMode, setOptions
+}
+import convert { toI64 }
+import demux { Matroska, openFile }
+import ebml { readLength, readNumber }
+import general { generalText }
+import ids { ID_CUES }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+
+struct Options { live: bool, bandwidth: i32 }
+const OPTIONS: [2]OptionDesc = {
+  { .name = "live", .kind = .Bool }, { .name = "bandwidth", .kind = .Int, .min = 0.0, .max = 2147483647.0 }
+}
+
+const CLUSTER_NUMBER: u64 = 0xF43B675
+const CUES_NUMBER: u64 = 0xC53BB6B
+const SECOND: f64 = 1000000000.0
+const I64_MAX: i64 = 0x7FFFFFFFFFFFFFFF
+/// The -1 of C.
+const REFUSED: Error = .Io(1)
+
+/// `CueDesc`: the times in nanoseconds and the places in the segment.
+struct Cue { start: i64, end: i64, first: i64, last: i64 }
+
+/// What all steps need to know of the file.
+struct Cues<'a> { entries: &'a [IndexEntry], scale: u64, duration: f64, segment: i64, place: i64 }
+
+fn wrapped(a: i64, scale: u64) -> i64 { return @cast<i64>(@cast<u64>(a) * scale) }
+/// Whether `end - start` is a length of time.
+fn isSpan(start: i64, end: i64) -> bool {
+  return end >= start && @cast<u64>(end) - @cast<u64>(start) <= @cast<u64>(I64_MAX)
+}
+
+impl<'a> Cues<'a> {
+  fn length(self: &Self) -> f64 { return self.duration * @cast<f64>(self.scale) }
+
+  /// `get_cue_desc`: the cue for the time `at`.
+  fn at(self: &Self, at: i64) -> Option<Cue> {
+    if (at >= toI64(self.length())) return .None
+    const all = self.entries
+    var i: usize = 1
+    while (i < all.len) {
+      // As in C the products count as unsigned.
+      if (@cast<u64>(all[i - 1].time) * self.scale <= @cast<u64>(at) && @cast<u64>(all[i].time) * self.scale > @cast<u64>(at)) break
+      i++
+    }
+    i--
+    if (@cast<f64>(all[i].time) > self.duration) return .None
+    const isLast = i == all.len - 1
+    const end = isLast ? self.place : all[i + 1].position
+    if (all[i].position < self.segment || end < self.segment) return .None
+    const c: Cue = {
+      .start = wrapped(all[i].time, self.scale), .end = isLast ? toI64(self.length()) : wrapped(all[i + 1].time, self.scale),
+      .first = all[i].position - self.segment, .last = end - self.segment
+    }
+    // As in C a cue that starts at -1 is none.
+    return isSpan(c.start, c.end) && c.start != -1 ? .Some(c) : .None
+  }
+
+  /// `buffer_size_after_time_downloaded`: whether the buffer runs empty when `rate` bits arrive in a second. `None` when nobody knows.
+  fn runsEmpty(self: &Self, time: i64, search: f64, rate: i64, buffer: f64) -> Option<bool> {
+    const from = @cast<f64>(time) / SECOND
+    const end = @cast<i64>(@cast<u64>(time) + @cast<u64>(toI64(search * SECOND)))
+    const bits = @cast<f64>(rate)
+    var got: f64 = 0.0
+    var next = self.at(time)
+    if let .Some(c) = next {
+      if (time > c.start) {
+        const rest = c.end - time
+        const part = @cast<f64>(rest) / @cast<f64>(c.end - c.start)
+        const bytes = @cast<f64>(c.last - c.first) * part
+        got += @cast<f64>(rest) / SECOND - bytes * 8.0 / bits
+        if (c.end >= end) got = search / (@cast<f64>(c.end) / SECOND - from) * got
+        if (got + buffer <= 0.0) return .Some(true)
+        next = self.at(c.end)
+      }
+    } else return .None
+    while let .Some(c) = next {
+      got += @cast<f64>(c.end - c.start) / SECOND - @cast<f64>(c.last - c.first) * 8.0 / bits
+      if (c.end >= end) {
+        got = search / (@cast<f64>(c.end) / SECOND - from) * got
+        return .Some(got + buffer <= 0.0)
+      }
+      if (got + buffer <= 0.0) return .Some(true)
+      next = self.at(c.end)
+    }
+    return .Some(false)
+  }
+
+  /// The part of `webm_dash_manifest_compute_bandwidth` for one entry.
+  fn bitsFrom(self: &Self, time: i64) -> Option<f64> {
+    const early: i64 = 1000000000
+    const beginning = self.at(time)
+    if (time > I64_MAX - early) return .None
+    const buffered = time + early
+    var bytes: f64 = 0.0
+    var left = early
+    var next = beginning
+    while let .Some(c) = next {
+      if (c.end >= buffered) break
+      bytes += @cast<f64>(c.last - c.first)
+      left -= c.end - c.start
+      next = self.at(c.end)
+    }
+    const first = match beginning { .Some(c) => c, .None => { return self.isBehind(buffered) }, }
+    const middle = match next { .Some(c) => c, .None => { return self.isBehind(buffered) }, }
+    if (middle.end <= middle.start) return .None
+    const part = @cast<f64>(left) / SECOND / (@cast<f64>(middle.end - middle.start) / SECOND)
+    bytes += @cast<f64>(middle.last - middle.first) * part
+    while let .Some(c) = next {
+      const size = c.last - first.first
+      if (size <= 0 || size > I64_MAX / 8 || c.end <= first.start || !isSpan(first.start, c.end)) return .None
+      const seconds = @cast<f64>(c.end - first.start) / SECOND
+      const rate = @cast<f64>(size * 8) / seconds * ((@cast<f64>(size) - bytes) / @cast<f64>(size))
+      if (seconds > 1.0) {
+        // One more, so that it is a little more than the file has.
+        const bits = @cast<i64>(@cast<u64>(toI64(rate)) + 1)
+        match self.runsEmpty(buffered, self.length() / SECOND, bits, 1.0) {
+          .Some(isEmpty) => { if (!isEmpty) return .Some(@cast<f64>(bits)) },
+          .None => { return .None },
+        }
+      }
+      next = self.at(c.end)
+    }
+    return .Some(0.0)
+  }
+  /// The file ends before all is there that should be in the buffer.
+  fn isBehind(self: &Self, buffered: i64) -> Option<f64> { return self.length() >= @cast<f64>(buffered) ? .None : .Some(0.0) }
+
+  /// `webm_dash_manifest_compute_bandwidth`.
+  fn bandwidth(self: &Self) -> Option<i64> {
+    var most: f64 = 0.0
+    for (var i: usize = 0; i < self.entries.len; i++) {
+      match self.bitsFrom(wrapped(self.entries[i].time, self.scale)) {
+        .Some(b) => { if (most < b) most = b },
+        .None => { return .None },
+      }
+    }
+    return .Some(toI64(most))
+  }
+}
+
+/// `webm_clusters_start_with_keyframe`.
+fn startsWithKeys(m: &mut Matroska, a: SyncAllocRef, io: &mut Reader, file: &mut Container) -> bool {
+  const index = &file.stream(0).index
+  const found = match index.find(0, false, false) { .Some(i) => i, .None => { return false }, }
+  var place = index.entries()[found].position
+  var isGood = true
+  while (true) {
+    if (place >= 0) io.seek(@cast<u64>(place))
+    const number = match readNumber(io, 4, false) { .Ok(n) => n.value, .Err(_) => 0u64, }
+    if (number != CLUSTER_NUMBER) break
+    const length = match readLength(io) { .Ok(n) => n, .Err(_) => { break }, }
+    m.e.reset(io, 0, place)
+    m.queue.clear()
+    if let .Err(_) = m.readCluster(a, file, io) { break }
+    const isKey = match m.queue.at(0) { .Some(p) => (p.flags & PACKET_KEY) != 0, .None => { break }, }
+    if (!isKey) {
+      isGood = false
+      break
+    }
+    const next = @cast<i64>(@cast<u64>(place) + 4 + length.size + length.value)
+    // C would look at the same places for ever.
+    if (next <= place) break
+    place = next
+  }
+  return isGood
+}
+
+/// `webm_dash_manifest_cues`. `start` is where the header ends.
+fn readCues(m: &mut Matroska, a: SyncAllocRef, io: &mut Reader, file: &mut Container, start: i64) -> Result<void, Error> {
+  const heads = m.e.data.seekHead.asSlice()
+  var i: usize = 0
+  while (i < heads.len && heads[i].id != @cast<u64>(ID_CUES)) i++
+  if (i == heads.len) return .Err(REFUSED)
+  const before = io.position()
+  const place = @cast<i64>(heads[i].position + @cast<u64>(m.e.segmentStart))
+  if (place < 0) return .Err(REFUSED)
+  io.seek(@cast<u64>(place))
+  if (@cast<i64>(io.position()) != place) return .Err(REFUSED)
+  const number = try readNumber(io, 4, false)
+  if (number.value != CUES_NUMBER) return .Err(.InvalidData)
+  const length = try readLength(io)
+  const end = @cast<i64>(@cast<u64>(place) + 4 + length.size + length.value - 1)
+  io.seek(before)
+  if (end == -1) return .Err(REFUSED)
+
+  try m.readCues(a, io, file)
+  const entries = file.stream(0).index.entries()
+  if (entries.len == 0) return .Err(.InvalidData)
+  const cues: Cues = {
+    .entries = entries, .scale = m.e.data.timeScale, .duration = m.e.data.duration, .segment = m.e.segmentStart, .place = place
+  }
+  const bandwidth = cues.bandwidth()
+  const tags = &mut file.stream(0).metadata
+  try tags.setNumber(a, "webm_dash_manifest_cues_start", place, 0)
+  try tags.setNumber(a, "webm_dash_manifest_cues_end", end, 0)
+  // The header does not reach over cues in front of the clusters.
+  if (place <= start) try tags.setNumber(a, "webm_dash_manifest_initialization_range", place - 1, 0)
+  const rate = match bandwidth { .Some(b) => b, .None => { return .Err(REFUSED) }, }
+  if (rate < 0) return .Err(REFUSED)
+  try tags.setNumber(a, "webm_dash_manifest_bandwidth", rate, 0)
+  const isGood = startsWithKeys(m, a, io, file)
+  // The clusters may have added to them.
+  const known = file.stream(0).index.entries()
+  var times = Vec<u8>.new(a.asAllocRef())
+  for (var k: usize = 0; k < known.len; k++) {
+    var l = Line.new()
+    if (k != 0) l.byte(',')
+    l.number(known[k].time, 0)
+    try (times.pushSlice(l.asBytes()) |> Result.mapErr(noMemory))
+  }
+  const after = &mut file.stream(0).metadata
+  try after.setNumber(a, "webm_dash_manifest_cluster_keyframe", isGood ? 1 : 0, 0)
+  return after.set(a, "webm_dash_manifest_cue_timestamps", times.asSlice(), 0)
+}
+
+struct Manifest {}
+impl Demuxer for Manifest {
+  fn next(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader) -> Result<Option<Packet>, Error> { return .Ok(.None) }
+  fn seek(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader, stream: u32, time: i64, mode: SeekMode) -> Result<Option<i64>, Error> {
+    return .Err(.NotSeekable)
+  }
+}
+
+/// The part of a path behind the last slash.
+fn baseName(path: &[u8]) -> &[u8] {
+  var at = path.len
+  while (at > 0 && path[at - 1] != '/') at--
+  return path[at..]
+}
+
+/// `webm_dash_manifest_read_header`.
+fn open(env: &Env, io: &mut Reader, o: &mut FileOpening) -> Result<AnyDemuxer, Error> {
+  const a = env.alloc
+  var given: Options = {}
+  try setOptions<Options>(a, &mut given, OPTIONS[..], o.options)
+  var m = match openFile(env, io, o, given.live) {
+    .Ok(m) => m,
+    .Err(e) => { return .Err(e.isKind(.OutOfMemory) ? e : REFUSED) },
+  }
+  if (m.e.data.tracks.len() == 0 || o.file.streams.len() == 0) return .Err(.InvalidData)
+  const tags = &mut o.file.stream(0).metadata
+  // In front of the ID of the cluster.
+  const start = @cast<i64>(io.position()) - 5
+  if (!given.live) {
+    const text = generalText(m.e.data.duration)
+    try tags.set(a, "webm_dash_manifest_duration", text.asBytes(), 0)
+    try tags.setNumber(a, "webm_dash_manifest_initialization_range", start, 0)
+  }
+  try tags.set(a, "webm_dash_manifest_file_name", baseName(o.name), 0)
+  try tags.setNumber(a, "webm_dash_manifest_track_number", @cast<i64>(m.e.data.tracks.asSlice()[0].info.number), 0)
+  if (!given.live) try readCues(&mut m, a, io, o.file, start)
+  if (given.bandwidth > 0) {
+    try o.file.stream(0).metadata.setNumber(a, "webm_dash_manifest_bandwidth", @cast<i64>(given.bandwidth), 0)
+  }
+  return AnyDemuxer.new<Manifest>(a, {})
+}
+
+pub const DASH_MANIFEST_DEMUXER: DemuxerDesc = {
+  .name = "webm_dash_manifest", .license = 0, .extensions = "", .probe = .None, .open = open,
+}
