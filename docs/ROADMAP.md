@@ -18,8 +18,9 @@ From [inventory/work.json](inventory/work.json), which splits all of FFmpeg 9.1 
 
 One more item, `compat/`, is not ported. Lines are without comments and blank lines. They say what is large, not how long it takes.
 
-**Two work items have all their components**, with the differences that their `lib.silk` lists: `ffv1`, without two-pass statistics and frame threads, and `matroska-demux`. Parts of these are done: `pcm`, `wav-aiff-caf`, `flac-alac-tta`,
-the raw video formats, the first filters, `swresample`, the shared items of libavutil, libavcodec, libavformat and libavfilter, and the command line. `python3 -I tools/scaffold/scaffold.py --status` lists the packages that have code.
+**These work items have all their components**, but for those of tier 4, with the differences that the `lib.silk` of each package lists: `h264-dec`, `h264-parse`, `cbs-core`, `cbs-h264`, `aac-dec-core`, `aac-enc`, `mjpeg`, `mjpeg-enc`,
+`png-gif`, `ffv1`, `matroska-demux`, `matroska-mux`, `mov-demux-1` and `-2`, and the scaler and the resampler. Parts of these are done: `mov-mux-1` and `-2` (no TTML), `bsf-annexb-extradata` (no `trim`, no `dts2pts`), `bsf-other`,
+`raw-image-formats`, `format-mux-core`, `audio-es-formats`, `pcm`, `wav-aiff-caf`, `flac-alac-tta`, `pnm-dpx-bmp-raw`, the first filters and the command line. `python3 -I tools/scaffold/scaffold.py --status` lists the packages that have code.
 
 **Legacy is last also inside of a work item.** An item follows the C files, and some files have old and new components side by side: 183 of the 506 components of tier 4 are in 38 items of
 earlier tiers, such as 69 ADPCM decoders for games, VP7 beside VP8, and AMV beside JPEG. The column `tier` of `components.tsv` decides, not the tier of the item: these 183 are ported in milestone 7.
@@ -45,7 +46,7 @@ WAV read, written and sought, 33 PCM decoders and 29 encoders, `framecrc`, `crc`
 Done when FFV1 in Matroska is equal to FFmpeg on native and wasm, and a new package merges without touching another file.
 
 **State:** the first half is reached, see [TESTING.md](TESTING.md#results-of-milestone-1). The second holds for components: the packages of Matroska, FFV1, FLAC and the filters came from three branches, and none of their files was in conflict.
-The branches did change the same shared drivers and documents. The interfaces are frozen, `StepDecoder` is ready to be since H.264 uses it: see [section 5 of ARCHITECTURE.md](ARCHITECTURE.md#what-is-frozen).
+The branches did change the same shared drivers and documents. The interfaces are frozen, `StepDecoder` with them since H.264 uses it: see [section 5 of ARCHITECTURE.md](ARCHITECTURE.md#what-is-frozen).
 Not done of the list above: compiler items 25, 1, 3, 10, 11, 14, 20, 21 and 23 are all open, and the port goes around them.
 
 ### 2. Files of today in a browser and on a server
@@ -55,6 +56,10 @@ Not done of the list above: compiler items 25, 1, 3, 10, 11, 14, 20, 21 and 23 a
 - Compiler: 2, 4, 5, 12, 15 to 19, 22.
 
 Done when a page plays an MP4, and the H.264, AAC and MP4 cases pass.
+
+**State:** reached but for the package of npm. MP4, MOV, Matroska and WebM are read and written, and H.264, AAC, PNG, JPEG and GIF are decoded, all but H.264 encoded; scaling, resampling and the bitstream filters of H.264
+came early from milestone 3. A page played MP4 files with H.264 and AAC from a module of 1.6 MB and got the same pictures and sound as FFmpeg gives. Of the FATE cases whose components are here, 973 of 977 pass; the 4 others need
+groups of streams on the command line (IAMF) or the parser of HEVC. [TESTING.md](TESTING.md#results-of-milestone-2) has the results. Not done: the npm package, WebCodecs, and IAMF in the muxer of MP4.
 
 ### 3. The rest of tier 1
 

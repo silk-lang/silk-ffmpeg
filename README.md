@@ -2,23 +2,24 @@
 
 A port of [FFmpeg](https://ffmpeg.org) 9.1 to [Silk](https://github.com/silk-lang/silk): the same formats, in packages that can be used one by one, natively and in WebAssembly.
 
-**Early work: the shared parts are there, and the first formats run through them.** It reads Matroska and WebM, FLAC and WAV, decodes H.264, FFV1, FLAC and PCM, encodes the last three, and filters pictures and sound. It cannot play MP4, MP3 or anything else yet, and it says so when asked.
+**Early work, but files of today run through it.** It reads and writes MP4, MOV, Matroska and WebM, decodes H.264, AAC, JPEG, PNG, GIF, FFV1, FLAC and PCM, encodes all of these but H.264, scales, resamples and filters, natively and in a page.
+It has no HEVC, VP8, VP9, AV1, Opus, Vorbis or MP3 yet, and no subtitles but as copies, and it says so when asked.
 What works gives what FFmpeg gives, bit for bit; [docs/TESTING.md](docs/TESTING.md) says how that was compared, and what differs.
 
 ## What works
 
 | | |
 | --- | --- |
-| Demuxers | Matroska and WebM, FLAC, WAV, raw H.264, raw video (`rawvideo`, `bitpacked`, `v210`, `v210x`), all with seeking; the manifest of WebM for DASH |
-| Muxers | FLAC, WAV, `framecrc`, `crc`, `md5`, `framemd5`. **No Matroska yet**, so FFV1 can be made but not put into a file |
-| Decoders | H.264, FFV1, FLAC, raw video, 33 PCM formats |
-| Encoders | FFV1, FLAC, raw video, 29 PCM formats |
-| Parsers, bitstream filters | H.264, FFV1 and FLAC; `noise` |
-| Filters | 31: cutting and joining, times and rates, `crop`, `pad`, `overlay`, flips, `split`, `concat`, formats, test sources. No scaling, and no change of the sample rate |
-| Programs | `ffmpeg` and `ffprobe` with a part of their options, a module for browsers and node, a player for sound |
+| Demuxers | MP4 and MOV with HEIF and AVIF, Matroska and WebM, FLAC, ADTS and LOAS, WAV, APNG, GIF, 33 kinds of pictures one by one or as a sequence, Y4M, IVF, raw H.264, HEVC and other raw video. What has no decoder yet can be copied. Seeking where FFmpeg has it |
+| Muxers | MP4, MOV and their relatives with fragments, Matroska and WebM, ADTS, LATM, FLAC, WAV, pictures and sequences, APNG, GIF, Y4M, IVF, 54 raw streams; `framecrc`, `crc`, `md5`, `framemd5` |
+| Decoders | H.264, AAC with HE-AAC, xHE-AAC and LATM, JPEG, JPEG-LS, PNG, APNG, GIF, FFV1, FLAC, raw video, 33 PCM formats |
+| Encoders | AAC, JPEG, lossless JPEG, JPEG-LS, PNG, APNG, GIF, FFV1, FLAC, raw video, 29 PCM formats. **None for H.264**, as in FFmpeg without x264 |
+| Parsers, bitstream filters | 8 parsers and 27 filters, among them `h264_mp4toannexb`, `h264_metadata`, `aac_adtstoasc`, `trace_headers`, `setts` |
+| Filters | 43: `scale`, `aresample`, `rotate`, `transpose`, cutting and joining, times and rates, `crop`, `pad`, `overlay`, flips, `split`, `concat`, `pan`, `amix`, `volume`, test sources |
+| Programs | `ffmpeg` and `ffprobe` with a part of their options, a module for browsers and node, a player as a small module |
 
-33 of 150 packages have code: 13 with components, and 20 with shared parts and programs. The others are stubs: they have a name, their dependencies and nothing else. [docs/PACKAGES.md](docs/PACKAGES.md) lists all, and
-`python3 -I tools/scaffold/scaffold.py --status` those with code. The whole of FFmpeg 9.1 has 2,219 components, and 119 of them are here;
+45 of 150 packages have code: 21 with components, and 24 with shared parts and programs. The others are stubs: they have a name, their dependencies and nothing else. [docs/PACKAGES.md](docs/PACKAGES.md) lists all, and
+`python3 -I tools/scaffold/scaffold.py --status` those with code. The whole of FFmpeg 9.1 has 2,219 components, and 316 of them are here;
 [docs/ROADMAP.md](docs/ROADMAP.md) says in which order the others come. Legacy formats are last.
 
 ## Build
@@ -56,12 +57,14 @@ const av = await Module.load(await WebAssembly.compileStreaming(fetch('av.wasm')
 // The command line, on files in memory.
 const { code, log, files } = await av.run(['-i', 'in.wav', '-c:a', 'pcm_f32le', 'out.wav'], { 'in.wav': fromBytes(bytes) })
 
-// A player.
+// A player. Pictures and sound come in the order of the file; `kind` says which one it is.
 const player = await av.open(fromBytes(bytes))
 await player.seek(1.5)
 for await (const sound of player) play(sound)
 player.close()
 ```
+
+`av.wasm` has everything and is large. A module that plays MP4 with H.264 and AAC has 1.6 MB (0.6 MB with gzip), and `apps/player` shows how such a module is made.
 
 In a worker, `fromUrlSync(url)` reads only the parts of a file that are needed. On the main thread, `fromUrl` and `fromBlob` do, in browsers with JSPI.
 

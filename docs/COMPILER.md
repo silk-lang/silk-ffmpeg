@@ -29,14 +29,14 @@ milestone of [ROADMAP.md](ROADMAP.md) cannot do without, then speed, then comfor
 | 22 | Size of programs | `duplicate_drops`, `llvm_data_sections`, `wasm_dependency_exports` | size | 2 | no |
 | 23 | Names for profiles | `wasm_names` | tools | 2 | no |
 
-**Order of work.** `wasm_stale_array` comes first: it is wrong code without a word. Then `duplicate_drops`, which makes every module larger. 11, 14 and 20 are what every person who ports a package meets.
+**Order of work.** `wasm_stale_array` comes first: it is wrong code without a word. Then `wasm_llvm_stack`, which is wrong too and one line. Then `duplicate_drops`, which makes every module larger. 11, 14 and 20 are what every person who ports a package meets.
 
 **Found while core was written, without a number yet.** Each has a reproducer with the name in `compiler-items/`, whose first comment says what is expected. `TODO(silk NAME)` marks the detour.
 
 | Name | What happens | Kind | In the port |
 | - | - | - | - |
 | `wasm_stale_array` | Direct wasm at `-O3`: an array that starts as zeros has what an earlier call left on the stack | **wrong code** | `lsp.silk` of `av_dsp` does not read that element. The most urgent of these |
-| `wasm_llvm_stack` | A wasm module of LLVM has a stack of 64 KiB, Direct gives 1 MiB. What needs more writes over constants without a trap | **wrong code** | The decoder of `av_h264` keeps large values on the heap (`Boxed`) and needs 47 KiB with the whole program |
+| `wasm_llvm_stack` | A wasm module of LLVM has a stack of 64 KiB, Direct gives 1 MiB. What needs more writes over constants without a trap. `-Wl,-z,stack-size=N` is taken and does nothing | **wrong code**, blocks modules from LLVM | none that helps: `av_h264` keeps large values on the heap (`Boxed`), but the scaler and others need more. `av_llvm.wasm` fails 80 cases of FATE for it, and none of them with a stack of 1 MiB, tried by changing the finished module. `linkWasmFreestandingWithOptions` in `c/target_link.silk` gives `-z stack-size=1048576` for tests; it should for every module |
 | `u128_wasm` | 128-bit multiplication and division do not link on wasm with LLVM. Direct has them | missing | `rescale` in `av_core` has the loop of FFmpeg |
 | `unused_module` | A module of a library of which a program uses nothing is not looked at, so `silk build` and `silk test` succeed with errors in it | tools | `tools/facades.py` compiles what each facade exports |
 | `generic_import` | A generic method that uses a name without importing it compiles when its caller imports that name | wrong, silent | none |

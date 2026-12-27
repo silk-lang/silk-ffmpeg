@@ -90,7 +90,7 @@ const LINKED: [2]ComponentSet = { forReading(av_wav.components()), forReading(av
 const PARTS: PlayerParts = playerParts(LINKED[..])
 ```
 
-`apps/player` is this program for wasm. It has 170,625 bytes (62,317 with gzip). [TESTING.md](TESTING.md#sizes) has other modules, and what is in this one.
+`apps/player` is this program for wasm. It has 175,762 bytes (63,569 with gzip). [TESTING.md](TESTING.md#sizes) has other modules, such as one of 1.6 MB for MP4 with H.264 and AAC, and what is in this one.
 
 ### What keeps a module small
 
@@ -105,10 +105,11 @@ A linker drops what nobody names. A function that every program calls therefore 
 4. **What the headers say needs no look at the packets.** `look = .None` in `PlayerParts` leaves out `findStreamInfo`. For WAV that saves 15 KB more. The function that chooses the parts keeps it, since a file with a wrong header is played differently without it.
 5. A player skips ID3 tags. One that shows them sets `demux.tags` to `ID3_READER` of `av_tags`.
 6. Direct with `-Os` gives the smallest modules: a seventh less than `-O3`.
+7. **A table of kernels is all or nothing.** Who calls `compareDsp()` for one function links every one of its functions with what they need. The concealment of H.264 did, and brought the transforms of Snow; now it names `SAD_16`.
 
 A module that grows by more than a few hundred bytes for a component that it does not list has broken one of these rules. `silk build` in `apps/player` shows it.
 
-One decoder of a package cannot be chosen yet, since a package gives its descriptors as one list.
+A package gives its descriptors as one list. `av_audio_es_formats` also exports each of them, so a program can name `AAC_DEMUXER` alone and leave out FLAC. The others do not yet.
 
 ## 5. From file to frame
 
@@ -173,13 +174,13 @@ Threads inside one picture are `forEach(env.jobs, n, &job)`, in both kinds of de
 
 ### What is frozen
 
-`Decoder`, `Encoder`, `Parser`, `PacketFilter`, `Demuxer`, `Muxer`, `Filter`, `FrameFilter`, their descriptors, and the drivers around them are frozen: a change needs a commit of its own that moves all callers. Each of them has
+`Decoder`, `StepDecoder`, `Encoder`, `Parser`, `PacketFilter`, `Demuxer`, `Muxer`, `Filter`, `FrameFilter`, their descriptors, and the drivers around them are frozen: a change needs a commit of its own that moves all callers. Each of them has
 carried real components that were compared with C, and what the comparison found was repaired in drivers and not in the interfaces. A field with a default can be added to a descriptor at any time.
 
-`StepDecoder` was left open until H.264 decoded with several threads. It does, with frame threads, slice threads and one thread, and needed no change of the interface, so it is ready to be frozen as well.
+`StepDecoder` was left open until H.264 decoded with several threads. It does, with frame threads, slice threads and one thread, needed no change of the interface, and gave the pictures of C in every whole file, so it is frozen since
+milestone 2. HEVC, VP9 and VVC have not been tried with it: a change that one of them needs is a commit of its own like any other.
 
-Frozen but tried little: `TimeFinder` has one real user, the demuxer of FLAC, and `check` of a muxer, which asks for bitstream filters, has only tests. No muxer yet needs an index, or several streams with an order of their own;
-MP4 and Matroska will be the first.
+Frozen but tried little: `TimeFinder` has one real user, the demuxer of FLAC. `check` of a muxer is used by MP4, Matroska, LATM and raw H.264, the index and `makeRoom` by MP4 and Matroska with their index in front.
 
 ### What is still open
 
@@ -187,11 +188,12 @@ The end of [section 10](#10-signatures-of-the-shared-packages) lists what is mis
 
 ## 6. WebAssembly
 
-`apps/web` builds three modules from one source: the default one, one without SIMD, and one from LLVM for comparison. All import six functions: open, size, read, write, rewrite and log. They were run in node and in Chrome.
+`apps/web` builds three modules from one source: the default one, one without SIMD, and one from LLVM for comparison only: its stack is too small for large pictures ([`wasm_llvm_stack`](COMPILER.md)). All import eight functions: open, close, list, size, read, write, rewrite and log. They were run in node and in Chrome.
 `apps/player` builds one that only plays, and only WAV. `apps/web/av.mjs` loads all of them.
 
 - `Module.run(args, inputs)` is the command line on files in memory or behind a URL. `Module.open(input)` gives a `Player` that returns pictures as planes of bytes and sound as `Float32Array`s, and seeks.
 - `fromUrlSync` reads with synchronous range requests, in a worker. `fromUrl` and `fromBlob` are asynchronous and need JSPI.
+- An output of `run` is a file in memory, `-` too. So a muxer can go back in it, where the native program writes to a pipe: Matroska on `-` has its sizes and its index on wasm and not on native.
 - An error of a component is a `MediaError`. A panic is a `WebAssembly.RuntimeError` and ends the instance; load the module again. No panic is known.
 - Planned: an npm package with types, WebCodecs where the browser has a decoder, frames without a copy.
 
@@ -209,11 +211,11 @@ Bindings and hardware have no packages yet. They are in `inventory/work.json` wi
 
 | Risk | What we do |
 | --- | --- |
-| The interfaces fit small codecs but not H.264, HEVC, VP9 or VVC | Section 5 says how each of them fits. FFV1 and Matroska in milestone 1 are the first real ones; H.264 in milestone 2 is the test of `StepDecoder` |
+| The interfaces fit small codecs but not HEVC, VP9 or VVC | Section 5 says how each of them fits. H.264 in milestone 2 was the test of `StepDecoder`, and passed |
 | More than about 6 workers gain nothing while each waits for its dependencies | Freeze signatures of `core` first; give codecs recorded packets instead of a demuxer |
 | A codec passes FATE and is wrong elsewhere | Comparison with the C function on random and damaged input; many components have no case in FATE at all |
-| Speed of a whole decoder with vectors is unknown | FFV1 and FLAC are as fast as C without assembly ([TESTING.md](TESTING.md#speed-of-decoding-whole-files)). They have hardly any vectors, so measure H.264 as soon as it works, in milestone 2 |
-| Size of browser modules is unknown for real codecs | A limit for each published module |
+| Speed of a whole decoder with vectors is unknown | FFV1 and FLAC are as fast as C without assembly ([TESTING.md](TESTING.md#speed-of-decoding-whole-files)). H.264 and AAC need 0.7 to 1.3 times the time of C, also without assembly. How far vectors go is for milestone 4 |
+| Browser modules grow without anybody noticing | Known now: 1.6 MB for MP4 with H.264 and AAC, 0.6 MB with gzip. The largest part is `av_dsp.h264_qpel`, 405 KB in a build with LLVM, with functions of its own for each depth from 8 to 14 bits. A limit for each published module |
 | Changes of Silk break the port | One compiler version for everybody, updated on purpose |
 | AArch64, macOS, Windows, Firefox and Safari | Nothing here ran there yet |
 
@@ -227,8 +229,8 @@ What still has to wait for something else:
 
 - **Core.** `av_core`, `av_bits`, `av_dsp`, `av_tx`, `av_hash`, `av_codec`, `av_demux`, `av_mux`, `av_graph`, `av_resample`, `av_scale` and the tags of `av_riff` have code, and [section 10](#10-signatures-of-the-shared-packages) has their signatures.
   The rest of `packages/core` is empty, `scaffold.py --status` says which. A family that needs one of those waits for it.
-- **Other families.** When core is done, 15 packages of tier 1 that are not started need nothing else: `av_h264`, `av_aac`, `av_vp9`, `av_vorbis`, `av_flac_alac_tta`, `av_dca`, `av_png_gif`,
-  `av_pnm_dpx_bmp_raw`, `av_text_subtitles`, `av_cbs_h264`, `av_cbs_h265`, `av_cbs_h266`, `av_filters_audio`, `av_filters_video` and `av_net_http`. The others wait, the longest chain is 16 packages.
+- **Other families.** These packages of tier 1 are not started and need nothing that is missing: `av_hevc`, `av_vp9`, `av_vorbis`, `av_mpegaudio`, `av_dca`, `av_text_subtitles`, `av_current_codecs`, `av_cbs_h265`, `av_cbs_h266`,
+  `av_aiff_caf`, `av_lavfi` and `av_net_http`. The others wait for one of them or for other packages.
 - **Shared samples.** `tools/reference/samples.py` and `tests/samples/index` are one list for all formats. Use cases of FATE instead of new samples there.
 
 ## 10. Signatures of the shared packages
@@ -479,6 +481,12 @@ pub fn readBypass(self) -> u32
 pub fn readEnd(self) -> bool
 pub fn skipBytes(self, n: usize) -> Option<Padded<'a>>        // PCM blocks: the bytes, and the decoder starts again behind them
 pub fn new(data: Padded<'a>, states: &RangeStates) -> Self
+
+// For decoders whose C file has UNCHECKED_BITSTREAM_READER: reading goes on behind a damaged unit, up to the padding of `data`, which can have
+// more units behind this one. NalUnits.cleanLen() of av_headers says how far they go.
+pub fn unchecked(data: Padded<'a>, bits: u32) -> Result<Self, Error>     // BitReader
+pub fn unchecked(data: Padded<'a>, len: usize) -> Result<Self, Error>    // CabacDecoder
+pub fn readSliceEnd(self) -> bool
 ```
 
 `BitWriter`, `ByteReader`, `ByteWriter`, `CabacEncoder` and `RangeEncoder` have the same verbs with `put`; those of bytes are called `byte`, `le16`, `be32`, as in `Reader` and `Writer`, and with a `u` behind them they do not check.
@@ -575,6 +583,9 @@ pub fn finish(self, out: &mut AudioFrame) -> Result<u32, Error>
 pub fn delay(self, base: i64) -> i64
 ```
 
+**Side data of a stream**, such as a display matrix or the light of a screen, goes to the frames of a graph and from its output to the encoder and the muxer: `sidesOfStream` and `describeStream` of `av_core` move it between the two
+kinds of lists. A filter that makes a piece of it wrong, as `scale` does with some, sets its flag in `Link.lostSides`, and `Graph.sourceOf(sink)` says which input the rest comes from.
+
 **Filters that convert.** A graph puts `scale`, `aresample` or `premultiply_dynamic` between filters that do not agree, when the program has them, and refuses the graph when it does not.
 A filter whose links change while frames flow, as those of `scale` do, tells its neighbors with `Pads.setInput` and `Pads.setOutput`: two filters share the link between them, as in C.
 An encoder that takes pictures of any size has `ENCODER_ANY_SIZE`. All others refuse a picture that is not like the first one.
@@ -588,5 +599,4 @@ An encoder that takes pictures of any size has `ENCODER_ANY_SIZE`. All others re
 | What an encoder takes, when that depends on its other options (MJPEG with `-strict`, chroma locations of MPEG-2) | `EncoderDesc` has fixed lists. A function in it with a default that is asked first |
 | Statistics of a first pass for encoders (`-pass`) | Text in `EncodeSettings`, and side data of a packet |
 | Sound frames from a pool, pictures with room around them | `BufferPool` and `VideoFrame.over` exist; a pool on top of them |
-| Side data that belongs to a link of a graph | A field in `Link` |
 | Pictures of hardware | Not planned before tier 3 |

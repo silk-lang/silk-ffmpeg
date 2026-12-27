@@ -13,6 +13,97 @@ The reference is FFmpeg 9.1, built in plain C. Where C gives exact output, the p
 | Browser | `node apps/web/browser_test.mjs` | Chrome or Chromium | broken reading in a worker or with JSPI |
 | FATE | `sh tools/oracle/run.sh` | FFmpeg's source, a C compiler | any difference in what is ported, by FFmpeg's own cases |
 
+## Results of milestone 2
+
+MP4, MOV, Matroska, WebM, H.264, AAC, pictures, the scaler and the resampler together, by somebody who had not written them. Compiler 12960-7ebb5c2885fd, x86-64 Linux, node 22.24, Chrome 159. The reference for whole files is FFmpeg
+9.1 in plain C with only the components of the port, so that both look for the same formats.
+
+| Check | Result |
+| --- | --- |
+| `silk test` with `-O0`, with `-O3 --no-cache`, with `--backend=llvm --leak-check --no-cache` | 39 in `av_native`, 37 in `av_all_gpl`, 76 in `conformance`, no failure, no leak |
+| FATE: native `-O0`, Direct `-O3`, LLVM `-O3`; wasm from Direct, and without SIMD | 973 of 977 for each of the five |
+| FATE: wasm from LLVM | 893 of 977. 80 more fail since its stack is too small ([`wasm_llvm_stack`](COMPILER.md)). With a stack of 1 MiB, put into the finished module, 973 |
+| `test.mjs` for the three modules and `player.wasm`, `browser_test.mjs` | 38 samples for each of the three; 4 of 4 in a worker and 4 of 4 with JSPI |
+| A module for MP4, H.264 and AAC in Chrome, in a worker and with JSPI | 5 files, all pictures and all sound as from FFmpeg |
+
+**The 4 cases that fail:** `mov-mp4-iamf-stereo`, `-5_1_4` and `-ambisonic_1` give groups of streams on the command line (`-/stream_group`), and `ffmpeg-bsf-input` copies raw HEVC, whose size only the parser of HEVC knows.
+
+**The 778 cases that do not run**, of 1,755, need a component that is not here. 429 of them need only one: the decoder of VP9 225, the filter `trim` for packets 47, the decoders of HEVC 23, VP8 20, PGMYUV 20, Opus 19 and WebP 8, the demuxers of
+MPEG-TS 8, MP3 8 and raw PCM 7, `lavfi` as an input 7, the filter `side_data` for packets 5, and 18 others 32.
+
+**Whole files**, success and all of the output, on Direct `-O3`. Each file was decoded, copied, sought, and copied into other containers, scaled and resampled where it has pictures or sound, and shown with `ffprobe`. No run is left out:
+
+| Files | Compared | Equal | Fail in both | Different |
+| --- | -: | -: | -: | -: |
+| 119 made with many settings of x264, of the AAC encoder and of the muxers | 2,169 | 2,102 | 65 | 2 |
+| MP4, MOV and HEIF of FATE | 2,738 | 2,608 | 106 | 24 |
+| Matroska and WebM of FATE | 1,922 | 1,653 | 268 | 1 |
+| Raw H.264, AAC in ADTS and LATM, WAV, FLAC | 3,911 | 3,772 | 139 | 0 |
+| Pictures and sequences | 476 | 424 | 52 | 0 |
+| The first row again with 3 frame threads and with 4 slice threads, without what has no pictures | 2,380 | 2,337 | 32 | 11 |
+
+Most that fail in both need a decoder that is not here, such as VP9. The 38 that differ:
+
+- 21 copies from HEIF and AVIF files with tiles, and 2 of files with text subtitles: here the reference is what misses a component, `xstack` and the encoders of text. The port gives what a complete FFmpeg gives.
+- 3 where FFmpeg gives another result from run to run.
+- 1: `ffprobe -show_packets` cannot show the metadata of HDR10+ yet, and says so.
+- 11: `ffprobe -show_frames` with 3 frame threads. The port has none there. FFmpeg gives the pictures of a file later then, so the lines of two streams are mixed in another order. With one raw H.264 file, `CVSE2_Sony_B.jsv`, it also calls some
+  pictures interlaced that it does not with one thread.
+
+Parts of these sets ran on LLVM `-O3` (3,960) and in `av.wasm` (637), with nothing else different. Before this, the same sets ran against a complete FFmpeg. There the parsers and decoders that are missing here explain differences, and hid
+that `ffprobe -show_streams` failed for every file with VP9, AV1 or HEVC in an `hvc1` track. So use a reference that has the same components.
+
+**Damaged files.** The files above with bytes changed, taken out, doubled or cut off, and files of random bytes, through decoders, parsers, demuxers, bitstream filters, muxers, the scaler and `ffprobe`:
+
+| Build | Runs |
+| --- | -: |
+| Direct `-O3 -fbounds-checks` | 82,572 |
+| Direct `-O3` | 17,389 |
+| LLVM `-O3` | 13,993 |
+| wasm: Direct, without SIMD, LLVM with a larger stack | 3,806, 1,639 and 2,707 |
+
+- No crash, no trap, no failed check of bounds, no run that does not end.
+- 73,033 of the runs were compared with FFmpeg with the same components and one thread. In 60 FFmpeg gives another result from run to run. In 10 the port was wrong, and is repaired. In 4 an H.264 file is cut off, and FFmpeg reads behind the last unit
+  of the packet, in what an earlier packet left in its buffer: with that memory set to 0 it gives what the port gives. In one FFmpeg crashes (`aac_adtstoasc`), and in one it writes a broken MOV to a pipe without a word, where the port ends with an error.
+- H.264 with several threads is not compared on damaged files. FFmpeg's result depends on the number of threads and changes from run to run.
+
+**Memory and state.** 47 runs of the LLVM program under Valgrind lost nothing. One instance of `av.wasm` that ran 210 commands four times gave each time what a new one gives, and its memory stayed at 8.8 MB from the second round on; 1,260 players
+on good and damaged files stayed at 8.3 MB. The only global variable is the last error in `apps/web` and `apps/player`.
+
+### Sizes
+
+In bytes: `ffmpeg` 11,126,720 with `-O3`, 8,841,664 with `-O3 --backend=llvm`. `av.wasm` 7,192,779 (2,097,154 with gzip), without SIMD 7,105,449, from LLVM 7,839,323. These have everything.
+
+`apps/player`, Direct with `-Os`, and the same with other lines in `LINKED`:
+
+| Module | Bytes | gzip |
+| --- | -: | -: |
+| WAV demuxer, PCM decoders | 175,762 | 63,569 |
+| MP4 demuxer alone | 506,139 | 196,142 |
+| MP4 demuxer, H.264 | 1,040,132 | 343,340 |
+| MP4 demuxer, AAC | 1,059,180 | 430,518 |
+| **MP4 demuxer, H.264, AAC** | 1,580,211 | 570,877 |
+| Matroska demuxer, H.264, AAC | 1,445,347 | 515,616 |
+| all formats of pictures, PNG with GIF | 517,828 | 204,714 |
+| all formats of pictures, PNG with GIF, JPEG | 602,929 | 236,002 |
+| ADTS, LOAS and FLAC demuxers, AAC | 932,351 | 388,531 |
+
+By the names in modules from LLVM, each holds what it lists and what that needs. Two things are larger than they have to be: the FLAC demuxer brings the FLAC decoder, and `h264_qpel` has 480 functions with 405 KB, one set for each depth.
+
+### Speed
+
+Seconds of CPU time with one thread, the smallest of 7 runs in turn with the others, 3 for wasm, on a Xeon at 2.3 GHz that other programs used, too. The output is `framecrc`. C is without assembly and without vectors that the compiler could make, as
+FFmpeg builds it. Wasm ran in node, and its times have the start, about 0.15 s.
+
+| | C | Direct | LLVM | wasm, Direct | wasm, no SIMD | wasm, LLVM |
+| --- | -: | -: | -: | -: | -: | -: |
+| H.264, 1280x720, 200 pictures, CABAC, 4 Mbit/s | 1.33 | 1.41 | 1.19 | 2.13 | 2.78 | 1.88 |
+| the same with CAVLC and no B pictures | 0.85 | 1.07 | 0.83 | 1.53 | 1.72 | 1.41 |
+| 12 s of a film, 854x480, H.264 and AAC in MP4 | 0.56 | 0.64 | 0.52 | 1.05 | 1.12 | 0.97 |
+| 80 s of AAC-LC, 128 kbit/s | 0.11 | 0.09 | 0.07 | 0.31 | 0.31 | 0.36 |
+| the first one copied | 0.06 | 0.04 | 0.04 | 0.18 | 0.17 | 0.19 |
+| 4 s of the first one, scaled to 640x360 | 1.23 | 1.12 | 0.92 | 1.72 | 1.72 | fails, too little stack |
+
 ## Results of the base of milestone 2
 
 The interfaces of milestone 1 with groups of streams, tags of ID3, coded sizes, lists as options, dates, headers of the RIFF family, and players of pictures. Compiler 12960-7ebb5c2885fd, x86-64 Linux, node 22.24, Chrome 159.
@@ -51,7 +142,7 @@ where nothing was decoded; without that, another 117 of the first 20,000 differ.
 | `ff_reshuffle_raw_rgb`, `ff_get_packet_palette` | 300,000 | 0 |
 | Groups of streams in `ffprobe`: two files with IAMF, one HEIC, one with two layers of Dolby Vision | 4 files, up to 6 formats of text | what a decoder would add |
 
-### Sizes
+### Sizes of the base
 
 With `--no-cache`, in bytes: `ffmpeg` 2,856,296 with `-O3`, 2,341,792 with `-O3 --backend=llvm`. `av.wasm` 1,565,444 (530,964 with gzip), without SIMD 1,544,624, from LLVM 1,754,728 (587,095). These have everything.
 In milestone 1, on compiler 12510: 2,696,288, 2,242,008, 1,415,588, 1,411,440 and 1,637,245.
@@ -267,7 +358,7 @@ picture were compared:
 | The packets of the demuxer and the parser, 752 runs | 0 |
 | 25 kinds of kernels, 3,000 random calls each | 0 |
 
-- The 7: with `-ec 0` a macroblock that begins behind the end of a damaged slice shows what the bytes behind it say. C reads on in its buffer, the port stops.
+- The 7: with `-ec 0` a macroblock that begins behind the end of a damaged slice shows what the bytes behind it say. C read on in its buffer, the port stopped. Since milestone 2 it reads on as well.
 - A damaged file with frame threads is not compared: C itself gives other pictures from run to run.
 
 ## Results of the first filters, the seek program and ffprobe
