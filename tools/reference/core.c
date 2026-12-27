@@ -1,6 +1,7 @@
 /* Prints the numbers that the tests of packages/core/base compare with. Links with libavutil of the reference build. */
 #include <inttypes.h>
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,7 +25,7 @@ static uint64_t next_random(void)
   return x * 0x2545F4914F6CDD1D;
 }
 
-static uint64_t math(void)
+static uint64_t mathematics(void)
 {
   const enum AVRounding units[4] = { AV_ROUND_ZERO, AV_ROUND_DOWN, AV_ROUND_UP, AV_ROUND_NEAR_INF };
   uint64_t sum = 0;
@@ -151,9 +152,38 @@ static uint64_t choices(void)
   return sum;
 }
 
+static uint64_t bits_of(double x)
+{
+  uint64_t n;
+  memcpy(&n, &x, 8);
+  return n;
+}
+
+/* sinf and cosf are those of a processor without FMA: set GLIBC_TUNABLES=glibc.cpu.hwcaps=-FMA,-AVX2,-FMA4,-AVX. */
+static uint64_t functions(void)
+{
+  uint64_t sum = 0;
+  for (uint64_t i = 0; i < 1u << 16; i++) {
+    uint32_t n = (uint32_t)(i * 65521);
+    float x;
+    memcpy(&x, &n, 4);
+    if (x != x || fabsf(x) > 1e30f) continue;
+    const double y = (double)x * (1 + x / 3e30);
+    sum = sum * 31 + bits_of(sinf(x));
+    sum = sum * 31 + bits_of(cosf(x));
+    sum = sum * 31 + bits_of(cbrtf(x));
+    sum = sum * 31 + bits_of(cbrt(y));
+    if (x <= 0) continue;
+    sum = sum * 31 + bits_of(log10f(x));
+    sum = sum * 31 + bits_of(log10(y));
+  }
+  return sum;
+}
+
 int main(void)
 {
-  printf("math    %" PRIu64 "\n", math());
+  printf("math    %" PRIu64 "\n", mathematics());
+  printf("functions %" PRIu64 "\n", functions());
   printf("images  %" PRIu64 "\n", images());
   printf("numbers %" PRIu64 "\n", numbers());
   printf("structs %" PRIu64 "\n", structs());
