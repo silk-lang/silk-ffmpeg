@@ -95,7 +95,7 @@ What is in the first one, by the names in a module from LLVM, which has 176,751 
 | --- | -: | --- |
 | `swr_convert` with all formats, layouts, engines of dither, rates, maps and compensation | 24,000 calls of a program with several steps each | 0, and 306 where C stops itself |
 | `sws_scale`, all formats and algorithms, with ranges, matrices, dither, blending, gamma, places of chroma | more than 200,000 pictures | 0 but what [`lib.silk`](../packages/core/scale/src/lib.silk) lists |
-| `sws_scale_frame` with colors, primaries, transfers, intents and fields | 45,000 pictures | the same. C stops itself for 133 |
+| `sws_scale_frame` with colors, primaries, transfers, intents and fields | 60,000 pictures | the same. C stops itself for 163 |
 | The same where every pair needs a table in three dimensions | 258 | 0, and 3 where C stops itself. C needs about 2.5 seconds for a table, the port 4 |
 | Random graphs with `scale` and `scale2ref`, pictures that change their size, through the command line | 1,830, of which 1,456 succeed in C | 0 with one thread for each graph in C. With more threads C gives another picture for 7 of 300, see `lib.silk` |
 | The same in `av.wasm` | 150 | 0 |
