@@ -11,6 +11,7 @@ The reference is FFmpeg 9.1, built in plain C. Where C gives exact output, the p
 | WebAssembly | `node apps/web/test.mjs [MODULE]` | node | a wasm module that differs from the native program. `apps/player/out/player.wasm` only plays |
 | Packages | `silk build --all -j 2` | only Silk | a module that does not compile and that no program uses yet, which `silk build` does not look at |
 | Browser | `node apps/web/browser_test.mjs` | Chrome or Chromium | broken reading in a worker or with JSPI |
+| The package for pages | `node apps/npm/browser_test.mjs` | Chrome or Chromium, samples of FATE | other times, order, pictures or sound from the module, from WebCodecs, or when one takes over from the other |
 | FATE | `sh tools/oracle/run.sh` | FFmpeg's source, a C compiler | any difference in what is ported, by FFmpeg's own cases |
 
 ## Results of milestone 3
@@ -39,6 +40,37 @@ Seconds of CPU time with one thread, the smallest of 5 runs in turn, 3 for wasm,
 | 75 of the first ones, scaled to 640x360 | 0.80 | 0.60 | 0.59 | 1.36 | 1.12 | 1.22 |
 
 All gave the same output.
+
+### The package for pages
+
+node 22.24 and Chromium 159 on x86-64 Linux without a graphics card. This Chromium has H.264 and AAC in WebCodecs. The programs that made these comparisons are not in the repository, but for `browser_test.mjs`.
+The reference is FFmpeg 9.1 in plain C with only the components of the port and `-threads 1`: with frame threads its result for the damaged pictures of `mov/empty_edit_5s.mp4` changes from run to run.
+
+120 files of FATE with H.264 or AAC in MP4 or MOV, every picture, sample and time:
+
+| | |
+| --- | --- |
+| Module's decoder, bytes in node | 119 equal. `audiomatch/tones_faac_16000_mono_aac_lc.m4a` has 9 samples that are -0 where FFmpeg has 0: FFmpeg is compiled with `-fno-signed-zeros`, which leaves that sign to the C compiler |
+| Module's decoder in Chromium | URL with JSPI, URL with synchronous requests, and `Blob`: 17 of 17 files each; 25 of 25 more by URL |
+| `auto`, pictures | all equal, also where WebCodecs gave up and the module went on |
+| `auto`, times | equal but for the sound of `h264/unescaped_extradata.mp4`, where Chromium gives its first frame the time of a packet that made none |
+| Sound of WebCodecs | at most 0.000019 from the module's. The order of the operations with floats is another |
+| WebCodecs stopped by hand after 1, 37 and 200 frames | pictures and times equal. The noise of SBR and PS starts again with a new decoder, at most 0.0008 in the files compared |
+
+- **Seeks**: 30 places in each of 9 files with both decoders, before the start, behind the end and 20 at once among them: no wrong time or picture. Sound differs after a seek by the state of the noise generator of AAC, 61 to 127 dB
+  below the sound, as it does in FFmpeg, whose `flush` keeps that state too.
+- **Damaged files**: 160 files with changed bytes, cuts and wrong sizes. 158 are equal to FFmpeg in node. In the two others the pictures are equal, and `ffmpeg` changes times that go backwards when it writes them. In Chromium none hung.
+  Pictures differ where WebCodecs hides an error in its own way, and after a change of decoder in a file whose times go backwards some are left out: 53 of 151 came in the worst one.
+- **Colours**: the module's pictures on the canvas are within 1 of FFmpeg's RGB for BT.601, 709 and 2020, both ranges, 10 bits, 4:2:2, 4:4:4, gray and RGB. Pictures of WebCodecs are turned into RGB by the browser, with a mean difference of 0.9 to
+  2.3 and up to 11 in blue.
+- **Reading**: of 77.8 MB, opening and the first picture take 4 requests and 983,040 bytes, a seek to the middle 7 requests and 1,103,556 bytes in all, and 6 requests and 652,811 bytes to open the same file with its index at the end.
+- **Memory**, of all processes of Chromium: six rounds over ten minutes of 640x360, 90,000 pictures, stay between 547 and 556 MB from the third round on with WebCodecs, and near 525 MB with the module. 300 times open, read and close end where they started,
+  at 249 to 262 MB, with no worker left.
+- **Speed**: ten minutes of 640x360 with sound in 9.5 s with WebCodecs and 32 s with the module, both with every picture given to the page.
+- **Playing**: the sound that comes out is the decoded one without a gap, and pictures are shown 0.7 to 22 ms after their time in it. 1280x720 at 25 pictures a second plays with the module without a late picture. A decoder made slow by hand
+  (80 ms a picture) falls up to 3.5 s behind, then goes on from a later key frame; the sound never waits.
+- `mp4.wasm` has 1,434,946 bytes, 547,988 with gzip, and the JavaScript 86 KB before it is made smaller. The packed file was used from an empty project in node, in a page, and through a build of Vite 8; its types pass `tsc --strict`.
+- Not tried: Firefox and Safari, a telephone, a graphics card, and HEVC and VP8 through WebCodecs.
 
 ## Results of milestone 2
 

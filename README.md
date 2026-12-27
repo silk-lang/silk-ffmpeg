@@ -4,6 +4,7 @@ A port of [FFmpeg](https://ffmpeg.org) 9.1 to [Silk](https://github.com/silk-lan
 
 **Early work, but files of today run through it.** It reads and writes MP4, MOV, Matroska and WebM, decodes H.264, AAC, JPEG, PNG, GIF, FFV1, FLAC and PCM, encodes all of these but H.264, scales, resamples and filters, natively and in a page.
 It has no HEVC, VP8, VP9, AV1, Opus, Vorbis or MP3 yet, and no subtitles but as copies, and it says so when asked.
+A page plays MP4 with the package in [apps/npm](apps/npm/README.md), through WebCodecs or a module of 1.4 MB.
 What works gives what FFmpeg gives, bit for bit; [docs/TESTING.md](docs/TESTING.md) says how that was compared, and what differs.
 
 ## What works
@@ -16,7 +17,7 @@ What works gives what FFmpeg gives, bit for bit; [docs/TESTING.md](docs/TESTING.
 | Encoders | AAC, JPEG, lossless JPEG, JPEG-LS, PNG, APNG, GIF, FFV1, FLAC, raw video, 29 PCM formats. **None for H.264**, as in FFmpeg without x264 |
 | Parsers, bitstream filters | 8 parsers and 27 filters, among them `h264_mp4toannexb`, `h264_metadata`, `aac_adtstoasc`, `trace_headers`, `setts` |
 | Filters | 43: `scale`, `aresample`, `rotate`, `transpose`, cutting and joining, times and rates, `crop`, `pad`, `overlay`, flips, `split`, `concat`, `pan`, `amix`, `volume`, test sources |
-| Programs | `ffmpeg` and `ffprobe` with a part of their options, a module for browsers and node, a player as a small module |
+| Programs | `ffmpeg` and `ffprobe` with a part of their options, a module for browsers and node, a player as a small module, a package for npm and a page that plays MP4 |
 
 45 of 150 packages have code: 21 with components, and 24 with shared parts and programs. The others are stubs: they have a name, their dependencies and nothing else. [docs/PACKAGES.md](docs/PACKAGES.md) lists all, and
 `python3 -I tools/scaffold/scaffold.py --status` those with code. The whole of FFmpeg 9.1 has 2,219 components, and 316 of them are here;
@@ -45,7 +46,21 @@ apps/ffmpeg/.silk-cache/out/ffmpeg -i tests/samples/s24_5.1_ext.wav -f framecrc 
 
 `ffmpeg -components` prints what is built in, and `apps/ffprobe/.silk-cache/out/ffprobe -show_streams FILE` what is in a file. As in FFmpeg, a file that exists is only replaced with `-y`.
 
-## In a page or in node
+## Play and read MP4 in a page
+
+[apps/npm](apps/npm/README.md) is a package with types and no dependencies. It is not published yet; `npm pack` in that directory makes a file that `npm install` takes.
+
+```js
+import { Player } from 'silk-ffmpeg/player'
+
+const player = new Player(document.querySelector('canvas'))
+await player.open(file)            // a File, an address, or bytes
+await player.play()
+```
+
+`apps/play` is a page around it. After `silk build`, serve this directory with a server that answers range requests, such as `npx http-server -p 8080`, and open `http://127.0.0.1:8080/apps/play/`.
+
+## The command line in a page or in node
 
 `silk build` also writes `apps/web/out/av.wasm`. `apps/web/av.mjs` loads it.
 
@@ -64,7 +79,7 @@ for await (const sound of player) play(sound)
 player.close()
 ```
 
-`av.wasm` has everything and is large. A module that plays MP4 with H.264 and AAC has 1.6 MB (0.6 MB with gzip), and `apps/player` shows how such a module is made.
+`av.wasm` has everything and is large. A module that plays MP4 with H.264 and AAC has 1.4 MB (0.55 MB with gzip), and `apps/player` shows how such a module is made.
 
 In a worker, `fromUrlSync(url)` reads only the parts of a file that are needed. On the main thread, `fromUrl` and `fromBlob` do, in browsers with JSPI.
 

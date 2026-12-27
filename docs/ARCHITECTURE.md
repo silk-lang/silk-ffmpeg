@@ -60,6 +60,8 @@ packages/wasm       memory and input of a wasm host
 packages/all_lgpl, packages/all_gpl
 apps/ffmpeg, apps/ffprobe, apps/web
 apps/player         a small wasm module that plays WAV: the pattern for modules with one purpose
+apps/npm            the package for pages: a module for MP4, WebCodecs, a player
+apps/play           a page that plays a file with it
 apps/seek           the program that FATE seeks with
 ```
 
@@ -195,7 +197,22 @@ The end of [section 10](#10-signatures-of-the-shared-packages) lists what is mis
 - `fromUrlSync` reads with synchronous range requests, in a worker. `fromUrl` and `fromBlob` are asynchronous and need JSPI.
 - An output of `run` is a file in memory, `-` too. So a muxer can go back in it, where the native program writes to a pipe: Matroska on `-` has its sizes and its index on wasm and not on native.
 - An error of a component is a `MediaError`. A panic is a `WebAssembly.RuntimeError` and ends the instance; load the module again. No panic is known.
-- Planned: an npm package with types, WebCodecs where the browser has a decoder, frames without a copy.
+
+### The package for pages
+
+`apps/npm` is an ES module with types and no dependencies. Its [README](../apps/npm/README.md) says how it is used. The parts:
+
+- `src/main.silk` makes `mp4.wasm` from `av_wasm.openTracks`. A page asks for the streams of a file, selects a picture and a sound stream, and takes each as packets, for WebCodecs, or as frames of the port.
+  Each kind has a demuxer of its own in the same instance, over one cache of the source, so neither waits for packets of the other, and a seek of one leaves the other alone.
+- `source.js` turns bytes, a `Blob`, a URL or a function of the page into blocking reads with a cache of 16 MB. With JSPI reads suspend the module and URLs are read ahead. Without it a worker reads a `Blob` with
+  `FileReaderSync` and a URL with synchronous requests; a function of the page then needs `SharedArrayBuffer`.
+- `decoders.js` has two decoders with the same interface, the port's and WebCodecs. `configure` gets the `avcC` or AudioSpecificConfig as the demuxer gives it. The browser returns pictures under the time of their packet;
+  the times of sound are computed as FFmpeg does, since WebCodecs does not cut the start and end that a file marks as no sound.
+- `engine.js` runs in a worker and has the change of decoders: when WebCodecs stops, the same session goes on with frames from the last key frame, and what the page has already is left out.
+- Planes are copied once, out of the memory of the module, since that can grow and move under a view. The buffer then travels to the page and back without a copy. A `VideoFrame` is never copied.
+- `player.js` starts each piece of sound at its place on an `AudioContext` and shows the picture whose time is heard. `render.js` turns YUV into RGB in a WebGL shader, with the matrix and range of the file.
+
+`apps/web/out/av.wasm` has the same exports, so it can be given to `open` as `module`.
 
 ## 7. What FFmpeg does not have itself
 

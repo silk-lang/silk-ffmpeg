@@ -47,7 +47,7 @@ Done when FFV1 in Matroska is equal to FFmpeg on native and wasm, and a new pack
 
 **State:** the first half is reached, see [TESTING.md](TESTING.md#results-of-milestone-1). The second holds for components: the packages of Matroska, FFV1, FLAC and the filters came from three branches, and none of their files was in conflict.
 The branches did change the same shared drivers and documents. The interfaces are frozen, `StepDecoder` with them since H.264 uses it: see [section 5 of ARCHITECTURE.md](ARCHITECTURE.md#what-is-frozen).
-Not done of the list above: compiler items 25, 1, 3, 10, 11, 14, 20, 21 and 23 are all open, and the port goes around them.
+Of the compiler items above, 14, 20, 21 and 23 are open; see [COMPILER.md](COMPILER.md).
 
 ### 2. Files of today in a browser and on a server
 
@@ -57,9 +57,10 @@ Not done of the list above: compiler items 25, 1, 3, 10, 11, 14, 20, 21 and 23 a
 
 Done when a page plays an MP4, and the H.264, AAC and MP4 cases pass.
 
-**State:** reached but for the package of npm. MP4, MOV, Matroska and WebM are read and written, and H.264, AAC, PNG, JPEG and GIF are decoded, all but H.264 encoded; scaling, resampling and the bitstream filters of H.264
+**State:** reached. MP4, MOV, Matroska and WebM are read and written, and H.264, AAC, PNG, JPEG and GIF are decoded, all but H.264 encoded; scaling, resampling and the bitstream filters of H.264
 came early from milestone 3. A page played MP4 files with H.264 and AAC from a module of 1.6 MB and got the same pictures and sound as FFmpeg gives. Of the FATE cases whose components are here, 973 of 977 pass; the 4 others need
-groups of streams on the command line (IAMF) or the parser of HEVC. [TESTING.md](TESTING.md#results-of-milestone-2) has the results. Not done: the npm package, WebCodecs, and IAMF in the muxer of MP4.
+groups of streams on the command line (IAMF) or the parser of HEVC. [TESTING.md](TESTING.md#results-of-milestone-2) has the results. The npm package in `apps/npm` and the page in `apps/play`
+play MP4 with WebCodecs or with a module of 1.4 MB. The package is not published. Not done: IAMF in the muxer of MP4.
 
 ### 3. The rest of tier 1
 
