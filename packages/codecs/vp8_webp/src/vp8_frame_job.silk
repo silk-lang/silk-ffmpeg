@@ -1,0 +1,257 @@
+/*
+ * VP7/VP8 compatible video decoder
+ *
+ * Copyright (C) 2010 David Conrad
+ * Copyright (C) 2010 Ronald S. Bultje
+ * Copyright (C) 2010 Fiona Glaser
+ * Copyright (C) 2012 Daniel Kang
+ * Copyright (C) 2014 Peter Ross
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of vp78_decode_mb_row_sliced and vp78_decode_mv_mb_modes of libavcodec/vp8.c (FFmpeg 9.1).
+//! The work of one picture. It owns or shares all that it needs, so it can run on another thread while the next pictures begin.
+import av_core {
+  ALL_ROWS, Buffer, DecoderTask, Env, Error, forEachOf, noMemory, PictureWriter, Progress, TableWriter
+}
+import av_dsp { videoDsp8 }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.sync.arc { Arc }
+import std.sync.locks { Mutex }
+import vp8_modes { ModeReader, OUTSIDE, readMode }
+import vp8_row { Above, Context, decodeMacroblock, filterMacroblocks, Room, startRow }
+import vp8_state { Cells, Coder, Earlier, FilterStrength, Frame, Macroblock }
+
+/// The rooms for pictures of one size. A new one is made when the size changes.
+pub owned struct Shared {
+  pub cols: usize,
+  pub rows: usize,
+  /// How many rows can be decoded at the same time, 1 when the modes are read along with the rest.
+  pub workers: usize,
+  _rooms: Mutex<Vec<Workspace>>,
+}
+
+/// What a picture needs besides its samples. It is used again for later pictures.
+owned struct Workspace {
+  /// `macroblocks_base`: rows with one entry in front. Only two are there when the modes are read along with the rest.
+  blocks: Vec<Macroblock>,
+  topModes: Vec<u8>,
+  counts: Vec<u8>,
+  borders: Vec<u8>,
+  /// A row for each worker.
+  strengths: Vec<FilterStrength>,
+  rooms: Vec<Room>,
+}
+
+fn filled<T>(a: SyncAllocRef, n: usize, v: T) -> Result<Vec<T>, Error> {
+  var all = Vec<T>.new(a.asAllocRef())
+  _ = try (all.pushRepeated(v, n) |> Result.mapErr(noMemory))
+  return .Ok(all)
+}
+
+impl Shared {
+  pub fn new(a: SyncAllocRef, cols: usize, rows: usize, workers: usize) -> Self {
+    return {
+      .cols = cols, .rows = rows, .workers = workers, ._rooms = Mutex<Vec<Workspace>>.new(Vec<Workspace>.new(a.asAllocRef()))
+    }
+  }
+  fn take(self: &Self, a: SyncAllocRef) -> Result<Workspace, Error> {
+    {
+      var g = self._rooms.lock()
+      if let .Some(w) = g.getMut().pop() { return .Ok(w) }
+    }
+    const blockRows: usize = self.workers > 1 ? self.rows + 1 : 2
+    return .Ok({
+      .blocks = try filled<Macroblock>(a, blockRows * (self.cols + 1), Macroblock {}), .topModes = try filled<u8>(a, 4 * self.cols, 0),
+      .counts = try filled<u8>(a, 9 * self.cols, 0), .borders = try filled<u8>(a, 32 * self.cols, 0),
+      .strengths = try filled<FilterStrength>(a, self.workers * self.cols, FilterStrength {}), .rooms = try filled<Room>(a, self.workers, Room {}),
+    })
+  }
+  fn give(self: &Self, w: Workspace) {
+    var g = self._rooms.lock()
+    // Without memory for the list the room is freed, and the next picture makes another.
+    _ = g.getMut().push(w)
+  }
+}
+
+/// One picture.
+pub owned struct FrameJob {
+  pub shared: Arc<Shared>,
+  pub frame: Frame,
+  pub earlier: Earlier,
+  pub writer: PictureWriter,
+  pub segments: TableWriter<u8>,
+  /// The packet, which the coders read.
+  pub data: Buffer,
+}
+
+// SAFETY: what the pointers of `frame` lead to is kept by `earlier`, `writer`, `segments` and `data`, and every row of a picture has one writer.
+unsafe impl Send for FrameJob {}
+
+/// The rows of a picture for several threads. `decoded` and `filtered` have one entry for each row.
+struct Batch<'a> {
+  c: &'a Context<'a>, job: &'a FrameJob, blocks: Cells<Macroblock>, strengths: Cells<FilterStrength>, rooms: Cells<Room>, coders: Cells<Coder>, bad: Cells<bool>,
+  decoded: &'a [Progress], filtered: &'a [Progress]
+}
+// SAFETY: each worker has a room of its own, and the rows wait for what they read.
+unsafe impl<'a> Sync for Batch<'a> {}
+
+/// Row `y` of the macroblocks and the one above it, which is outside of the picture for the first.
+fn blockRows(all: Cells<Macroblock>, cols: usize, y: usize, isWhole: bool) -> [2]Cells<Macroblock> {
+  const n = cols + 1
+  const above = isWhole ? y : y & 1
+  const own = isWhole ? y + 1 : above ^ 1
+  return {
+    Cells<Macroblock>.over(all.all()[own * n..][..n]), Cells<Macroblock>.over(all.all()[above * n..][..n])
+  }
+}
+
+/// The rows of luma that no later row of macroblocks changes, when row `y` is done.
+fn finalRows(f: &Frame, y: i32) -> u32 { return @cast<u32>(16 * y + (f.filters ? 10 : 16)) }
+
+impl FrameJob {
+  /// `vp78_decode_mb_row_sliced` for all rows, with `decode_mb_mode` for each macroblock. What is missing at the end stays as it was.
+  fn decodeInTurn(self: &Self, c: &Context, w: &mut Workspace, reader: &mut ModeReader) {
+    const f = c.f
+    const cols = @cast<usize>(f.cols)
+    const blocks = Cells<Macroblock>.over(w.blocks.asMutSlice())
+    const strengths = w.strengths.asMutSlice()
+    const room = &mut w.rooms.asMutSlice()[0]
+    var coders = f.partitions
+    for (var y: i32 = 0; y < f.rows; y++) {
+      if (reader.coder.isEnd()) return
+      if let .Some(s) = &self.earlier.segments {
+        if (f.h.hasSegments && !f.h.updatesMap) _ = s.plane(@cast<u32>(y + 1), c.w)
+      }
+      const own = blockRows(blocks, cols, @cast<usize>(y), false)
+      const coder = &mut coders[y & f.h.partitionMask]
+      reader.left = { OUTSIDE, OUTSIDE, OUTSIDE, OUTSIDE }
+      var corners = startRow(room, y)
+      for (var x: i32 = 0; x < f.cols; x++) {
+        if (reader.coder.isEnd()) return
+        readMode(f, reader, own[0].all(), own[1].all(), x, y)
+        if (!decodeMacroblock(c, room, coder, &mut own[0].all()[x + 1], x, y, &mut corners, &mut strengths[x])) return
+      }
+      if (f.filters) filterMacroblocks(f, strengths, y)
+      self.segments.report(@cast<u32>(y + 1), c.w)
+      self.writer.report(finalRows(f, y), c.w)
+    }
+  }
+
+  /// `vp78_decode_mv_mb_modes`, and then as many rows at the same time as there are partitions.
+  fn decodeAtOnce(self: &Self, env: &Env, c: &Context, w: &mut Workspace, reader: &mut ModeReader) -> Result<void, Error> {
+    const f = c.f
+    const cols = @cast<usize>(f.cols)
+    const blocks = Cells<Macroblock>.over(w.blocks.asMutSlice())
+    for (var y: i32 = 0; y < f.rows; y++) {
+      const own = blockRows(blocks, cols, @cast<usize>(y), true)
+      reader.left = { OUTSIDE, OUTSIDE, OUTSIDE, OUTSIDE }
+      for (var x: i32 = 0; x < f.cols; x++) {
+        if (reader.coder.isEnd()) return .Err(.InvalidData)
+        readMode(f, reader, own[0].all(), own[1].all(), x, y)
+      }
+    }
+    const a = env.alloc
+    var progress = Vec<Progress>.new(a.asAllocRef())
+    const rows = @cast<usize>(f.rows)
+    for (var i: usize = 0; i < 2 * rows; i++) _ = try (progress.push(Progress.new()) |> Result.mapErr(noMemory))
+    var bad = try filled<bool>(a, rows, false)
+    var coders = f.partitions
+    const b: Batch = {
+      .c = c, .job = self, .blocks = blocks, .strengths = Cells<FilterStrength>.over(w.strengths.asMutSlice()), .rooms = Cells<Room>.over(w.rooms.asMutSlice()),
+      .coders = Cells<Coder>.over(coders[..]), .bad = Cells<bool>.over(bad.asMutSlice()), .decoded = progress.asSlice()[..rows], .filtered = progress.asSlice()[rows..]
+    }
+    // Every row waits only for rows in front of it.
+    forEachOf(env.jobs, @cast<u32>(rows), &b, runRow)
+    return .Ok()
+  }
+
+  /// All that is left to do. Damage in the rows is no error, as in C.
+  pub fn finish(self: &mut Self, env: &Env) -> Result<void, Error> {
+    const shared = self.shared.clone()
+    const s = shared.get()
+    var w = try s.take(env.alloc)
+    const luma = 16 * s.cols
+    const chroma = 8 * s.cols
+    const borders = w.borders.asMutSlice()
+    const above: Above = {
+      .counts = Cells<u8>.over(w.counts.asMutSlice()), .borders = {
+        Cells<u8>.over(borders[..luma]), Cells<u8>.over(borders[luma..][..chroma]), Cells<u8>.over(borders[luma + chroma..][..chroma])
+      }
+    }
+    for (var i: usize = 0; i < 9 * s.cols; i++) above.counts.all()[i] = 0
+    const blocks = w.blocks.asMutSlice()
+    for (var i: usize = 0; i < s.cols + 1; i++) blocks[i] = {}
+    var reader: ModeReader = {
+      .coder = self.frame.modes, .left = {}, .top = Cells<u8>.over(w.topModes.asMutSlice())
+    }
+    for (var i: usize = 0; i < 4 * s.cols; i++) reader.top.all()[i] = OUTSIDE
+    var r: Result<void, Error> = .Ok()
+    {
+      const own = &*self
+      const v = videoDsp8()
+      const c: Context = { &own.frame, &v, &own.earlier, env.waiter(), &above }
+      if (s.workers > 1) r = own.decodeAtOnce(env, &c, &mut w, &mut reader)
+      else own.decodeInTurn(&c, &mut w, &mut reader)
+    }
+    s.give(w)
+    self.segments.report(ALL_ROWS, env.waiter())
+    self.writer.report(ALL_ROWS, env.waiter())
+    return r
+  }
+}
+
+impl DecoderTask for FrameJob {
+  fn run(self: &mut Self, env: &Env) -> Result<void, Error> { return self.finish(env) }
+}
+
+/// `decode_mb_row_no_filter` and `filter_mb_row` for one row of several.
+fn runRow(b: &Batch, index: u32, worker: u32) {
+  const c = b.c
+  const f = c.f
+  const cols = @cast<usize>(f.cols)
+  const y = @cast<i32>(index)
+  const count = @cast<u32>(cols)
+  const partitions = @cast<u32>(f.h.partitionMask) + 1
+  const bad = b.bad.all()
+  // The row that has the same coder must have ended.
+  if (index >= partitions) {
+    b.decoded[index - partitions].await(count, c.w)
+    bad[index] = bad[index - partitions]
+  }
+  const row = blockRows(b.blocks, cols, index, true)[0]
+  const room = &mut b.rooms.all()[worker]
+  const strengths = b.strengths.all()[worker * cols..][..cols]
+  var corners = startRow(room, y)
+  for (var x: i32 = 0; x < f.cols && !bad[index]; x++) {
+    // The last block needs what is above the next macroblock.
+    if (index > 0 && (x & 3) == 0) {
+      const need = @cast<u32>(x) + 5
+      b.decoded[index - 1].await(need < count ? need : count, c.w)
+    }
+    if (!decodeMacroblock(c, room, &mut b.coders.all()[index & f.h.partitionMask], &mut row.all()[x + 1], x, y, &mut corners, &mut strengths[x])) bad[index] = true
+    if ((x & 3) == 3) b.decoded[index].report(@cast<u32>(x) + 1, c.w)
+  }
+  // Also a row that ended too early lets the others go on, but not before the row above has nothing left to read from it.
+  if (index > 0) b.decoded[index - 1].await(count, c.w)
+  b.decoded[index].report(count, c.w)
+  if (index > 0) b.filtered[index - 1].await(1, c.w)
+  if (f.filters && !bad[index]) filterMacroblocks(f, strengths, y)
+  b.filtered[index].report(1, c.w)
+}
