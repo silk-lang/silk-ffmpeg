@@ -1,0 +1,954 @@
+/*
+ * Common parts of the AAC decoders
+ * Copyright (c) 2005-2006 Oded Shimon ( ods15 ods15 dyndns org )
+ * Copyright (c) 2006-2007 Maxim Gavrilov ( maxim.gavrilov gmail com )
+ * Copyright (c) 2008-2013 Alex Converse <alex.converse@gmail.com>
+ *
+ * AAC LATM decoder
+ * Copyright (c) 2008-2010 Paul Kendall <paul@kcbbs.gen.nz>
+ * Copyright (c) 2010      Janne Grunau <janne-libav@jannau.net>
+ *
+ * AAC decoder fixed-point implementation
+ * Copyright (c) 2013
+ * Copyright (c) 2024 Lynne <dev@lynne.ee>
+ *      MIPS Technologies, Inc., California.
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/aac/aacdec.c, and of the frames of aacdec_usac.c (FFmpeg 9.1).
+//
+// C lets each channel write into the frame that it gives out. Here each channel keeps its samples, and the frame gets a copy in the end, so that an
+// element that comes twice or not at all needs no care.
+import av_bits { BigEndian, BitReader }
+import av_core {
+  AudioFrame, ChannelLayout, CodecParams, Error, FrameSink, noMemory, Packet, Padded, SampleFormat, SkipSamples, STEREO
+}
+import av_headers {
+  AOT_AAC_LC, AOT_AAC_LTP, AOT_AAC_MAIN, AOT_AAC_SSR, AOT_ER_AAC_ELD, AOT_ER_AAC_LC, AOT_ER_AAC_LD, AOT_ER_AAC_LTP, AOT_USAC, Mpeg4Audio,
+  MPEG4_CHANNELS, readAdtsHeader
+}
+import filter_bank { applyLtp, synthesize, synthesizeEld, synthesizeLd, updateLtp }
+import output {
+  countChannels, DEFAULT_TAGS, defaultTags, OutputStatus, POSITION_CC, POSITION_FRONT, readPce, sniffOrder, TAG_COUNTS, TagMap
+}
+import sbr { applySbr, makeSbrTools }
+import sbr_state { Sbr, SbrTools }
+import sbr_syntax { SbrReader, readSbrExtension }
+import state {
+  AFTER_IMDCT, BEFORE_TNS, BETWEEN_TNS_AND_IMDCT, Core, Element, MAX_CHANNELS, MAX_ELEMENTS, MAX_PREDICTORS, Predictor, TYPE_CCE, TYPE_CPE,
+  TYPE_DSE, TYPE_END, TYPE_FIL, TYPE_LFE, TYPE_PCE, TYPE_SCE
+}
+import std.collections.vec { Vec }
+import std.math.single as libm
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { replace }
+import syntax { readChannel, readCoupling, readPair }
+import tools { addSamples, addSpectrum, applyTns }
+import usac { readUsacChannels, synthesizeUsac, UsacState }
+import usac_config { USAC_CPE, USAC_EXT, USAC_LFE, UsacElement }
+import usac_sbr { readUsacSbr }
+import usac_surround { readSurround }
+import usac_syntax { rateIndexOf, readUsacConfig, readUsacExtensions }
+import zeroed { isErr, Zeroed }
+
+/// `AV_PROFILE_AAC_*`
+pub const _PROFILE_HE: i32 = 4
+pub const _PROFILE_HE_V2: i32 = 28
+pub const _PROFILE_USAC: i32 = 41
+
+pub const _EXPLODES: u32 = 1 << 3
+
+/// An element with what only some streams need for it.
+pub owned struct Slot<S, R> {
+  pub element: Zeroed<Element<S>>,
+  /// `predictor_state` of both channels, for AAC Main.
+  pub predictors: Zeroed<Predictor<R>>,
+  pub sbr: Option<Sbr<S, R>>,
+  pub usac: Zeroed<UsacState>,
+}
+
+/// `AACDecContext`
+pub owned struct Aac<S, R> {
+  pub alloc: SyncAllocRef,
+  pub params: CodecParams,
+  pub core: Core<S>,
+  pub slots: Vec<Slot<S, R>>,
+  /// Made when a stream has SBR.
+  pub tools: Option<SbrTools<S, R>>,
+  /// `che` and `tag_che_map`: for each type and number one more than the index of the slot, or 0.
+  pub places: [4][16]u8,
+  pub tags: [4][16]u8,
+  /// `output_element`: twice the index of the slot, with the channel in it, and one more, or 0.
+  pub outputs: [64]u8,
+  pub tagsMapped: u32,
+  /// `dmono_mode`
+  pub dualMono: i32,
+  /// `skip_samples`, when a frame sets it.
+  pub skip: u32,
+  /// `output_channel_order` and `target_level`
+  pub isCodedOrder: bool,
+  pub targetLevel: i32,
+}
+
+/// `PCE` and the rest of `decode_ga_specific_config` and `decode_eld_specific_config` up to the channels. Gives `extension_flag`.
+pub fn _readSpecific(m4: &mut Mpeg4Audio, m: &mut TagMap, r: &mut BitReader<BigEndian>, origin: u32) -> Result<bool, Error> {
+  if (m4.objectType == AOT_ER_AAC_ELD) {
+    m4.ps = 0
+    m4.sbr = 0
+    m4.isShortFrame = r.readBit() != 0
+    if (r.read(3) != 0 || r.readBit() != 0) return .Err(.PatchWelcome)
+    while (r.read(4) != 0) {
+      var len = r.read(4)
+      if (len == 15) len += r.read(8)
+      if (len == 270) len += r.read(16)
+      if (r.left() < @cast<i32>(len * 8 + 4)) return .Err(.InvalidData)
+      r.skip(8 * len)
+    }
+    try defaultTags(m4.channelConfig, false, m)
+    return .Ok(false)
+  }
+  m4.isShortFrame = r.readBit() != 0
+  if (r.readBit() != 0) r.skip(14)
+  const hasExtension = r.readBit() != 0
+  if (m4.channelConfig == 0) {
+    r.skip(4)
+    try readPce(m, r, origin)
+  } else try defaultTags(m4.channelConfig, false, m)
+  if (countChannels(m) > 1) m4.ps = 0
+  else if (m4.sbr == 1 && m4.ps == -1) m4.ps = 1
+  return .Ok(hasExtension)
+}
+
+/// The rest of both, behind the channels.
+pub fn _readResilience(m4: &Mpeg4Audio, r: &mut BitReader<BigEndian>, hasExtension: bool) -> Result<void, Error> {
+  const kind = m4.objectType
+  const isEr = kind == AOT_ER_AAC_LC || kind == AOT_ER_AAC_LTP || kind == AOT_ER_AAC_LD || kind == AOT_ER_AAC_ELD
+  if (hasExtension) {
+    if (isEr && r.read(3) != 0) return .Err(.PatchWelcome)
+    r.skip(1)
+  }
+  return isEr && r.read(2) != 0 ? .Err(.PatchWelcome) : .Ok()
+}
+
+/// The first part of `decode_audio_specific_config_gb`.
+pub fn _readObject(m4: &mut Mpeg4Audio, r: &mut BitReader<BigEndian>, searches: bool) -> Result<void, Error> {
+  const old = *m4
+  var ahead = *r
+  const n = m4.read(&mut ahead, searches)
+  const isLd = m4.objectType == AOT_ER_AAC_LD
+  if (isErr(&n) || m4.rateIndex > 12 || isLd && (m4.rateIndex < 3 || m4.rateIndex > 7)) {
+    *m4 = old
+    return .Err(.InvalidData)
+  }
+  r.skip(try n)
+  return match m4.objectType {
+    AOT_AAC_MAIN | AOT_AAC_LC | AOT_AAC_SSR | AOT_AAC_LTP | AOT_ER_AAC_LC | AOT_ER_AAC_LTP | AOT_ER_AAC_LD | AOT_ER_AAC_ELD | AOT_USAC => .Ok(),
+    // `AVERROR(ENOSYS)`
+    _ => .Err(.PatchWelcome),
+  }
+}
+
+/// `decode_audio_specific_config_gb` without a decoder, as for LATM: only reads it. Gives how many bits there were.
+pub fn readConfigOnly(m4: &mut Mpeg4Audio, r: &mut BitReader<BigEndian>, origin: u32, searches: bool) -> Result<u32, Error> {
+  try _readObject(m4, r, searches)
+  if (m4.objectType == AOT_USAC) return .Err(.PatchWelcome)
+  var m: TagMap = {}
+  const hasExtension = try _readSpecific(m4, &mut m, r, origin)
+  try _readResilience(m4, r, hasExtension)
+  return .Ok(r.position())
+}
+
+/// `decode_fill`: whether the text is `libfaac %d.%d`, and so 1024 samples of the encoder come first.
+pub fn _isFaac(text: &[u8]) -> bool {
+  const name = "libfaac"
+  if (text.len < 7) return false
+  for (var i: usize = 0; i < 7; i++) if (text[i] != name[i]) return false
+  var at: usize = 7
+  for (var i: u32 = 0; i < 2; i++) {
+    while (at < text.len && (text[at] == ' ' || text[at] >= 9 && text[at] <= 13)) at++
+    if (at < text.len && (text[at] == '-' || text[at] == '+')) at++
+    if (at >= text.len || text[at] < '0' || text[at] > '9') return false
+    while (at < text.len && text[at] >= '0' && text[at] <= '9') at++
+    if (i == 0 && (at >= text.len || text[at] != '.')) return false
+    at++
+  }
+  return true
+}
+
+/// `decode_dynamic_range` with `decode_drc_channel_exclusions`: nothing of it is used. Gives the number of bytes.
+pub fn _skipDynamicRange(r: &mut BitReader<BigEndian>) -> u32 {
+  var n: u32 = 1
+  var bands: u32 = 1
+  if (r.readBit() != 0) {
+    r.skip(8)
+    n++
+  }
+  if (r.readBit() != 0) {
+    var channels: usize = 0
+    do {
+      r.skip(7)
+      channels += 7
+      n++
+    } while (channels < MAX_CHANNELS - 7 && r.readBit() != 0)
+  }
+  if (r.readBit() != 0) {
+    bands += r.read(4)
+    r.skip(4 + 8 * bands)
+    n += 1 + bands
+  }
+  if (r.readBit() != 0) {
+    r.skip(8)
+    n++
+  }
+  r.skip(8 * bands)
+  return n + bands
+}
+
+/// `skip_data_stream_element`
+pub fn _skipData(r: &mut BitReader<BigEndian>) -> Result<void, Error> {
+  const isAligned = r.readBit() != 0
+  var count = r.read(8)
+  if (count == 255) count += r.read(8)
+  if (isAligned) _ = r.align()
+  if (r.left() < @cast<i32>(8 * count)) return .Err(.InvalidData)
+  r.skip(8 * count)
+  return .Ok()
+}
+
+/// `apply_channel_coupling`
+pub fn _couple<S, R>(slots: &mut Vec<Slot<S, R>>, places: &[4][16]u8, a: SyncAllocRef, target: usize, kind: u32, id: u32, point: u32, count: usize) {
+  for (var i: usize = 0; i < MAX_ELEMENTS; i++) {
+    if (places[TYPE_CCE][i] == 0) continue
+    const from: usize = places[TYPE_CCE][i] - 1
+    const all = slots.asMutSlice()
+    if (all[from].element.get().coupling.point != point) continue
+    // The two elements are never the same, as only single channels and pairs get anything.
+    const source = replace(&mut all[from].element, Zeroed<Element<S>>.none(a))
+    const s = source.get()
+    const u = &s.coupling
+    const e = all[target].element.getMut()
+    var index: usize = 0
+    for (var c: usize = 0; c <= u.count; c++) {
+      const select = u.selects[c]
+      if (u.kinds[c] != kind || u.ids[c] != id) {
+        index += select == 3 ? 2 : 1
+        continue
+      }
+      if (select != 1) {
+        if (point == AFTER_IMDCT) addSamples<S>(e.first.output[..count], s.first.output[..], u.gains[index][0])
+        else if (count != 0) addSpectrum<S>(&mut e.first.spectrum, &s.first, u, index)
+        if (select != 0) index++
+      }
+      if (select != 2) {
+        if (point == AFTER_IMDCT) addSamples<S>(e.second.output[..count], s.first.output[..], u.gains[index][0])
+        else if (count != 0) addSpectrum<S>(&mut e.second.spectrum, &s.first, u, index)
+        index++
+      }
+    }
+    all[from].element = source
+  }
+}
+
+/// `clip_output`: in fixed point the samples get 32 bits.
+pub fn _clip<S>(s: &mut [S]) {
+  static if (Type.same<S, i32>()) {
+    for (var i: usize = 0; i < s.len; i++) {
+      const v = @cast<i64>(s[i]) * 128
+      s[i] = @cast<i32>((v < -2147483648 ? -2147483648 : v > 0x7FFF7FFF ? 0x7FFF7FFF : v) + 0x8000)
+    }
+  }
+}
+
+impl<S, R> Aac<S, R> {
+  /// `ff_aac_decode_init`
+  pub fn new(a: SyncAllocRef, params: &CodecParams, detect: u32, isCodedOrder: bool, targetLevel: i32) -> Result<Self, Error> {
+    if (params.sampleRate > 96000) return .Err(.InvalidData)
+    var d: Self = {
+      .alloc = a, .params = params.share(), .core = try Core<S>.new(a, detect), .slots = Vec<Slot<S, R>>.new(a.asAllocRef()), .tools = .None,
+      .places = {}, .tags = {}, .outputs = {}, .tagsMapped = 0, .dualMono = 0, .skip = 0, .isCodedOrder = isCodedOrder,
+      .targetLevel = targetLevel,
+    }
+    d.params.sampleFormat = Type.same<S, i32>() ? SampleFormat.S32p : SampleFormat.Fltp
+    const m4 = &mut d.core.now.config
+    m4.sampleRate = params.sampleRate
+    if (!params.extra().isEmpty()) try d.setConfig(params.extra())
+    else {
+      const channels = params.layout.channels
+      m4.rateIndex = rateIndexOf(params.sampleRate)
+      m4.channels = channels
+      m4.sbr = -1
+      m4.ps = -1
+      var i: u32 = 0
+      while (i < 15 && MPEG4_CHANNELS[i] != channels) i++
+      m4.channelConfig = i < 15 ? i : 0
+      if (m4.channelConfig != 0) {
+        var m: TagMap = {}
+        const e = defaultTags(m4.channelConfig, false, &mut m)
+        if (!isErr(&e)) _ = d.configure(&m, .GlobalHeader)
+        else if ((detect & _EXPLODES) != 0) return .Err(.InvalidData)
+      }
+    }
+    d.raisePreroll(d.preroll())
+    if (d.params.layout.channels > 64) return .Err(.InvalidData)
+    return .Ok(d)
+  }
+
+  /// `seek_preroll`
+  pub fn preroll(self: &Self) -> u32 {
+    const m4 = &self.core.now.config
+    const isEld = m4.objectType == AOT_ER_AAC_ELD
+    var frame: u32 = m4.isShortFrame ? 960 : 1024
+    if (m4.objectType == AOT_USAC) frame = m4.isShortFrame ? 768 : 1024
+    else if (m4.objectType == AOT_ER_AAC_LD || isEld) frame /= 2
+    const frames: u32 = (m4.sbr == 1 ? 2 : 1) + (isEld ? 2 : 0)
+    return frame * frames << (m4.sbr == 1 && m4.extSampleRate > m4.sampleRate ? 1 : 0)
+  }
+  pub fn raisePreroll(self: &mut Self, n: u32) { if (n > self.params.seekPreroll) self.params.seekPreroll = n }
+
+  /// `decode_audio_specific_config`
+  pub fn setConfig(self: &mut Self, data: Padded) -> Result<void, Error> {
+    var r = try BitReader<BigEndian>.new(data)
+    const m4 = &mut self.core.now.config
+    try _readObject(m4, &mut r, true)
+    var m: TagMap = {}
+    if (m4.objectType == AOT_USAC) {
+      self.params.sampleRate = try readUsacConfig(m4, &mut self.core.now.usac, &mut m, &mut r)
+      const count = replace(&mut self.core.now.usac.count, 0)
+      try self.configure(&m, .GlobalHeader)
+      try readUsacExtensions(&mut self.core.now.usac, &mut r)
+      self.params.profile = .Some(_PROFILE_USAC)
+      self.core.now.usac.count = count
+      return self.resetUsac()
+    }
+    const hasExtension = try _readSpecific(m4, &mut m, &mut r, 0)
+    try self.configure(&m, .GlobalHeader)
+    return _readResilience(&self.core.now.config, &mut r, hasExtension)
+  }
+
+  /// `ff_aac_usac_reset_state`
+  pub fn resetUsac(self: &mut Self) -> Result<void, Error> {
+    static if (Type.same<S, i32>()) { return .Ok() }
+    else {
+      var ids: [3]u32 = {}
+      for (var i: usize = 0; i < self.core.now.usac.count; i++) {
+        const kind = self.core.now.usac.elements[i].kind
+        if (kind == USAC_EXT) continue
+        const id = ids[kind]
+        ids[kind]++
+        const at = match self.find(kind == USAC_LFE ? TYPE_LFE : kind, id) { .Some(at) => at, .None => { continue }, }
+        const s = &mut self.slots.asMutSlice()[at]
+        if (s.usac.isEmpty()) s.usac = try Zeroed<UsacState>.new(self.alloc, 1)
+        else s.usac.clear()
+        // C wants to set 0x3039 for the first channel, but asks for the number of channels instead of the index.
+        s.usac.getMut().second.seed = 0x10932
+        if (self.core.now.usac.elements[i].hasSbr) {
+          if let .Some(b) = &mut s.sbr { b.state.getMut().turnOff() }
+        }
+      }
+      return .Ok()
+    }
+  }
+
+  /// `ff_aac_output_configure` with a new map.
+  pub fn configure(self: &mut Self, m: &TagMap, status: OutputStatus) -> Result<void, Error> {
+    self.core.now.map = *m
+    var sorted = *m
+    return self.arrange(&mut sorted, status)
+  }
+
+  /// `ff_aac_output_configure` with the map that the decoder has.
+  pub fn configureAgain(self: &mut Self, status: OutputStatus) -> Result<void, Error> {
+    var m = self.core.now.map
+    const e = self.arrange(&mut m, status)
+    self.core.now.map = m
+    return e
+  }
+
+  pub fn arrange(self: &mut Self, m: &mut TagMap, status: OutputStatus) -> Result<void, Error> {
+    var numbers: [4][16]u8 = {}
+    var counts: [4]u8 = {}
+    for (var i: usize = 0; i < m.count; i++) {
+      const t = m.tags[i]
+      numbers[t.kind][t.id] = counts[t.kind]
+      counts[t.kind]++
+      if (numbers[t.kind][t.id] >= 16) return .Err(.PatchWelcome)
+    }
+    const mask = self.isCodedOrder ? 0u64 : sniffOrder(m)
+    const hasPs = self.core.now.config.ps == 1
+    var channels: usize = 0
+    for (var i: usize = 0; i < m.count; i++) {
+      const t = m.tags[i]
+      const number = numbers[t.kind][t.id]
+      // `che_configure`
+      if (channels >= MAX_CHANNELS) return .Err(.InvalidData)
+      if (self.places[t.kind][number] == 0) {
+        const s: Slot<S, R> = {
+          .element = try Zeroed<Element<S>>.new(self.alloc, 1), .predictors = Zeroed<Predictor<R>>.none(self.alloc), .sbr = .None,
+          .usac = Zeroed<UsacState>.none(self.alloc),
+        }
+        _ = try (self.slots.push(s) |> Result.mapErr(noMemory))
+        self.places[t.kind][number] = @cast<u8>(self.slots.len())
+      }
+      const place = self.places[t.kind][number]
+      if (t.kind != TYPE_CCE) {
+        const hasTwo = t.kind == TYPE_CPE || t.kind == TYPE_SCE && hasPs
+        if (hasTwo && channels >= MAX_CHANNELS - 1) return .Err(.InvalidData)
+        self.outputs[channels] = 2 * place - 1
+        channels++
+        if (hasTwo) {
+          self.outputs[channels] = 2 * place
+          channels++
+        }
+      }
+      self.tags[t.kind][t.id] = place
+    }
+    // A single channel with parametric stereo is two.
+    const known = hasPs && channels == 2 ? (mask == 4 ? 3u64 : 0) : mask
+    self.core.now.layout = match ChannelLayout.fromMask(known) { .Some(l) => l, .None => ChannelLayout.unspecified(@cast<u32>(channels)), }
+    self.params.layout = self.core.now.layout
+    self.core.now.status = status
+    return .Ok()
+  }
+
+  /// `push_output_configuration`
+  pub fn push(self: &mut Self) -> bool {
+    const c = &mut self.core
+    const isKept = c.now.status == OutputStatus.Locked || c.before.status == OutputStatus.None
+    if (isKept) c.before = c.now
+    c.now.status = .None
+    return isKept
+  }
+
+  /// `pop_output_configuration`
+  pub fn pop(self: &mut Self) {
+    const c = &mut self.core
+    if (c.now.status == OutputStatus.Locked || c.before.status == OutputStatus.None) return
+    c.now = c.before
+    const status = c.now.status
+    _ = self.configureAgain(status)
+  }
+
+  /// The element of `kind` with number `id`, which from now on also has the number `tag`.
+  pub fn mapTo(self: &mut Self, kind: u32, tag: u32, realKind: u32, id: u32) -> Option<usize> {
+    self.tagsMapped++
+    const place = self.places[realKind][id]
+    self.tags[kind][tag] = place
+    return place == 0 ? .None : .Some(place - 1)
+  }
+
+  /// `ff_aac_get_che`: the slot of an element that a stream names.
+  pub fn find(self: &mut Self, kind: u32, id: u32) -> Option<usize> {
+    if (self.core.now.config.channelConfig == 0) {
+      const place = self.tags[kind][id]
+      return place == 0 ? .None : .Some(place - 1)
+    }
+    // A single pair may call itself mono, and two single channels may call themselves stereo.
+    if (self.tagsMapped == 0 && kind == TYPE_CPE && self.core.now.config.channelConfig == 1) {
+      _ = self.push()
+      var m: TagMap = {}
+      if (isErr(&defaultTags(2, false, &mut m)) || isErr(&self.configure(&m, .TrialFrame))) return .None
+      self.core.now.config.channelConfig = 2
+      self.core.now.config.ps = 0
+    }
+    if (self.tagsMapped == 0 && kind == TYPE_SCE && self.core.now.config.channelConfig == 2) {
+      _ = self.push()
+      if (isErr(&self.configureDual())) return .None
+      if (self.core.now.config.sbr != 0) self.core.now.config.ps = -1
+    }
+    // The cases of C fall through from the higher ones to the lower ones.
+    const config = self.core.now.config.channelConfig
+    const mapped = self.tagsMapped
+    const last: u32 = TAG_COUNTS[config]
+    const isCpe = kind == TYPE_CPE
+    const isSce = kind == TYPE_SCE
+    const isLfe = kind == TYPE_LFE
+    if (config == 14 && mapped > 2 && (isCpe && id < 3 || isLfe && id < 1)) return self.mapTo(kind, id, kind, id)
+    if (config >= 13 && mapped > 3 && (isCpe && id < 8 || isSce && id < 6 || isLfe && id < 2)) return self.mapTo(kind, id, kind, id)
+    const is7 = config == 7 || config >= 12
+    if (is7 && mapped == 3 && isCpe) return self.mapTo(TYPE_CPE, id, TYPE_CPE, 2)
+    if ((is7 || config == 11) && mapped == 3 && isSce) return self.mapTo(TYPE_SCE, id, TYPE_SCE, 1)
+    // Some streams with 5.1 channels call the last one a single channel, and some with 4.0 call it one for low frequencies.
+    if (config >= 6 && mapped == last - 1 && (isLfe || isSce)) return self.mapTo(kind, id, TYPE_LFE, 0)
+    if (config >= 5 && mapped == 2 && isCpe) return self.mapTo(TYPE_CPE, id, TYPE_CPE, 1)
+    if (config >= 4 && mapped == last - 1 && (isLfe || isSce)) return self.mapTo(kind, id, TYPE_SCE, 1)
+    if (config == 4 && mapped == 2 && isSce) return self.mapTo(TYPE_SCE, id, TYPE_SCE, 1)
+    if (config >= 2 && mapped == (config != 2 ? 1u32 : 0) && isCpe) return self.mapTo(TYPE_CPE, id, TYPE_CPE, 0)
+    if (config == 2 && mapped == 1 && isSce) return self.mapTo(TYPE_SCE, id, TYPE_SCE, 1)
+    if (mapped == 0 && isSce) return self.mapTo(TYPE_SCE, id, TYPE_SCE, 0)
+    return .None
+  }
+
+  /// Two single channels.
+  pub fn configureDual(self: &mut Self) -> Result<void, Error> {
+    var m: TagMap = {}
+    m.count = 2
+    m.tags[0].position = POSITION_FRONT
+    m.tags[1] = { 0, 1, POSITION_FRONT }
+    return self.configure(&m, .TrialFrame)
+  }
+
+  /// `parse_adts_frame_header`
+  pub fn readAdts(self: &mut Self, r: &mut BitReader<BigEndian>) -> Result<void, Error> {
+    const h = try readAdtsHeader(r)
+    _ = self.push()
+    self.core.now.config.channelConfig = h.channelConfig
+    if (h.channelConfig != 0) {
+      var m: TagMap = {}
+      try defaultTags(h.channelConfig, false, &mut m)
+      try self.configure(&m, .TrialFrame)
+    } else if (self.dualMono != 0 && self.core.before.status == OutputStatus.None) try self.configureDual()
+    const m4 = &mut self.core.now.config
+    m4.sampleRate = h.sampleRate
+    m4.rateIndex = h.rateIndex
+    m4.objectType = h.objectType
+    m4.isShortFrame = false
+    const old = &self.core.before
+    if (old.status != OutputStatus.Locked || old.config.channelConfig != h.channelConfig || old.config.sampleRate != h.sampleRate) {
+      m4.sbr = -1
+      m4.ps = -1
+    }
+    if (!h.hasNoCrc) r.skip(16)
+    return .Ok()
+  }
+
+  /// The replication of slot `at`, with the tools for it.
+  pub fn needSbr(self: &mut Self, at: usize, kind: u32) -> Result<void, Error> {
+    if let .None = self.tools { self.tools = .Some(try makeSbrTools<S, R>(self.alloc)) }
+    const s = &mut self.slots.asMutSlice()[at]
+    if let .None = s.sbr { s.sbr = .Some(try Sbr<S, R>.new(self.alloc, kind)) }
+    return .Ok()
+  }
+
+  /// `decode_extension_payload`: `count` bytes behind element `at`, or behind none. Gives how many of them it was.
+  pub fn readExtension(self: &mut Self, r: &mut BitReader<BigEndian>, count: u32, at: Option<usize>, kind: u32) -> Result<u32, Error> {
+    const form = r.read(4)
+    const rest = 8 * count - 4
+    if (form == 13 || form == 14) {
+      const slot = match at { .Some(s) => s, .None => { return .Ok(count) }, }
+      if (self.core.now.config.sbr == 0 || self.core.now.config.sbr == -1 && self.core.now.status == OutputStatus.Locked) {
+        r.skip(rest)
+        return .Ok(count)
+      }
+      self.core.now.config.sbr = 1
+      if (self.core.now.config.ps == -1 && self.core.now.status != OutputStatus.Locked && self.params.layout.channels == 1) {
+        self.core.now.config.ps = 1
+        self.params.profile = .Some(_PROFILE_HE_V2)
+        _ = self.configureAgain(self.core.now.status)
+      } else self.params.profile = .Some(_PROFILE_HE)
+      try self.needSbr(slot, kind)
+      const m4 = &mut self.core.now.config
+      if (m4.extSampleRate == 0) m4.extSampleRate = 2 * m4.sampleRate
+      var hasPs: bool = m4.ps != 0
+      const t = match &mut self.tools { .Some(t) => t, .None => { return .Err(.InvalidData) }, }
+      if let .Some(b) = &mut self.slots.asMutSlice()[slot].sbr {
+        const s = b.state.getMut()
+        var in: SbrReader = {
+          .bands = &mut s.bands, .first = &mut s.first.grid, .second = &mut s.second.grid, .ps = &mut s.ps, .codes = t.codes.asSlice(),
+          .psCodes = t.psCodes.asSlice(), .isFixed = Type.same<S, i32>(),
+        }
+        readSbrExtension(&mut in, r, form == 14, count, kind, m4.isShortFrame, @cast<i32>(m4.sampleRate), &mut hasPs)
+        if (hasPs) {
+          self.params.profile = .Some(_PROFILE_HE_V2)
+          try b.needPs(self.alloc)
+        }
+      }
+      return .Ok(count)
+    }
+    if (form == 11) return .Ok(_skipDynamicRange(r))
+    if (form == 0 && rest >= 69) {
+      // `decode_fill`
+      r.skip(13)
+      var left = rest - 13
+      var text: [255]u8 = {}
+      var n: usize = 0
+      while (n < 255 && left >= 8) {
+        text[n] = @cast<u8>(r.read(8))
+        left -= 8
+        n++
+      }
+      var len: usize = 0
+      while (len < n && text[len] != 0) len++
+      if (_isFaac(text[..len])) self.skip = 1024
+      r.skip(left)
+    } else r.skip(rest)
+    return .Ok(count)
+  }
+
+  /// `spectral_to_sample`
+  pub fn synthesizeAll(self: &mut Self, samples: usize) -> Result<void, Error> {
+    const m4 = self.core.now.config
+    const kind = m4.objectType
+    const isShort = m4.isShortFrame
+    const isLtp = kind == AOT_AAC_LTP
+    const many: usize = m4.sbr == 1 ? 2048 : 1024
+    // C refuses to couple spectra with long term prediction, and says so.
+    const some: usize = isLtp ? 0 : 1
+    for (var form: u32 = 4; form > 0;) {
+      form--
+      for (var id: u32 = 0; id < 16; id++) {
+        if (self.places[form][id] == 0) continue
+        const at: usize = self.places[form][id] - 1
+        const core = &mut self.core
+        if (!self.slots.asSlice()[at].element.get().isPresent) {
+          const e = self.slots.asMutSlice()[at].element.getMut()
+          for (var i: usize = 0; i < samples; i++) e.first.output[i] = @cast<S>(0)
+          if (form == TYPE_CPE) for (var i: usize = 0; i < samples; i++) e.second.output[i] = @cast<S>(0)
+          continue
+        }
+        const isCoupled = form <= TYPE_CPE
+        if (isCoupled) _couple<S, R>(&mut self.slots, &self.places, self.alloc, at, form, id, BEFORE_TNS, some)
+        const e = self.slots.asMutSlice()[at].element.getMut()
+        if (isLtp && e.first.ics.hasPredictor) {
+          if (e.first.ics.ltp.isPresent) try applyLtp<S>(core, &mut e.first)
+          if (e.second.ics.ltp.isPresent && form == TYPE_CPE) try applyLtp<S>(core, &mut e.second)
+        }
+        if (e.first.tns.isPresent) applyTns<S>(e.first.spectrum[..], &e.first.tns, &e.first.ics, true)
+        if (e.second.tns.isPresent) applyTns<S>(e.second.spectrum[..], &e.second.tns, &e.second.ics, true)
+        if (isCoupled) _couple<S, R>(&mut self.slots, &self.places, self.alloc, at, form, id, BETWEEN_TNS_AND_IMDCT, some)
+        const s = &mut self.slots.asMutSlice()[at]
+        const f = s.element.getMut()
+        if (form != TYPE_CCE || f.coupling.point == AFTER_IMDCT) {
+          const count: usize = form == TYPE_CPE ? 2 : 1
+          for (var i: usize = 0; i < count; i++) {
+            const c = f.channel(i)
+            if (kind == AOT_ER_AAC_LD) try synthesizeLd<S>(core, c)
+            else if (kind == AOT_ER_AAC_ELD) try synthesizeEld<S>(core, c, isShort)
+            else try synthesize<S>(core, c, isShort ? 960 : 1024, 128)
+            if (isLtp) updateLtp<S>(core, c)
+          }
+          if (m4.sbr > 0) try self.replicate(at, form, isShort)
+        }
+        if (isCoupled) _couple<S, R>(&mut self.slots, &self.places, self.alloc, at, form, id, AFTER_IMDCT, many)
+        const g = self.slots.asMutSlice()[at].element.getMut()
+        _clip<S>(g.first.output[..samples])
+        if (form == TYPE_CPE || form == TYPE_SCE && m4.ps == 1) _clip<S>(g.second.output[..samples])
+        g.isPresent = false
+      }
+    }
+    return .Ok()
+  }
+
+  /// `ff_aac_sbr_apply` for slot `at`.
+  pub fn replicate(self: &mut Self, at: usize, kind: u32, isShort: bool) -> Result<void, Error> {
+    try self.needSbr(at, kind)
+    const m4 = &self.core.now.config
+    const s = &mut self.slots.asMutSlice()[at]
+    const e = s.element.getMut()
+    const t = match &mut self.tools { .Some(t) => t, .None => { return .Err(.InvalidData) }, }
+    if let .Some(b) = &mut s.sbr {
+      const isHalf = @cast<i32>(m4.extSampleRate) < b.state.get().bands.sampleRate
+      try applySbr<S, R>(&self.core.dsp, t, b, kind, isShort, m4.ps == 1, isHalf, e.first.output[..], e.second.output[..])
+    }
+    return .Ok()
+  }
+
+  /// Gives out a frame of the channels.
+  pub fn give(self: &mut Self, samples: u32, isDual: bool, a: SyncAllocRef, out: &mut dyn FrameSink) -> Result<void, Error> {
+    const channels: usize = self.params.layout.channels
+    var f = try AudioFrame.new(a, self.params.sampleFormat, self.params.layout, self.params.sampleRate, samples)
+    var planes = match f.samplePlanesMut<S>() { .Some(p) => p, .None => { return .Err(.InvalidData) }, }
+    for (var i: usize = 0; i < channels; i++) {
+      // An element that is there twice only fills its last channel.
+      const from: usize = isDual && self.dualMono == 1 ? 0 : isDual && self.dualMono == 2 ? 1 : i
+      const place = self.outputs[from]
+      var isLast = place != 0
+      for (var k = from + 1; k < channels; k++) if (self.outputs[k] == place) isLast = false
+      if (!isLast) continue
+      const e = self.slots.asSlice()[(place - 1) / 2].element.get()
+      const c = ((place - 1) & 1) == 0 ? &e.first : &e.second
+      const p = planes.row(@cast<u32>(i))
+      const s = c.output[..p.len]
+      for (var k: usize = 0; k < p.len; k++) p[k] = s[k]
+    }
+    if (self.skip != 0) {
+      const s: SkipSamples = { .start = self.skip, .end = 0, .startReason = 0, .endReason = 0 }
+      try f.side.setBytes(a, .SkipSamples, s.toBytes().asBytes())
+      self.skip = 0
+    }
+    return out.frame(.Audio(f))
+  }
+
+  /// Slot `at` with an element that is there, and what it needs. Gives the memory of the predictors when there are some.
+  pub fn readElement(self: &mut Self, at: usize, kind: u32, r: &mut BitReader<BigEndian>) -> Result<void, Error> {
+    const s = &mut self.slots.asMutSlice()[at]
+    if (self.core.now.config.objectType == AOT_AAC_MAIN && s.predictors.isEmpty()) {
+      s.predictors = try Zeroed<Predictor<R>>.new(self.alloc, 2 * MAX_PREDICTORS)
+    }
+    const p = s.predictors.allMut()
+    const e = s.element.getMut()
+    if (kind == TYPE_CPE) return readPair<S, R>(&mut self.core, e, p, r)
+    const half = p[..p.len / 2]
+    if (kind == TYPE_CCE) return readCoupling<S, R>(&mut self.core, e, half, r)
+    return readChannel<S, R>(&mut self.core, &mut e.first, half, r, false)
+  }
+
+  /// `aac_decode_er_frame`
+  pub fn readErFrame(self: &mut Self, r: &mut BitReader<BigEndian>, a: SyncAllocRef, out: &mut dyn FrameSink) -> Result<void, Error> {
+    const m4 = self.core.now.config
+    var samples: u32 = m4.isShortFrame ? 960 : 1024
+    if (m4.objectType == AOT_ER_AAC_LD || m4.objectType == AOT_ER_AAC_ELD) samples /= 2
+    self.params.profile = .Some(@cast<i32>(m4.objectType) - 1)
+    self.tagsMapped = 0
+    const config = m4.channelConfig
+    if (config >= 8 && config < 11 || config >= 13) return .Err(.InvalidData)
+    const count: usize = TAG_COUNTS[config]
+    for (var i: usize = 0; i < count; i++) {
+      const tag = DEFAULT_TAGS[config - 1][i]
+      const at = match self.find(tag.kind, tag.id) { .Some(at) => at, .None => { return .Err(.InvalidData) }, }
+      self.slots.asMutSlice()[at].element.getMut().isPresent = true
+      if (m4.objectType != AOT_ER_AAC_ELD) r.skip(4)
+      try self.readElement(at, tag.kind, r)
+    }
+    try self.synthesizeAll(samples)
+    if (self.params.layout.channels == 0) return .Err(.InvalidData)
+    try self.give(samples, false, a, out)
+    r.move (r.left())
+    return .Ok()
+  }
+
+  /// `aac_decode_frame_int`
+  pub fn readFrame(self: &mut Self, r: &mut BitReader<BigEndian>, a: SyncAllocRef, out: &mut dyn FrameSink) -> Result<void, Error> {
+    if (r.show(12) == 0xFFF && self.core.now.config.objectType != AOT_USAC) {
+      const e = self.readAdts(r)
+      if (isErr(&e) || self.core.now.config.rateIndex > 12) {
+        self.pop()
+        return isErr(&e) ? e : .Err(.InvalidData)
+      }
+    }
+    self.params.profile = .Some(@cast<i32>(self.core.now.config.objectType) - 1)
+    self.tagsMapped = 0
+    static if (Type.same<S, i32>()) {
+      if (self.core.now.config.objectType == AOT_USAC) return .Err(.PatchWelcome)
+      const e = self.readGaFrame(r, a, out)
+    } else {
+      const e = self.core.now.config.objectType == AOT_USAC ? self.readUsacFrame(r, a, out) : self.readGaFrame(r, a, out)
+    }
+    if (isErr(&e)) self.pop()
+    return e
+  }
+
+  /// `decode_frame_ga`
+  pub fn readGaFrame(self: &mut Self, r: &mut BitReader<BigEndian>, a: SyncAllocRef, out: &mut dyn FrameSink) -> Result<void, Error> {
+    const origin = r.position()
+    var seen: [4][16]u8 = {}
+    var last: Option<usize> = .None
+    var lastKind = TYPE_END
+    var samples: u32 = 0
+    var singles: u32 = 0
+    var hasSound = false
+    var hasPce = false
+    while (true) {
+      const kind = r.read(3)
+      if (kind == TYPE_END) break
+      var id = r.read(4)
+      if (self.params.layout.channels == 0 && kind != TYPE_PCE) return .Err(.InvalidData)
+      if (kind < TYPE_DSE) {
+        if (seen[kind][id] > 1) return .Err(.InvalidData)
+        seen[kind][id]++
+        const at = match self.find(kind, id) { .Some(at) => at, .None => { return .Err(.InvalidData) }, }
+        samples = self.core.now.config.isShortFrame ? 960 : 1024
+        self.slots.asMutSlice()[at].element.getMut().isPresent = true
+        if (kind == TYPE_SCE) singles++
+        if (kind != TYPE_CCE) hasSound = true
+        try self.readElement(at, kind, r)
+        last = .Some(at)
+        lastKind = kind
+      } else if (kind == TYPE_DSE) try _skipData(r)
+      else if (kind == TYPE_PCE) {
+        const isPushed = self.push()
+        if (hasPce && !isPushed) return .Err(.InvalidData)
+        var m: TagMap = {}
+        try readPce(&mut m, r, origin)
+        // Another one is not looked at.
+        if (hasPce) self.pop()
+        else {
+          try self.configure(&m, .TrialPce)
+          self.core.now.config.channelConfig = 0
+          hasPce = true
+        }
+      } else {
+        if (id == 15) id += r.read(8) - 1
+        if (r.left() < @cast<i32>(8 * id)) return .Err(.InvalidData)
+        var rest = @cast<i32>(id)
+        while (rest > 0) rest -= @cast<i32>(try self.readExtension(r, @cast<u32>(rest), last, lastKind))
+      }
+      if (r.left() < 3) return .Err(.InvalidData)
+    }
+    if (self.params.layout.channels == 0) return .Ok()
+
+    const m4 = self.core.now.config
+    const twice: u32 = m4.sbr == 1 && m4.extSampleRate > m4.sampleRate ? 1 : 0
+    samples <<= twice
+    try self.synthesizeAll(samples)
+    if (self.core.now.status != OutputStatus.None && hasSound) {
+      self.params.sampleRate = m4.sampleRate << twice
+      self.params.frameSize = samples
+      self.raisePreroll(self.preroll())
+      self.core.now.status = .Locked
+    }
+    if (samples == 0) return .Ok()
+    if (self.params.sampleRate == 0) return .Err(.InvalidData)
+    return self.give(samples, self.dualMono != 0 && singles == 2 && self.core.now.layout.isSame(STEREO), a, out)
+  }
+
+  /// `parse_ext_ele`: an extension of USAC, of which none has a use.
+  pub fn skipUsacExtension(e: &mut UsacElement, r: &mut BitReader<BigEndian>) {
+    if (r.readBit() == 0) return
+    var len = e.usualLen
+    if (r.readBit() == 0) {
+      len = r.read(8)
+      if (len == 255) len += r.read(16) - 2
+    }
+    if (len == 0) return
+    var isStart = true
+    var isEnd = true
+    if (e.isSplit) {
+      isStart = r.readBit() != 0
+      isEnd = r.readBit() != 0
+    }
+    if (isStart) e.collected = 0
+    if (!isStart || !isEnd) r.skip(8 * len)
+    e.collected += len
+    // C skips all parts once more behind the last one.
+    if (isEnd) r.skip(8 * e.collected)
+  }
+
+  /// `ff_aac_usac_decode_frame`
+  pub fn readUsacFrame(self: &mut Self, r: &mut BitReader<BigEndian>, a: SyncAllocRef, out: &mut dyn FrameSink) -> Result<void, Error> {
+    static if (Type.same<S, i32>()) { return .Err(.PatchWelcome) }
+    else {
+      try self.configureAgain(self.core.now.status)
+      self.params.profile = .Some(_PROFILE_USAC)
+      const isIndependent = r.readBit() != 0
+      const m4 = self.core.now.config
+      var ids: [3]u32 = {}
+      var hasSound = false
+      for (var i: usize = 0; i < self.core.now.usac.count; i++) {
+        if (self.core.now.usac.elements[i].kind == USAC_EXT) {
+          Self.skipUsacExtension(&mut self.core.now.usac.elements[i], r)
+          continue
+        }
+        const conf = self.core.now.usac.elements[i]
+        const id = ids[conf.kind]
+        ids[conf.kind]++
+        const kind: u32 = conf.kind == USAC_LFE ? TYPE_LFE : conf.kind
+        const at = match self.find(kind, id) { .Some(at) => at, .None => { return .Err(.InvalidData) }, }
+        try self.readUsacElement(&conf, at, r, isIndependent)
+        self.slots.asMutSlice()[at].element.getMut().isPresent = true
+        hasSound = true
+      }
+      if (!hasSound) return .Ok()
+      const n: u32 = m4.isShortFrame ? 768 : 1024
+      const samples = m4.sbr == 1 ? 2 * n : n
+      if (self.core.now.status != OutputStatus.None) {
+        self.params.sampleRate = m4.extSampleRate
+        self.params.frameSize = samples
+        self.raisePreroll(samples)
+        self.core.now.status = .Locked
+      }
+      if (self.params.layout.channels == 0) return .Err(.InvalidData)
+      if (self.targetLevel != 0 && self.core.now.usac.loudness != 0) {
+        const loudness = -57.75f32 + 0.25f32 * @cast<f32>(self.core.now.usac.loudness - 1)
+        self.amplify(libm.pow(10.0f32, (@cast<f32>(self.targetLevel) - loudness) / 20.0f32), samples)
+      }
+      return self.give(samples, self.dualMono != 0 && ids[0] == 2 && self.core.now.layout.isSame(STEREO), a, out)
+    }
+  }
+
+  /// The gain of `target_level`.
+  pub fn amplify(self: &mut Self, gain: S, samples: usize) {
+    for (var i: usize = 0; i < self.params.layout.channels; i++) {
+      const place = self.outputs[i]
+      if (place == 0) continue
+      const c = self.slots.asMutSlice()[(place - 1) / 2].element.getMut().channel((place - 1) & 1)
+      for (var k: usize = 0; k < samples; k++) c.output[k] *= gain
+    }
+  }
+
+  /// `decode_usac_core_coder`
+  pub fn readUsacElement(self: &mut Self, conf: &UsacElement, at: usize, r: &mut BitReader<BigEndian>, isIndependent: bool) -> Result<void, Error> {
+    static if (Type.same<S, i32>()) { return .Err(.PatchWelcome) }
+    else {
+      const channels: usize = conf.kind == USAC_CPE ? 2 : 1
+      const kind: u32 = channels == 2 && (conf.stereo == 0 || conf.stereo == 3) ? TYPE_CPE : TYPE_SCE
+      const hasSbr = self.core.now.config.sbr > 0
+      if (hasSbr || conf.hasSbr) try self.needSbr(at, kind)
+      const s = &mut self.slots.asMutSlice()[at]
+      if (s.usac.isEmpty()) s.usac = try Zeroed<UsacState>.new(self.alloc, 1)
+      const e = s.element.getMut()
+      const u = s.usac.getMut()
+      const count = try readUsacChannels(&mut self.core, conf, e, u, r, isIndependent, channels)
+      if (conf.hasSbr) {
+        const t = match &self.tools { .Some(t) => t, .None => { return .Err(.InvalidData) }, }
+        if let .Some(b) = &mut s.sbr {
+          const g = b.state.getMut()
+          var in: SbrReader = {
+            .bands = &mut g.bands, .first = &mut g.first.grid, .second = &mut g.second.grid, .ps = &mut g.ps, .codes = t.codes.asSlice(),
+            .psCodes = t.psCodes.asSlice(), .isFixed = false,
+          }
+          try readUsacSbr(&mut in, &conf.sbr, r, kind, @cast<i32>(self.core.now.config.extSampleRate), isIndependent)
+        }
+      }
+      if (conf.stereo != 0) try readSurround(conf, r, isIndependent)
+      try synthesizeUsac(&mut self.core, e, u, count)
+      if (hasSbr) try self.replicate(at, kind, false)
+      if (channels == 2 && kind == TYPE_SCE) {
+        const f = self.slots.asMutSlice()[at].element.getMut()
+        f.second.output = f.first.output
+      }
+      return .Ok()
+    }
+  }
+
+  /// The packet of a decoder that gets no LATM: `aac_decode_frame`. `forced` is `force_dmono_mode`.
+  pub fn readPacket(self: &mut Self, p: &Packet, data: Padded, forced: i32, a: SyncAllocRef, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    if let .Some(extra) = p.side.data(.NewExtradata) {
+      self.core.now.status = .None
+      try self.setConfig(extra.padded())
+    }
+    self.dualMono = 0
+    if let .Some(b) = p.side.get(.JpDualmono) { if (b.len != 0) self.dualMono = 1 + @cast<i32>(b[0]) }
+    if (forced >= 0) self.dualMono = forced
+    var r = try BitReader<BigEndian>.new(data)
+    try self.readAny(&mut r, a, out)
+    const used: usize = (r.position() + 7) / 8
+    const b = data.bytes()
+    for (var i = used; i < b.len; i++) if (b[i] != 0) return .Ok(used)
+    return .Ok(b.len)
+  }
+
+  pub fn readAny(self: &mut Self, r: &mut BitReader<BigEndian>, a: SyncAllocRef, out: &mut dyn FrameSink) -> Result<void, Error> {
+    self.skip = 0
+    const kind = self.core.now.config.objectType
+    if (kind == AOT_ER_AAC_LC || kind == AOT_ER_AAC_LTP || kind == AOT_ER_AAC_LD || kind == AOT_ER_AAC_ELD) return self.readErFrame(r, a, out)
+    return self.readFrame(r, a, out)
+  }
+
+  /// `flush`
+  pub fn forget(self: &mut Self) {
+    const all = self.slots.asMutSlice()
+    for (var i: usize = 0; i < all.len; i++) {
+      const e = all[i].element.getMut()
+      for (var k: usize = 0; k < 1536; k++) {
+        e.first.saved[k] = @cast<S>(0)
+        e.second.saved[k] = @cast<S>(0)
+      }
+    }
+    if (self.core.now.config.objectType == AOT_USAC) _ = self.resetUsac()
+  }
+}

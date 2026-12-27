@@ -1,0 +1,405 @@
+/*
+ * Common parts of the AAC decoders
+ * Copyright (c) 2005-2006 Oded Shimon ( ods15 ods15 dyndns org )
+ * Copyright (c) 2006-2007 Maxim Gavrilov ( maxim.gavrilov gmail com )
+ * Copyright (c) 2008-2013 Alex Converse <alex.converse@gmail.com>
+ *
+ * AAC LATM decoder
+ * Copyright (c) 2008-2010 Paul Kendall <paul@kcbbs.gen.nz>
+ * Copyright (c) 2010      Janne Grunau <janne-libav@jannau.net>
+ *
+ * AAC decoder fixed-point implementation
+ * Copyright (c) 2013
+ *      MIPS Technologies, Inc., California.
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of the readers of an individual channel stream in libavcodec/aac/aacdec.c, and of `decode_cce` of aacdec_proc_template.c (FFmpeg 9.1).
+import av_bits { BigEndian, BitReader }
+import av_core { Error }
+import av_headers {
+  AOT_AAC_LC, AOT_AAC_MAIN, AOT_ER_AAC_ELD, AOT_ER_AAC_LC, AOT_ER_AAC_LD, AOT_ER_AAC_LTP, AOT_USAC
+}
+import core_tables {
+  LTP_GAINS, PREDICTOR_BANDS, SWB_OFFSETS_1024, SWB_OFFSETS_120, SWB_OFFSETS_128, SWB_OFFSETS_480, SWB_OFFSETS_512, SWB_OFFSETS_960, TNS_BANDS_1024,
+  TNS_BANDS_128, TNS_BANDS_480, TNS_BANDS_512, TNS_COEFFICIENTS
+}
+import prediction { applyPrediction }
+import sample { q30, q31 }
+import spectrum { Pulse, readSpectrum }
+import state {
+  AFTER_IMDCT, EIGHT_SHORT, INTENSITY_BAND, INTENSITY_BAND_2, MAX_LTP_BANDS, NOISE_BAND, ONLY_LONG, TYPE_CPE, TYPE_SCE, ZERO_BAND,
+  Channel, Core, Element, Ics, Ltp, Predictor, Tns
+}
+import std.math.single as libm
+import tools { applyIntensity, applyMidSide, makeScales }
+import zeroed { isErr }
+
+/// `AV_EF_BITSTREAM`
+pub const _CHECKS_BITS: u32 = 1 << 1
+/// `SCALE_DIFF_ZERO`
+pub const _SCALE_ZERO: i32 = 60
+/// `NOISE_OFFSET` and `NOISE_PRE`
+pub const _NOISE_OFFSET: i32 = 90
+pub const _NOISE_START: i32 = 256
+
+/// `decode_prediction`
+pub fn _readPrediction<S>(ics: &mut Ics<S>, r: &mut BitReader<BigEndian>, rate: usize) -> bool {
+  if (r.readBit() != 0) {
+    ics.resetGroup = r.read(5)
+    if (ics.resetGroup == 0 || ics.resetGroup > 30) return false
+  }
+  for (var i: usize = 0; i < ics.maxSfb && i < PREDICTOR_BANDS[rate]; i++) ics.isPredicted[i] = r.readBit() != 0
+  return true
+}
+
+/// `decode_ltp`
+pub fn _readLtp<S>(l: &mut Ltp<S>, r: &mut BitReader<BigEndian>, maxSfb: u32) {
+  l.lag = r.read(11)
+  l.gain = q30<S>(LTP_GAINS[r.read(3)])
+  for (var i: usize = 0; i < maxSfb && i < MAX_LTP_BANDS; i++) l.isUsed[i] = r.readBit() != 0
+}
+
+pub fn _setBands<S>(ics: &mut Ics<S>, offsets: &'static [u16], tnsBands: u32) {
+  ics.offsets = offsets
+  ics.bandCount = offsets.len == 0 ? 0 : @cast<u32>(offsets.len) - 1
+  ics.tnsBands = tnsBands
+}
+
+/// `decode_ics_info`
+pub fn readIcsInfo<S>(core: &Core<S>, ics: &mut Ics<S>, r: &mut BitReader<BigEndian>) -> Result<void, Error> {
+  const kind = core.now.config.objectType
+  if (kind != AOT_ER_AAC_ELD) {
+    if (r.readBit() != 0 && (core.detect & _CHECKS_BITS) != 0) return .Err(.InvalidData)
+    ics.sequence[1] = ics.sequence[0]
+    ics.sequence[0] = @cast<u8>(r.read(2))
+    if (kind == AOT_ER_AAC_LD && ics.sequence[0] != ONLY_LONG) {
+      ics.sequence[0] = ONLY_LONG
+      return .Err(.InvalidData)
+    }
+    ics.isKbd[1] = ics.isKbd[0]
+    ics.isKbd[0] = r.readBit() != 0
+  }
+  const e = _readInfo<S>(core, ics, r)
+  if (isErr(&e)) ics.maxSfb = 0
+  return e
+}
+
+/// The rest of `decode_ics_info`: how the frame is divided.
+pub fn _readInfo<S>(core: &Core<S>, ics: &mut Ics<S>, r: &mut BitReader<BigEndian>) -> Result<void, Error> {
+  const config = &core.now.config
+  const kind = config.objectType
+  const rate: usize = config.rateIndex
+  const isShort = config.isShortFrame
+  ics.groupsBefore = ics.groups > 1 ? ics.groups : 1
+  ics.groups = 1
+  ics.groupLens[0] = 1
+  if (ics.sequence[0] == EIGHT_SHORT) {
+    ics.maxSfb = r.read(4)
+    for (var i = 0; i < 7; i++) {
+      if (r.readBit() != 0) ics.groupLens[ics.groups - 1]++
+      else {
+        ics.groupLens[ics.groups] = 1
+        ics.groups++
+      }
+    }
+    ics.windows = 8
+    _setBands<S>(ics, isShort ? SWB_OFFSETS_120[rate] : SWB_OFFSETS_128[rate], TNS_BANDS_128[rate])
+    ics.hasPredictor = false
+  } else {
+    ics.maxSfb = r.read(6)
+    ics.windows = 1
+    if (kind == AOT_ER_AAC_LD || kind == AOT_ER_AAC_ELD) {
+      if (isShort) _setBands<S>(ics, SWB_OFFSETS_480[rate], TNS_BANDS_480[rate])
+      else _setBands<S>(ics, SWB_OFFSETS_512[rate], TNS_BANDS_512[rate])
+      if (ics.bandCount == 0) return .Err(.InvalidData)
+    } else _setBands<S>(ics, isShort ? SWB_OFFSETS_960[rate] : SWB_OFFSETS_1024[rate], TNS_BANDS_1024[rate])
+    if (kind != AOT_ER_AAC_ELD) {
+      ics.hasPredictor = r.readBit() != 0
+      ics.resetGroup = 0
+    }
+    if (ics.hasPredictor) {
+      if (kind == AOT_AAC_MAIN) {
+        if (!_readPrediction<S>(ics, r, rate)) return .Err(.InvalidData)
+      } else if (kind == AOT_AAC_LC || kind == AOT_ER_AAC_LC) return .Err(.InvalidData)
+      else if (kind == AOT_ER_AAC_LD) return .Err(.PatchWelcome)
+      else {
+        ics.ltp.isPresent = r.readBit() != 0
+        if (ics.ltp.isPresent) _readLtp<S>(&mut ics.ltp, r, ics.maxSfb)
+      }
+    }
+  }
+  return ics.maxSfb > ics.bandCount ? .Err(.InvalidData) : .Ok()
+}
+
+/// `decode_band_types`
+pub fn _readBandTypes<S>(c: &mut Channel<S>, r: &mut BitReader<BigEndian>) -> Result<void, Error> {
+  const most = c.ics.maxSfb
+  const bits: u32 = c.ics.sequence[0] == EIGHT_SHORT ? 3 : 5
+  const more = (1u32 << bits) - 1
+  for (var g: u32 = 0; g < c.ics.groups; g++) {
+    var k: u32 = 0
+    while (k < most) {
+      const kind = r.read(4)
+      if (kind == 12) return .Err(.InvalidData)
+      var end = k
+      while (true) {
+        const n = r.read(bits)
+        end += n
+        if (r.left() < 0 || end > most) return .Err(.InvalidData)
+        if (n != more) break
+      }
+      for (; k < end; k++) c.bandTypes[g * most + k] = @cast<u8>(kind)
+    }
+  }
+  return .Ok()
+}
+
+/// `decode_scalefactors`
+pub fn _readScales<S>(core: &Core<S>, c: &mut Channel<S>, r: &mut BitReader<BigEndian>, gain: u32) -> Result<void, Error> {
+  const table = core.scaleCodes.table()
+  var scale = @cast<i32>(gain)
+  var noise = scale - _NOISE_OFFSET
+  var intensity: i32 = 0
+  var isFirstNoise = true
+  const count: usize = c.ics.groups * c.ics.maxSfb
+  for (var i: usize = 0; i < count; i++) {
+    const kind = c.bandTypes[i]
+    if (kind == ZERO_BAND) c.scaleOffsets[i] = 0
+    else if (kind == INTENSITY_BAND || kind == INTENSITY_BAND_2) {
+      intensity += r.readVlc(table, 7, 3) - _SCALE_ZERO
+      c.scaleOffsets[i] = (intensity < -155 ? -155 : intensity > 100 ? 100 : intensity) - 100
+    } else if (kind == NOISE_BAND) {
+      noise += isFirstNoise ? @cast<i32>(r.read(9)) - _NOISE_START : r.readVlc(table, 7, 3) - _SCALE_ZERO
+      isFirstNoise = false
+      c.scaleOffsets[i] = noise < -100 ? -100 : noise > 155 ? 155 : noise
+    } else {
+      scale += r.readVlc(table, 7, 3) - _SCALE_ZERO
+      if (scale < 0 || scale > 255) return .Err(.InvalidData)
+      c.scaleOffsets[i] = scale - 100
+    }
+  }
+  return .Ok()
+}
+
+/// `decode_pulses`
+pub fn _readPulse<S>(p: &mut Pulse, r: &mut BitReader<BigEndian>, ics: &Ics<S>) -> bool {
+  p.count = r.read(2) + 1
+  const band = r.read(6)
+  if (band >= ics.bandCount) return false
+  const end: u32 = ics.offsets[ics.bandCount]
+  var at: u32 = ics.offsets[band]
+  for (var i: usize = 0; i < p.count; i++) {
+    at += r.read(5)
+    if (at >= end) return false
+    p.places[i] = at
+    p.heights[i] = @cast<i32>(r.read(4))
+  }
+  return true
+}
+
+/// `ff_aac_decode_tns`
+pub fn readTns<S>(kind: u32, tns: &mut Tns<S>, r: &mut BitReader<BigEndian>, ics: &Ics<S>) -> Result<void, Error> {
+  const isUsac = kind == AOT_USAC
+  const eight: u32 = ics.sequence[0] == EIGHT_SHORT ? 1 : 0
+  const most: u32 = isUsac ? 31 : eight != 0 ? 7 : kind == AOT_AAC_MAIN ? 20 : 12
+  for (var w: usize = 0; w < ics.windows; w++) {
+    tns.counts[w] = r.read(2 - eight)
+    if (tns.counts[w] == 0) continue
+    const resolution = r.readBit()
+    for (var f: usize = 0; f < tns.counts[w]; f++) {
+      tns.lengths[w][f] = r.read(6 - 2 * eight)
+      const order = r.read(isUsac ? 4 - eight : 5 - 2 * eight)
+      tns.orders[w][f] = order > most ? 0 : order
+      if (order > most) return .Err(.InvalidData)
+      if (order == 0) continue
+      tns.isBackward[w][f] = r.readBit() != 0
+      const isShort = r.readBit()
+      const map = &TNS_COEFFICIENTS[2 * isShort + resolution]
+      for (var i: usize = 0; i < order; i++) tns.coefficients[w][f][i] = q31<S>(map[r.read(resolution + 3 - isShort)])
+    }
+  }
+  return .Ok()
+}
+
+/// `decode_mid_side_stereo`. `kind` is 1 for a mask and 2 for all bands.
+pub fn _readMidSide<S>(e: &mut Element<S>, r: &mut BitReader<BigEndian>, kind: u32) {
+  const count: usize = e.first.ics.groups * e.first.ics.maxSfb
+  e.stereoSfb = e.first.ics.maxSfb
+  for (var i: usize = 0; i < count; i++) e.isMidSide[i] = kind == 2 || r.readBit() != 0
+}
+
+/// `decode_gain_control`: skips what only the profile with a scalable sample rate has.
+pub fn _skipGainControl(r: &mut BitReader<BigEndian>, sequence: u8) {
+  // The windows, whether the first one has more bits, and the bits of a place.
+  const modes: [4][3]u8 = { { 1, 0, 5 }, { 2, 1, 2 }, { 8, 0, 2 }, { 2, 1, 5 } }
+  const m = &modes[sequence]
+  const bands = r.read(2)
+  for (var b: u32 = 0; b < bands; b++) {
+    for (var w: u32 = 0; w < m[0]; w++) {
+      const n = r.read(3)
+      r.skip(n * (4 + (w == 0 && m[1] != 0 ? 4u32 : m[2])))
+    }
+  }
+}
+
+/// `ff_aac_decode_ics`. `hasCommon` says that the information about the windows was read before, for both channels of a pair.
+pub fn readChannel<S, R>(
+  core: &mut Core<S>, c: &mut Channel<S>, predictors: &mut [Predictor<R>], r: &mut BitReader<BigEndian>, hasCommon: bool,
+) -> Result<void, Error> {
+  const e = _readStream<S>(core, c, r, hasCommon)
+  if (isErr(&e)) {
+    c.scaleOffsets = {}
+    c.tns.isPresent = false
+    return e
+  }
+  if (core.now.config.objectType == AOT_AAC_MAIN && !hasCommon) applyPrediction<S, R>(c, predictors, core.now.config.rateIndex)
+  return .Ok()
+}
+
+pub fn _readStream<S>(core: &mut Core<S>, c: &mut Channel<S>, r: &mut BitReader<BigEndian>, hasCommon: bool) -> Result<void, Error> {
+  const kind = core.now.config.objectType
+  const isEld = kind == AOT_ER_AAC_ELD
+  const isEr = isEld || kind == AOT_ER_AAC_LC || kind == AOT_ER_AAC_LTP || kind == AOT_ER_AAC_LD
+  var pulse: Pulse = {}
+  const gain = r.read(8)
+  if (!hasCommon) try readIcsInfo<S>(core, &mut c.ics, r)
+  try _readBandTypes<S>(c, r)
+  try _readScales<S>(core, c, r, gain)
+  makeScales<S>(c)
+  if (!isEld && r.readBit() != 0) {
+    if (c.ics.sequence[0] == EIGHT_SHORT || !_readPulse<S>(&mut pulse, r, &c.ics)) return .Err(.InvalidData)
+  }
+  c.tns.isPresent = r.readBit() != 0
+  if (c.tns.isPresent && !isEr) try readTns<S>(kind, &mut c.tns, r, &c.ics)
+  if (!isEld && r.readBit() != 0) _skipGainControl(r, c.ics.sequence[0])
+  if (c.tns.isPresent && isEr) try readTns<S>(kind, &mut c.tns, r, &c.ics)
+  return readSpectrum<S>(core, c, r, pulse.count != 0 ? .Some(&pulse) : .None)
+}
+
+/// `decode_cpe`. `predictors` has those of both channels.
+pub fn readPair<S, R>(
+  core: &mut Core<S>, e: &mut Element<S>, predictors: &mut [Predictor<R>], r: &mut BitReader<BigEndian>,
+) -> Result<void, Error> {
+  const kind = core.now.config.objectType
+  const hasCommon = kind == AOT_ER_AAC_ELD || r.readBit() != 0
+  const half = predictors.len / 2
+  var midSide: u32 = 0
+  if (hasCommon) {
+    if (isErr(&readIcsInfo<S>(core, &mut e.first.ics, r))) return .Err(.InvalidData)
+    const before = e.second.ics.isKbd[0]
+    e.second.ics = e.first.ics
+    e.second.ics.isKbd[1] = before
+    if (e.second.ics.hasPredictor && kind != AOT_AAC_MAIN) {
+      e.second.ics.ltp.isPresent = r.readBit() != 0
+      if (e.second.ics.ltp.isPresent) _readLtp<S>(&mut e.second.ics.ltp, r, e.second.ics.maxSfb)
+    }
+    midSide = r.read(2)
+    if (midSide == 3) return .Err(.InvalidData)
+    if (midSide != 0) _readMidSide<S>(e, r, midSide)
+  }
+  try readChannel<S, R>(core, &mut e.first, predictors[..half], r, hasCommon)
+  try readChannel<S, R>(core, &mut e.second, predictors[half..], r, hasCommon)
+  if (hasCommon) {
+    if (midSide != 0) applyMidSide<S>(&core.dsp, e)
+    if (kind == AOT_AAC_MAIN) {
+      applyPrediction<S, R>(&mut e.first, predictors[..half], core.now.config.rateIndex)
+      applyPrediction<S, R>(&mut e.second, predictors[half..], core.now.config.rateIndex)
+    }
+  }
+  applyIntensity<S>(e, midSide != 0)
+  return .Ok()
+}
+
+/// `cce_scale`
+pub const _COUPLING_SCALES: [4]f32 = { 1.09050773266525765921, 1.18920711500272106672, 1.41421356237309504880, 2.0 }
+
+/// `GET_GAIN(x, y) * s`: what a gain of a coupling channel stands for, and whether fixed point can have it.
+pub fn _gainOf<S>(scale: u32, gain: i32, sign: i32) -> Option<S> {
+  static if (Type.same<S, i32>()) {
+    // The macro of C multiplies only the 1024 with the sign.
+    const v = -gain * (1i32 << scale) + 1024 * sign
+    return ((v < 0 ? -v : v) - 1024) >> 3 > 30 ? .None : .Some(v)
+  } else {
+    const v = libm.pow(_COUPLING_SCALES[scale], @cast<f32>(-gain))
+    return .Some(sign < 0 ? -v : v)
+  }
+}
+
+pub fn _usualGain<S>() -> S {
+  static if (Type.same<S, i32>()) { return 1024 }
+  else { return 1.0 }
+}
+
+/// `decode_cce`: a channel that is added to others.
+pub fn readCoupling<S, R>(
+  core: &mut Core<S>, e: &mut Element<S>, predictors: &mut [Predictor<R>], r: &mut BitReader<BigEndian>,
+) -> Result<void, Error> {
+  const u = &mut e.coupling
+  var point = 2 * r.readBit()
+  u.count = r.read(3)
+  var gains: usize = 0
+  for (var i: usize = 0; i <= u.count; i++) {
+    gains++
+    u.kinds[i] = r.readBit() != 0 ? TYPE_CPE : TYPE_SCE
+    u.ids[i] = r.read(4)
+    u.selects[i] = 2
+    if (u.kinds[i] == TYPE_CPE) {
+      u.selects[i] = r.read(2)
+      if (u.selects[i] == 3) gains++
+    }
+  }
+  if (r.readBit() != 0 || point != 0) point++
+  u.point = point
+  const hasSign = r.readBit() != 0
+  const scale = r.read(2)
+  const c = &mut e.first
+  try readChannel<S, R>(core, c, predictors, r, false)
+  const table = core.scaleCodes.table()
+  const count: usize = c.ics.groups * c.ics.maxSfb
+  for (var i: usize = 0; i < gains; i++) {
+    var isCommon = true
+    var gain: i32 = 0
+    var value = _usualGain<S>()
+    if (i != 0) {
+      isCommon = point == AFTER_IMDCT || r.readBit() != 0
+      gain = isCommon ? r.readVlc(table, 7, 3) - _SCALE_ZERO : 0
+      value = match _gainOf<S>(scale, gain, 1) { .Some(v) => v, .None => { return .Err(.OutOfRange) }, }
+    }
+    if (point == AFTER_IMDCT) {
+      u.gains[i][0] = value
+      continue
+    }
+    for (var k: usize = 0; k < count; k++) {
+      if (c.bandTypes[k] == ZERO_BAND) continue
+      if (!isCommon) {
+        const t = r.readVlc(table, 7, 3) - _SCALE_ZERO
+        if (t != 0) {
+          gain += t
+          const isNegative = hasSign && (gain & 1) != 0
+          value = match _gainOf<S>(scale, hasSign ? gain >> 1 : gain, isNegative ? -1 : 1) {
+            .Some(v) => v,
+            .None => { return .Err(.OutOfRange) },
+          }
+        }
+      }
+      u.gains[i][k] = value
+    }
+  }
+  return .Ok()
+}
