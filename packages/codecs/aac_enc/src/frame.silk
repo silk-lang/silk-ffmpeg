@@ -1,0 +1,551 @@
+/*
+ * AAC encoder
+ * Copyright (C) 2008 Konstantin Shishkov
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/aacenc.c (FFmpeg 9.1): a frame from its samples to its bytes. The options and the start are in `encoder.silk`.
+//
+// Without the statistics that C prints at the end, and without pulses, which it never makes.
+import av_aac { SCALE_BITS, SCALE_CODES, SWB_OFFSETS_1024, SWB_OFFSETS_128, TNS_BANDS_1024, TNS_BANDS_128 }
+import av_bits { BigEndian, BitWriter }
+import av_core { Error }
+import av_dsp { Lpc }
+import av_tx { Transform }
+import fast { codebookTrellisRate, searchForQuantizersFast, setSpecialBandScalefactors }
+import layouts { CPE, END, LFE }
+import nmr { searchForQuantizersNmr }
+import noise { markPns, searchForPns }
+import numbers {
+  clipFloat, EIGHT_SHORT_SEQUENCE, FLT_EPSILON, INTENSITY_BT, INTENSITY_BT2, LONG_START_SEQUENCE, LONG_STOP_SEQUENCE, max, min, NOISE_BT,
+  ONLY_LONG_SEQUENCE, RESERVED_BT, SCALE_DIFF_ZERO
+}
+import psychoacoustics { psy3gppAnalyze, psyLameWindow, psyLameWindowPair }
+import state { Channel, Coder, Element, Ics, WindowChoice }
+import std.math.single as libm
+import stereo { applyIntensityStereo, applyMidSideStereo, aacSearchForIs, nmrDecideStereo, searchForMs }
+import tns { aacApplyTns, aacEncodeTnsInfo, aacSearchForTns }
+import twoloop { searchForQuantizersTwoloop }
+
+pub const TWOLOOP: i32 = 0
+pub const FAST: i32 = 1
+pub const NMR: i32 = 2
+
+/// `LIBAVCODEC_IDENT`
+pub const IDENT: &'static [u8] = "Lavc63.24.100"
+
+const NOISE_PRE: i32 = 256
+const NOISE_PRE_BITS: u32 = 9
+const NOISE_OFFSET: i32 = 90
+const CLIP_AVOIDANCE_FACTOR: f32 = 0.95f
+
+/// How often a frame is made again at most. Lambda is 0 by then, and C goes on for ever when even that does not make the frame small enough.
+const MOST_TRIES: i32 = 1200
+
+/// What a frame needs beside the numbers of the coder.
+pub owned struct Tools {
+  pub longWindow: Transform<f32>,
+  pub shortWindow: Transform<f32>,
+  pub lpc: Lpc,
+}
+
+/// `apply_window_and_mdct`: from 2048 samples to 1024 numbers.
+fn transform(s: &Coder, t: &mut Tools, c: &mut Channel, audio: &[f32]) -> Result<void, Error> {
+  const now = s.windows[c.ics.useKbWindow[0]][..]
+  const old = s.windows[c.ics.useKbWindow[1]][..]
+  const sequence = c.ics.windowSequence[0]
+  const x = audio[..2048]
+  const out = c.windowed[..]
+  if (sequence == EIGHT_SHORT_SEQUENCE) {
+    const latest = now[1024..]
+    for (var w: usize = 0; w < 8; w++) {
+      const first = w != 0 ? old[1024..] : latest
+      const o = out[w * 256..][..256]
+      const from = x[448 + w * 128..][..256]
+      for (var i: usize = 0; i < 128; i++) {
+        o[i] = from[i] * first[i]
+        o[128 + i] = from[128 + i] * latest[127 - i]
+      }
+    }
+    for (var i: usize = 0; i < 8; i++) try t.shortWindow.run(c.x[i * 128..][..128], c.windowed[i * 256..][..256], 1)
+  } else {
+    if (sequence == LONG_STOP_SEQUENCE) {
+      for (var i: usize = 0; i < 448; i++) out[i] = 0.0f
+      for (var i: usize = 0; i < 128; i++) out[448 + i] = x[448 + i] * old[1024 + i]
+      for (var i: usize = 576; i < 1024; i++) out[i] = x[i]
+    } else {
+      const first = sequence == LONG_START_SEQUENCE ? old : now
+      for (var i: usize = 0; i < 1024; i++) out[i] = x[i] * first[i]
+    }
+    if (sequence == LONG_START_SEQUENCE) {
+      for (var i: usize = 1024; i < 1472; i++) out[i] = x[i]
+      for (var i: usize = 0; i < 128; i++) out[1472 + i] = x[1472 + i] * now[1024 + 127 - i]
+      for (var i: usize = 1600; i < 2048; i++) out[i] = 0.0f
+    } else {
+      const last = sequence == LONG_STOP_SEQUENCE ? now : old
+      for (var i: usize = 0; i < 1024; i++) out[1024 + i] = x[1024 + i] * last[1023 - i]
+    }
+    try t.longWindow.run(c.x[..], c.windowed[..], 1)
+  }
+  c.untouched = c.x
+  return .Ok()
+}
+
+/// `put_ics_info`
+fn putIcsInfo(b: &mut BitWriter<BigEndian>, info: &Ics) {
+  // ics_reserved bit.
+  b.put(1, 0)
+  b.put(2, @cast<u64>(info.windowSequence[0]))
+  b.put(1, @cast<u64>(info.useKbWindow[0]))
+  if (info.windowSequence[0] != EIGHT_SHORT_SEQUENCE) {
+    b.put(6, @cast<u64>(info.maxSfb))
+    // No predictor present.
+    b.put(1, 0)
+  } else {
+    b.put(4, @cast<u64>(info.maxSfb))
+    for (var w: i32 = 1; w < 8; w++) b.put(1, info.groupLen[w] == 0 ? 1 : 0)
+  }
+}
+
+/// `encode_ms_info`
+fn encodeMsInfo(b: &mut BitWriter<BigEndian>, e: &Element) {
+  b.put(2, @cast<u64>(e.msMode))
+  if (e.msMode != 1) return
+  for (var w: i32 = 0; w < e.ch[0].ics.numWindows; w += e.ch[0].ics.groupLen[w]) {
+    for (var i: i32 = 0; i < e.ch[0].ics.maxSfb; i++) b.put(1, e.msMask[w * 16 + i])
+  }
+}
+
+/// `adjust_frame_information`: the number of bands that are coded, and which of them are zeros.
+fn adjustFrameInformation(e: &mut Element, chans: i32) {
+  for (var ch: i32 = 0; ch < chans; ch++) {
+    const c = &mut e.ch[ch]
+    var most: i32 = 0
+    for (var w: i32 = 0; w < c.ics.numWindows; w += c.ics.groupLen[w]) {
+      var n = c.ics.bands
+      while (n > 0 && c.zeroes[w * 16 + n - 1] != 0) n--
+      most = max(most, n)
+    }
+    c.ics.maxSfb = most
+    // Adjust zero bands for window groups.
+    for (var w: i32 = 0; w < c.ics.numWindows; w += c.ics.groupLen[w]) {
+      for (var g: i32 = 0; g < most; g++) {
+        var isZero: u8 = 1
+        for (var w2 = w; w2 < w + c.ics.groupLen[w]; w2++) if (c.zeroes[w2 * 16 + g] == 0) isZero = 0
+        c.zeroes[w * 16 + g] = isZero
+      }
+    }
+  }
+  if (chans > 1 && e.commonWindow != 0) {
+    var msc: i32 = 0
+    const most = max(e.ch[0].ics.maxSfb, e.ch[1].ics.maxSfb)
+    e.ch[0].ics.maxSfb = most
+    e.ch[1].ics.maxSfb = most
+    for (var w: i32 = 0; w < e.ch[0].ics.numWindows * 16; w += 16) for (var i: i32 = 0; i < most; i++) if (e.msMask[w + i] != 0) msc++
+    e.msMode = msc == 0 || most == 0 ? 0 : msc < most * e.ch[0].ics.numWindows ? 1 : 2
+  }
+}
+
+/// `encode_scale_factors`
+fn encodeScaleFactors(b: &mut BitWriter<BigEndian>, c: &Channel) {
+  var offSf = c.sfIdx[0]
+  var offPns = c.sfIdx[0] - NOISE_OFFSET
+  var offIs: i32 = 0
+  var isFirstNoise = true
+  for (var w: i32 = 0; w < c.ics.numWindows; w += c.ics.groupLen[w]) {
+    for (var i: i32 = 0; i < c.ics.maxSfb; i++) {
+      if (c.zeroes[w * 16 + i] != 0) continue
+      const v = c.sfIdx[w * 16 + i]
+      const kind = c.bandType[w * 16 + i]
+      var diff: i32 = 0
+      if (kind == NOISE_BT) {
+        diff = v - offPns
+        offPns = v
+        if (isFirstNoise) {
+          isFirstNoise = false
+          b.put(NOISE_PRE_BITS, @cast<u64>(diff + NOISE_PRE) & 511)
+          continue
+        }
+      } else if (kind == INTENSITY_BT || kind == INTENSITY_BT2) {
+        diff = v - offIs
+        offIs = v
+      } else {
+        diff = v - offSf
+        offSf = v
+      }
+      diff += SCALE_DIFF_ZERO
+      b.put(SCALE_BITS[diff], SCALE_CODES[diff])
+    }
+  }
+}
+
+/// `encode_spectral_coeffs`
+fn encodeSpectralCoeffs(s: &Coder, b: &mut BitWriter<BigEndian>, c: &Channel) {
+  for (var w: i32 = 0; w < c.ics.numWindows; w += c.ics.groupLen[w]) {
+    var start: i32 = 0
+    for (var i: i32 = 0; i < c.ics.maxSfb; i++) {
+      if (c.zeroes[w * 16 + i] == 0) {
+        for (var w2 = w; w2 < w + c.ics.groupLen[w]; w2++) {
+          s.q.write(
+            b, c.x[start + w2 * 128..], c.ics.sizes[i], c.sfIdx[w * 16 + i], c.bandType[w * 16 + i], c.ics.windowClipping[w] != 0
+          )
+        }
+      }
+      start += c.ics.sizes[i]
+    }
+  }
+}
+
+/// `avoid_clipping`: Downscale spectral coefficients for near-clipping windows to avoid artifacts
+fn avoidClipping(c: &mut Channel) {
+  const factor = c.ics.clipAvoidanceFactor
+  if (!(factor < 1.0f)) return
+  for (var w: i32 = 0; w < c.ics.numWindows; w++) {
+    var at = w * 128
+    for (var i: i32 = 0; i < c.ics.maxSfb; i++) {
+      for (var j: i32 = 0; j < c.ics.sizes[i]; j++) c.x[at + j] *= factor
+      at += c.ics.sizes[i]
+    }
+  }
+}
+
+/// `encode_individual_channel`
+fn encodeChannel(s: &mut Coder, b: &mut BitWriter<BigEndian>, c: &mut Channel, hasCommonWindow: bool) {
+  b.put(8, @cast<u64>(c.sfIdx[0]) & 255)
+  if (!hasCommonWindow) putIcsInfo(b, &c.ics)
+  setSpecialBandScalefactors(c)
+  for (var w: i32 = 0; w < c.ics.numWindows; w += c.ics.groupLen[w]) codebookTrellisRate(s, b, c, w)
+  encodeScaleFactors(b, c)
+  // No pulses.
+  b.put(1, 0)
+  b.put(1, c.tns.present != 0 ? 1 : 0)
+  aacEncodeTnsInfo(b, c)
+  // ssr
+  b.put(1, 0)
+  encodeSpectralCoeffs(s, b, c)
+}
+
+/// `put_bitstream_info`: who made the stream.
+fn putBitstreamInfo(b: &mut BitWriter<BigEndian>, name: &[u8]) {
+  const n = name.len + 2
+  b.put(3, 6)
+  b.put(4, n < 15 ? n : 15usize)
+  if (n >= 15) b.put(8, n - 14)
+  // extension type - filler.
+  b.put(4, 0)
+  const padding = @cast<u32>(0 - b.count()) & 7
+  b.align()
+  for (var i: usize = 0; i < name.len; i++) b.put(8, name[i])
+  b.put(12 - padding, 0)
+}
+
+/// The windows of the channels of one element, and the numbers under them. `audio` has 3072 samples for each channel, and `ov` is where the
+/// ones of this element start. Without `hasMore` there is nothing behind this frame.
+fn analyzeElement(
+  s: &mut Coder, t: &mut Tools, e: &mut Element, tag: u8, first: i32, wi: &mut [WindowChoice], audio: &mut [f32], hasMore: bool
+) -> Result<void, Error> {
+  const chans: i32 = tag == CPE ? 2 : 1
+  const la: usize = 1024 + 448 + 64
+  if (chans == 2 && hasMore) {
+    // Synced pair windows: decide both channels of a CPE together so their block switching never diverges.
+    psyLameWindowPair(
+      &mut s.psy, audio[la..3072], audio[3072 + la..], first, first + 1, e.ch[0].ics.windowSequence[0], e.ch[1].ics.windowSequence[0], wi
+    )
+  }
+  for (var ch: i32 = 0; ch < chans; ch++) {
+    const c = &mut e.ch[ch]
+    const x = audio[ch * 3072..][..3072]
+    s.curChannel = first + ch
+    if (tag == LFE) {
+      wi[ch] = {}
+      wi[ch].windowType[0] = ONLY_LONG_SEQUENCE
+      wi[ch].windowType[1] = ONLY_LONG_SEQUENCE
+      wi[ch].numWindows = 1
+      wi[ch].grouping[0] = 1
+    } else if (chans == 1 || !hasMore) {
+      const ahead: &[f32] = hasMore ? x[la..] : x[..0]
+      wi[ch] = psyLameWindow(&mut s.psy, ahead, s.curChannel, c.ics.windowSequence[0])
+    }
+    const is8 = wi[ch].numWindows == 8
+    const ics = &mut c.ics
+    ics.windowSequence[1] = ics.windowSequence[0]
+    ics.windowSequence[0] = wi[ch].windowType[0]
+    ics.useKbWindow[1] = ics.useKbWindow[0]
+    ics.useKbWindow[0] = wi[ch].windowShape
+    ics.numWindows = wi[ch].numWindows
+    ics.sizes = s.psy.bands[is8 ? 1 : 0]
+    // Only the lowest 12 numbers are used in a channel for low frequencies, and 8 of them from 16 kHz downwards.
+    ics.bands = tag == LFE ? (s.samplerateIndex >= 8 ? 1 : 3) : s.psy.numBands[is8 ? 1 : 0]
+    ics.maxSfb = min(ics.maxSfb, ics.bands)
+    const isShort = wi[ch].windowType[0] == EIGHT_SHORT_SEQUENCE
+    const offsets = isShort ? SWB_OFFSETS_128[s.samplerateIndex] : SWB_OFFSETS_1024[s.samplerateIndex]
+    for (var i: usize = 0; i < offsets.len; i++) ics.offsets[i] = offsets[i]
+    ics.tnsMaxBands = isShort ? TNS_BANDS_128[s.samplerateIndex] : TNS_BANDS_1024[s.samplerateIndex]
+    for (var w: i32 = 0; w < ics.numWindows; w++) ics.groupLen[w] = wi[ch].grouping[w]
+
+    // Calculate input sample maximums and evaluate clipping risk. Pre-attenuating hot frames costs 0.45 dB of level accuracy on loud masters;
+    // float decoders don't clip, so the NMR coder keeps levels exact.
+    var highest: f32 = 0.0f
+    for (var w: i32 = 0; w < ics.numWindows; w++) {
+      var most: f32 = 0.0f
+      // C looks at the 256 samples from w * 128 on, though the windows start 448 later.
+      if (s.o.coder != NMR) for (var j: i32 = 0; j < 2048 / ics.numWindows; j++) most = max(most, libm.abs(x[w * 128 + j]))
+      ics.windowClipping[w] = most > CLIP_AVOIDANCE_FACTOR ? 1 : 0
+      if (most > CLIP_AVOIDANCE_FACTOR) highest = max(highest, most)
+    }
+    ics.clipAvoidanceFactor = highest > CLIP_AVOIDANCE_FACTOR ? CLIP_AVOIDANCE_FACTOR / highest : 1.0f
+
+    try transform(s, t, c, x)
+    for (var i: usize = 0; i < 1024; i++) x[i] = x[1024 + i]
+    // Ensure headroom for energy calculation.
+    for (var k: usize = 0; k < 1024; k++) if (!(@cast<f64>(libm.abs(c.x[k])) < 1.0e16)) return .Err(.InvalidArgument)
+    avoidClipping(c)
+  }
+  return .Ok()
+}
+
+/// The tools that a frame used so far.
+struct Used { joint: bool, tns: bool }
+
+/// One element of a frame: what its numbers are worth, how they are coded, and its bits.
+fn encodeElement(
+  s: &mut Coder, t: &mut Tools, b: &mut BitWriter<BigEndian>, e: &mut Element, tag: u8, first: i32, wi: &[WindowChoice], used: &mut Used
+) {
+  const chans: i32 = tag == CPE ? 2 : 1
+  const isNmr = s.o.coder == NMR
+  if (chans > 1 && wi[0].windowType[0] == wi[1].windowType[0] && wi[0].windowShape == wi[1].windowShape) {
+    e.commonWindow = 1
+    for (var w: i32 = 0; w < wi[0].numWindows; w++) if (wi[0].grouping[w] != wi[1].grouping[w]) e.commonWindow = 0
+  }
+  // The NMR coder rate-controls itself and never re-quantizes, so TNS must run before the quantizer.
+  if (isNmr && s.o.tns != 0) {
+    for (var ch: i32 = 0; ch < chans; ch++) {
+      s.curChannel = first + ch
+      // mono: mark_pns before TNS so the region cap sees PNS bands. Stereo PNS is marked in its own block (below) after the stereo decision.
+      if (chans == 1 && s.o.pns != 0) markPns(s, &mut e.ch[ch])
+      aacSearchForTns(s, &mut t.lpc, &mut e.ch[ch])
+      aacApplyTns(&mut e.ch[ch])
+      if (e.ch[ch].tns.present != 0) used.tns = true
+    }
+  }
+  // NMR stereo PNS (imaging-safe). Mark each channel's noise-like bands on the original L/R psy, then keep PNS only where BOTH channels are
+  // noise-like.
+  if (chans == 2 && e.commonWindow != 0 && isNmr && s.o.pns != 0) {
+    s.curChannel = first
+    markPns(s, &mut e.ch[0])
+    s.curChannel = first + 1
+    markPns(s, &mut e.ch[1])
+    for (var i: usize = 0; i < 128; i++) {
+      if (e.ch[0].canPns[i] == 0 || e.ch[1].canPns[i] == 0) {
+        e.ch[0].canPns[i] = 0
+        e.ch[1].canPns[i] = 0
+      }
+    }
+  }
+  // The NMR coder decides I/S and M/S BEFORE quantization, from the psy model, and the trellis then allocates natively on the coeffs actually
+  // coded.
+  if (chans == 2 && e.commonWindow != 0 && isNmr && (s.o.midSide != 0 || s.o.intensityStereo != 0)) {
+    s.curChannel = first
+    nmrDecideStereo(s, e)
+  }
+  if (isNmr) s.nmr.pair = chans - 1
+  for (var ch: i32 = 0; ch < chans; ch++) {
+    s.curChannel = first + ch
+    if (isNmr) {
+      searchForQuantizersNmr(s, e, ch, s.lambda)
+      continue
+    }
+    if (s.o.pns != 0) markPns(s, &mut e.ch[ch])
+    if (s.o.coder == TWOLOOP) searchForQuantizersTwoloop(s, &mut e.ch[ch], s.lambda, tag == CPE)
+    else searchForQuantizersFast(s, &mut e.ch[ch], s.lambda)
+  }
+  if (!isNmr) {
+    for (var ch: i32 = 0; ch < chans; ch++) {
+      s.curChannel = first + ch
+      if (s.o.tns != 0) {
+        aacSearchForTns(s, &mut t.lpc, &mut e.ch[ch])
+        aacApplyTns(&mut e.ch[ch])
+        if (e.ch[ch].tns.present != 0) used.tns = true
+      }
+      if (s.o.pns != 0) searchForPns(s, &mut e.ch[ch])
+    }
+  }
+  s.curChannel = first
+  if (s.o.intensityStereo != 0) {
+    if (!isNmr) {
+      aacSearchForIs(s, e)
+      applyIntensityStereo(e)
+    }
+    if (e.isMode != 0) used.joint = true
+  }
+  if (s.o.midSide != 0 && !isNmr) {
+    if (s.o.midSide == -1) searchForMs(s, e)
+    else if (e.commonWindow != 0) for (var i: usize = 0; i < 128; i++) e.msMask[i] = 1
+    applyMidSideStereo(e)
+  }
+  adjustFrameInformation(e, chans)
+  if (chans == 2) {
+    b.put(1, @cast<u64>(e.commonWindow))
+    if (e.commonWindow != 0) {
+      putIcsInfo(b, &e.ch[0].ics)
+      encodeMsInfo(b, e)
+      if (e.msMode != 0) used.joint = true
+    }
+  }
+  for (var ch: i32 = 0; ch < chans; ch++) {
+    s.curChannel = first + ch
+    encodeChannel(s, b, &mut e.ch[ch], e.commonWindow != 0)
+  }
+}
+
+/// `aac_encode_frame` behind the queue: a frame with what is in `audio`, 3072 samples for each channel in the order of the stream. `out` has
+/// room for 8192 bytes for each channel. The number of bytes comes back.
+pub fn encodeFrame(
+  s: &mut Coder, t: &mut Tools, all: &mut [Element], tags: &[u8], audio: &mut [f32], windows: &mut [WindowChoice], out: &mut [u8], hasMore: bool
+) -> Result<usize, Error> {
+  var first: i32 = 0
+  for (var i: usize = 0; i < tags.len; i++) {
+    const chans: i32 = tags[i] == CPE ? 2 : 1
+    try analyzeElement(
+      s, t, &mut all[i], tags[i], first, windows[first..first + chans], audio[first * 3072..(first + chans) * 3072], hasMore
+    )
+    first += chans
+  }
+  const most = 6144 * s.channels - 3
+  const usual = s.a.globalQuality > 0 ? @cast<f32>(s.a.globalQuality) : 120.0f
+  var used: Used = { false, false }
+  var its: i32 = 0
+  var bytes: usize = 0
+  for (var tries: i32 = 0; ; tries++) {
+    if (tries == MOST_TRIES) return .Err(.InvalidArgument)
+    var b = BitWriter<BigEndian>.new(out)
+    if ((s.a.frame & 0xFF) == 1 && !s.a.isBitexact) putBitstreamInfo(&mut b, IDENT)
+    first = 0
+    var targetBits: i32 = 0
+    var counters: [4]u32 = {}
+    for (var i: usize = 0; i < tags.len; i++) {
+      const tag = tags[i]
+      const chans: i32 = tag == CPE ? 2 : 1
+      const e = &mut all[i]
+      const wi = windows[first..first + chans]
+      e.commonWindow = 0
+      for (var k: usize = 0; k < 128; k++) {
+        e.isMask[k] = 0
+        e.msMask[k] = 0
+      }
+      b.put(3, tag)
+      b.put(4, counters[tag])
+      counters[tag]++
+      for (var ch: i32 = 0; ch < chans; ch++) {
+        e.ch[ch].tns = {}
+        for (var w: usize = 0; w < 128; w++) if (e.ch[ch].bandType[w] > RESERVED_BT) e.ch[ch].bandType[w] = 0
+      }
+      s.psy.bitres.alloc = -1
+      s.psy.bitres.bits = s.lastFramePbCount / s.channels
+      psy3gppAnalyze(&mut s.psy, first, e, chans, wi)
+      if (s.psy.bitres.alloc > 0) {
+        // Lambda unused here on purpose, we need to take psy's unscaled allocation.
+        const scale = s.lambda / (s.a.globalQuality != 0 ? @cast<f32>(s.a.globalQuality) : 120.0f)
+        targetBits = @cast<i32>(@cast<f32>(targetBits) + @cast<f32>(s.psy.bitres.alloc) * scale)
+        s.psy.bitres.alloc /= chans
+      }
+      encodeElement(s, t, &mut b, e, tag, first, wi, &mut used)
+      first += chans
+    }
+    const bits = @cast<i32>(b.count())
+    // Whether the numbers of all the channels come back, or as C does it, those of one channel when the last element has one.
+    var restored: i32 = 0
+    var isDone = true
+    if (s.a.isQscale) {
+      // When using a constant Q-scale, don't mess with lambda, unless the frame does not fit the decoder buffer: retry coarser (the coders'
+      // legality caps shrink with lambda)
+      if (bits >= most && its < 16) {
+        s.lambda *= min(0.9f, (6144.0f * @cast<f32>(s.channels) - 3.0f) / @cast<f32>(bits))
+        restored = 2
+        its++
+        isDone = false
+      }
+    } else if (s.o.coder == NMR && s.a.tolerance != 0 && bits < most) {
+      // The NMR coder rate-controls itself (global-lambda reservoir servo): per-frame bits intentionally float around the nominal rate, so skip
+      // the lambda rate loop and only intervene on a hard overflow.
+    } else {
+      // rate control stuff allow between the nominal bitrate, and what psy's bit reservoir says to target but drift towards the nominal bitrate
+      // always.
+      const rateBits = min(@cast<i32>(s.a.bitRate * 1024 / @cast<i64>(s.a.sampleRate)), most)
+      var tooMany = min(max(targetBits, rateBits), most)
+      var tooFew = min(max(rateBits - rateBits / 4, targetBits), tooMany)
+      if (s.a.tolerance == 0) {
+        // When strict bit-rate control is demanded.
+        if (rateBits < bits) {
+          s.lambda *= min(0.9f, @cast<f32>(rateBits) / @cast<f32>(bits))
+          isDone = false
+        } else s.lambda = usual
+      } else {
+        // When using ABR, be strict (but only for increasing)
+        tooFew = tooFew - tooFew / 8
+        tooMany = tooMany + tooMany / 2
+        // The first one is for steady-state Q-scale tracking.
+        if (its == 0 || its < 5 && (bits < tooFew || bits > tooMany) || bits >= most) {
+          var ratio = @cast<f32>(rateBits) / @cast<f32>(bits)
+          if (bits >= tooFew && bits <= tooMany) {
+            // This path is for steady-state Q-scale tracking When frame bits fall within the stable range, we still need to adjust lambda to
+            // maintain it like so in a stable fashion (large jumps in lambda create artifacts and should be avoided), but slowly.
+            ratio = clipFloat(libm.sqrt(libm.sqrt(ratio)), 0.9f, 1.1f)
+          } else {
+            // Not so fast though.
+            ratio = libm.sqrt(ratio)
+          }
+          s.lambda = clipFloat(s.lambda * ratio, FLT_EPSILON, 65536.0f)
+          // Keep iterating if we must reduce and lambda is in the sky.
+          if (!(ratio > 0.9f && ratio < 1.1f)) {
+            if (used.joint || used.tns) restored = tags[tags.len - 1] == CPE ? 2 : 1
+            its++
+            isDone = false
+          }
+        }
+      }
+    }
+    for (var i: usize = 0; i < all.len; i++) {
+      for (var ch: i32 = 0; ch < restored; ch++) all[i].ch[ch].x = all[i].ch[ch].untouched
+    }
+    if (isDone) {
+      b.put(3, END)
+      b.flush()
+      if (b.isFull()) return .Err(.InvalidArgument)
+      bytes = b.bytes()
+      break
+    }
+  }
+  if (s.a.isQscale) s.lambda = usual
+  s.lastFramePbCount = @cast<i32>(bytes) * 8
+  if (s.hasNmr) {
+    // NMR rate accounting: how many bits the frame really took beyond what the trellis counted; feeds the next frame's budget correction.
+    var counted: i32 = 0
+    for (var i: i32 = 0; i < s.channels; i++) counted += s.nmr.counted[i]
+    if (counted > 0) {
+      const side = @cast<f32>(s.lastFramePbCount) - @cast<f32>(counted)
+      if (s.nmr.sideInited != 0) {
+        s.nmr.sideEma += 0.125f * (side - s.nmr.sideEma)
+      } else {
+        s.nmr.sideEma = side
+        s.nmr.sideInited = 1
+      }
+    }
+  }
+  return .Ok(bytes)
+}

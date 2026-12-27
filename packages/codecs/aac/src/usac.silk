@@ -1,0 +1,477 @@
+/*
+ * Copyright (c) 2024 Lynne <dev@lynne.ee>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of the decoder of channels in libavcodec/aac/aacdec_usac.c (FFmpeg 9.1).
+import av_bits { BigEndian, BitReader }
+import av_core { Error }
+import av_headers { AOT_USAC }
+import core_tables {
+  SWB_OFFSETS_1024, SWB_OFFSETS_128, SWB_OFFSETS_768, SWB_OFFSETS_96, TNS_BANDS_USAC_1024, TNS_BANDS_USAC_128
+}
+import filter_bank { synthesize }
+import state { Channel, Core, EIGHT_SHORT, Element, Ics, LONG_START, LONG_STOP }
+import std.math.single as libm
+import syntax { readTns, _setBands }
+import tools { applyMidSide, applyTns, makeScales }
+import usac_arithmetic { Contexts, readWindow }
+import usac_config { UsacElement }
+import usac_tables { MDST_FILTERS }
+import zeroed { isErr }
+
+/// `AACUsacElemData`
+[[zeroable]]
+pub struct UsacChannel {
+  contexts: Contexts,
+  hasTns: bool,
+  /// `scale_factor_grouping`
+  grouping: u32,
+  noiseLevel: u32,
+  noiseOffset: u32,
+  pub seed: u32,
+}
+
+/// `AACUsacStereo`, and the data of both channels.
+[[zeroable]]
+pub struct UsacState {
+  pub first: UsacChannel,
+  pub second: UsacChannel,
+  hasCommonWindow: bool,
+  isTnsOnOutput: bool,
+  /// `ms_mask_mode`
+  mode: u32,
+  usesBefore: bool,
+  isFromSide: bool,
+  isPredicted: [128]bool,
+  /// `alpha_q_re`, `alpha_q_im`, and those of the frame before.
+  real: [128]f32,
+  imaginary: [128]f32,
+  realBefore: [128]f32,
+  imaginaryBefore: [128]f32,
+  /// `dmix_re`, `prev_dmix_re` and `dmix_im`
+  mix: [1024]f32,
+  mixBefore: [1024]f32,
+  mixImaginary: [1024]f32,
+}
+
+impl UsacState {
+  fn channel(self: &mut Self, i: usize) -> &mut UsacChannel { return i == 0 ? &mut self.first : &mut self.second }
+
+  fn forgetPrediction(self: &mut Self) {
+    self.realBefore = {}
+    self.imaginaryBefore = {}
+  }
+}
+
+/// `setup_sce`
+fn setWindows(core: &Core<f32>, c: &mut Channel<f32>, grouping: u32) -> Result<void, Error> {
+  const ics = &mut c.ics
+  const rate: usize = core.now.config.rateIndex
+  const isShort = core.now.config.isShortFrame
+  ics.groupsBefore = ics.groups > 1 ? ics.groups : 1
+  if (ics.sequence[0] == EIGHT_SHORT) {
+    _setBands<f32>(ics, isShort ? SWB_OFFSETS_96[rate] : SWB_OFFSETS_128[rate], TNS_BANDS_USAC_128[rate])
+    ics.groups = 0
+    for (var j: usize = 0; j < 7; j++) {
+      ics.groupLens[j] = 1
+      if ((grouping >> @cast<u32>(6 - j) & 1) != 0) ics.groupLens[ics.groups]++
+      else ics.groups++
+    }
+    ics.groupLens[7] = 1
+    ics.groups++
+    ics.windows = 8
+  } else {
+    _setBands<f32>(ics, isShort ? SWB_OFFSETS_768[rate] : SWB_OFFSETS_1024[rate], TNS_BANDS_USAC_1024[rate])
+    ics.groupLens[0] = 1
+    ics.groups = 1
+    ics.windows = 1
+  }
+  if (ics.maxSfb > ics.bandCount) {
+    ics.maxSfb = 0
+    return .Err(.InvalidArgument)
+  }
+  // `ESC_BT`
+  for (var i: usize = 0; i < 128; i++) c.bandTypes[i] = 11
+  return .Ok()
+}
+
+/// `ics_info`, up to the number of bands.
+fn readWindowForm(ics: &mut Ics<f32>, r: &mut BitReader<BigEndian>) {
+  ics.sequence[1] = ics.sequence[0]
+  ics.sequence[0] = @cast<u8>(r.read(2))
+  ics.isKbd[1] = ics.isKbd[0]
+  ics.isKbd[0] = r.readBit() != 0
+}
+
+/// `decode_usac_scale_factors`
+fn readScales(core: &Core<f32>, c: &mut Channel<f32>, r: &mut BitReader<BigEndian>, gain: u32) -> Result<void, Error> {
+  const table = core.scaleCodes.table()
+  var scale = @cast<i32>(gain)
+  const count: usize = c.ics.groups * c.ics.maxSfb
+  for (var i: usize = 0; i < count; i++) {
+    if (i != 0) scale += r.readVlc(table, 7, 3) - 60
+    if (scale < 0 || scale > 255) return .Err(.InvalidData)
+    c.scaleOffsets[i] = scale - 100
+  }
+  return .Ok()
+}
+
+/// `decode_usac_stereo_cplx`
+fn readPrediction(
+  core: &Core<f32>, e: &Element<f32>, u: &mut UsacState, r: &mut BitReader<BigEndian>, isIndependent: bool
+) {
+  const ics = &e.first.ics
+  const most: usize = e.stereoSfb
+  const groups: usize = ics.groups
+  const isWhole = r.readBit() != 0
+  for (var g: usize = 0; g < groups; g++) {
+    for (var b: usize = 0; b < most; b += 2) {
+      const v = isWhole || r.readBit() != 0
+      u.isPredicted[g * most + b] = v
+      if (b + 1 < most) u.isPredicted[g * most + b + 1] = v
+    }
+  }
+  u.isFromSide = r.readBit() != 0
+  const isComplex = r.readBit() != 0
+  u.usesBefore = isComplex && !isIndependent && r.readBit() != 0
+  const isFromTime = !isIndependent && r.readBit() != 0
+  const table = core.scaleCodes.table()
+  const isShortAgain = ics.sequence[0] == EIGHT_SHORT && ics.sequence[1] == EIGHT_SHORT
+  for (var g: usize = 0; g < groups; g++) {
+    for (var b: usize = 0; b < most; b += 2) {
+      const at = g * most + b
+      var real: f32 = 0.0
+      var imaginary: f32 = 0.0
+      if (isFromTime && g != 0) {
+        real = u.real[at - most]
+        imaginary = u.imaginary[at - most]
+      } else if (isFromTime) {
+        const old = isShortAgain ? @cast<usize>(ics.groupsBefore - 1) * most + b : at
+        real = u.realBefore[old]
+        imaginary = u.imaginaryBefore[old]
+      } else if (b != 0) {
+        real = u.real[at - 1]
+        imaginary = u.imaginary[at - 1]
+      }
+      if (u.isPredicted[at]) {
+        real += @cast<f32>(60 - r.readVlc(table, 7, 3)) * 0.1f32
+        if (isComplex) imaginary += @cast<f32>(60 - r.readVlc(table, 7, 3)) * 0.1f32
+      } else {
+        real = 0.0
+        imaginary = 0.0
+      }
+      u.real[at] = real
+      u.imaginary[at] = imaginary
+      if (b + 1 < most) {
+        u.real[at + 1] = real
+        u.imaginary[at + 1] = imaginary
+      }
+    }
+  }
+}
+
+/// `decode_usac_stereo_info`
+fn readStereo(
+  core: &Core<f32>, conf: &UsacElement, e: &mut Element<f32>, u: &mut UsacState, r: &mut BitReader<BigEndian>, isIndependent: bool,
+) -> Result<void, Error> {
+  u.real = {}
+  u.imaginary = {}
+  const hasTns = r.readBit() != 0
+  u.hasCommonWindow = r.readBit() != 0
+  if (!u.hasCommonWindow || isIndependent) u.forgetPrediction()
+  if (u.hasCommonWindow) {
+    const a = &mut e.first.ics
+    const b = &mut e.second.ics
+    readWindowForm(a, r)
+    b.sequence = { a.sequence[0], b.sequence[0] }
+    b.isKbd = { a.isKbd[0], b.isKbd[0] }
+    const isShort = a.sequence[0] == EIGHT_SHORT
+    if (isShort != (a.sequence[1] == EIGHT_SHORT) || isShort != (b.sequence[1] == EIGHT_SHORT)) u.forgetPrediction()
+    a.maxSfb = r.read(isShort ? 4 : 6)
+    b.maxSfb = a.maxSfb
+    if (isShort) {
+      u.first.grouping = r.read(7)
+      u.second.grouping = u.first.grouping
+    }
+    if (r.readBit() == 0) b.maxSfb = r.read(isShort ? 4 : 6)
+    const isWrong = setWindows(core, &mut e.first, u.first.grouping)
+    if (isErr(&isWrong)) {
+      e.second.ics.maxSfb = 0
+      return isWrong
+    }
+    try setWindows(core, &mut e.second, u.second.grouping)
+    e.stereoSfb = e.first.ics.maxSfb > e.second.ics.maxSfb ? e.first.ics.maxSfb : e.second.ics.maxSfb
+
+    u.mode = r.read(2)
+    e.isMidSide = {}
+    if (u.mode == 1) {
+      const count: usize = e.first.ics.groups * e.stereoSfb
+      for (var i: usize = 0; i < count; i++) e.isMidSide[i] = r.readBit() != 0
+    } else if (u.mode == 2) for (var i: usize = 0; i < 128; i++) e.isMidSide[i] = true
+    else if (u.mode == 3 && conf.stereo == 0) readPrediction(core, e, u, r, isIndependent)
+  }
+  if (conf.hasTimeWarp) return .Err(.PatchWelcome)
+
+  u.isTnsOnOutput = false
+  if (!hasTns) return .Ok()
+  const isShared = u.hasCommonWindow && r.readBit() != 0
+  u.isTnsOnOutput = r.readBit() != 0
+  if (isShared) {
+    try readTns<f32>(AOT_USAC, &mut e.first.tns, r, &e.first.ics)
+    e.second.tns = e.first.tns
+    e.second.tns.isPresent = true
+    e.first.tns.isPresent = true
+  } else if (r.readBit() != 0) {
+    u.first.hasTns = true
+    u.second.hasTns = true
+  } else {
+    u.second.hasTns = r.readBit() != 0
+    u.first.hasTns = !u.second.hasTns
+  }
+  return .Ok()
+}
+
+/// `ff_aac_parse_fac_data` for a window that was coded with `len / 8` vectors, with `parse_codebook_idx` and `parse_qn`: skips what only the
+/// transition from the other core needs.
+fn skipTransition(r: &mut BitReader<BigEndian>, len: u32) -> Result<void, Error> {
+  r.skip(7)
+  if (len / 8 > 8) return .Err(.PatchWelcome)
+  for (var i: u32 = 0; i < len / 8; i++) {
+    const n = r.readUnary(0, 68)
+    const q = n != 0 ? n + 1 : 0
+    const k = q > 4 ? (q - 3) / 2 : 0
+    if (k > 25) return .Err(.PatchWelcome)
+    r.skip(4 * (q - 2 * k) + 8 * k)
+  }
+  return .Ok()
+}
+
+/// The first part of `decode_usac_core_coder`: reads one or two channels. `channels` says how many the element has, and the result how many are
+/// coded.
+pub fn readUsacChannels(
+  core: &mut Core<f32>, conf: &UsacElement, e: &mut Element<f32>, u: &mut UsacState, r: &mut BitReader<BigEndian>, isIndependent: bool,
+  channels: usize,
+) -> Result<usize, Error> {
+  u.hasCommonWindow = false
+  var isLinear: [2]bool = {}
+  for (var i: usize = 0; i < channels; i++) {
+    e.channel(i).tns.isPresent = false
+    u.channel(i).hasTns = false
+    isLinear[i] = r.readBit() != 0
+  }
+  const count: usize = channels == 2 && conf.stereo == 1 ? 1 : channels
+  if (count == 2) {
+    if (!isLinear[0] && !isLinear[1]) try readStereo(core, conf, e, u, r, isIndependent)
+    else {
+      u.real = {}
+      u.imaginary = {}
+    }
+  }
+  const n: u32 = core.now.config.isShortFrame ? 768 : 1024
+  const hasCommon = u.hasCommonWindow
+  for (var i: usize = 0; i < count; i++) {
+    // The core for speech, with linear prediction.
+    if (isLinear[i]) return .Err(.PatchWelcome)
+    const c = e.channel(i)
+    const d = u.channel(i)
+    if (count == 1 || isLinear[0] != isLinear[1]) d.hasTns = r.readBit() != 0
+    const gain = r.read(8)
+    d.noiseLevel = 0
+    if (conf.hasNoiseFill) {
+      d.noiseLevel = r.read(3)
+      d.noiseOffset = r.read(5)
+    }
+    if (!hasCommon) {
+      readWindowForm(&mut c.ics, r)
+      const isShort = c.ics.sequence[0] == EIGHT_SHORT
+      c.ics.maxSfb = r.read(isShort ? 4 : 6)
+      if (isShort) d.grouping = r.read(7)
+      try setWindows(core, c, d.grouping)
+    }
+    if (conf.hasTimeWarp && r.readBit() != 0) return .Err(.PatchWelcome)
+    try readScales(core, c, r, gain)
+    if (d.hasTns) {
+      c.tns.isPresent = true
+      try readTns<f32>(AOT_USAC, &mut c.tns, r, &c.ics)
+    }
+    const isReset = isIndependent || r.readBit() != 0
+    c.spectrum = {}
+    const isShort = c.ics.sequence[0] == EIGHT_SHORT
+    const size = isShort ? n / 8 : n
+    const len: u32 = c.ics.offsets[c.ics.maxSfb]
+    for (var w: usize = 0; w < c.ics.windows; w++) {
+      try readWindow(c.spectrum[w * 128..][..size], r, &mut d.contexts, isReset && w == 0, len, size)
+    }
+    if (r.readBit() != 0) try skipTransition(r, isShort ? n / 16 : n / 8)
+  }
+  return .Ok(count)
+}
+
+/// `apply_noise_fill`
+fn fillNoise(c: &mut Channel<f32>, d: &mut UsacChannel, isShortFrame: bool) {
+  const ics = &c.ics
+  const level = libm.pow(2.0f32, (@cast<f32>(d.noiseLevel) - 14.0f32) / 3.0f32)
+  const offset = @cast<i32>(d.noiseOffset) - 16
+  const isShort = ics.sequence[0] == EIGHT_SHORT
+  // `ff_usac_noise_fill_start_offset`
+  const first: u32 = isShortFrame ? (isShort ? 15 : 120) : isShort ? 20 : 160
+  var at: usize = 0
+  var i: usize = 0
+  for (var g: usize = 0; g < ics.groups; g++) {
+    for (var b: usize = 0; b < ics.maxSfb; b++, i++) {
+      if (ics.offsets[b] < first) continue
+      const from: usize = ics.offsets[b]
+      const n: usize = ics.offsets[b + 1] - from
+      var isEmpty = true
+      for (var w: usize = 0; w < ics.groupLens[g]; w++) {
+        const x = c.spectrum[at + w * 128 + from..][..n]
+        for (var z: usize = 0; z < n; z++) {
+          if (x[z] != 0.0) {
+            isEmpty = false
+            continue
+          }
+          // `noise_random_sign`
+          d.seed = d.seed * 69069 + 5
+          x[z] = (d.seed & 0x10000) != 0 ? -level : level
+        }
+      }
+      if (isEmpty) c.scaleOffsets[i] = c.scaleOffsets[i] + offset > -200 ? c.scaleOffsets[i] + offset : -200
+    }
+    at += @cast<usize>(ics.groupLens[g]) * 128
+  }
+}
+
+/// `spectrum_scale`
+fn scaleSpectrum(c: &mut Channel<f32>, d: &mut UsacChannel, isShortFrame: bool) {
+  if (d.noiseLevel != 0) fillNoise(c, d, isShortFrame)
+  makeScales<f32>(c)
+  const ics = &c.ics
+  var at: usize = 0
+  var i: usize = 0
+  for (var g: usize = 0; g < ics.groups; g++) {
+    for (var b: usize = 0; b < ics.maxSfb; b++, i++) {
+      const from: usize = ics.offsets[b]
+      const n: usize = ics.offsets[b + 1] - from
+      const scale = c.scales[i]
+      for (var w: usize = 0; w < ics.groupLens[g]; w++) {
+        const x = c.spectrum[at + w * 128 + from..][..n]
+        for (var z: usize = 0; z < n; z++) x[z] *= scale
+      }
+    }
+    at += @cast<usize>(ics.groupLens[g]) * 128
+  }
+}
+
+/// What the three functions below do with a part of the spectrum.
+enum Joining { MixNow, MixBefore, Predict }
+
+/// `complex_stereo_downmix_cur`, `complex_stereo_downmix_prev` and `apply_complex_stereo`
+fn joinBands(e: &mut Element<f32>, u: &mut UsacState, what: Joining) {
+  const ics = &e.first.ics
+  const sign: f32 = u.isFromSide ? -1.0 : 1.0
+  var at: usize = 0
+  var i: usize = 0
+  for (var g: usize = 0; g < ics.groups; g++) {
+    for (var b: usize = 0; b < e.stereoSfb; b++, i++) {
+      const isPredicted = u.isPredicted[i]
+      if (what == Joining.Predict && !isPredicted) continue
+      const from: usize = ics.offsets[b]
+      const n: usize = ics.offsets[b + 1] - from
+      const real = u.real[i]
+      const imaginary = u.imaginary[i]
+      for (var w: usize = 0; w < ics.groupLens[g]; w++) {
+        const p = at + w * 128 + from
+        const x = e.first.spectrum[p..][..n]
+        const y = e.second.spectrum[p..][..n]
+        if (what == Joining.Predict) {
+          const m = u.mixImaginary[p..][..n]
+          for (var z: usize = 0; z < n; z++) {
+            const v = y[z] - real * x[z] - imaginary * m[z]
+            const a = x[z]
+            y[z] = u.isFromSide ? v - a : a - v
+            x[z] = u.isFromSide ? v + a : a + v
+          }
+        } else {
+          const m = what == Joining.MixNow ? u.mix[p..][..n] : u.mixBefore[p..][..n]
+          if (what == Joining.MixNow && !isPredicted) for (var z: usize = 0; z < n; z++) m[z] = x[z]
+          else for (var z: usize = 0; z < n; z++) m[z] = 0.5f32 * (x[z] + sign * y[z])
+        }
+      }
+    }
+    at += @cast<usize>(ics.groupLens[g]) * 128
+  }
+}
+
+/// `complex_stereo_interpolate_imag`: adds the MDST that a filter guesses from the MDCT. At both ends the numbers are mirrored. `isBefore`
+/// takes the even ones away.
+fn addImaginary(out: &mut [f32], in: &[f32], f: &[7]f32, isBefore: bool) {
+  const n = out.len
+  const x = in[..n]
+  for (var i: usize = 0; i < n; i++) {
+    const a = i >= 3 ? x[i - 3] : x[2 - i]
+    const b = i >= 2 ? x[i - 2] : x[1 - i]
+    const c = i >= 1 ? x[i - 1] : x[0]
+    const d = i + 1 < n ? x[i + 1] : x[n - 1]
+    const e = i + 2 < n ? x[i + 2] : x[2 * n - 3 - i]
+    const g = i + 3 < n ? x[i + 3] : x[2 * n - 4 - i]
+    const s = f[6] * a + f[5] * b + f[4] * c + f[3] * x[i] + f[2] * d + f[1] * e + f[0] * g
+    if (isBefore && (i & 1) == 0) out[i] -= s
+    else out[i] += s
+  }
+}
+
+/// `complex_stereo_get_filter`
+fn filterOf(ics: &Ics<f32>, isBefore: bool) -> &'static [7]f32 {
+  const s = ics.sequence[0]
+  if (isBefore) return &MDST_FILTERS[s == LONG_STOP ? 1usize : 0][ics.isKbd[1] ? 1usize : 0]
+  const window: usize = s == LONG_START ? 1 : s == LONG_STOP ? 2 : 0
+  const shape: usize = ics.isKbd[0] ? (ics.isKbd[1] ? 1 : 3) : ics.isKbd[1] ? 2 : 0
+  return &MDST_FILTERS[window][shape]
+}
+
+/// `spectrum_decode`: from the spectra of `count` channels to samples.
+pub fn synthesizeUsac(core: &mut Core<f32>, e: &mut Element<f32>, u: &mut UsacState, count: usize) -> Result<void, Error> {
+  const isShortFrame = core.now.config.isShortFrame
+  const n: usize = isShortFrame ? 768 : 1024
+  for (var i: usize = 0; i < count; i++) scaleSpectrum(e.channel(i), u.channel(i), isShortFrame)
+  if (count == 2 && u.hasCommonWindow) {
+    for (var i: usize = 0; i < 2 && !u.isTnsOnOutput; i++) {
+      const c = e.channel(i)
+      if (c.tns.isPresent) applyTns<f32>(c.spectrum[..], &c.tns, &c.ics, true)
+    }
+    if (u.mode == 3) {
+      joinBands(e, u, .MixNow)
+      joinBands(e, u, .MixBefore)
+      // As in C, the numbers of the frame before are still there.
+      addImaginary(u.mixImaginary[..n], u.mix[..n], filterOf(&e.first.ics, false), false)
+      if (u.usesBefore) addImaginary(u.mixImaginary[..n], u.mixBefore[..n], filterOf(&e.first.ics, true), true)
+      joinBands(e, u, .Predict)
+    } else if (u.mode > 0) applyMidSide<f32>(&core.dsp, e)
+  }
+  if (count == 2) {
+    u.realBefore = u.real
+    u.imaginaryBefore = u.imaginary
+  }
+  for (var i: usize = 0; i < count; i++) {
+    const c = e.channel(i)
+    if (c.tns.isPresent && (count == 1 || u.isTnsOnOutput)) applyTns<f32>(c.spectrum[..], &c.tns, &c.ics, true)
+    try synthesize<f32>(core, c, n, isShortFrame ? 96 : 128)
+  }
+  return .Ok()
+}
