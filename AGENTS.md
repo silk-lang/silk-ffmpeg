@@ -38,6 +38,7 @@ python3 -I tools/scaffold/scaffold.py --check
 python3 -I tools/notice.py --check PATH/TO/ffmpeg-9.1      # the copyright lines of the C files
 silk build -j 2
 silk test -j 2
+python3 -I tools/facades.py                              # what no program uses yet: `silk build` does not look at it
 sh tools/oracle/run.sh                                   # the cases of FATE for what is ported
 sh tools/oracle/run.sh --wasm apps/web/out/av.wasm       # the same in WebAssembly
 ```

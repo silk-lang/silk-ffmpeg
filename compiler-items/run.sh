@@ -33,6 +33,7 @@ for name in ${@:-$(ls -d */)}; do
         rm -rf $name/.silk-cache; m=$(cd $name && silk build $o 2>&1 >/dev/null | grep -i 'error\|unknown' | first)
         if [ -z "$m" ]; then ($name/.silk-cache/out/build_flags >/dev/null 2>&1) 2>/dev/null; m="exit $?"; fi; say $name build "$o: $m"; done ;;
     package_test) say $name test "$(cd $name/two && silk test src/lib.silk 2>&1 | first)" ;;
+    unused_module) say $name build "$(cd $name && silk build 2>&1 >/dev/null | first)" ;;
     expect_none) say $name test "$(silk test $name/main.silk 2>&1 | first)" ;;
     dispatch) for b in direct llvm; do silk --backend=$b -O3 --no-cache -o "$out/p" $name/main.silk 2>&1 | first
       say $name $b "$(objdump -d "$out/p" | grep -c ymm) instructions with ymm"; done ;;
