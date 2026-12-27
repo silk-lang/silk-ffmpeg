@@ -60,8 +60,14 @@ class Written {
   get bytes() { return this.#bytes.subarray(0, this.#length) }
 }
 
+const compareBytes = (a, b) => {
+  const n = Math.min(a.length, b.length)
+  for (let i = 0; i < n; i++) if (a[i] !== b[i]) return a[i] - b[i]
+  return a.length - b.length
+}
+
 export class Module {
-  #x; #files = []; #players = []; #log = []; #error = null; #async; #paths = {}
+  #x; #files = []; #players = []; #log = []; #error = null; #async; #paths = {}; #find
 
   /** `module` is a WebAssembly.Module. Set `async` when a source answers with promises. */
   static async load(module, { async = false } = {}) {
@@ -70,16 +76,28 @@ export class Module {
     m.#async = async
     const at = (p, n) => new Uint8Array(m.#x.memory.buffer, p, n)
     const text = (p, n) => new TextDecoder().decode(at(p, n))
+    const named = (p, n) => text(p, n).replace(/^file:/, '')
     const place = (to, n, b) => { if (b.length > n) return -5; at(to, n).set(b); return b.length }
     const guard = (f) => { try { return f() } catch (e) { m.#error = e; return -5 } }
     const read = (id, offset, to, n) => m.#files[id].read(Number(offset), n)
+    const suspending = (f) => (async ? new WebAssembly.Suspending(f) : f)
     const env = {
       hostLog: (p, n) => { m.#log.push(text(p, n)); return 0 },
-      hostOpen: (p, n, forWriting) => {
-        const path = text(p, n)
-        if (forWriting) m.#paths[path] = new Written()
-        else if (!Object.hasOwn(m.#paths, path)) return -2
-        return m.#files.push(m.#paths[path]) - 1
+      hostOpen: suspending((p, n, forWriting) => {
+        const path = named(p, n)
+        if (forWriting) return m.#files.push(m.#paths[path] = new Written()) - 1
+        const look = () => (Object.hasOwn(m.#paths, path) ? m.#paths[path] : m.#find?.(path))
+        const add = (f) => (f ? m.#files.push(f) - 1 : -2)
+        return async ? Promise.resolve().then(look).then(add, (e) => { m.#error = e; return -5 }) : guard(() => add(look()))
+      }),
+      hostClose: (id) => { m.#files[id] = null; return 0 },
+      hostList: (p, n, to, room) => {
+        const folder = named(p, n).replace(/([^/])$/, '$1/')
+        const names = new Set(Object.keys(m.#paths).filter((k) => k !== '-' && k.startsWith(folder)).map((k) => k.slice(folder.length).split('/')[0]))
+        const all = [...names].map((k) => new TextEncoder().encode(k + '\0')).sort(compareBytes)
+        const size = all.reduce((sum, b) => sum + b.length, 0)
+        if (size <= room) all.reduce((q, b) => { at(q, b.length).set(b); return q + b.length }, to)
+        return size
       },
       hostSize: (id) => BigInt(m.#files[id].size ?? -1),
       hostReadAt: async
@@ -100,10 +118,14 @@ export class Module {
   }
   #fail(code) { return this.#error ?? new MediaError(code, this.#log.join(': ')) }
 
-  /** The command line: `args` as for ffmpeg, `files` a source for each input path. "-" is the output that `text` has. */
-  async run(args, files = {}) {
+  /**
+   * The command line: `args` as for ffmpeg, `files` a source for each input path. "-" is the output that `text` has. Formats that open other
+   * files, such as sequences of pictures and playlists, find them in `files` too. `find` gets the names that are not there and answers with a
+   * source or nothing, or with a promise when `async` is set.
+   */
+  async run(args, files = {}, find) {
     const bytes = new TextEncoder().encode(args.map((a) => a + '\0').join(''))
-    this.#files = []; this.#paths = { ...files }
+    this.#files = []; this.#paths = { ...files }; this.#find = find
     const p = this.#x.av_alloc(bytes.length)
     if (!p && bytes.length) throw new MediaError(244, 'Out of memory')
     new Uint8Array(this.#x.memory.buffer, p, bytes.length).set(bytes)
@@ -115,15 +137,16 @@ export class Module {
     } finally { this.#x.av_free(p, bytes.length) }
   }
 
-  /** Decoded frames of the best pictures and the best sound, in the order of the file. */
-  async open(source) {
+  /** Decoded frames of the best pictures and the best sound, in the order of the file. `files` and `find` are for other files, as for `run`. */
+  async open(source, files = {}, find) {
     const file = this.#players.push(source) - 1
-    this.#files = this.#players
+    const use = () => { this.#files = this.#players; this.#paths = files; this.#find = find }
+    use()
     const session = await this.#call('av_player_open', file)
     if (!session) throw this.#fail(this.#x.av_failure())
     return new Player({
       next: async () => {
-        this.#files = this.#players
+        use()
         const r = await this.#call('av_player_next', session)
         if (r < 0) throw this.#fail(-r)
         if (r === 0) return null
@@ -141,7 +164,7 @@ export class Module {
         return { kind: 'picture', width, height, format: new TextDecoder().decode(new Uint8Array(memory, name, nameSize)), isKey: isKey === 1, time, planes }
       },
       seek: async (seconds) => {
-        this.#files = this.#players
+        use()
         const r = await this.#call('av_player_seek', session, seconds)
         if (r < 0) throw this.#fail(-r)
       },
