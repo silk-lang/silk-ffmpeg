@@ -8,10 +8,80 @@ The reference is FFmpeg 9.1, built in plain C. Where C gives exact output, the p
 | --- | --- | --- | --- |
 | Tests of packages | `silk test -j 2` | only Silk | mistakes in a function, against tables and checksums that C programs in `tools/reference` made |
 | Samples | the same command, `tests/conformance` | only Silk | any change in decoded sound, packets or times of 38 files |
-| WebAssembly | `node apps/web/test.mjs [MODULE]` | node | a wasm module that differs from the native program |
+| WebAssembly | `node apps/web/test.mjs [MODULE]` | node | a wasm module that differs from the native program. `apps/player/out/player.wasm` only plays |
 | Facades | `python3 -I tools/facades.py [NAME...]` | only Silk | an export that does not compile and that no program uses yet, which `silk build` does not report |
 | Browser | `node apps/web/browser_test.mjs` | Chrome or Chromium | broken reading in a worker or with JSPI |
 | FATE | `sh tools/oracle/run.sh` | FFmpeg's source, a C compiler | any difference in what is ported, by FFmpeg's own cases |
+
+## Results of the base of milestone 2
+
+The interfaces of milestone 1 with groups of streams, tags of ID3, coded sizes, lists as options, dates, headers of the RIFF family, and players of pictures. Compiler 12960-7ebb5c2885fd, x86-64 Linux, node 22.24, Chrome 159.
+
+| Check | Result |
+| --- | --- |
+| `silk test` with `-O0`, with `-O3 --no-cache`, with `--backend=llvm --leak-check --no-cache` | 39 in `av_native`, 37 in `av_all_gpl`, 71 in `conformance`, no failure |
+| FATE: native `-O0`, Direct `-O3` and LLVM `-O3`; wasm from Direct, without SIMD, from LLVM | 69 of 69 for each of the six |
+| `test.mjs` for the three modules and `player.wasm`, `browser_test.mjs` | 38 samples for each of the three; 4 of 4 in a worker and 4 of 4 with JSPI |
+
+**Whole files**, exit code and all of the output, against FFmpeg with only the components of the port and `aresample`, on 241 files: 104 made by FFmpeg for this, 93 with FFV1 from milestone 1, and samples of FATE. "Damaged" is the same
+files with bytes changed, taken out, doubled or cut off. The port ran on Direct `-O3 -fbounds-checks` and no check stopped it. For the last column its pools of buffers were off and FFmpeg's were cleared, so that both show zeros
+where nothing was decoded; without that, another 117 of the first 20,000 differ.
+
+| What | Compared | Different |
+| --- | -: | --- |
+| `ffmpeg`, good files, 21 commands each | 5,061, of which 3,348 succeed in C | 469, all of them runs that fail in both |
+| `ffmpeg`, damaged | 60,000, of which 21,341 succeed in C | 3,059: 3,025 fail in both, 32 have float samples that do not fit, and in 2 the order of the packets of two streams changes from run to run in FFmpeg |
+| `ffprobe`, good and damaged | 964 and 12,000 | 8 and 85, private data of codecs that are not ported |
+| The seek program, good and damaged | 482 and 6,000 | 0 |
+
+- Runs that fail in both differ in two ways that are meant: a missing component has a code of its own (8), and a file is only made with the first packet, where FFmpeg leaves an empty one or a header.
+- Against the port of milestone 1, on 36,000 of the damaged files and all good ones, the only change is that FLAC is copied into WAV, as FFmpeg does. `ffprobe` differs in 3 of 6,000: it goes on after side data of a frame that it cannot show.
+- Direct `-O0`, `-O3` and LLVM `-O3` agree on 8,000 damaged files, the wasm module from Direct on 1,900 and the two others on 400.
+- **Players**: 524 files, most of them damaged, gave the same pictures, sound and times in the three modules of `apps/web`, and 3,188 WAV files the same in `av.wasm` and `player.wasm`. No panic.
+
+**Parts against the C functions**, each a small C program linked with FFmpeg's libraries, on random input:
+
+| What | Compared | Different |
+| --- | -: | --- |
+| Tags of ID3v2, versions 2 to 4, whole and damaged, in FLAC and WAV, through `ffprobe` | 5,800 files | 0, without what needs a decoder of PNG, JPEG or GIF |
+| Timecodes | 3,000,000 | 0 |
+| Dates, read and written | 3,000,000 and 2,000,000 | 0, in UTC |
+| `ff_put_wav_header`, `ff_put_bmp_header` | 2,000,000 and 1,000,000 | 0 |
+| `ff_convert_lang_to`, `ff_mov_iso639_to_lang`, `ff_mov_lang_to_iso639` | all codes of up to 3 letters, all 16-bit numbers | 0 |
+| `ff_reshuffle_raw_rgb`, `ff_get_packet_palette` | 300,000 | 0 |
+| Groups of streams in `ffprobe`: two files with IAMF, one HEIC, one with two layers of Dolby Vision | 4 files, up to 6 formats of text | what a decoder would add |
+
+### Sizes
+
+With `--no-cache`, in bytes: `ffmpeg` 2,856,296 with `-O3`, 2,341,792 with `-O3 --backend=llvm`. `av.wasm` 1,565,444 (530,964 with gzip), without SIMD 1,544,624, from LLVM 1,754,728 (587,095). These have everything.
+In milestone 1, on compiler 12510: 2,696,288, 2,242,008, 1,415,588, 1,411,440 and 1,637,245.
+
+`apps/player`, Direct with `-Os`, and the same with other lines in `LINKED`:
+
+| Module | Bytes | gzip | In milestone 1, `-O3` | gzip |
+| --- | -: | -: | -: | -: |
+| WAV demuxer, PCM decoders | 170,625 | 62,317 | 234,611 | 89,497 |
+| the same without `findStreamInfo` | 155,276 | 56,125 | | |
+| Matroska demuxer, FLAC decoder | 438,269 | 179,163 | 504,054 | 199,499 |
+| Matroska demuxer, FFV1 decoder | 485,883 | 195,748 | 548,852 | 211,593 |
+| Matroska demuxer, both | 515,659 | 206,607 | 577,700 | 222,280 |
+| all five | 540,829 | 216,319 | | |
+
+Compiler 12960 alone would have made the first one of milestone 1 larger, 258,488 bytes, or 221,356 with `-Os`. What made it smaller, and keeps it small, is in [section 4 of ARCHITECTURE.md](ARCHITECTURE.md#what-keeps-a-module-small).
+
+What is in the first one, by the names in a module from LLVM, which has 176,751 bytes of code and 12,472 of data:
+
+| Part | Bytes |
+| --- | -: |
+| Functions that free a value, 71 of them, most of them copies of others ([`duplicate_drops`](COMPILER.md#22-size-of-programs)) | 24,046 |
+| `av_demux`: `Demuxing` 17,329, `findStreamInfo` 10,629, times 5,897, seek 5,186, probing and finding a format 4,706, durations 2,401, tracks 1,614 | 47,762 |
+| `av_codec.Decoding` | 10,452 |
+| WAV 9,975, `av_riff` 5,819, PCM 5,041 | 20,835 |
+| `av_resample`, the change to float samples | 8,111 |
+| `Dictionary` 5,171, properties of frames 4,482, side data 6,515, the reader 3,743, the index 3,036 | 22,947 |
+| Instances of `Vec` | 5,072 |
+| `Player`, with its times and the page's side | 9,466 |
+| The heap | 3,582 |
 
 ## Results of milestone 1
 
@@ -61,18 +131,6 @@ slices, FLAC, PCM and raw video, from 1x1 to 216x150 pixels, with small clusters
 
 The comparison found these mistakes, all repaired: the parser of FFV1 gave up after damaged extradata, ID3 tags in front of a file were not skipped, a decoder that did not open left its channel layout, a seek behind the end was no error, an encoder
 kept a shape of pixels that cannot be, sound without frames had a wrong time base, FFV1 took full-range pictures, and `format=pal8` had another palette.
-
-### Sizes
-
-With `--no-cache`, in bytes: `ffmpeg` 2,696,288 with `-O3`, 2,242,008 with `-O3 --backend=llvm`. `av.wasm` 1,415,588 (481,209 with gzip), without SIMD 1,411,440, from LLVM 1,637,245 (540,097). These have everything.
-A module with a `Player` has only what it names. The names of its functions in the module from LLVM were searched for others:
-
-| Module, Direct | Bytes | gzip |
-| --- | -: | -: |
-| WAV demuxer, PCM decoders | 234,611 | 89,497 |
-| Matroska demuxer, FLAC decoder | 504,054 | 199,499 |
-| Matroska demuxer, FFV1 decoder | 548,852 | 211,593 |
-| Matroska demuxer, both | 577,700 | 222,280 |
 
 ## Results of the first version
 
