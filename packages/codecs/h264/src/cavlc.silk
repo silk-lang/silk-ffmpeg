@@ -1,0 +1,631 @@
+/*
+ * H.26L/H.264/AVC/JVT/14496-10/... cavlc bitstream decoding
+ * Copyright (c) 2003 Michael Niedermayer <michaelni@gmx.at>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/h264_cavlc.c (FFmpeg 9.1).
+//! Macroblocks with variable-length codes.
+import av_bits { BigEndian, BitReader, Column, readSe, readUe31, readUeLong, readUeOrBad, Vlc, VlcEntry }
+import av_core { Error, log2 }
+import cavlc_codes {
+  CHROMA422_DC_TOKEN_CODES, CHROMA422_DC_TOKEN_LENGTHS, CHROMA422_DC_ZEROS_CODES, CHROMA422_DC_ZEROS_LENGTHS, CHROMA_DC_TOKEN_CODES,
+  CHROMA_DC_TOKEN_LENGTHS, CHROMA_DC_ZEROS_CODES, CHROMA_DC_ZEROS_LENGTHS, INTER_CBP_GRAY, INTRA_CBP_GRAY, RUN_CODES, RUN_LENGTHS, TOKEN_CODES,
+  TOKEN_LENGTHS, ZEROS_CODES, ZEROS_LENGTHS
+}
+import context {
+  CHROMA_DC, coefficients, lumaDcOf, DCT8X8, DIRECT, FIELD4, FIELD8_CAVLC, fill2, fill4, FIRST, Frame, FRAME4, FRAME8_CAVLC, INTER, INTERLACED, INTRA, INTRA16X16, INTRA4X4, INTRA_PCM, isDir, LIST_NOT_USED, LUMA_DC, mvX,
+  mvY, P16X16, P16X8, P8X16, P8X8, packMv, PART_NOT_AVAILABLE, REF0, SCAN8, SliceContext, store32, TokenTables
+}
+import data_tables {
+  B_KINDS, B_SUB_KINDS, CHROMA_DC_SCAN, INTER_CBP, INTRA_CBP, INTRA_KINDS, P_KINDS, P_SUB_KINDS
+}
+import direct { predictDirect }
+import intra_modes { checkedChromaMode, checkedLumaMode, checkModes, NO_CHROMA_MODE }
+import neighbors {
+  allows8x8, decodeSkip, fillCaches, findNeighbors, keepCounts, keepModes, keepMotion, predict16x8, predict8x16, predictedMode, predictMotion, WithCavlc
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+
+const LEVEL_BITS: u32 = 8
+
+/// `init_cavlc_level_tab`: for the length of the suffix and the next 8 bits a level, or 100 more than the length of a prefix, and how many
+/// bits these are.
+const fn buildLevels() -> [7][256][2]i8 {
+  var t: [7][256][2]i8 = {}
+  for (var n = 0; n < 7; n++) {
+    for (var i = 0; i < 256; i++) {
+      var top = 0
+      while (i >> (top + 1) != 0) top++
+      // As `av_log2(2 * i)`, which is 0 for 0.
+      const prefix = i == 0 ? 8 : 7 - top
+      if (prefix + 1 + n <= 8) {
+        const code = (prefix << n) + (i >> (top - n)) - (1 << n)
+        const mask = -(code & 1)
+        t[n][i][0] = @cast<i8>((((2 + code) >> 1) ^ mask) - mask)
+        t[n][i][1] = @cast<i8>(prefix + 1 + n)
+      } else if (prefix + 1 <= 8) {
+        t[n][i][0] = @cast<i8>(prefix + 100)
+        t[n][i][1] = @cast<i8>(prefix + 1)
+      } else {
+        t[n][i][0] = 108
+        t[n][i][1] = 8
+      }
+    }
+  }
+  return t
+}
+/// `cavlc_level_tab`.
+const LEVELS: [7][256][2]i8 = buildLevels()
+
+/// The tables of `ff_h264_decode_init_vlc`.
+pub owned struct TokenCodes { all: Vec<Vlc> }
+
+impl TokenCodes {
+  pub fn new(a: SyncAllocRef) -> Result<Self, Error> {
+    var all = Vec<Vlc>.new(a.asAllocRef())
+    try add(&mut all, a, 8, CHROMA_DC_TOKEN_LENGTHS[..], CHROMA_DC_TOKEN_CODES[..])
+    try add(&mut all, a, 13, CHROMA422_DC_TOKEN_LENGTHS[..], CHROMA422_DC_TOKEN_CODES[..])
+    try add(&mut all, a, 6, RUN_LENGTHS[6][..], RUN_CODES[6][..])
+    for (var i: usize = 0; i < 6; i++) try add(&mut all, a, 3, RUN_LENGTHS[i][..7], RUN_CODES[i][..7])
+    for (var i: usize = 0; i < 4; i++) try add(&mut all, a, 8, TOKEN_LENGTHS[i][..], TOKEN_CODES[i][..])
+    for (var i: usize = 0; i < 3; i++) try add(&mut all, a, 3, CHROMA_DC_ZEROS_LENGTHS[i][..], CHROMA_DC_ZEROS_CODES[i][..])
+    for (var i: usize = 0; i < 7; i++) try add(&mut all, a, 5, CHROMA422_DC_ZEROS_LENGTHS[i][..], CHROMA422_DC_ZEROS_CODES[i][..])
+    for (var i: usize = 0; i < 15; i++) try add(&mut all, a, 9, ZEROS_LENGTHS[i][..], ZEROS_CODES[i][..])
+    return .Ok({ all })
+  }
+
+  fn at(self: &Self, i: usize) -> &'static [VlcEntry] {
+    const t = self.all.asSlice()[i].table()
+    // SAFETY: the decoder keeps the tables as long as its tasks, which are the only ones to use them.
+    return unsafe { { .ptr = t.ptr, .len = t.len } }
+  }
+
+  pub fn tables(self: &Self) -> TokenTables {
+    var t: TokenTables = {
+      .token = { self.at(9), self.at(10), self.at(11), self.at(12) }, .chromaToken = self.at(0), .chroma422Token = self.at(1), .zeros = {},
+      .chromaZeros = {}, .chroma422Zeros = {}, .run = {}, .run7 = self.at(2),
+    }
+    for (var i: usize = 1; i < 7; i++) t.run[i] = self.at(2 + i)
+    for (var i: usize = 1; i < 4; i++) t.chromaZeros[i] = self.at(12 + i)
+    for (var i: usize = 1; i < 8; i++) t.chroma422Zeros[i] = self.at(15 + i)
+    for (var i: usize = 1; i < 16; i++) t.zeros[i] = self.at(22 + i)
+    return t
+  }
+}
+
+fn add(all: &mut Vec<Vlc>, a: SyncAllocRef, bits: u32, lengths: &[u8], codes: &[u8]) -> Result<void, Error> {
+  const v = try Vlc.fromCodes(a, bits, Column.of<u8>(lengths), Column.of<u8>(codes), Column.counted(), 0)
+  return match all.push(v) { .Ok(_) => .Ok(), .Err(_) => .Err(.OutOfMemory) }
+}
+
+/// `ff_h264_chroma422_dc_scan` behind what C has in front of it in memory, the end of `ff_h264_i_mb_type_info`. Runs of a damaged block go there.
+pub const _CHROMA422_ORDER: [24]u8 = {
+  2, 0, 1, 47, 2, 0, 0, 47, 2, 0, 3, 47, 4, 0, 255, 255, 0, 32, 16, 64, 96, 48, 80, 112,
+}
+
+/// The index of the table of tokens for `pred_non_zero_count`.
+pub const _TOKEN_TABLE: [32]u8 = { 0, 0, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3 }
+
+/// `pred_non_zero_count`.
+[[gnu::always_inline]]
+pub fn _expectedCount(s: &SliceContext, n: usize) -> usize {
+  const at: usize = SCAN8[n]
+  const i = @cast<u32>(s.counts[at - 1]) + s.counts[at - 8]
+  return (i < 64 ? (i + 1) >> 1 : i) & 31
+}
+
+/// `get_level_prefix`.
+[[gnu::always_inline]]
+fn levelPrefix(r: &mut BitReader<BigEndian>) -> i32 {
+  const n = 32 - log2(r.cache())
+  r.skip(n)
+  return @cast<i32>(n) - 1
+}
+
+/// The bits of `suffix` behind a long prefix.
+[[gnu::always_inline]]
+fn longLevel(r: &mut BitReader<BigEndian>, prefix: i32, base: i32) -> i32 {
+  return base + (prefix >= 16 ? (1 << (prefix - 3)) - 4096 : 0) + @cast<i32>(r.read(@cast<u32>(prefix - 3)))
+}
+
+[[gnu::always_inline]]
+fn signedLevel(code: i32) -> i32 {
+  const mask = -(code & 1)
+  return (((2 + code) >> 1) ^ mask) - mask
+}
+
+/// The levels of a block: all but the trailing ones. False when a prefix is too long.
+[[gnu::always_inline]]
+pub fn _readLevels(r: &mut BitReader<BigEndian>, level: &mut [16]i32, ones: usize, total: usize) -> bool {
+  var suffix: usize = total > 10 && ones < 3 ? 1 : 0
+  var entry = &LEVELS[suffix][r.show(LEVEL_BITS)]
+  var code: i32 = entry[0]
+  r.skip(@cast<u32>(entry[1]))
+  if (code >= 100) {
+    var prefix = code - 100
+    if (prefix == LEVEL_BITS) prefix += levelPrefix(r)
+    // The first level has a suffix of 0 or 1 bit.
+    if (prefix < 14) code = suffix != 0 ? (prefix << 1) + @cast<i32>(r.readBit()) : prefix
+    else if (prefix == 14) code = suffix != 0 ? (prefix << 1) + @cast<i32>(r.readBit()) : prefix + @cast<i32>(r.read(4))
+    else {
+      if (prefix > 28) return false
+      code = longLevel(r, prefix, 30)
+    }
+    if (ones < 3) code += 2
+    suffix = 2
+    level[ones] = signedLevel(code)
+  } else {
+    if (ones < 3) code += (code >> 31) | 1
+    suffix = 1 + (@cast<u32>(code + 3) > 6 ? 1usize : 0usize)
+    level[ones] = code
+  }
+  for (var i = ones + 1; i < total; i++) {
+    entry = &LEVELS[suffix][r.show(LEVEL_BITS)]
+    code = entry[0]
+    r.skip(@cast<u32>(entry[1]))
+    if (code >= 100) {
+      var prefix = code - 100
+      if (prefix == LEVEL_BITS) prefix += levelPrefix(r)
+      if (prefix < 15) code = (prefix << suffix) + @cast<i32>(r.read(@cast<u32>(suffix)))
+      else {
+        if (prefix > 28) return false
+        code = longLevel(r, prefix, 15 << suffix)
+      }
+      code = signedLevel(code)
+    }
+    level[i] = code
+    const limit = SUFFIX_LIMIT[suffix]
+    if (limit + @cast<u32>(code) > 2 * limit) suffix++
+  }
+  return true
+}
+const SUFFIX_LIMIT: [7]u32 = { 0, 3, 6, 12, 24, 48, 0x7FFFFFFF }
+
+/// The row for `qp` and what is behind it. The runs of a damaged file can go into the scan of 8x8, whose numbers go up to 63. The factors for
+/// them are then those of the next rows, as in C.
+[[gnu::always_inline]]
+pub fn _from(rows: &'static [[16]u32], qp: usize) -> &'static [u32] {
+  const r = rows[qp..][..4]
+  return unsafe { { .ptr = r[0][..].ptr, .len = 64 } }
+}
+
+/// `STORE_BLOCK`: `C` is the type of a coefficient, and without `qmul` it is stored as it is. It returns how many zeros are left.
+[[gnu::always_inline]]
+pub fn _storeBlock<C>(
+  h: &Frame, r: &mut BitReader<BigEndian>, level: &[16]i32, total: usize, zeros: i32, scan: &[u8], first: usize, block: &mut [C], qmul: Option<&[u32]>,
+) -> i32 {
+  var left = zeros
+  // The runs of a damaged file can go in front of the scan. The macroblock is lost then, but its coefficients stay.
+  var at = first + total - 1 + @cast<usize>(left)
+  for (var i: usize = 0; i < total; i++) {
+    if (i != 0) {
+      if (left > 0) {
+        const run = left < 7 ? r.readVlc(h.tokens.run[left], 3, 1) : r.readVlc(h.tokens.run7, 6, 2)
+        left -= run
+        at -= @cast<usize>(run)
+      }
+      at--
+    }
+    const j: usize = scan[at]
+    if let .Some(q) = qmul {
+      block[j] = @cast<C>(@cast<i32>(@cast<u32>(level[i]) * q[j] + 32) >> 6)
+    }
+    else if (j < block.len) block[j] = @cast<C>(level[i])
+  }
+  return left
+}
+
+/// `decode_residual` of block `n` with up to `most` coefficients. `qmul` is `.None` for those of a DC block. False for damage.
+pub fn _readResidual<C>(
+  h: &Frame, s: &mut SliceContext, r: &mut BitReader<BigEndian>, block: &mut [C], n: usize, scan: &[u8], first: usize,
+  qmul: Option<&[u32]>, most: usize,
+) -> bool {
+  var b = *r
+  var token: i32 = 0
+  if (most <= 8) token = most == 4 ? b.readVlc(h.tokens.chromaToken, 8, 1) : b.readVlc(h.tokens.chroma422Token, 13, 1)
+  else token = b.readVlc(h.tokens.token[_TOKEN_TABLE[_expectedCount(s, n >= LUMA_DC ? (n - LUMA_DC) * 16 : n)]], 8, 2)
+  const total = @cast<usize>(@cast<u32>(token >> 2))
+  s.counts[SCAN8[n]] = @cast<u8>(total)
+  if (total == 0) {
+    *r = b
+    return true
+  }
+  if (total > most) {
+    *r = b
+    return false
+  }
+  const ones = @cast<usize>(token & 3)
+  var level: [16]i32 = {}
+  const signs = @cast<i32>(b.show(3))
+  b.skip(@cast<u32>(ones))
+  level[0] = 1 - ((signs & 4) >> 1)
+  level[1] = 1 - (signs & 2)
+  level[2] = 1 - ((signs & 1) << 1)
+  if (ones < total && !_readLevels(&mut b, &mut level, ones, total)) {
+    *r = b
+    return false
+  }
+  var zeros: i32 = 0
+  if (total != most) {
+    zeros = most == 4 ? b.readVlc(h.tokens.chromaZeros[total], 3, 1)
+    : most == 8 ? b.readVlc(h.tokens.chroma422Zeros[total], 5, 1) : b.readVlc(h.tokens.zeros[total], 9, 1)
+  }
+  const left = _storeBlock<C>(h, &mut b, &level, total, zeros, scan, first, block, qmul)
+  *r = b
+  return left >= 0
+}
+
+/// `decode_luma_residual` for plane `p`: the pattern of blocks of 8x8 that have coefficients, or -1.
+pub fn _readLuma<C>(h: &Frame, s: &mut SliceContext, r: &mut BitReader<BigEndian>, scan: &[u8], isField: bool, kind: u32, cbp: i32, p: usize) -> i32 {
+  const q = @cast<usize>(p == 0 ? s.qp : s.chromaQp[p - 1])
+  const mb = coefficients<C>(s)
+  const order = isField ? FIELD4 : FRAME4
+  const order8 = isField ? FIELD8_CAVLC : FRAME8_CAVLC
+  if ((kind & INTRA16X16) != 0) {
+    const dc = lumaDcOf<C>(s, p)
+    for (var i: usize = 0; i < 16; i++) dc[i] = 0
+    if (!_readResidual<C>(h, s, r, dc, LUMA_DC + p, scan, order, .None, 16)) return -1
+    if ((cbp & 15) == 0) {
+      fill4<u8>(s.counts[..], SCAN8[16 * p], 4, 0)
+      return 0
+    }
+    for (var i: usize = 0; i < 16; i++) {
+      const n = 16 * p + i
+      if (!_readResidual<C>(h, s, r, mb[16 * n..], n, scan, order + 1, .Some(_from(h.dequant4[p], q)), 15)) return -1
+    }
+    return 15
+  }
+  const matrix: usize = ((kind & INTRA) != 0 ? 0usize : 3usize) + p
+  // For 4:4:4 the loop filter needs to know which blocks of 8x8 have luma coefficients.
+  var found = 0
+  for (var i: usize = 0; i < 4; i++) {
+    const first = 16 * p + 4 * i
+    const at: usize = SCAN8[first]
+    if ((cbp & (1 << i)) == 0) {
+      fill2<u8>(s.counts[..], at, 2, 0)
+      continue
+    }
+    if ((kind & DCT8X8) != 0) {
+      for (var k: usize = 0; k < 4; k++) {
+        if (!_readResidual<C>(h, s, r, mb[16 * first..], first + k, scan, order8 + 16 * k, .Some(h.dequant8[matrix][q][..]), 16)) return -1
+      }
+      const c = &mut s.counts
+      c[at] += c[at + 1] + c[at + 8] + c[at + 9]
+      if (c[at] != 0) found |= 1 << i
+    } else {
+      for (var k: usize = 0; k < 4; k++) {
+        const n = first + k
+        if (!_readResidual<C>(h, s, r, mb[16 * n..], n, scan, order, .Some(_from(h.dequant4[matrix], q)), 16)) return -1
+        found |= @cast<i32>(s.counts[SCAN8[n]]) << i
+      }
+    }
+  }
+  return found
+}
+
+/// The number of a reference, or 256 when there are not so many.
+[[gnu::always_inline]]
+fn readRef(r: &mut BitReader<BigEndian>, count: u32) -> u32 {
+  if (count == 1) return 0
+  if (count == 2) return r.readBit() ^ 1
+  const v = readUe31(r)
+  return v >= count ? 256 : v
+}
+
+[[gnu::always_inline]]
+fn readMv(r: &mut BitReader<BigEndian>, from: u32) -> u32 {
+  const x = mvX(from) + readSe(r)
+  const y = mvY(from) + readSe(r)
+  return packMv(x, y)
+}
+
+/// The macroblock with four parts, `partition_count == 4`.
+pub fn _readSubBlocks(h: &Frame, s: &mut SliceContext, kind: &mut u32, may8x8: &mut bool) -> bool {
+  var counts: [4]u8 = {}
+  var refs: [2][4]i8 = {}
+  const isB = s.kind == .B
+  for (var i: usize = 0; i < 4; i++) {
+    const v = readUe31(&mut s.bits)
+    if (v >= (isB ? 13 : 4)) return false
+    const k = isB ? B_SUB_KINDS[v] : P_SUB_KINDS[v]
+    counts[i] = k.count
+    s.subKinds[i] = k.kind
+  }
+  if (isB && ((s.subKinds[0] | s.subKinds[1] | s.subKinds[2] | s.subKinds[3]) & DIRECT) != 0) {
+    predictDirect(h, s, kind)
+    for (var list: usize = 0; list < 2; list++) {
+      s.refs[list][SCAN8[4]] = PART_NOT_AVAILABLE
+      s.refs[list][SCAN8[12]] = PART_NOT_AVAILABLE
+    }
+  }
+  for (var list: u32 = 0; list < s.listCount; list++) {
+    const count = (*kind & REF0) != 0 ? 1 : s.refCount[list] << (s.isMbaffField ? 1 : 0)
+    for (var i: usize = 0; i < 4; i++) {
+      if ((s.subKinds[i] & DIRECT) != 0) continue
+      if (isDir(s.subKinds[i], 0, list)) {
+        const v = readRef(&mut s.bits, count)
+        if (v == 256) return false
+        refs[list][i] = @cast<i8>(v)
+      } else refs[list][i] = -1
+    }
+  }
+  if (*may8x8) *may8x8 = allows8x8(h, s)
+  for (var list: usize = 0; list < s.listCount; list++) {
+    for (var i: usize = 0; i < 4; i++) {
+      const at: usize = SCAN8[4 * i]
+      const sub = s.subKinds[i]
+      if ((sub & DIRECT) != 0) {
+        s.refs[list][at] = s.refs[list][at + 1]
+        continue
+      }
+      fill2<i8>(s.refs[list][..], at, 2, refs[list][i])
+      if (!isDir(sub, 0, @cast<u32>(list))) {
+        fill2<u32>(s.mv[list][..], at, 2, 0)
+        continue
+      }
+      const width: usize = (sub & (P16X16 | P16X8)) != 0 ? 2 : 1
+      for (var j: usize = 0; j < counts[i]; j++) {
+        const n = 4 * i + width * j
+        const to: usize = SCAN8[n]
+        const ref: i32 = s.refs[list][to]
+        const from = predictMotion(h, s, n, width, list, ref)
+        const v = readMv(&mut s.bits, from)
+        const mv = &mut s.mv[list]
+        mv[to] = v
+        if ((sub & P16X16) != 0) {
+          mv[to + 1] = v
+          mv[to + 8] = v
+          mv[to + 9] = v
+        } else if ((sub & P16X8) != 0) mv[to + 1] = v
+        else if ((sub & P8X16) != 0) mv[to + 8] = v
+      }
+    }
+  }
+  return true
+}
+
+/// The macroblock with one or two parts.
+pub fn _readBlocks(h: &Frame, s: &mut SliceContext, kind: u32) -> bool {
+  const isWhole = (kind & P16X16) != 0
+  const isWide = (kind & P16X8) != 0
+  const parts: usize = isWhole ? 1 : 2
+  const step: usize = isWide ? 16 : 2
+  for (var list: u32 = 0; list < s.listCount; list++) {
+    for (var i: usize = 0; i < parts; i++) {
+      var v = LIST_NOT_USED
+      if (isDir(kind, @cast<u32>(i), list)) {
+        const ref = readRef(&mut s.bits, s.refCount[list] << (s.isMbaffField ? 1 : 0))
+        if (ref == 256) return false
+        v = @cast<i8>(ref)
+      } else if (isWhole) continue
+      const c = s.refs[list][..]
+      if (isWhole) fill4<i8>(c, FIRST, 4, v)
+      else if (isWide) fill4<i8>(c, FIRST + 16 * i, 2, v)
+      else fill2<i8>(c, FIRST + 2 * i, 4, v)
+    }
+  }
+  for (var list: usize = 0; list < s.listCount; list++) {
+    for (var i: usize = 0; i < parts; i++) {
+      var v: u32 = 0
+      if (isDir(kind, @cast<u32>(i), @cast<u32>(list))) {
+        const ref: i32 = s.refs[list][FIRST + step * i]
+        const from = isWhole ? predictMotion(h, s, 0, 4, list, ref)
+        : isWide ? predict16x8(h, s, 8 * i, list, ref) : predict8x16(h, s, 4 * i, list, ref)
+        v = readMv(&mut s.bits, from)
+      } else if (isWhole) continue
+      const c = s.mv[list][..]
+      if (isWhole) fill4<u32>(c, FIRST, 4, v)
+      else if (isWide) fill4<u32>(c, FIRST + 16 * i, 2, v)
+      else fill2<u32>(c, FIRST + 2 * i, 4, v)
+    }
+  }
+  return true
+}
+
+/// `mb_residual_gb`: which reader has the residual, 0 for the slice, 1 and 2 for the partitions B and C, 3 when it is missing.
+pub fn _residualReader(s: &SliceContext, kind: u32) -> u32 {
+  if (!s.isPartitioned) return 0
+  if ((kind & INTRA) != 0) return s.hasB ? 1 : 3
+  return s.hasC ? 2 : 3
+}
+
+pub fn _readerOf(s: &mut SliceContext, i: u32) -> &mut BitReader<'static, BigEndian> { return i == 0 ? &mut s.bits : i == 1 ? &mut s.bitsB : &mut s.bitsC }
+
+/// `IS_INTRA_PCM` of `ff_h264_decode_mb_cavlc`.
+pub fn _readPcm(h: &Frame, s: &mut SliceContext, kind: u32) -> bool {
+  const which = _residualReader(s, kind)
+  if (which == 3) return false
+  const r = _readerOf(s, which)
+  const bits = MB_SIZES[h.chromaFormat] * @cast<u32>(h.bitDepth)
+  const start = r.align()
+  if (r.left() < @cast<i32>(bits)) return false
+  r.skip(bits)
+  s.pcm = s.sources[which][start..][..(bits + 7) / 8]
+  // The loop filter sees a quantizer of 0 and blocks full of coefficients.
+  h.qscale.set(s.at, 0)
+  const counts = h.counts.all()[48 * s.at..][..48]
+  for (var i: usize = 0; i < 48; i++) counts[i] = 16
+  h.kinds.set(s.at, kind)
+  return true
+}
+/// `ff_h264_mb_sizes`.
+pub const MB_SIZES: [4]u32 = { 256, 384, 512, 768 }
+
+/// The modes of an intra macroblock. False when a mode needs samples that are not there.
+pub fn _readIntra(h: &Frame, s: &mut SliceContext, kind: &mut u32) -> bool {
+  if ((*kind & INTRA4X4) != 0) {
+    var step: usize = 1
+    if (h.has8x8 && s.bits.readBit() != 0) {
+      *kind |= DCT8X8
+      step = 4
+    }
+    for (var i: usize = 0; i < 16; i += step) {
+      var mode = predictedMode(s, i)
+      if (s.bits.readBit() == 0) {
+        const other = @cast<i32>(s.bits.read(3))
+        mode = other + (other >= mode ? 1 : 0)
+      }
+      if (step == 4) fill2<i8>(s.modes[..], SCAN8[i], 2, @cast<i8>(mode))
+      else s.modes[SCAN8[i]] = @cast<i8>(mode)
+    }
+    keepModes(h, s)
+    if (!checkModes(s)) return false
+  } else {
+    s.lumaMode = checkedLumaMode(s, s.lumaMode)
+    if (s.lumaMode < 0) return false
+  }
+  if (h.chromaFormat == 1 || h.chromaFormat == 2) {
+    const mode = @cast<i32>(readUe31(&mut s.bits))
+    s.chromaMode = checkedChromaMode(s, mode)
+    return s.chromaMode >= 0
+  }
+  s.chromaMode = NO_CHROMA_MODE
+  return true
+}
+
+/// The residual of a macroblock, from `dquant` on.
+pub fn _readCoefficients<C>(h: &Frame, s: &mut SliceContext, kind: u32, cbp: i32) -> bool {
+  const which = _residualReader(s, kind)
+  if (which == 3) return false
+  const most = 51 + 6 * (h.bitDepth - 8)
+  s.qp += readSe(&mut s.bits)
+  if (@cast<u32>(s.qp) > most) {
+    if (s.qp < 0) s.qp += most + 1
+    else s.qp -= most + 1
+    if (@cast<u32>(s.qp) > most) {
+      s.qp = most
+      return false
+    }
+  }
+  s.chromaQp = { h.chromaQp[0][s.qp], h.chromaQp[1][s.qp] }
+  const scan = (s.qp != 0 ? h.scans : h.scansQ0)[..]
+  var r = *_readerOf(s, which)
+  const isGood = _readPlanes<C>(h, s, &mut r, scan, (kind & INTERLACED) != 0, kind, cbp)
+  *_readerOf(s, which) = r
+  return isGood
+}
+
+pub fn _readPlanes<C>(h: &Frame, s: &mut SliceContext, r: &mut BitReader<BigEndian>, scan: &[u8], isField: bool, kind: u32, cbp: i32) -> bool {
+  const found = _readLuma<C>(h, s, r, scan, isField, kind, cbp, 0)
+  if (found < 0) return false
+  h.cbp.set(s.at, @cast<u16>(h.cbp.get(s.at) | found << 12))
+  if (h.chromaFormat == 3) return _readLuma<C>(h, s, r, scan, isField, kind, cbp, 1) >= 0 && _readLuma<C>(h, s, r, scan, isField, kind, cbp, 2) >= 0
+  const mb = coefficients<C>(s)
+  if ((cbp & 0x30) != 0) {
+    const chromaScan = h.chromaFormat == 2 ? _CHROMA422_ORDER[..] : CHROMA_DC_SCAN[..]
+    for (var c: usize = 0; c < 2; c++) {
+      if (!_readResidual<C>(h, s, r, mb[256 + 256 * c..], CHROMA_DC + c, chromaScan, h.chromaFormat == 2 ? 16usize : 0usize, .None, 4 * h.chromaFormat)) return false
+    }
+  }
+  if ((cbp & 0x20) != 0) {
+    for (var c: usize = 0; c < 2; c++) {
+      const qmul = _from(h.dequant4[c + 1 + ((kind & INTRA) != 0 ? 0usize : 3usize)], s.chromaQp[c])
+      for (var i: usize = 0; i < 4 * h.chromaFormat; i++) {
+        const n = 16 + 16 * c + (i & 3) + 8 * (i >> 2)
+        if (!_readResidual<C>(h, s, r, mb[16 * (16 + 16 * c + i)..], n, scan, (isField ? FIELD4 : FRAME4) + 1, .Some(qmul), 15)) return false
+      }
+    }
+  } else {
+    fill4<u8>(s.counts[..], SCAN8[16], 4, 0)
+    fill4<u8>(s.counts[..], SCAN8[32], 4, 0)
+  }
+  return true
+}
+
+/// `ff_h264_decode_mb_cavlc`. `C` is the type of a coefficient. False when the data is damaged.
+pub fn decodeCavlc<C>(h: &Frame, s: &mut SliceContext) -> bool {
+  s.at = h.origin + @cast<usize>(s.mbX) + @cast<usize>(s.mbY) * h.mbStride
+  if (s.kind != .I) {
+    if (s.skipRun == -1) {
+      const run = readUeLong(&mut s.bits)
+      if (run > h.mbCount) return false
+      s.skipRun = @cast<i32>(run)
+    }
+    s.skipRun--
+    if (s.skipRun >= 0) {
+      if (h.isMbaff && (s.mbY & 1) == 0 && s.skipRun == 0) {
+        s.isField = s.bits.readBit() != 0
+        s.isMbaffField = s.isField
+      }
+      decodeSkip<WithCavlc>(h, s)
+      return true
+    }
+  }
+  if (h.isMbaff && (s.mbY & 1) == 0) {
+    s.isField = s.bits.readBit() != 0
+    s.isMbaffField = s.isField
+  }
+  s.prevSkipped = false
+  var code = @cast<u32>(readUeOrBad(&mut s.bits))
+  var kind: u32 = 0
+  var parts: u32 = 0
+  var cbp: i32 = 0
+  const inter: u32 = s.kind == .B ? 23 : s.kind == .P ? 5 : 0
+  if (code < inter) {
+    const k = s.kind == .B ? B_KINDS[code] : P_KINDS[code]
+    kind = k.kind
+    parts = k.count
+  } else {
+    code -= inter
+    if (s.kind == .I && s.isSi && code != 0) code--
+    if (code > 25) return false
+    const k = INTRA_KINDS[code]
+    kind = k.kind
+    cbp = k.cbp
+    s.lumaMode = k.mode
+  }
+  if (s.isField) kind |= INTERLACED
+  h.sliceTable.set(s.at, s.number)
+  if ((kind & INTRA_PCM) != 0) return _readPcm(h, s, kind)
+  findNeighbors(h, s)
+  fillCaches<WithCavlc>(h, s, kind)
+  var may8x8 = h.has8x8
+  if ((kind & INTRA) != 0) {
+    if (!_readIntra(h, s, &mut kind)) return false
+  } else if (parts == 4) {
+    if (!_readSubBlocks(h, s, &mut kind, &mut may8x8)) return false
+  } else if ((kind & DIRECT) != 0) {
+    predictDirect(h, s, &mut kind)
+    may8x8 = may8x8 && h.infers8x8
+  } else if (!_readBlocks(h, s, kind)) return false
+  if ((kind & INTER) != 0) keepMotion<WithCavlc>(h, s, kind)
+  const hasChroma = h.chromaFormat == 1 || h.chromaFormat == 2
+  if ((kind & INTRA16X16) == 0) {
+    const v = @cast<u32>(readUeOrBad(&mut s.bits))
+    if (v > (hasChroma ? 47 : 15)) return false
+    const isIntra = (kind & INTRA4X4) != 0
+    if (hasChroma) cbp = isIntra ? INTRA_CBP[v] : INTER_CBP[v]
+    else cbp = isIntra ? INTRA_CBP_GRAY[v] : INTER_CBP_GRAY[v]
+  } else if (!hasChroma && cbp > 15) return false
+  if (may8x8 && (cbp & 15) != 0 && (kind & INTRA) == 0 && s.bits.readBit() != 0) kind |= DCT8X8
+  s.cbp = cbp
+  h.cbp.set(s.at, @cast<u16>(cbp))
+  h.kinds.set(s.at, kind)
+  if (cbp != 0 || (kind & INTRA16X16) != 0) {
+    if (!_readCoefficients<C>(h, s, kind, cbp)) return false
+  } else {
+    fill4<u8>(s.counts[..], SCAN8[0], 4, 0)
+    fill4<u8>(s.counts[..], SCAN8[16], 4, 0)
+    fill4<u8>(s.counts[..], SCAN8[32], 4, 0)
+  }
+  h.qscale.set(s.at, @cast<i8>(s.qp))
+  keepCounts(h, s)
+  return true
+}
