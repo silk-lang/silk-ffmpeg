@@ -1,0 +1,218 @@
+/*
+ * Copyright (c) 2015, Vignesh Venkatasubramanian
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/webm_chunk.c (FFmpeg 9.1).
+//! Writes WebM for live streams in pieces: a file with the header, and one for each cluster or for so many milliseconds of sound.
+//! A chunk is in memory until it is complete, so its file appears then and not when the chunk starts.
+import av_core {
+  AnyMuxer, Container, Dictionary, Env, Error, Line, MemoryOutput, Muxer, MUXER_EQUAL_TIMES, MUXER_GLOBAL_HEADER, MUXER_NO_FILE, MuxerDesc, MuxerOpening,
+  minus, noMemory, OptionDesc, Output, Packet, PACKET_KEY, plus, Rational, rawTime, scaledTime, setOptions, WriteBuffer, Writer
+}
+import codec_private { WEBM }
+import descriptions { checkWebm }
+import mux { flush, prepare, putEnd, putStart, takePacket }
+import state { Matroska }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+
+const MOST: f64 = 2147483647.0
+const MILLISECONDS: Rational = { 1, 1000 }
+
+owned struct Options {
+  firstChunk: i32, header: Option<Vec<u8>>, chunkTime: i32, method: Option<Vec<u8>>
+}
+const OPTIONS: [4]OptionDesc = {
+  {
+    .name = "chunk_start_index", .kind = .Int, .min = 0.0, .max = MOST, .field = "firstChunk", .help = "start index of the chunk"
+  },
+  {
+    .name = "header", .kind = .Text, .field = "header", .help = "filename of the header where the initialization data will be written"
+  },
+  {
+    .name = "audio_chunk_duration", .kind = .Int, .usual = .Number(5000), .min = 0.0, .max = MOST, .field = "chunkTime",
+    .help = "duration of each chunk in milliseconds"
+  },
+  // Files have no method. It is for those of HTTP, which are not ported yet.
+  { .name = "method", .kind = .Text, .field = "method", .help = "set the HTTP method" },
+}
+
+/// The header goes out from the front to the end.
+struct Straight<'a> { to: &'a mut dyn Output }
+impl<'a> Output for Straight<'a> {
+  fn create(self: &mut Self) -> Result<void, Error> { return .Ok() }
+  fn write(self: &mut Self, bytes: &[u8]) -> Result<void, Error> { return self.to.write(bytes) }
+  fn rewrite(self: &mut Self, offset: u64, bytes: &[u8]) -> Result<void, Error> { return .Err(.NotSeekable) }
+  fn isSeekable(self: &Self) -> bool { return false }
+  fn readBack(self: &mut Self, offset: u64, out: &mut [u8]) -> Result<usize, Error> { return .Err(.NotSeekable) }
+}
+
+/// A chunk that is not in its file yet.
+owned struct Chunk { buffer: WriteBuffer, bytes: MemoryOutput }
+impl Chunk { fn new(a: AllocRef) -> Self { return { WriteBuffer.new(a), MemoryOutput.new(a) } } }
+
+owned struct Chunker {
+  mkv: Matroska,
+  header: Vec<u8>,
+  chunkTime: i64,
+  /// The number of the next chunk.
+  next: i64,
+  /// How much sound the chunk has, in milliseconds.
+  written: i64,
+  last: Option<i64>,
+  chunk: Option<Chunk>,
+}
+
+/// `ff_bprint_get_frame_filename`: `%d` or `%05d` once, and `%%` for a `%`.
+fn nameOf(pattern: &[u8], number: i64, a: AllocRef) -> Result<Vec<u8>, Error> {
+  var name = Vec<u8>.new(a)
+  var hasNumber = false
+  for (var at: usize = 0; at < pattern.len; at++) {
+    var c = pattern[at]
+    if (c == '%') {
+      var width: i64 = 0
+      at++
+      while (at < pattern.len && pattern[at] >= '0' && pattern[at] <= '9') {
+        if (width >= 0x7FFFFFFF / 10 - 255) return .Err(.InvalidArgument)
+        width = width * 10 + pattern[at] - '0'
+        at++
+      }
+      c = at < pattern.len ? pattern[at] : 0
+      if (c == 'd') {
+        if (hasNumber) return .Err(.InvalidArgument)
+        hasNumber = true
+        var line = Line.new()
+        line.number(number, 0)
+        const digits = line.asBytes()
+        for (var i: i64 = digits.len; i < width; i++) _ = try (name.push('0') |> Result.mapErr(noMemory))
+        _ = try (name.pushSlice(digits) |> Result.mapErr(noMemory))
+        continue
+      }
+      if (c != '%') return .Err(.InvalidArgument)
+    }
+    _ = try (name.push(c) |> Result.mapErr(noMemory))
+  }
+  return hasNumber ? .Ok(name) : .Err(.InvalidArgument)
+}
+
+impl Chunker {
+  /// `chunk_end`.
+  fn finish(self: &mut Self, env: &Env, file: &Container, isLast: bool) -> Result<void, Error> {
+    if let .Some(c) = &mut self.chunk {
+      var w = Writer.new(&mut c.buffer, &mut c.bytes)
+      // An error here is not looked at in C.
+      if (!isLast) _ = flush(&mut self.mkv, &mut w)
+      w.flush()
+      try w.check()
+      const name = try nameOf(file.name.asSlice(), self.next - 1, env.alloc.asAllocRef())
+      var to = try (try env.ownFiles()).create(name.asSlice())
+      try to.get().write(c.bytes.bytes.asSlice())
+      try to.finish()
+    }
+    self.chunk = .None
+    return .Ok()
+  }
+  /// `chunk_start`.
+  fn start(self: &mut Self, a: AllocRef) {
+    self.chunk = .Some(Chunk.new(a))
+    self.next++
+  }
+}
+
+impl Muxer for Chunker {
+  /// `webm_chunk_write_header`.
+  fn begin(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    var to = try (try env.ownFiles()).create(self.header.asSlice())
+    var buffer = WriteBuffer.new(env.alloc.asAllocRef())
+    {
+      var straight: Straight = { to.get() }
+      var w = Writer.new(&mut buffer, &mut straight)
+      const r = putStart(&mut self.mkv, env, file, &mut w)
+      w.flush()
+      try r
+      try w.check()
+    }
+    return to.finish()
+  }
+
+  /// `webm_chunk_write_packet`: a chunk with pictures starts with a key frame.
+  fn packet(self: &mut Self, env: &Env, file: &Container, p: &Packet, out: &mut Writer) -> Result<void, Error> {
+    const s = &file.streams.asSlice()[p.stream]
+    const pts = rawTime(p.pts)
+    if (s.params.kind == .Audio) {
+      if let .Some(last) = self.last {
+        self.written = plus(self.written, scaledTime(minus(pts, last), s.timeUnit, MILLISECONDS))
+      }
+      self.last = p.pts
+    }
+    var isNew = s.params.kind == .Video && (p.flags & PACKET_KEY) != 0 || s.params.kind == .Audio && @cast<u64>(self.written) >= @cast<u64>(self.chunkTime)
+    if let .None = self.chunk { isNew = true }
+    if (isNew) {
+      self.written = 0
+      try self.finish(env, file, false)
+      self.start(env.alloc.asAllocRef())
+    }
+    const c = match &mut self.chunk { .Some(x) => x, .None => { return .Err(.InvalidArgument) }, }
+    var w = Writer.new(&mut c.buffer, &mut c.bytes)
+    try takePacket(&mut self.mkv, env, file, p, &mut w)
+    return w.check()
+  }
+
+  /// `webm_chunk_write_trailer`.
+  fn end(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    if let .None = self.chunk { self.start(env.alloc.asAllocRef()) }
+    if let .Some(c) = &mut self.chunk {
+      var w = Writer.new(&mut c.buffer, &mut c.bytes)
+      try putEnd(&mut self.mkv, env, file, &mut w)
+    }
+    return self.finish(env, file, true)
+  }
+}
+
+/// `webm_chunk_init`.
+fn open(o: &mut MuxerOpening) -> Result<AnyMuxer, Error> {
+  const a = o.alloc
+  if (o.file.streams.len() != 1) return .Err(.InvalidArgument)
+  // `AVFMT_NEEDNUMBER`.
+  _ = try nameOf(o.file.name.asSlice(), 1, a.asAllocRef())
+  var options: Options = { 0, .None, 0, .None }
+  try setOptions(a, &mut options, OPTIONS[..], o.options)
+  const header = match &options.header { .Some(h) => h, .None => { return .Err(.InvalidArgument) }, }
+  var own = Dictionary.new()
+  try own.set(a, "dash", "1", 0)
+  try own.set(a, "live", "1", 0)
+  var limit = Line.new()
+  limit.number(options.chunkTime, 0)
+  try own.set(a, "cluster_time_limit", limit.asBytes(), 0)
+  var inner: MuxerOpening = {
+    .alloc = a, .file = o.file, .options = &mut own, .isBitexact = o.isBitexact, .startTime = o.startTime, .startsAtPts = o.startsAtPts,
+    .looksAhead = o.looksAhead, .hasAutoFilters = o.hasAutoFilters, .now = o.now, .seed = o.seed, .headerPadding = .None, .compliance = o.compliance,
+    .linked = o.linked,
+  }
+  var name = Vec<u8>.new(a.asAllocRef())
+  _ = try (name.pushSlice(header.asSlice()) |> Result.mapErr(noMemory))
+  return AnyMuxer.new<Chunker>(a, {
+    .mkv = try prepare(&mut inner, &WEBM), .header = name, .chunkTime = options.chunkTime, .next = options.firstChunk, .written = 0, .last = .None, .chunk = .None,
+  })
+}
+
+pub const WEBM_CHUNK_MUXER: MuxerDesc = {
+  .name = "webm_chunk", .license = 0, .flags = MUXER_NO_FILE | MUXER_GLOBAL_HEADER | MUXER_EQUAL_TIMES, .options = OPTIONS[..], .extensions = "chk",
+  .audioCodec = .None, .videoCodec = .None, .subtitleCodec = .None, .check = .Some(checkWebm), .open = open,
+}

@@ -1,0 +1,208 @@
+/*
+ * MOV, 3GP, MP4 muxer
+ * Copyright (c) 2003 Thomas Raivio
+ * Copyright (c) 2004 Gildas Bazin <gbazin at videolan dot org>
+ * Copyright (c) 2009 Baptiste Coudurier <baptiste dot coudurier at gmail dot com>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of handle_eac3 of libavformat/movenc.c (FFmpeg 9.1) with the boxes that it fills.
+//! AC-3 and E-AC-3: frames of less than six blocks are put together to samples, and the boxes `dac3` and `dec3` say what they are.
+import av_bits { BigEndian, BitWriter }
+import av_core { Buffer, Error, Packet, Rational, scaledTime, Writer }
+import av_headers { AC3_CONVERTED, AC3_DEPENDENT, AC3_INDEPENDENT, readAc3Header }
+import boxes { putBox, pushed }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { replace }
+
+/// `eac3_info`.
+pub owned struct DolbyFrames {
+  held: Option<Packet>,
+  bytes: Vec<u8>,
+  blocks: u32,
+  /// At the end of the file what is held goes out as it is.
+  isAtEnd: bool,
+  /// `ec3_done`.
+  isKnown: bool,
+  /// `data_rate`, in kbit/s.
+  rate: u32,
+  rateCode: i32,
+  complexity: u32,
+  /// `substream[0]`: `fscod`, `bsid`, `bsmod`, `acmod` and `lfeon`.
+  frequency: u32,
+  id: u32,
+  service: u32,
+  mode: u32,
+  hasLfe: bool,
+  /// `num_dep_sub` and `chan_loc`.
+  dependents: u32,
+  places: u32,
+}
+
+/// What `take` needs of the track.
+pub struct DolbyTrack {
+  pub isAc3: bool, pub hasSamples: bool, pub frameSize: u32, pub sampleRate: u32, pub unit: Rational
+}
+
+impl DolbyFrames {
+  pub fn new(a: SyncAllocRef) -> Self {
+    return {
+      .held = .None, .bytes = Vec<u8>.new(a.asAllocRef()), .blocks = 0, .isAtEnd = false, .isKnown = false, .rate = 0, .rateCode = -1, .complexity = 0,
+      .frequency = 0, .id = 0, .service = 0, .mode = 0, .hasLfe = false, .dependents = 0, .places = 0,
+    }
+  }
+
+  /// `handle_eac3`: a whole sample, or nothing when more packets belong to it or this one is not good.
+  pub fn take(self: &mut Self, a: SyncAllocRef, p: &Packet, t: DolbyTrack) -> Result<Option<Packet>, Error> {
+    if (self.isAtEnd) return .Ok(.Some(p.share()))
+    const h = match readAc3Header(p.padded()) {
+      .Ok(v) => v,
+      // Packets are dropped until there is a good one.
+      .Err(e) => { return t.hasSamples ? .Err(e) : .Ok(.None) },
+    }
+    if (h.bitRate / 1000 > self.rate) self.rate = h.bitRate / 1000 & 0xFFFF
+    if (h.bitRateCode > self.rateCode) self.rateCode = h.bitRateCode
+    self.complexity = h.complexity |> Option.unwrapOr(0u32)
+    if (!self.isKnown) {
+      const isParent = h.frameType == AC3_INDEPENDENT || h.frameType == AC3_CONVERTED
+      if (isParent && self.id != 0) self.isKnown = true
+      else {
+        self.frequency = h.rateCode
+        self.id = h.id
+        self.service = h.service
+        self.mode = h.mode
+        self.hasLfe = h.hasLfe
+        // The first packet of AC-3 says everything.
+        if (t.isAc3) self.isKnown = true
+        else try self.addDependents(p, h.frameSize)
+      }
+    }
+    return self.join(a, p, h.blocks, t)
+  }
+
+  /// The frames behind the first one of a packet, which have more channels for it.
+  fn addDependents(self: &mut Self, p: &Packet, first: u32) -> Result<void, Error> {
+    const all = p.padded()
+    var at: usize = first
+    while (at != all.len()) {
+      if (at > all.len()) return .Err(.InvalidData)
+      const h = try readAc3Header(all.after(at))
+      if (h.frameType != AC3_DEPENDENT) return .Err(.InvalidArgument)
+      self.dependents = (self.dependents + 1) & 0xFF
+      if let .Some(map) = h.channelMap {
+        // The bits of the box are places 5 to 12 of the map, and 14 for a second low frequency channel.
+        for (var i: u32 = 0; i < 8; i++) if ((map >> (10 - i) & 1) != 0) self.places |= 1 << i
+        if ((map >> 1 & 1) != 0) self.places |= 1 << 8
+      } else self.places |= h.mode
+      at += h.frameSize
+    }
+    return .Ok()
+  }
+
+  fn join(self: &mut Self, a: SyncAllocRef, p: &Packet, blocks: u32, t: DolbyTrack) -> Result<Option<Packet>, Error> {
+    if (self.blocks == 0 && blocks == 6) return .Ok(.Some(p.share()))
+    if (self.blocks + blocks > 6) return .Err(.InvalidData)
+    try pushed(self.bytes.pushSlice(p.bytes()))
+    if (self.blocks == 0) {
+      self.held = .Some(p.share())
+      self.blocks = blocks
+      return .Ok(.None)
+    }
+    var duration = p.duration
+    if let .Some(held) = &mut self.held {
+      if let .Some(b) = p.side.get(.SkipSamples) {
+        if (b.len >= 10) {
+          try held.side.setBytes(a, .SkipSamples, b)
+          if (t.frameSize != 0) {
+            const whole = scaledTime(t.frameSize, { 1, @cast<i32>(t.sampleRate) }, t.unit)
+            if (whole > duration) duration = whole
+          }
+        }
+      }
+      held.duration += duration
+    }
+    self.blocks += blocks
+    if (self.blocks != 6) return .Ok(.None)
+    return self.release(a)
+  }
+
+  /// What is held, whether it is complete or not.
+  pub fn release(self: &mut Self, a: SyncAllocRef) -> Result<Option<Packet>, Error> {
+    self.blocks = 0
+    match replace(&mut self.held, .None) {
+      .Some(p) => {
+        var whole = p
+        whole.data = try Buffer.from(a, self.bytes.asSlice())
+        self.bytes.clear()
+        return .Ok(.Some(whole))
+      },
+      .None => { return .Ok(.None) },
+    }
+  }
+  /// The same, and later packets are not looked at.
+  pub fn end(self: &mut Self, a: SyncAllocRef) -> Result<Option<Packet>, Error> {
+    self.isAtEnd = true
+    return self.release(a)
+  }
+}
+
+/// `mov_write_ac3_tag`.
+pub fn putAc3(out: &mut Writer, info: &Option<DolbyFrames>) -> Result<void, Error> {
+  const d = match info { .Some(v) => v, .None => { return .Err(.InvalidArgument) }, }
+  if (!d.isKnown || d.id > 8 || d.rateCode < 0) return .Err(.InvalidArgument)
+  var b: [3]u8 = {}
+  var w = BitWriter<BigEndian>.new(b[..])
+  putStream(&mut w, d, 0)
+  w.put(5, @cast<u64>(d.rateCode))
+  w.put(5, 0)
+  w.flush()
+  putBox(out, "dac3", b[..])
+  return .Ok()
+}
+/// What both boxes have. `between` are the bits in front of the kind of service.
+fn putStream(w: &mut BitWriter<BigEndian>, d: &DolbyFrames, between: u32) {
+  w.put(2, d.frequency)
+  w.put(5, d.id)
+  if (between != 0) w.put(between, 0)
+  w.put(3, d.service)
+  w.put(3, d.mode)
+  w.put(1, d.hasLfe ? 1 : 0)
+}
+
+/// `mov_write_eac3_tag`.
+pub fn putEac3(out: &mut Writer, info: &Option<DolbyFrames>) -> Result<void, Error> {
+  const d = match info { .Some(v) => v, .None => { return .Err(.InvalidArgument) }, }
+  var b: [8]u8 = {}
+  var w = BitWriter<BigEndian>.new(b[..])
+  w.put(13, d.rate)
+  w.put(3, 0)
+  putStream(&mut w, d, 2)
+  w.put(3, 0)
+  w.put(4, d.dependents & 15)
+  if (d.dependents == 0) w.put(1, 0)
+  else w.put(9, d.places)
+  if (d.complexity != 0) {
+    w.put(8, 1)
+    w.put(8, d.complexity)
+  }
+  w.flush()
+  const n = w.bytes()
+  putBox(out, "dec3", b[..n])
+  return .Ok()
+}

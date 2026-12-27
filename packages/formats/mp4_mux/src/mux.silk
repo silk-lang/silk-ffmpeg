@@ -1,0 +1,689 @@
+/*
+ * MOV, 3GP, MP4 muxer
+ * Copyright (c) 2003 Thomas Raivio
+ * Copyright (c) 2004 Gildas Bazin <gbazin at videolan dot org>
+ * Copyright (c) 2009 Baptiste Coudurier <baptiste dot coudurier at gmail dot com>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of mov_init, mov_write_header and mov_write_trailer of libavformat/movenc.c (FFmpeg 9.1).
+//! The muxers of MP4, QuickTime and what is made like them: what they decide in front of the first packet, and how a file ends.
+import av_core {
+  AnyMuxer, bitsPerSample, Buffer, CodecParams, Container, creationTime, Env, Error, gcd, GroupEntry, LayeredVideo, MediaKind, MONO, Muxer,
+  MuxerOpening, NO_TIME, Packet, PACKET_KEY, parseInteger, pixelInfo, Rational, scaledTime, setOptions, startsWith, Stream, tag, Timecode, TIMECODE_DROP, Writer
+}
+import av_tags { movLanguage }
+import boxes { pushed, putAt, putZeros, tagOfName }
+import brands { putIdentification }
+import cenc { Cenc }
+import flavour { Flavour }
+import fragments { indexSize, putFragmentIndex, putIndexes }
+import manifest { putManifest }
+import moov { putMoov }
+import names { coverTag }
+import options {
+  FLAG_CMAF, FLAG_DASH, FLAG_DEFAULT_BASE_MOOF, FLAG_DELAY_MOOV, FLAG_EMPTY_MOOV, FLAG_FASTSTART, FLAG_FRAG_CUSTOM, FLAG_FRAG_EVERY_FRAME, FLAG_FRAG_KEYFRAME, FLAG_FRAGMENT, FLAG_GLOBAL_SIDX, FLAG_HYBRID_FRAGMENTED, FLAG_ISML, FLAG_NEGATIVE_CTS_OFFSETS, FLAG_OMIT_TFHD_OFFSET, FLAG_RTP_HINT, FLAG_SEPARATE_MOOF, FLAG_SKIP_SIDX, FLAG_SKIP_TRAILER, Options, OPTIONS
+}
+import packets { endFragment, moovSize, putEmptySubtitle, putOwn, putPacket, take }
+import picture { isAvcIntra }
+import state {
+  Entry, isCover, MODE_AVIF, MODE_IPOD, MODE_ISM, MODE_MOV, MODE_MP4, Mov, Track, TRACK_ENABLED
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { replace }
+
+/// The flags that a file has at once when it has others: the first part of `mov_init`.
+fn chooseFlags(o: &mut MuxerOpening, options: &mut Options, mode: u32) -> Result<bool, Error> {
+  var f = options.flags
+  if ((f & FLAG_DELAY_MOOV) != 0) f |= FLAG_EMPTY_MOOV
+  if (mode == MODE_AVIF) f |= FLAG_DELAY_MOOV
+  if (options.mostTime != 0 || options.mostSize != 0 || (f & (FLAG_EMPTY_MOOV | FLAG_FRAG_KEYFRAME | FLAG_FRAG_CUSTOM | FLAG_FRAG_EVERY_FRAME)) != 0) {
+    f |= FLAG_FRAGMENT
+  }
+  if ((f & FLAG_HYBRID_FRAGMENTED) != 0) {
+    if ((f & FLAG_FASTSTART) != 0) return .Err(.InvalidArgument)
+    f |= FLAG_FRAGMENT
+  }
+  if (mode == MODE_ISM) f |= FLAG_EMPTY_MOOV | FLAG_SEPARATE_MOOF | FLAG_FRAGMENT | FLAG_NEGATIVE_CTS_OFFSETS
+  if ((f & FLAG_DASH) != 0) f |= FLAG_FRAGMENT | FLAG_EMPTY_MOOV | FLAG_DEFAULT_BASE_MOOF
+  if ((f & FLAG_CMAF) != 0) f |= FLAG_FRAGMENT | FLAG_EMPTY_MOOV | FLAG_DEFAULT_BASE_MOOF | FLAG_NEGATIVE_CTS_OFFSETS
+  // The index is in front of the packets, so what a filter learns from them would come too late.
+  if ((f & FLAG_EMPTY_MOOV) != 0) *o.hasAutoFilters = false
+  if ((f & FLAG_GLOBAL_SIDX) != 0) f &= ~FLAG_SKIP_SIDX
+  const start = *o.startTime
+  var hasLists = options.editLists > 0
+  if (options.editLists < 0) {
+    // Fragments with an index in front of them are better without an edit list, when the times can be moved instead.
+    hasLists = !((f & FLAG_FRAGMENT) != 0 && (f & FLAG_DELAY_MOOV) == 0 && (start == .Auto || start == .Zero))
+  }
+  if ((f & FLAG_CMAF) != 0 && hasLists) f &= ~FLAG_NEGATIVE_CTS_OFFSETS
+  if (!hasLists && start == .Auto && (f & FLAG_NEGATIVE_CTS_OFFSETS) == 0) *o.startTime = .Zero
+  if ((f & FLAG_DEFAULT_BASE_MOOF) != 0) f &= ~FLAG_OMIT_TFHD_OFFSET
+  if (options.interleave != 0 && (f & (FLAG_OMIT_TFHD_OFFSET | FLAG_SEPARATE_MOOF)) != 0) return .Err(.InvalidArgument)
+  options.flags = f
+  return .Ok(hasLists)
+}
+
+/// `av_gcd_q` of the time units, as `mov_init` does it: how many units the file has in a second.
+fn commonUnit(file: &Container) -> u32 {
+  var unit: Rational = { 0, 1 }
+  const all = file.streams.asSlice()
+  for (var i: usize = 0; i < all.len; i++) {
+    if (all[i].params.codec == .TimedId3) continue
+    const b = all[i].timeUnit
+    const g = gcd(unit.den, b.den)
+    const den = g == 0 ? 0i64 : unit.den / g * b.den
+    unit = den < 0x7FFFFFFF ? Rational { @cast<i32>(gcd(unit.num, b.num)), @cast<i32>(den) } : Rational { 1, 0 }
+  }
+  return unit.den > 1000 ? @cast<u32>(unit.den) : 1000
+}
+
+/// What `mov_init` finds out about a video track.
+fn openPictures(m: &Mov, t: &mut Track, s: &Stream) -> Result<void, Error> {
+  const p = &t.params
+  const start = t.tag & 0xFFFF
+  const third = t.tag >> 16 & 0xFF
+  const last = t.tag >> 24
+  if (start == 0x786D && (third == '3' || third == '4' || third == '5') && (last == 'p' || last == 'n')) {
+    if (p.width != 720 || p.height != 608 && p.height != 512) return .Err(.InvalidArgument)
+    t.height = last == 'n' ? 486 : 576
+  }
+  if (m.o.videoTimescale != 0) t.timescale = @cast<u32>(m.o.videoTimescale)
+  else {
+    t.timescale = @cast<u32>(s.timeUnit.den)
+    while (t.timescale < 10000) t.timescale *= 2
+  }
+  if (p.width > 65535 || p.height > 65535) return .Err(.InvalidArgument)
+  if (t.mode == MODE_MOV && p.codec == .Rawvideo && t.is("raw ")) {
+    t.isUnalignedRgb = match p.pixelFormat {
+      .Rgb24 | .Bgr24 | .Pal8 | .Gray | .Monow | .Monob => true,
+      .None => p.bitsPerCodedSample == 1,
+      _ => false,
+    }
+  }
+  return match p.codec {
+    .Vp9 => t.mode == MODE_MP4 ? .Ok() : .Err(.InvalidArgument),
+    .Av1 => t.mode == MODE_MP4 || t.mode == MODE_AVIF ? .Ok() : .Err(.InvalidArgument),
+    // The box of APV needs the headers of its pictures, which are not read here.
+    .Vp8 | .Apv => .Err(.PatchWelcome),
+    _ => .Ok(),
+  }
+}
+/// The same for sound.
+fn openSound(m: &Mov, t: &mut Track) -> Result<void, Error> {
+  const p = &t.params
+  t.timescale = p.sampleRate
+  const bits = bitsPerSample(p.codec)
+  if (p.frameSize == 0 && bits == 0) t.isVbr = true
+  else if (p.codec == .AdpcmMs || p.codec == .AdpcmImaWav || p.codec == .Ilbc) {
+    if (p.blockAlign == 0) return .Err(.InvalidArgument)
+    t.sampleSize = p.blockAlign
+  } else if (p.frameSize > 1) t.isVbr = true
+  else t.sampleSize = @cast<i64>(bits >> 3) * p.layout.channels
+  if (p.codec == .Ilbc || p.codec == .AdpcmImaQt) t.isVbr = true
+  if (t.mode != MODE_MOV && p.codec == .Mp3 && t.timescale < 16000 && m.compliance >= 0) return .Err(.InvalidArgument)
+  if (p.codec == .Flac || p.codec == .Truehd || p.codec == .Opus) {
+    if (t.mode != MODE_MP4) return .Err(.InvalidArgument)
+    if (p.codec == .Truehd && m.compliance > -2) return .Err(.PatchWelcome)
+  }
+  return .Ok()
+}
+fn openText(m: &Mov, t: &mut Track, s: &Stream) -> Result<void, Error> {
+  t.timescale = @cast<u32>(s.timeUnit.den)
+  if (t.params.codec != .Ttml) return .Ok()
+  // Paragraphs of an encoder have to become one document for each fragment.
+  if (startsWith(t.params.extra().bytes(), "lavc-ttmlenc")) return .Err(.PatchWelcome)
+  return t.mode != MODE_ISM && t.params.tag == tagOfName("dfxp") && m.compliance > -1 ? .Err(.PatchWelcome) : .Ok()
+}
+
+/// `enable_tracks`: one track of each kind has to be on, or QuickTime plays nothing.
+fn enableTracks(m: &mut Mov, file: &Container) {
+  // Pictures, sound, subtitles, and the others.
+  var counts: [4]u32 = {}
+  var first: [4]Option<usize> = { .None, .None, .None, .None }
+  for (var i: usize = 0; i < m.streams; i++) {
+    const t = &mut m.tracks.asMutSlice()[i]
+    const s = &file.streams.asSlice()[t.stream |> Option.unwrapOr(0usize)]
+    const k: usize = match s.params.kind { .Video => 0, .Audio => 1, .Subtitle => 2, _ => 3, }
+    if (isCover(s)) continue
+    if let .None = first[k] { first[k] = .Some(i) }
+    // `AV_DISPOSITION_DEFAULT`. The pictures of AVIF have it always.
+    if ((s.disposition & 1) != 0 || m.mode == MODE_AVIF && i == 0) {
+      t.flags |= TRACK_ENABLED
+      counts[k]++
+    }
+  }
+  for (var k: usize = 0; k < 3; k++) {
+    if (counts[k] > 1) m.isPerStream = true
+    if let .Some(i) = first[k] { if (counts[k] == 0) m.tracks.asMutSlice()[i].flags |= TRACK_ENABLED }
+  }
+}
+
+/// Streams that belong together: an enhancement and its picture, and metadata and what they are about.
+fn joinGroups(m: &mut Mov, file: &Container) -> Result<void, Error> {
+  const all = file.groups.asSlice()
+  for (var i: usize = 0; i < all.len; i++) {
+    const given = all[i].entries.asSlice()
+    for (var k: usize = 0; k < given.len; k++) _ = try trackOf(m, given[k])
+  }
+  for (var i: usize = 0; i < all.len; i++) {
+    const g = &all[i]
+    const entries = g.entries.asSlice()
+    var layered: Option<LayeredVideo> = .None
+    var own: usize = 0
+    match &g.kind {
+      .Lcevc(v) => {
+        if (entries.len != 2 || v.layer > 1) return .Err(.InvalidArgument)
+        layered = .Some(*v)
+        own = v.layer
+      },
+      .TrackReference(k) => {
+        own = *k
+        if (own >= entries.len) return .Err(.InvalidArgument)
+      },
+      // IAMF makes one track out of many streams.
+      .AudioElement(_) | .MixPresentation(_) => { return .Err(.PatchWelcome) },
+      _ => { continue },
+    }
+    const at = try trackOf(m, entries[own])
+    for (var k: usize = 0; k < entries.len; k++) {
+      if (k == own) continue
+      const other = try trackOf(m, entries[k])
+      try pushed(m.tracks.asMutSlice()[at].sources.push(other))
+    }
+    if let .Some(v) = layered {
+      const t = &mut m.tracks.asMutSlice()[at]
+      if (t.params.codec != .Lcevc) return .Err(.InvalidArgument)
+      t.params.width = @cast<u32>(v.width)
+      t.params.height = @cast<u32>(v.height)
+      t.height = t.params.height
+    }
+  }
+  return .Ok()
+}
+fn trackOf(m: &Mov, e: GroupEntry) -> Result<usize, Error> {
+  return match e {
+    .Stream(s) => match m.trackOf(s) { .Some(i) => .Ok(i), .None => .Err(.InvalidArgument), },
+    .Group(_) => .Err(.InvalidArgument),
+  }
+}
+
+/// The timecode that a video stream has in its own metadata or in those of the file.
+fn timecodeOf(file: &Container, s: &Stream) -> Option<Timecode> {
+  if (s.params.kind != .Video) return .None
+  const text = match file.metadata.get("timecode") {
+    .Some(v) => v,
+    .None => match s.metadata.get("timecode") { .Some(v) => v, .None => { return .None }, },
+  }
+  return match Timecode.parse(s.averageRate, text) { .Ok(t) => .Some(t), .Err(_) => .None, }
+}
+
+/// The part of `mov_write_header` that looks for mono tracks that are the channels of one sound together.
+fn findChannels(m: &mut Mov) {
+  const all = m.tracks.asMutSlice()
+  for (var i: usize = 0; i < m.streams; i++) {
+    if (all[i].params.kind != .Audio || !all[i].params.layout.isSame(MONO)) continue
+    for (var k: usize = 0; k < m.streams; k++) {
+      if (k == i || all[k].params.kind != .Audio) continue
+      const isMono = all[k].params.layout.isSame(MONO)
+      if (all[k].params.layout.channels != 1 || isMono) all[i].monoAsCenter = -1
+      else if (all[i].monoAsCenter >= 0) all[i].monoAsCenter++
+      if (isMono && all[k].language == all[i].language && all[k].tag == all[i].tag) all[i].isOneOfMany = true
+    }
+  }
+}
+
+/// `rgb_to_yuv`.
+fn toYuv(c: u32) -> u32 {
+  const r = @cast<i32>(c >> 16 & 0xFF)
+  const g = @cast<i32>(c >> 8 & 0xFF)
+  const b = @cast<i32>(c & 0xFF)
+  const y = clip((16000 + 257 * r + 504 * g + 98 * b) / 1000)
+  const cb = clip((128000 - 148 * r - 291 * g + 439 * b) / 1000)
+  const cr = clip((128000 + 439 * r - 368 * g - 71 * b) / 1000)
+  return y << 16 | cr << 8 | cb
+}
+fn clip(v: i32) -> u32 { return v < 0 ? 0 : v > 255 ? 255 : @cast<u32>(v) }
+
+/// `mov_create_dvd_sub_decoder_specific_info`: the size and the colors of subtitles of a DVD, from the text of `VobSub`.
+fn openDvdSubtitle(a: SyncAllocRef, t: &mut Track) -> Result<void, Error> {
+  var width: i32 = 720
+  var height: i32 = 480
+  var colors: Option<[16]u32> = .None
+  var hasSize = false
+  const extra = t.extra()
+  const s = extra.bytes()
+  var at: usize = 0
+  while (at < s.len && s[at] != 0) {
+    var end = at
+    while (end < s.len && s[end] != 0 && s[end] != '\n' && s[end] != '\r') end++
+    const line = s[at..end]
+    if (startsWith(line, "palette:")) colors = .Some(paletteOf(s[at + 8..]))
+    else if (startsWith(line, "size:")) {
+      sizeOf(s[at + 5..], &mut width, &mut height)
+      hasSize = true
+    }
+    if (hasSize) if let .Some(_) = colors { break }
+    at = end
+    while (at < s.len && (s[at] == '\n' || s[at] == '\r')) at++
+  }
+  if let .Some(c) = colors {
+    var b: [64]u8 = {}
+    for (var i: usize = 0; i < 64; i++) b[i] = @cast<u8>(c[i >> 2] >> (24 - 8 * @cast<u32>(i & 3)))
+    t.extras.asMutSlice()[0] = try Buffer.from(a, b[..])
+  } else t.extras.asMutSlice()[0] = try Buffer.zeroed(a, 0)
+  t.params.width = @cast<u32>(width)
+  t.params.height = @cast<u32>(height)
+  t.height = t.params.height
+  return .Ok()
+}
+fn isBlank(c: u8) -> bool { return c == ' ' || c >= 9 && c <= 13 }
+fn hexDigit(c: u8) -> Option<u32> {
+  if (c >= '0' && c <= '9') return .Some(@cast<u32>(c - '0'))
+  const l = c | 32
+  return l >= 'a' && l <= 'f' ? .Some(@cast<u32>(l - 'a') + 10) : .None
+}
+/// `sscanf` with 16 numbers of up to 6 hexadecimal digits and `, ` between them. A color that is not there is 0.
+fn paletteOf(s: &[u8]) -> [16]u32 {
+  var out: [16]u32 = {}
+  var at: usize = 0
+  for (var i: usize = 0; i < 16; i++) {
+    while (at < s.len && isBlank(s[at])) at++
+    var n: usize = 0
+    var v: u32 = 0
+    if (at + 1 < s.len && s[at] == '0' && (s[at + 1] | 32) == 'x') {
+      n = 2
+      at += 2
+    }
+    var digits: usize = 0
+    while (n < 6 && at < s.len) {
+      const d = match hexDigit(s[at]) { .Some(d) => d, .None => { break }, }
+      v = v << 4 | d
+      at++
+      n++
+      digits++
+    }
+    if (digits == 0 && n == 0) return out
+    out[i] = toYuv(v)
+    if (at >= s.len || s[at] != ',') return out
+    at++
+  }
+  return out
+}
+/// `sscanf` with `%dx%d`.
+fn sizeOf(s: &[u8], width: &mut i32, height: &mut i32) {
+  const w = parseInteger(s, 10)
+  if (w.used == 0) return
+  *width = @cast<i32>(w.value)
+  if (w.used >= s.len || s[w.used] != 'x') return
+  const h = parseInteger(s[w.used + 1..], 10)
+  if (h.used != 0) *height = @cast<i32>(h.value)
+}
+
+/// AVIF has a picture and perhaps its transparency, which is gray.
+fn checkImages(all: &[Stream]) -> Result<void, Error> {
+  if (all.len == 0 || all.len > 2) return .Err(.InvalidArgument)
+  for (var i: usize = 0; i < all.len; i++) {
+    const p = &all[i].params
+    if (p.kind != .Video) return .Err(.InvalidArgument)
+    match pixelInfo(p.pixelFormat) {
+      .Some(d) => { if (i == 1 && d.componentCount > 1) return .Err(.InvalidArgument) },
+      .None => { return .Err(.InvalidArgument) },
+    }
+  }
+  return .Ok()
+}
+
+/// `mov_init`.
+pub fn open(o: &mut MuxerOpening, flavour: &'static Flavour, given: Options, loops: i32) -> Result<Mov, Error> {
+  const a = o.alloc
+  const mode = flavour.mode
+  var options = given
+  const hasLists = try chooseFlags(o, &mut options, mode)
+  if ((options.flags & FLAG_RTP_HINT) != 0) return .Err(.PatchWelcome)
+  *o.looksAhead = (options.flags & FLAG_FRAGMENT) != 0
+  var m = Mov.new(a, flavour, options)
+  m.isBitexact = o.isBitexact
+  m.compliance = o.compliance
+  m.now = o.now
+  m.seed = o.seed
+  m.editLists = hasLists
+  m.startsAtZero = *o.startTime == .Zero
+  m.loops = loops
+  m.fragments = @cast<u32>(m.o.firstFragment)
+  m.writesBitRates = m.o.bitRates < 0 ? mode == MODE_MP4 : m.o.bitRates > 0
+  if let .Some(s) = &m.o.scheme {
+    const name = s.asSlice()
+    if (name.len != 4 || !startsWith(name, "none")) {
+      if (name.len != 12 || !startsWith(name, "cenc-aes-ctr")) return .Err(.InvalidArgument)
+      const size: usize = match &m.o.key { .Some(k) => k.len(), .None => 0, }
+      if (size != 16 || m.keyId().len != 16) return .Err(.InvalidArgument)
+      m.isEncrypted = true
+    }
+  }
+  if (m.o.timescale == 0) m.timescale = commonUnit(o.file)
+  else m.timescale = @cast<u32>(m.o.timescale)
+
+  const count = o.file.streams.len()
+  if (mode == MODE_AVIF) try checkImages(o.file.streams.asSlice())
+  for (var i: usize = 0; i < count; i++) {
+    const s = &mut o.file.streams.asMutSlice()[i]
+    if (s.params.codec == .TimedId3) continue
+    var t = Track.new(a.asAllocRef(), mode, s.params.share())
+    try pushed(t.extras.push(try Buffer.zeroed(a, 0)))
+    t.stream = .Some(i)
+    const language: &[u8] = match s.metadata.get("language") { .Some(v) => v, .None => "und", }
+    // 32767 is for one that has no number.
+    t.language = movLanguage(language, mode != MODE_MOV) |> Option.unwrapOr(32767u32)
+    t.tag = isCover(s) ? coverTag(&t.params) : flavour.tag(&mut t.params, s, flavour.own, m.compliance >= 0)
+    if (t.tag == 0) return .Err(.InvalidArgument)
+    match t.params.kind {
+      .Video => try openPictures(&m, &mut t, s),
+      .Audio => try openSound(&m, &mut t),
+      .Subtitle => try openText(&m, &mut t, s),
+      .Data => {
+        t.timescale = @cast<u32>(s.timeUnit.den)
+        const b = t.params.extra().bytes()
+        if (t.is("tmcd") && b.len >= 8) t.timecodeFlags = @cast<u32>(b[4]) << 24 | @cast<u32>(b[5]) << 16 | @cast<u32>(b[6]) << 8 | b[7]
+      },
+      _ => { t.timescale = m.timescale },
+    }
+    if (t.height == 0) t.height = t.params.height
+    if (mode == MODE_ISM && (t.params.kind != .Video || m.o.videoTimescale == 0)) t.timescale = 10000000
+    s.timeUnit = { 1, @cast<i32>(t.timescale) }
+    s.wrapBits = 64
+    if (m.isEncrypted) {
+      const codec = t.params.codec
+      // Which bytes of AV1 may be encrypted needs its headers.
+      if (codec == .Av1) return .Err(.PatchWelcome)
+      var key: [16]u8 = {}
+      if let .Some(k) = &m.o.key {
+        for (var n: usize = 0; n < 16; n++) key[n] = k.asSlice()[n]
+      }
+      var iv: [8]u8 = {}
+      if (!m.isBitexact) for (var n: u32 = 0; n < 8; n++) iv[n] = @cast<u8>(m.seed >> (8 * n) & 0xFF)
+      t.cenc = .Some(Cenc.new(a.asAllocRef(), &key, &iv, codec == .H264 || codec == .Hevc || codec == .Vvc))
+    }
+    if (!isAvcIntra(t.tag) && t.params.codec != .Dnxhd) t.takeExtra()
+    if (t.params.codec == .DvdSubtitle && t.extra().len() != 0) try openDvdSubtitle(a, &mut t)
+    try pushed(m.tracks.push(t))
+  }
+  m.streams = m.tracks.len()
+  try joinGroups(&mut m, o.file)
+  const streams = o.file.streams.asSlice()
+  for (var i: usize = 0; i < m.streams; i++) {
+    const t = &mut m.tracks.asMutSlice()[i]
+    if (t.params.tag == tagOfName("tmcd") && t.sources.len() == 0) try pushed(t.sources.push(0))
+  }
+  if (m.isMode(MODE_MP4 | MODE_MOV | MODE_IPOD) && o.file.chapters.len() != 0) {
+    m.chapterTrack = m.tracks.len()
+    try pushed(m.tracks.push(ownTrack(a, mode, .Subtitle)))
+  }
+  if (m.o.timecodes == -1 && m.isMode(MODE_MOV | MODE_MP4) && mode < 4 || m.o.timecodes == 1) {
+    var hasOwn = false
+    for (var i: usize = 0; i < count; i++) {
+      if let .Some(_) = timecodeOf(o.file, &streams[i]) { m.timecodeTracks++ }
+      if (streams[i].params.tag == tagOfName("tmcd")) hasOwn = true
+    }
+    // A track that is copied counts more than what the metadata say.
+    if (hasOwn) m.timecodeTracks = 0
+    for (var i: usize = 0; i < m.timecodeTracks; i++) try pushed(m.tracks.push(ownTrack(a, mode, .Data)))
+  }
+  enableTracks(&mut m, o.file)
+  findChannels(&mut m)
+  return .Ok(m)
+}
+/// A track that the muxer adds. It starts at 0.
+fn ownTrack(a: SyncAllocRef, mode: u32, kind: MediaKind) -> Track {
+  var p = CodecParams.new(.None)
+  p.kind = kind
+  var t = Track.new(a.asAllocRef(), mode, p)
+  t.startDts = 0
+  t.startCts = 0
+  t.endPts = 0
+  t.listEndPts = 0
+  t.dtsShift = 0
+  return t
+}
+
+/// `mov_create_chapter_track`: a text of QuickTime for each chapter.
+fn putChapters(m: &mut Mov, file: &Container, out: &mut Writer) -> Result<void, Error> {
+  const a = m.alloc
+  const at = m.chapterTrack
+  const t = &mut m.tracks.asMutSlice()[at]
+  t.tag = tagOfName("text")
+  t.timescale = m.timescale
+  // The description of a text: no colors and no box, and font 1 without a name.
+  const head = try Buffer.from(a, "\0\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\0\0\x0d\x66tab\0\x01\0\x01\0")
+  t.params.extradata = .Some(head.share())
+  try pushed(t.extras.push(head))
+  const all = file.chapters.asSlice()
+  const unit: Rational = { 1, @cast<i32>(m.timescale) }
+  for (var i: usize = 0; i < all.len; i++) {
+    const title = match all[i].metadata.get("title") { .Some(v) => v, .None => { continue }, }
+    var b = Vec<u8>.new(a.asAllocRef())
+    try pushed(b.push(@cast<u8>(title.len >> 8)))
+    try pushed(b.push(@cast<u8>(title.len)))
+    try pushed(b.pushSlice(title))
+    // It is UTF-8.
+    try pushed(b.pushSlice("\0\0\0\x0c\x65ncd\0\0\x01\0"))
+    var p = Packet.over(try Buffer.from(a, b.asSlice()))
+    const start = scaledTime(all[i].start, all[i].timeUnit, unit)
+    p.pts = .Some(start)
+    p.dts = .Some(start)
+    p.duration = scaledTime(all[i].end |> Option.unwrapOr(NO_TIME), all[i].timeUnit, unit) - start
+    p.flags = PACKET_KEY
+    _ = putOwn(m, file, at, &p, out)
+  }
+  return .Ok()
+}
+
+/// `mov_create_timecode_track`: one sample with the number of the first picture.
+fn putTimecodes(m: &mut Mov, file: &Container, out: &mut Writer) -> Result<void, Error> {
+  const a = m.alloc
+  var at = m.tracks.len() - m.timecodeTracks
+  for (var i: usize = 0; i < m.streams; i++) {
+    const stream = m.tracks.asSlice()[i].stream |> Option.unwrapOr(0usize)
+    const s = &file.streams.asSlice()[stream]
+    const tc = match timecodeOf(file, s) { .Some(v) => v, .None => { continue }, }
+    const isDrop = (tc.flags & TIMECODE_DROP) != 0
+    const t = &mut m.tracks.asMutSlice()[at]
+    t.tag = tagOfName("tmcd")
+    t.params.tag = t.tag
+    t.stream = .Some(stream)
+    try pushed(t.sources.push(i))
+    try pushed(t.extras.push(try Buffer.zeroed(a, 0)))
+    t.timescale = isDrop ? tc.fps * 1000 : tc.rate.den == 1001 ? @cast<u32>(tc.rate.num) : tc.fps
+    if (isDrop) t.timecodeFlags |= 1
+    const n = @cast<u32>(tc.start)
+    const b: [4]u8 = {
+      @cast<u8>(n >> 24), @cast<u8>(n >> 16), @cast<u8>(n >> 8), @cast<u8>(n)
+    }
+    var p = Packet.over(try Buffer.from(a, b[..]))
+    const start = scaledTime(tc.start, { s.averageRate.den, s.averageRate.num }, { 1, @cast<i32>(t.timescale) })
+    p.pts = .Some(start)
+    p.dts = .Some(start)
+    p.flags = PACKET_KEY
+    try putOwn(m, file, at, &p, out)
+    at++
+  }
+  return .Ok()
+}
+
+/// `mov_write_header`.
+pub fn begin(m: &mut Mov, file: &Container, out: &mut Writer) -> Result<void, Error> {
+  const isPart = m.has(FLAG_FRAGMENT)
+  if (!out.isSeekable() && (!isPart || m.o.lookahead != 0 || m.mode == MODE_AVIF)) return .Err(.InvalidArgument)
+  const isHybrid = m.has(FLAG_HYBRID_FRAGMENTED)
+  if (!m.has(FLAG_DELAY_MOOV) || isHybrid) try putIdentification(m, file, out)
+  if (m.has(FLAG_FASTSTART) || m.o.room != 0) {
+    m.roomAt = @cast<i64>(out.position())
+    // Where nothing can be replaced, C leaves no room either.
+    if (!m.has(FLAG_FASTSTART) && out.isSeekable()) putZeros(out, @cast<usize>(m.o.room))
+  }
+  const free = m.mode == MODE_MOV ? "wide" : "free"
+  if (isPart) {
+    if (!m.has(FLAG_FRAG_KEYFRAME | FLAG_FRAG_CUSTOM | FLAG_FRAG_EVERY_FRAME) && m.o.mostTime == 0 && m.o.mostSize == 0) m.flags |= FLAG_FRAG_KEYFRAME
+    if (isHybrid) {
+      // Room for a size of 64 bits. The box behind it takes everything in when the file is complete, with a head for the part in front.
+      out.be32(8)
+      out.write(free)
+      m.mdatAt = @cast<i64>(out.position())
+      out.be32(0)
+      out.write(free)
+      try putIdentification(m, file, out)
+      putAt(out, @cast<u64>(m.mdatAt), @cast<u32>(out.position()) - @cast<u32>(m.mdatAt))
+    }
+  } else if (m.mode != MODE_AVIF) {
+    // `mov_write_mdat_tag`.
+    out.be32(8)
+    out.write(free)
+    m.mdatAt = @cast<i64>(out.position())
+    out.write("\0\0\0\0mdat")
+  }
+  // Seconds since 1904.
+  if let .Ok(r) = creationTime(&file.metadata, m.now) { if let .Some(v) = r { if (v / 1000000 != 0) m.time = v / 1000000 + 0x7C25B080 } }
+  if (m.chapterTrack != 0) try putChapters(m, file, out)
+  if (m.timecodeTracks != 0) try putTimecodes(m, file, out)
+  if (m.has(FLAG_ISML)) try putManifest(m, file, out)
+  if (m.has(FLAG_EMPTY_MOOV) && !m.has(FLAG_DELAY_MOOV)) {
+    try putMoov(m, file, out)
+    m.isMoovWritten = true
+    if (m.has(FLAG_GLOBAL_SIDX)) m.roomAt = @cast<i64>(out.position())
+  }
+  return .Ok()
+}
+
+/// `mov_write_mdat_size`. Where nothing can be replaced it comes to the end and helps nobody, as in C.
+fn putDataSize(m: &Mov, out: &mut Writer) {
+  const at = @cast<u64>(m.mdatAt)
+  if (m.mdatSize + 8 <= 0xFFFFFFFF) {
+    _ = out.trySeek(at)
+    out.be32(@cast<u32>(m.mdatSize) + 8)
+    if (m.has(FLAG_HYBRID_FRAGMENTED)) out.write("mdat")
+    return
+  }
+  _ = out.trySeek(at - 8)
+  out.be32(1)
+  out.write("mdat")
+  out.be64(m.mdatSize + 16)
+}
+
+/// `shift_data`: makes room for the index, whose own size changes when places behind it need 64 bits.
+fn makeRoom(m: &mut Mov, file: &Container, out: &mut Writer) -> Result<void, Error> {
+  var size: i64 = 0
+  if (m.has(FLAG_FRAGMENT)) {
+    size = indexSize(m, .None, 0)
+    moveData(m, size)
+  } else {
+    const first = @cast<i64>(try moovSize(m, file))
+    moveData(m, first)
+    size = @cast<i64>(try moovSize(m, file))
+    moveData(m, size - first)
+  }
+  if (size == 0) {
+    // Without any track. C stays here then, and what follows is written over what was there.
+    out.seek(@cast<u64>(m.roomAt))
+    return .Ok()
+  }
+  return out.makeRoom(m.alloc.asAllocRef(), @cast<u64>(m.roomAt), @cast<u64>(size))
+}
+fn moveData(m: &mut Mov, by: i64) {
+  for (var i: usize = 0; i < m.tracks.len(); i++) m.tracks.asMutSlice()[i].dataOffset += by
+}
+
+/// `mov_write_trailer`.
+pub fn end(m: &mut Mov, file: &Container, out: &mut Writer) -> Result<void, Error> {
+  const count = m.tracks.len()
+  for (var i: usize = 0; i < count; i++) {
+    const t = &m.tracks.asSlice()[i]
+    if (t.params.codec != .MovText || t.endsWithEmpty) continue
+    const from = t.duration
+    _ = putEmptySubtitle(m, file, i, from, out)
+    m.tracks.asMutSlice()[i].endsWithEmpty = true
+  }
+  for (var i: usize = 0; i < count; i++) {
+    const t = &mut m.tracks.asMutSlice()[i]
+    if (t.params.codec != .Eac3) continue
+    var held: Option<Packet> = .None
+    if let .Some(d) = &mut t.dolby { held = try d.end(m.alloc) }
+    if let .Some(p) = held { try putPacket(m, file, i, &p, out) }
+  }
+  const isHybrid = m.has(FLAG_HYBRID_FRAGMENTED)
+  if (m.has(FLAG_FRAGMENT) && !isHybrid) return endParts(m, file, out)
+  if (isHybrid) {
+    _ = endFragment(m, file, true, out)
+    m.mdatSize = out.position() - @cast<u64>(m.mdatAt) - 8
+    for (var i: usize = 0; i < count; i++) {
+      const t = &mut m.tracks.asMutSlice()[i]
+      t.dataOffset = 0
+      t.entries = replace(&mut t.written, Vec<Entry>.new(m.alloc.asAllocRef()))
+      t.chunks = 0
+    }
+    m.flags &= ~FLAG_EMPTY_MOOV
+  }
+  const at = out.position()
+  if (!isHybrid) putDataSize(m, out)
+  if (m.has(FLAG_FASTSTART)) {
+    out.seek(at)
+    try makeRoom(m, file, out)
+    out.seek(@cast<u64>(m.roomAt))
+    try putMoov(m, file, out)
+  } else if (m.o.room > 0) {
+    _ = out.trySeek(@cast<u64>(m.roomAt))
+    try putMoov(m, file, out)
+    const left = @cast<i64>(m.o.room) - (@cast<i64>(out.position()) - m.roomAt)
+    if (left < 8) return .Err(.InvalidArgument)
+    out.be32(@cast<u32>(left))
+    out.write("free")
+    putZeros(out, @cast<usize>(left) - 8)
+    _ = out.trySeek(at)
+  } else {
+    _ = out.trySeek(at)
+    try putMoov(m, file, out)
+  }
+  // Only now everything else is hidden, so a file that could not be completed is still one of fragments.
+  if (isHybrid) putDataSize(m, out)
+  return .Ok()
+}
+fn endParts(m: &mut Mov, file: &Container, out: &mut Writer) -> Result<void, Error> {
+  _ = endFragment(m, file, true, out)
+  for (var i: usize = 0; i < m.tracks.len(); i++) m.tracks.asMutSlice()[i].dataOffset = 0
+  if (m.has(FLAG_GLOBAL_SIDX)) {
+    try makeRoom(m, file, out)
+    const at = out.position()
+    out.seek(@cast<u64>(m.roomAt))
+    putIndexes(m, .None, 0, out)
+    out.seek(at)
+  }
+  return m.has(FLAG_SKIP_TRAILER) ? .Ok() : putFragmentIndex(m, out)
+}
+
+/// A muxer of any flavour but AVIF.
+owned struct Movie { m: Mov }
+impl Muxer for Movie {
+  fn begin(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> { return begin(&mut self.m, file, out) }
+  fn packet(self: &mut Self, env: &Env, file: &Container, p: &Packet, out: &mut Writer) -> Result<void, Error> { return take(&mut self.m, file, p, out) }
+  fn end(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> { return end(&mut self.m, file, out) }
+}
+pub fn openMovie(o: &mut MuxerOpening, flavour: &'static Flavour) -> Result<AnyMuxer, Error> {
+  var options = Options.new()
+  try setOptions(o.alloc, &mut options, OPTIONS[..], o.options)
+  return AnyMuxer.new<Movie>(o.alloc, { try open(o, flavour, options, 0) })
+}

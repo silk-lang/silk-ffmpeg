@@ -1,0 +1,459 @@
+/*
+ * MOV, 3GP, MP4 muxer
+ * Copyright (c) 2003 Thomas Raivio
+ * Copyright (c) 2004 Gildas Bazin <gbazin at videolan dot org>
+ * Copyright (c) 2009 Baptiste Coudurier <baptiste dot coudurier at gmail dot com>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of the descriptions of pictures, subtitles and timecodes of libavformat/movenc.c (FFmpeg 9.1), with the check of a header of DNxHD of
+// libavcodec/dnxhddata.h.
+//! The description of a video track in `stsd`, with the boxes that its codec needs, and those of tracks that are neither sound nor pictures.
+import av_bits { BigEndian, BitWriter }
+import av_core {
+  Buffer, copyBytes, DolbyVisionConfig, Error, Line, NO_TIME, Rational, scaled, startsWith, Stream, Writer
+}
+import av_mux_headers {
+  dolbyConfig, MemoryWriter, writeAv1Config, writeAvcConfig, writeEvcConfig, writeHevcConfig, writeHevcLayerConfig, writeLcevcConfig, writeVpConfig,
+  writeVvcConfig
+}
+import boxes { endBox, putBox, startBox, startFullBox, tagOfName, textLength }
+import cenc { putSinf }
+import look { putAperture, putAppleSpace, putAspect, putColor, putGamma, putGoogleSpace, putLight }
+import names { wholeRate }
+import options { FLAG_PREFER_ICC, FLAG_WRITE_COLR, FLAG_WRITE_GAMA }
+import sound { putBitRates, putEsds }
+import state { Boxes, MODE_AVIF, MODE_IPOD, MODE_MOV, MODE_MP4, Track }
+
+/// `AV_DISPOSITION_MULTILAYER`.
+const MULTILAYER: u32 = 1 << 21
+
+fn be32(b: &[u8], at: usize) -> u32 {
+  return @cast<u32>(b[at]) << 24 | @cast<u32>(b[at + 1]) << 16 | @cast<u32>(b[at + 2]) << 8 | b[at + 3]
+}
+
+/// `ff_dnxhd_parse_header_prefix`: whether the data are a picture of DNxHD.
+fn isDnxhd(b: &[u8]) -> bool {
+  const first = be32(b, 0)
+  if (first == 0x280) return b[4] == 1 || b[4] == 2
+  return b[4] == 3 && first >= 0x280 && first <= 0x2170 && (first & 3) == 0
+}
+
+/// `mov_write_avid_tag`.
+fn putAvid(t: &Track, extra: &Buffer, out: &mut Writer) {
+  const b = extra.padded().withPadding()
+  if (extra.len() <= 0x29 || !isDnxhd(b)) return
+  const p = &t.params
+  const id = be32(b, 0x28)
+  out.be32(24)
+  out.write("ACLRACLR0001")
+  out.be32(p.color.range == .Jpeg ? 2 : 1)
+  out.be32(0)
+  if (t.is("AVdh")) {
+    const last = @cast<u32>(b[0x2C])
+    out.be32(32)
+    out.write("ADHR0001")
+    out.be32(id)
+    // The sub sampling, the bits of a sample, the kind of color, its volume, and the transparency.
+    out.be32(last >> 5 & 3)
+    out.be32(@cast<u32>(b[0x21]) >> 5 & 3)
+    out.be16(last & 1)
+    out.be16(last >> 1 & 3)
+    out.be16(b[7] & 1)
+    out.be16(b[7] >> 2 & 1)
+    return
+  }
+  const isInterlaced = (b[5] & 2) != 0
+  out.be32(24)
+  out.write("APRGAPRG0001")
+  out.be32(isInterlaced ? 2 : 1)
+  out.be32(0)
+  out.be32(120)
+  out.write("ARESARES0001")
+  out.be32(id)
+  var width = p.width
+  if let .Some(s) = p.sampleAspect {
+    if (s.num > 0 && s.den > 0) width = @cast<u32>(@cast<i32>(p.width * @cast<u32>(s.num)) / s.den)
+  }
+  out.be32(width)
+  // The lines of a field, the fields, the black lines, and which kind of picture it is.
+  out.be32(isInterlaced ? p.height / 2 : p.height)
+  out.be32(isInterlaced ? 2 : 1)
+  out.be32(0)
+  out.be32(isInterlaced ? 4 : p.height == 1080 ? 5 : 6)
+  for (var i: u32 = 0; i < 10; i++) out.be64(0)
+}
+
+/// `find_next_marker`: where the next marker of VC-1 is at `from` or later, or the end.
+fn nextMarker(b: &[u8], from: usize) -> usize {
+  for (var i = from; i + 4 <= b.len; i++) if (b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1) return i
+  return b.len
+}
+/// `mov_write_dvc1_tag` with `mov_write_dvc1_structs`. Without the header of a sequence it is left out.
+fn putVc1(t: &Track, rate: Rational, b: &[u8], out: &mut Writer) {
+  var isFound = false
+  var level: u32 = 0
+  var isInterlaced = false
+  // The first bytes of a unit without escapes. A short unit leaves those of the one before.
+  var head: [10]u8 = {}
+  var at = nextMarker(b, 0)
+  while (at < b.len) {
+    const next = nextMarker(b, at + 4 < b.len ? at + 4 : b.len)
+    const unit = b[at + 4 < b.len ? at + 4 : b.len..next]
+    const kind = b[at + 3]
+    at = next
+    if (unit.len == 0) continue
+    var n: usize = 0
+    for (var i: usize = 0; i < unit.len; i++) {
+      if (unit.len >= 4 && unit[i] == 3 && i >= 2 && unit[i - 1] == 0 && unit[i - 2] == 0 && i + 1 < unit.len && unit[i + 1] < 4) i++
+      if (n < 8) head[n] = unit[i]
+      n++
+    }
+    if (kind != 0x0F) continue
+    // Only the advanced profile has this box.
+    if (head[0] >> 6 != 3) return
+    isFound = true
+    level = head[0] >> 3 & 7
+    const bit = n * 8 + 8 < 41 ? n * 8 + 8 : 41
+    isInterlaced = (head[bit >> 3] >> (7 - (bit & 7)) & 1) != 0
+  }
+  if (!isFound) return
+  // Before the first packet, headers in the stream are to be expected.
+  const isNew = t.startDts == NO_TIME
+  var data: [7]u8 = {}
+  var w = BitWriter<BigEndian>.new(data[..])
+  w.put(4, 12)
+  w.put(3, level)
+  w.put(1, 0)
+  w.put(3, level)
+  w.put(7, 0)
+  w.put(1, isInterlaced ? 0 : 1)
+  w.put(1, isNew || t.vc1.hasSequences ? 0 : 1)
+  w.put(1, isNew || t.vc1.hasEntries ? 0 : 1)
+  w.put(1, t.vc1.hasSlices ? 0 : 1)
+  w.put(2, 0)
+  w.put(32, rate.num > 0 && rate.den > 0 ? @cast<u32>(rate.num / rate.den) : 0xFFFFFFFF)
+  w.flush()
+  out.be32(@cast<u32>(b.len) + 15)
+  out.write("dvc1")
+  out.write(data[..])
+  out.write(b)
+}
+
+/// `mov_write_av3c`.
+fn putAvs3(b: &[u8], out: &mut Writer) {
+  const at = startBox(out, "av3c")
+  if (b.len >= 4 && b[0] == 1) out.write(b)
+  else if (b.len >= 4) {
+    out.byte(1)
+    out.be16(@cast<u32>(b.len) & 0xFFFF)
+    out.write(b)
+    out.byte(0xFC)
+  }
+  endBox(out, at)
+}
+
+/// The names of AVC-Intra: `TAG_IS_AVCI`.
+pub fn isAvcIntra(tag: u32) -> bool {
+  const start = tag & 0xFFFFFF
+  const last = tag >> 24
+  if (start == 0x356961 || start == 0x316961) return last == 'p' || last == 'q' || last == '2' || last == '3' || last == '5' || last == '6'
+  return tag == tagOfName("aivx") || tag == tagOfName("AVin")
+}
+
+/// The box that says how the codec was set up. A configuration that cannot be made leaves an empty box, as in C.
+fn putConfig(c: &Boxes, t: &Track, s: &Stream, extra: &Buffer, out: &mut Writer) -> Result<void, Error> {
+  const p = &t.params
+  const b = extra.bytes()
+  const a = c.a.asAllocRef()
+  if (t.is("mp4v")) {
+    putEsds(c, t, extra, out)
+    return .Ok()
+  }
+  match p.codec {
+    .H263 => {
+      out.be32(15)
+      out.write("d263FFMP")
+      out.byte(0)
+      out.byte(10)
+      out.byte(0)
+    },
+    .Avui | .Svq3 => {
+      out.write(b)
+      out.be32(0)
+    },
+    .Dnxhd => putAvid(t, extra, out),
+    .Hevc => {
+      const isComplete = t.is("hvc1")
+      const at = startBox(out, "hvcC")
+      _ = writeHevcConfig(a, out, extra.padded(), isComplete)
+      endBox(out, at)
+      if ((s.disposition & MULTILAYER) != 0) {
+        var m = MemoryWriter.new(a)
+        var w = m.writer()
+        if let .Ok(_) = writeHevcLayerConfig(a, &mut w, extra.padded(), isComplete) { putBox(out, "lhvC", try m.bytes()) }
+      }
+    },
+    .Vvc => {
+      const at = startFullBox(out, "vvcC", 0)
+      _ = writeVvcConfig(a, out, b, t.is("vvc1"))
+      endBox(out, at)
+    },
+    .H264 => {
+      if (isAvcIntra(t.tag)) {
+        if (b.len != 0) putBox(out, "glbl", b)
+      } else {
+        const at = startBox(out, "avcC")
+        _ = writeAvcConfig(a, out, b)
+        endBox(out, at)
+        // An iPod plays the file only with this.
+        if (t.mode == MODE_IPOD) putBox(out, "uuid", "\x6b\x68\x40\xf2\x5f\x24\x4f\xc5\xba\x39\xa5\x1b\xcf\x03\x23\xf3\0\0\0\0")
+      }
+    },
+    .Evc => {
+      const at = startBox(out, "evcC")
+      _ = writeEvcConfig(a, out, extra.padded(), t.is("evc1"))
+      endBox(out, at)
+    },
+    .Lcevc => {
+      const at = startBox(out, "lvcC")
+      _ = writeLcevcConfig(c.a, out, extra.padded())
+      endBox(out, at)
+    },
+    .Vp9 => {
+      const at = startBox(out, "vpcC")
+      _ = writeVpConfig(out, extra.padded(), p)
+      endBox(out, at)
+    },
+    .Av1 => {
+      const at = startBox(out, "av1C")
+      _ = writeAv1Config(out, extra.padded(), t.mode != MODE_AVIF)
+      endBox(out, at)
+    },
+    // The cropping of VP6 is in the size of the picture.
+    .Vp6f | .Vp6a => {},
+    .R10k => {
+      if (p.tag == tagOfName("R10k")) {
+        out.be32(12)
+        out.write("DpxE")
+        out.be32(b.len >= 12 && startsWith(b[4..], "DpxE") ? @cast<u32>(b[11]) : 1)
+      }
+    },
+    .Avs3 => putAvs3(b, out),
+    _ => {
+      if (b.len != 0) {
+        if (p.codec == .Vc1) putVc1(t, s.averageRate, b, out)
+        else putBox(out, "glbl", b)
+      }
+    },
+  }
+  return .Ok()
+}
+
+/// `find_compressor`: the name of the encoder in 31 bytes, with its length in front.
+fn putCompressor(t: &Track, s: &Stream, out: &mut Writer) {
+  const p = &t.params
+  var name: [32]u8 = {}
+  var n: usize = 0
+  const encoder: Option<&[u8]> = t.mode == MODE_AVIF || t.mode == MODE_MOV || t.mode == MODE_MP4 ? s.metadata.get("encoder") : .None
+  if let .Some(e) = encoder {
+    n = e.len < 31 ? e.len : 31
+    copyBytes(name[1..n + 1], e[..n])
+  } else if (p.codec == .Mpeg2video && (p.width == 1280 && p.height == 720 || (p.width == 1440 || p.width == 1920) && p.height == 1080)) {
+    const isInterlaced = @cast<u32>(p.fieldOrder) > 1
+    var l = Line.new()
+    l.text("XDCAM")
+    l.text(p.pixelFormat == .Yuv422p ? " HD422 " : p.width == 1440 ? " HD " : " EX ")
+    l.number(p.height, 0)
+    l.byte(isInterlaced ? 'i' : 'p')
+    l.number(wholeRate(s) * (isInterlaced ? 2 : 1), 0)
+    const e = l.asBytes()
+    n = e.len < 31 ? e.len : 31
+    copyBytes(name[1..n + 1], e[..n])
+  }
+  name[0] = @cast<u8>(n)
+  out.write(name[..])
+}
+
+/// `mov_write_video_tag`. `isSecond` is for the transparency of AVIF.
+pub fn putPicture(c: &Boxes, t: &Track, extra: &Buffer, isSecond: bool, out: &mut Writer) -> Result<void, Error> {
+  const p = &t.params
+  const s = match c.stream(t) { .Some(v) => v, .None => { return .Err(.InvalidArgument) }, }
+  const side = &s.params.side
+  const isMov = t.mode == MODE_MOV
+  const isMp4 = t.mode == MODE_MP4
+  const isRaw = p.codec == .Rawvideo
+  const isYcbcr = p.codec == .V210 || isRaw && match p.pixelFormat { .Uyvy422 | .Yuyv422 | .Vyu444 | .Uyva | .V30xle => true, _ => false, }
+  const at = out.position()
+  out.be32(0)
+  if (c.m.isEncrypted) out.write("encv")
+  else out.le32(t.tag)
+  out.be32(0)
+  out.be16(0)
+  out.be16(1)
+  out.be16(isYcbcr ? 2 : 0)
+  out.be16(0)
+  if (isMov) {
+    // How good the pictures are.
+    out.write("FFMP")
+    out.be32(isRaw || isYcbcr ? 0 : 0x200)
+    out.be32(isRaw || isYcbcr ? 0x400 : 0x200)
+  } else {
+    out.be64(0)
+    out.be32(0)
+  }
+  out.be16(p.width & 0xFFFF)
+  out.be16(t.height & 0xFFFF)
+  out.be32(0x480000)
+  out.be32(0x480000)
+  out.be32(0)
+  out.be16(1)
+  putCompressor(t, s, out)
+  const bits = p.bitsPerCodedSample
+  out.be16(isMov && p.codec != .V210 && bits != 0 ? (bits | (p.pixelFormat == .Gray ? 0x20u32 : 0)) & 0xFFFF : 0x18)
+  if (isMov && p.pixelFormat == .Pal8) try putPalette(t, bits, out)
+  else out.be16(0xFFFF)
+  try putConfig(c, t, s, extra, out)
+
+  const order = @cast<u32>(p.fieldOrder)
+  if (p.codec != .H264 && p.codec != .Mpeg4 && p.codec != .Dnxhd && order != 0) {
+    out.be32(10)
+    out.write("fiel")
+    out.be16(match order { 1 => 0x100, 2 => 0x201, 3 => 0x206, 4 => 0x209, _ => 0x20E, })
+  }
+  if (c.m.has(FLAG_WRITE_GAMA) && isMov) putGamma(out, t, c.m.o.gamma)
+  if (isMov || isMp4 || t.mode == MODE_AVIF) {
+    const isKnown = p.color.primaries != .Unspecified && p.color.transfer != .Unspecified && p.color.space != .Unspecified
+    const hasProfile = match side.get(.IccProfile) { .Some(_) => true, .None => false, }
+    if (isKnown || hasProfile || c.m.has(FLAG_WRITE_COLR)) putColor(out, t, side, c.m.has(FLAG_PREFER_ICC) || !isKnown)
+  }
+  // What the standards do not have yet.
+  const isUnofficial = c.m.compliance <= -1
+  if (isMov || isMp4) {
+    putLight(out, side)
+    if (isMp4 && isUnofficial) putGoogleSpace(out, side, c.m.isBitexact)
+    if (isMov || isUnofficial) putAppleSpace(out, side)
+  }
+  if (isMp4 && isUnofficial) {
+    if let .Some(b) = side.get(.DoviConf) {
+      if let .Some(d) = DolbyVisionConfig.fromBytes(b) {
+        const all = dolbyConfig(&d)
+        putBox(out, d.profile > 10 ? "dvwC" : d.profile > 7 ? "dvvC" : "dvcC", all[..])
+      }
+    }
+    if let .Some(b) = side.get(.HevcConf) { putBox(out, "hvcE", b) }
+  }
+  if let .Some(shape) = p.sampleAspect { if (shape.num != 0 && shape.den != 0) putAspect(out, shape) }
+  var isCropped = false
+  if let .Some(b) = side.get(.FrameCropping) {
+    if (b.len >= 16) {
+      isCropped = true
+      var cut: [4]u32 = {}
+      for (var i: usize = 0; i < 4; i++) {
+        cut[i] = b[4 * i] | @cast<u32>(b[4 * i + 1]) << 8 | @cast<u32>(b[4 * i + 2]) << 16 | @cast<u32>(b[4 * i + 3]) << 24
+      }
+      if (@cast<u64>(cut[2]) + cut[3] >= p.width || @cast<u64>(cut[0]) + cut[1] >= t.height) return .Err(.InvalidArgument)
+      if ((cut[0] | cut[1] | cut[2] | cut[3]) != 0) putAperture(out, t, cut[0], cut[1], cut[2], cut[3])
+    }
+  }
+  if (!isCropped && isYcbcr) putAperture(out, t, 0, 0, 0, 0)
+  if (c.m.isEncrypted) putSinf(out, t.tag, c.m.keyId())
+  if (c.m.writesBitRates) putBitRates(c, t, out)
+  // Avid wants some room behind it.
+  if (p.codec == .Dnxhd && !t.is("mp4v")) out.be32(0)
+  if let .Some(more) = c.m.flavour.putPictureEnd { more(isSecond, out) }
+  endBox(out, at)
+  return .Ok()
+}
+fn putPalette(t: &Track, bits: u32, out: &mut Writer) -> Result<void, Error> {
+  out.be16(0)
+  out.be32(0)
+  out.be16(0x8000)
+  if (bits > 8) return .Err(.InvalidArgument)
+  const count: usize = 1 << bits
+  out.be16(@cast<u32>(count) - 1)
+  for (var i: usize = 0; i < count; i++) {
+    const color = match &t.palette { .Some(p) => p[i], .None => 0u32, }
+    out.be16(0)
+    out.be16((color >> 16 & 0xFF) * 0x101)
+    out.be16((color >> 8 & 0xFF) * 0x101)
+    out.be16((color & 0xFF) * 0x101)
+  }
+  return .Ok()
+}
+
+/// `mov_write_subtitle_tag`.
+pub fn putSubtitle(c: &Boxes, t: &Track, extra: &Buffer, out: &mut Writer) -> Result<void, Error> {
+  const at = out.position()
+  out.be32(0)
+  out.le32(t.tag)
+  out.be32(0)
+  out.be16(0)
+  out.be16(1)
+  if (t.params.codec == .DvdSubtitle) putEsds(c, t, extra, out)
+  else if (t.params.codec == .Ttml) {
+    // The name space, and no schema and no other types. The one of Smooth Streaming needs nothing.
+    if (t.params.tag == tagOfName("stpp")) out.write("http://www.w3.org/ns/ttml\0\0\0")
+    else if (t.params.tag != tagOfName("dfxp")) return .Err(.InvalidArgument)
+  } else out.write(extra.bytes())
+  if (c.m.writesBitRates) putBitRates(c, t, out)
+  endBox(out, at)
+  return .Ok()
+}
+
+/// `mov_write_tmcd_tag`.
+pub fn putTimecode(t: &Track, s: &Stream, out: &mut Writer) -> Result<void, Error> {
+  const rate = s.averageRate
+  if (rate.num == 0 || rate.den == 0) return .Err(.InvalidArgument)
+  const half = rate.den >> 1
+  const frames = (rate.num >= 0 ? rate.num + half : rate.num - half) / rate.den
+  if (frames > 255) return .Err(.InvalidArgument)
+  const at = startBox(out, "tmcd")
+  out.be32(0)
+  out.be32(1)
+  out.be32(0)
+  out.be32(t.timecodeFlags)
+  out.be32(t.timescale)
+  out.be32(@cast<u32>(scaled(t.timescale, rate.den, rate.num)))
+  out.byte(@cast<u32>(frames) & 0xFF)
+  out.byte(0)
+  const reel = s.metadata.get("reel_name")
+  var hasReel = false
+  if let .Some(v) = reel {
+    // `mov_write_source_reference_tag`.
+    if (textLength(v) != 0 && t.mode != MODE_MP4 && v.len < 0xFFFF) {
+      hasReel = true
+      const name = startBox(out, "name")
+      out.be16(@cast<u32>(v.len))
+      out.be16(t.language & 0xFFFF)
+      out.write(v)
+      endBox(out, name)
+    }
+  }
+  if (!hasReel) out.be16(0)
+  endBox(out, at)
+  return .Ok()
+}
+
+/// `mov_write_gpmd_tag`.
+pub fn putGoPro(out: &mut Writer) {
+  out.be32(20)
+  out.write("gpmd")
+  out.be64(1)
+  out.be32(0)
+}
