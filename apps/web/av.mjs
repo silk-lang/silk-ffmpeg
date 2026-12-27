@@ -56,6 +56,7 @@ class Written {
     this.#bytes.set(b, this.#length); this.#length += b.length
   }
   rewrite(at, b) { this.#bytes.set(b, at) }
+  read(at, n) { return this.bytes.subarray(at, at + n) }
   get bytes() { return this.#bytes.subarray(0, this.#length) }
 }
 
