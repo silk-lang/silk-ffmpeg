@@ -268,6 +268,35 @@ Those that belong to one package stand in its `src/lib.silk`. These are of the d
 | Damaged files that another demuxer of FFmpeg takes | H.263, VVC, JPEG XL and others | `InvalidData` | Not ported |
 | Options | many | an error for each that is not ported | See rule 2 in [AGENTS.md](../AGENTS.md) |
 
+## Mathematics
+
+Tables of codecs come from `sin`, `cos`, `pow` and so on, whose last bit depends on the C library. FFmpeg calls glibc 2.39 here. The port calls the same library natively, and on
+WebAssembly the functions of `std.math`, which are those of musl. Compiler 12960-7ebb5c2885fd.
+
+**Tables and transforms.** Every kind of transform of `av_tx`, forward and inverse, in 35 lengths from 2 to 8,192, and the sine and KBD windows of those lengths, made by a C program with FFmpeg's libavutil, natively, and by wasm modules from Direct and LLVM:
+
+| Results | Numbers | C and native | C and wasm | C with and without FMA |
+| --- | -: | -: | -: | -: |
+| Transforms in `f32`, two scales | 903,136 | 0 different | 0 | 0 |
+| Transforms in `i32`, two scales | 903,136 | 0 | 0 | 0 |
+| Windows in `f32` and `i32` | 84,296 | 0 | 0 | 0 |
+| Transforms in `f64` | 451,568 | 0 | 239,117 | 25,161 |
+
+The last column is the same C program where glibc may not use the instructions with one rounding: also in C, results in `f64` depend on the processor. Only four filters use `f64`: `dialoguenhance`, `afir`, `afftdn` and `adeclick`.
+Direct and LLVM agree in every number, natively and on wasm.
+
+**Single functions**, on wasm against glibc on a processor with FMA:
+
+| Function | Numbers | Different in the last bit |
+| --- | -: | -: |
+| `sin`, `cos` in `f64`, for tables of FFTs | 2,097,192 | 64,506, and 0 after rounding to `f32` or 32 bits |
+| `exp`, `pow`, `log`, `log2`, `exp2` in `f64` | 3,000,000 each | 2,095, 2,130, 31, 154, 0. Without FMA: 0 for the first four |
+| `exp`, `exp2`, `pow`, `log`, `log2` in `f32` | 3,000,000 each | 0 |
+| `sinf`, `cosf`, `cbrtf`, `log10f` of musl | 3,000,000 each, windows for the first two | about 1 in 100 of the first two, 1 in 10 of `cbrtf`, 1 in 25 of `log10f` |
+
+So `av_core` has its own `sinF32`, `cosF32`, `cbrtF32`, `cbrtF64`, `log10F32` and `log10F64`, from the sources of glibc. **Use them for tables.** Against glibc they were compared for all 2^32 numbers of `f32`: 0 differ without FMA; with it 12 sines and 22 cosines
+do, all for arguments above 17. `cbrtF64` and `log10F64` had no difference in 200,000,000 numbers. A table in `f64` that is not rounded, such as one of `sin`, has a few results that differ on wasm; no codec of the port has one so far.
+
 ## Fuzzing
 
 There is no fuzzer in the repository yet. Before a component is listed: change bytes of its headers, cut the files, and compare the exit code and output with C. Use the program of
