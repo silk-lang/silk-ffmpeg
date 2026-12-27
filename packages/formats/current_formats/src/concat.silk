@@ -1,0 +1,502 @@
+/*
+ * Copyright (c) 2012 Nicolas George
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public License
+ * as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with FFmpeg; if not, write to the Free Software Foundation, Inc.,
+ * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/concatdec.c (FFmpeg 9.1).
+//! Several files, one behind the other, as one: `ffconcat`, a list of names with times. Each file is opened with `Env.files` when its turn comes.
+//!
+//! An `option` of a file can be one of its format, or `probesize` or `analyzeduration`. Others of `AVFormatContext` are refused. Of the flags
+//! of the list, `bitexact` and `ignidx` go to its files, and not the others.
+import av_codec { FilterChain }
+import av_core {
+  AnyDemuxer, AnyInput, Buffer, Chapter, CodecId, CodecParams, compareTimes, ComponentSet, Container, copyBytes, Demuxer, DEMUXER_OPENS_FILES, DemuxerDesc, DICT_DONT_OVERWRITE, Dictionary, Env,
+  Error, FileOpening, linkedSets, Linked, MICROSECONDS, minus, noMemory, NO_TIME, OptionDesc, Packet, PacketSink, parseInteger, plus, Probing,
+  RangeSeeker, Rational, rawTime, Reader, rescaleTime, Rounding, sameText, saturatingAdd, scaledTime, SeekMode, setOptions, someTime, Stream
+}
+import av_demux { Demuxing, DemuxSettings, EVERY_DEMUX_PART, findFormat, findStreamInfo, seekWithin }
+import concat_script { ConcatFile, ConcatStream, readScript }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { replace }
+
+const LAST: i64 = 0x7FFFFFFFFFFFFFFF
+
+struct Options { safe: bool, autoConvert: bool, segmentTimeMetadata: bool, chapterPerFile: bool }
+const OPTIONS: [4]OptionDesc = {
+  {
+    .name = "safe", .kind = .Bool, .usual = .Number(1), .max = 1.0, .help = "enable safe mode"
+  },
+  {
+    .name = "auto_convert", .kind = .Bool, .usual = .Number(1), .max = 1.0, .help = "automatically convert bitstream format"
+  },
+  {
+    .name = "segment_time_metadata", .kind = .Bool, .max = 1.0, .help = "output file segment start time and duration as packet metadata"
+  },
+  {
+    .name = "chapter_per_file", .kind = .Bool, .max = 1.0,
+    .help = "add a chapter for each file, opening them all up front to learn their durations"
+  },
+}
+/// What the fields of `AVFormatContext` are called that no demuxer has, without `probesize` and `analyzeduration`.
+const OF_ALL: [28]&'static [u8] = {
+  "avioflags", "formatprobesize", "fflags", "seek2any", "cryptokey", "indexmem", "rtbufsize", "fdebug", "max_delay", "fpsprobesize", "f_err_detect",
+  "err_detect", "use_wallclock_as_timestamps", "skip_initial_bytes", "correct_ts_overflow", "f_strict", "strict", "max_ts_probe", "dump_separator",
+  "codec_whitelist", "format_whitelist", "protocol_whitelist", "protocol_blacklist", "max_streams", "skip_estimate_duration_from_pts", "max_probe_packets",
+  "duration_probesize", "recursion_limit"
+}
+
+/// `concat_probe`.
+fn probe(p: &Probing) -> u32 { return p.head.len >= 20 && sameText(p.head[..20], "ffconcat version 1.0") ? 100 : 0 }
+
+/// `avf` of `ConcatContext`.
+owned struct Opened { input: AnyInput, file: Demuxing }
+
+/// `ConcatContext`.
+owned struct Concat {
+  files: Vec<ConcatFile>,
+  /// `cur_file`, and it when it is open.
+  at: usize,
+  open: Option<Opened>,
+  options: Options,
+  linked: Linked,
+  isBitexact: bool,
+  ignoresIndex: bool,
+  isSeekable: bool,
+  isEnd: bool,
+  /// `MATCH_EXACT_ID`: the list says what the streams are.
+  isById: bool,
+}
+
+/// `copy_stream_props`.
+fn describe(a: SyncAllocRef, to: &mut Stream, from: &Stream) -> Result<void, Error> {
+  if (to.params.codec != CodecId.None || from.params.codec == CodecId.None) {
+    if let .Some(b) = &from.params.extradata {
+      const old: usize = match &to.params.extradata { .Some(o) => o.len(), .None => 0, }
+      if (b.len() == 0) return .Ok()
+      if (old <= b.len()) to.params.extradata = .Some(b.share())
+      else if let .Some(o) = &to.params.extradata {
+        // Longer data keeps its end.
+        var all = try Buffer.from(a, o.bytes())
+        if let .Some(out) = all.bytesMut() { copyBytes(out[..b.len()], b.bytes()) }
+        to.params.extradata = .Some(all)
+      }
+    }
+    return .Ok()
+  }
+  to.params = from.params.share()
+  to.realRate = from.realRate
+  to.averageRate = from.averageRate
+  to.sampleAspect = from.sampleAspect
+  to.timeUnit = from.timeUnit
+  to.wrapBits = 64
+  return to.metadata.addAll(a, &from.metadata, 0)
+}
+
+/// `sets` is empty when streams are not converted.
+fn assign(
+  a: SyncAllocRef, sets: &'static [ComponentSet], known: &mut Vec<ConcatStream>, own: &mut Container, list: &mut Container, isById: bool
+) -> Result<void, Error> {
+  const old = known.len()
+  const count = own.streams.len()
+  for (var i = old; i < count; i++) {
+    var filters: Option<FilterChain> = .None
+    const s = own.stream(@cast<u32>(i))
+    // `detect_stream_specific`: H.264 without start codes gets them, so that all files are alike.
+    if (sets.len != 0 && s.params.codec == CodecId.H264 && hasLengths(s)) {
+      var c = FilterChain.new(a, &s.params, s.timeUnit)
+      try c.add(a, sets, "h264_mp4toannexb", "")
+      s.params = c.params().share()
+      filters = .Some(c)
+    }
+    _ = try (known.push({ filters, .None }) |> Result.mapErr(noMemory))
+  }
+  for (var i = old; i < count; i++) {
+    const s = &own.streams.asSlice()[i]
+    const to = &mut known.asMutSlice()[i].out
+    if (!isById) {
+      if (i >= list.streams.len()) {
+        var t = Stream.new(CodecParams.new(.None), { 1, 90000 })
+        t.wrapBits = 33
+        _ = try list.add(t)
+      }
+      try describe(a, list.stream(@cast<u32>(i)), s)
+      *to = .Some(@cast<u32>(i))
+      continue
+    }
+    for (var k: u32 = 0; k < list.streams.len(); k++) if (list.stream(k).id == s.id) {
+      try describe(a, list.stream(k), s)
+      *to = .Some(k)
+    }
+  }
+  return .Ok()
+}
+
+/// The last packet that a filter gives.
+struct LastPacket<'a> { packet: &'a mut Option<Packet> }
+impl<'a> PacketSink for LastPacket<'a> {
+  fn packet(self: &mut Self, p: Packet) -> Result<void, Error> {
+    *self.packet = .Some(p)
+    return .Ok()
+  }
+}
+
+/// `ff_rescale_interval` for one of its ends.
+fn endIn(t: i64, from: Rational, to: Rational, rounding: Rounding) -> i64 {
+  return t == NO_TIME || t == LAST ? t : rawTime(rescaleTime(t, from, to, rounding))
+}
+
+impl Concat {
+  /// `get_best_effort_duration`.
+  fn durationOf(self: &Self, i: usize) -> i64 {
+    const f = &self.files.asSlice()[i]
+    if (f.userDuration != NO_TIME) return f.userDuration
+    if (f.outpoint != NO_TIME) return saturatingSub(f.outpoint, f.fileInpoint)
+    if let .Some(o) = &self.open {
+      if let .Some(d) = o.file.file.duration { if (d > 0) return saturatingSub(d, minus(f.fileInpoint, f.fileStart)) }
+    }
+    return f.nextDts != NO_TIME ? minus(f.nextDts, f.fileInpoint) : NO_TIME
+  }
+
+  /// `probe_file`: opens a file and says where it is in the whole.
+  fn probe(self: &mut Self, env: &Env, i: usize) -> Result<void, Error> {
+    self.open = .None
+    const a = env.alloc
+    const sets = linkedSets(self.linked)
+    const files = try env.ownFiles()
+    const f = &mut self.files.asMutSlice()[i]
+    const name = f.url.asSlice()
+    var input = try files.open(name)
+    const found = try findFormat(a, sets, input.get(), name)
+    var settings = DemuxSettings.new()
+    settings.isBitexact = self.isBitexact
+    settings.ignoresIndex = self.ignoresIndex
+    var options = f.options.share()
+    for (var k: usize = 0; k < OF_ALL[..].len; k++) if let .Some(_) = options.get(OF_ALL[k]) { return .Err(.PatchWelcome) }
+    if let .Some(v) = options.get("probesize") { settings.probeSize = try bytesOf(v, 32) }
+    if let .Some(v) = options.get("analyzeduration") { settings.analyzeDuration = try bytesOf(v, 0) }
+    // Options that nobody knows only get a warning in C.
+    var file = try Demuxing.new(env, sets, &EVERY_DEMUX_PART, found.demuxer, input.get(), 0, name, settings, &mut options)
+    if (!(try findStreamInfo(&mut file, env, input.get()))) return .Err(.Io(1))
+    const start = file.file.start |> Option.unwrapOr(0i64)
+    self.open = .Some({ input, file })
+    self.at = i
+    var from: i64 = 0
+    if (i != 0) {
+      const before = &self.files.asSlice()[i - 1]
+      from = plus(before.start, before.duration)
+    }
+    const g = &mut self.files.asMutSlice()[i]
+    g.start = from
+    g.fileStart = start
+    g.fileInpoint = g.inpoint == NO_TIME ? start : g.inpoint
+    const duration = self.durationOf(i)
+    self.files.asMutSlice()[i].duration = duration
+    return .Ok()
+  }
+
+  /// `open_file`.
+  fn openFile(self: &mut Self, env: &Env, list: &mut Container, i: usize) -> Result<void, Error> {
+    try self.probe(env, i)
+    const f = &mut self.files.asMutSlice()[i]
+    if (self.options.segmentTimeMetadata) {
+      try f.metadata.setNumber(env.alloc, "lavf.concatdec.start_time", f.start, 0)
+      if (f.duration != NO_TIME) try f.metadata.setNumber(env.alloc, "lavf.concatdec.duration", f.duration, 0)
+    }
+    const inpoint = f.inpoint
+    try self.matchStreams(env, list)
+    if (inpoint != NO_TIME) if let .Some(o) = &mut self.open {
+      return seekWithin(&mut o.file, env, o.input.get(), .None, NO_TIME, inpoint, inpoint, false)
+    }
+    return .Ok()
+  }
+
+  /// `open_next_file`. False behind the last one.
+  fn openNext(self: &mut Self, env: &Env, list: &mut Container) -> Result<bool, Error> {
+    const duration = self.durationOf(self.at)
+    self.files.asMutSlice()[self.at].duration = duration
+    if (self.at + 1 >= self.files.len()) {
+      self.isEnd = true
+      return .Ok(false)
+    }
+    try self.openFile(env, list, self.at + 1)
+    return .Ok(true)
+  }
+
+  /// `match_streams`: which stream of the list the new ones of the file are.
+  fn matchStreams(self: &mut Self, env: &Env, list: &mut Container) -> Result<void, Error> {
+    if let .Some(o) = &mut self.open {
+      const known = &mut self.files.asMutSlice()[self.at].streams
+      const old = known.len()
+      if (old >= o.file.file.streams.len()) return .Ok()
+      const sets = self.options.autoConvert ? linkedSets(self.linked) : linkedSets(self.linked)[..0]
+      if let .Err(e) = assign(env.alloc, sets, known, &mut o.file.file, list, self.isById) {
+        known.truncate(old)
+        return .Err(e)
+      }
+    }
+    return .Ok()
+  }
+
+  /// `add_file_chapters`.
+  fn addChapters(self: &mut Self, env: &Env, list: &mut Container) -> Result<void, Error> {
+    const a = env.alloc
+    var id: i64 = 0
+    for (var i: usize = 0; i < list.chapters.len(); i++) {
+      const next = saturatingAdd(list.chapters.asSlice()[i].id, 1)
+      if (next > id) id = next
+    }
+    for (var i: usize = 0; i < self.files.len(); i++) {
+      try self.probe(env, i)
+      const f = &mut self.files.asMutSlice()[i]
+      const end = f.duration != NO_TIME ? saturatingAdd(f.start, f.duration) : NO_TIME
+      if (end == LAST || id == LAST || end != NO_TIME && end < f.start) return .Err(.InvalidData)
+      f.userDuration = f.duration
+      if let .Some(o) = &self.open {
+        const m = &o.file.file.metadata
+        const title = match m.get("title") { .Some(t) => t, .None => lastPart(f.url.asSlice()), }
+        try list.addChapter(a, id, MICROSECONDS, f.start, someTime(end), title)
+        const all = list.chapters.asMutSlice()
+        for (var k: usize = 0; k < all.len; k++) if (all[k].id == id) try all[k].metadata.addAll(a, m, DICT_DONT_OVERWRITE)
+      }
+      id++
+      if (end == NO_TIME) break
+    }
+    // By their start, and those with the same one as they are.
+    const all = list.chapters.asMutSlice()
+    for (var i: usize = 1; i < all.len; i++) {
+      for (var k = i; k > 0 && compareTimes(all[k - 1].start, all[k - 1].timeUnit, all[k].start, all[k].timeUnit) > 0; k--) swap(all, k - 1, k)
+    }
+    return .Ok()
+  }
+
+  /// `try_seek`.
+  fn trySeek(self: &mut Self, env: &Env, stream: Option<u32>, least: i64, time: i64, most: i64, anyFrame: bool) -> Result<void, Error> {
+    const f = &self.files.asSlice()[self.at]
+    const shift = minus(f.start, f.fileInpoint)
+    var low = least == NO_TIME ? least : minus(least, shift)
+    var wanted = minus(time, shift)
+    var high = most == LAST ? most : minus(most, shift)
+    if let .Some(o) = &mut self.open {
+      if let .Some(i) = stream {
+        if (i >= o.file.streamCount()) return .Err(.Io(5))
+        const unit = o.file.stream(i).timeUnit
+        low = endIn(low, MICROSECONDS, unit, .Up)
+        wanted = scaledTime(wanted, MICROSECONDS, unit)
+        high = endIn(high, MICROSECONDS, unit, .Down)
+      }
+      return seekWithin(&mut o.file, env, o.input.get(), stream, low, wanted, high, anyFrame)
+    }
+    return .Err(.Io(5))
+  }
+
+  /// `real_seek`. The file that was open is in `old`, and goes back when the same one is wanted.
+  fn seekFile(
+    self: &mut Self, env: &Env, list: &mut Container, old: &mut Option<Opened>, stream: Option<u32>, least: i64, time: i64, most: i64, anyFrame: bool
+  ) -> Result<void, Error> {
+    var low = least
+    var wanted = time
+    var high = most
+    if let .Some(i) = stream {
+      if (i >= list.streams.len()) return .Err(.InvalidArgument)
+      const unit = list.stream(i).timeUnit
+      low = endIn(least, unit, MICROSECONDS, .Up)
+      wanted = scaledTime(time, unit, MICROSECONDS)
+      high = endIn(most, unit, MICROSECONDS, .Down)
+    }
+    var left: usize = 0
+    var right = self.files.len()
+    // The start is always there.
+    if (wanted <= 0) right = 1
+    else if (!self.isSeekable) return .Err(.NotSeekable)
+    while (right - left > 1) {
+      const middle = (left + right) / 2
+      if (wanted < self.files.asSlice()[middle].start) right = middle
+      else left = middle
+    }
+    const isSame = self.at == left
+    if (isSame) self.open = replace(old, .None)
+    else try self.openFile(env, list, left)
+    const first = self.trySeek(env, stream, low, wanted, high, anyFrame)
+    const error = match first { .Ok(_) => { return .Ok() }, .Err(e) => e, }
+    if (isSame) *old = replace(&mut self.open, .None)
+    if (left + 1 >= self.files.len() || self.files.asSlice()[left + 1].start >= high) return .Err(error)
+    try self.openFile(env, list, left + 1)
+    return self.trySeek(env, stream, low, wanted, high, anyFrame)
+  }
+}
+
+fn swap(all: &mut [Chapter], i: usize, k: usize) {
+  const x = replace(&mut all[i], emptyChapter())
+  const y = replace(&mut all[k], x)
+  all[i] = y
+}
+fn emptyChapter() -> Chapter {
+  return {
+    .id = 0, .timeUnit = MICROSECONDS, .start = 0, .end = .None, .metadata = Dictionary.new()
+  }
+}
+
+/// `av_sat_sub64`.
+fn saturatingSub(a: i64, b: i64) -> i64 {
+  if (b > 0 && a < NO_TIME + b) return NO_TIME
+  if (b < 0 && a > LAST + b) return LAST
+  return a - b
+}
+/// `av_basename`.
+fn lastPart(s: &[u8]) -> &[u8] {
+  var from: usize = 0
+  for (var i: usize = 0; i < s.len; i++) if (s[i] == '/') from = i + 1
+  return s.len == 0 ? "." : s[from..]
+}
+fn bytesOf(s: &[u8], least: i64) -> Result<i64, Error> {
+  const n = parseInteger(s, 10)
+  if (n.used == 0 || n.used != s.len) return .Err(.InvalidArgument)
+  return n.overflows || n.value < least ? .Err(.OutOfRange) : .Ok(n.value)
+}
+/// Whether H.264 has lengths instead of start codes.
+fn hasLengths(s: &Stream) -> bool {
+  if let .Some(e) = &s.params.extradata {
+    const b = e.bytes()
+    if (b.len == 0) return false
+    if (b.len >= 3 && b[0] == 0 && b[1] == 0 && b[2] == 1) return false
+    return !(b.len >= 4 && b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 1)
+  }
+  return false
+}
+
+/// `concat_read_header`.
+fn open(env: &Env, io: &mut Reader, o: &mut FileOpening) -> Result<AnyDemuxer, Error> {
+  const a = env.alloc
+  var own: Options = {}
+  try setOptions<Options>(a, &mut own, OPTIONS[..], o.options)
+  var files = Vec<ConcatFile>.new(a.asAllocRef())
+  try readScript(a, io, o.name, o.file, own.safe, &mut files)
+  if (files.len() == 0) return .Err(.InvalidData)
+  var c: Concat = {
+    .files = files, .at = 0, .open = .None, .options = own, .linked = o.linked, .isBitexact = o.isBitexact, .ignoresIndex = o.ignoresIndex,
+    .isSeekable = false, .isEnd = false, .isById = o.file.streams.len() != 0,
+  }
+  if (own.chapterPerFile) try c.addChapters(env, o.file)
+  var time: i64 = 0
+  var isKnown = true
+  const all = c.files.asMutSlice()
+  for (var i: usize = 0; i < all.len; i++) {
+    const f = &mut all[i]
+    if (f.start == NO_TIME) f.start = time
+    else time = f.start
+    if (f.userDuration == NO_TIME) {
+      if (f.inpoint == NO_TIME || f.outpoint == NO_TIME || minus(f.outpoint, f.inpoint) != saturatingSub(f.outpoint, f.inpoint)) {
+        isKnown = false
+        break
+      }
+      f.userDuration = f.outpoint - f.inpoint
+    }
+    f.duration = f.userDuration
+    if (@cast<u64>(time) + @cast<u64>(f.userDuration) > 0x7FFFFFFFFFFFFFFF) return .Err(.InvalidData)
+    time += f.userDuration
+  }
+  if (isKnown) {
+    o.file.duration = .Some(time)
+    c.isSeekable = true
+  }
+  try c.openFile(env, o.file, 0)
+  return AnyDemuxer.withRanges<Concat>(a, c)
+}
+
+impl Demuxer for Concat {
+  /// `concat_read_packet`.
+  fn next(self: &mut Self, env: &Env, list: &mut Container, io: &mut Reader) -> Result<Option<Packet>, Error> {
+    if (self.isEnd) return .Ok(.None)
+    while (true) {
+      var got: Option<Packet> = .None
+      if let .Some(o) = &mut self.open { got = try o.file.next(env, o.input.get()) }
+      else return .Err(.Io(5))
+      var p = match got {
+        .Some(p) => p,
+        .None => {
+          if (!(try self.openNext(env, list))) return .Ok(.None)
+          continue
+        },
+      }
+      try self.matchStreams(env, list)
+      const s = p.stream
+      var unit = MICROSECONDS
+      var next: i64 = NO_TIME
+      if let .Some(o) = &self.open {
+        unit = o.file.stream(s).timeUnit
+        next = o.file.nextTime(s)
+      }
+      const f = &mut self.files.asMutSlice()[self.at]
+      // `packet_after_outpoint`.
+      var isBehind = false
+      if (f.outpoint != NO_TIME) if let .Some(t) = p.dts { isBehind = compareTimes(t, unit, f.outpoint, MICROSECONDS) >= 0 }
+      if (isBehind) {
+        if (!(try self.openNext(env, list))) return .Ok(.None)
+        continue
+      }
+      const known = &mut f.streams.asMutSlice()[s]
+      const out = match known.out { .Some(k) => k, .None => { continue }, }
+      // `filter_packet`.
+      if let .Some(c) = &mut known.filters {
+        var last: Option<Packet> = .None
+        var sink: LastPacket = { &mut last }
+        try c.filter(env, p, &mut sink)
+        p = match last { .Some(q) => q, .None => try Packet.new(env.alloc, 0), }
+      }
+      const shift = scaledTime(minus(f.start, f.fileInpoint), MICROSECONDS, unit)
+      if let .Some(t) = p.pts { p.pts = .Some(plus(t, shift)) }
+      if let .Some(t) = p.dts { p.dts = .Some(plus(t, shift)) }
+      if (f.metadata.len() != 0) {
+        const packed = try f.metadata.pack(env.alloc)
+        try p.side.setBytes(env.alloc, .StringsMetadata, packed.asSlice())
+      }
+      if (f.duration == NO_TIME && next != NO_TIME) {
+        const t = scaledTime(next, unit, MICROSECONDS)
+        if (f.nextDts == NO_TIME || t > f.nextDts) f.nextDts = t
+      }
+      p.stream = out
+      return .Ok(.Some(p))
+    }
+    return .Ok(.None)
+  }
+  fn seek(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader, stream: u32, time: i64, mode: SeekMode) -> Result<Option<i64>, Error> {
+    return .Err(.NotSeekable)
+  }
+}
+
+impl RangeSeeker for Concat {
+  /// `concat_seek`.
+  fn seekWithin(
+    self: &mut Self, env: &Env, list: &mut Container, io: &mut Reader, stream: Option<u32>, least: i64, time: i64, most: i64, anyFrame: bool
+  ) -> Result<void, Error> {
+    const at = self.at
+    var old = replace(&mut self.open, .None)
+    if let .Err(e) = self.seekFile(env, list, &mut old, stream, least, time, most, anyFrame) {
+      self.open = old
+      self.at = at
+      return .Err(e)
+    }
+    self.isEnd = false
+    return .Ok()
+  }
+}
+
+pub const CONCAT_DEMUXER: DemuxerDesc = {
+  .name = "concat", .license = 0, .flags = DEMUXER_OPENS_FILES, .options = OPTIONS[..], .extensions = "", .probe = .Some(probe), .open = open,
+}
