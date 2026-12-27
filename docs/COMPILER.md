@@ -44,7 +44,7 @@ milestone of [ROADMAP.md](ROADMAP.md) cannot do without, then speed, then comfor
 | `const_array_argument` | A `const` array is refused where a generic function takes an array by value | bug | `error_resilience.silk` uses `var` |
 | `mut_reload` | What is behind one `&mut` is loaded again after a store through another | speed | bit readers are copied to a local in hot loops |
 | `array_element` | A generic method whose parameter is an array by value is refused: `Vec<[32]u8>.pushRepeated` | bug | `ffv1/src/header.silk` has a struct around the array |
-| `inline_instance` | Direct does not inline a plain `always_inline` function that comes in through a generic function of its module | speed | `edges.silk`, `filter.silk` and `idct.silk` of `av_h264` give such functions a type |
+| `inline_instance` | An `always_inline` function without type parameters stays a call: on Direct where an instance of a generic function of another module calls it, on Direct wasm where it is large or reads a table (320 values for all of a caller, `wasm_inline.silk`), on wasm with LLVM from every other module unless `-flto` is given | speed | such functions have a type that they do not need: `CabacDecoder.read` of `av_bits`, `edges.silk`, `filter.silk` and `idct.silk` of `av_h264`. The LLVM module of `apps/web` has `-flto` |
 
 ## 8. CPU target for one function
 
