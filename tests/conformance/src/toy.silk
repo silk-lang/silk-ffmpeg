@@ -1,0 +1,552 @@
+//! A container, a video codec and an audio codec that exist only here. They are as small as they can be and still need everything that
+//! the interfaces of `av_core` and their drivers offer: pictures that depend on each other in both directions, tasks that wait for rows,
+//! frames without borders in the file, a header that leaves out the size, sound in frames of a fixed length, options, chapters, a cover.
+//!
+//! They stand in for H.264, Matroska and FLAC until those are here, and show how a component is written.
+import av_codec { Joiner }
+import av_core {
+  AnyDecoder, AnyDemuxer, AnyEncoder, AnyMuxer, AnyParser, AnyTask, AudioFrame, ChannelLayout, CodecId, CodecParams, ComponentSet, Container, copyBytes, Decoder,
+  DECODER_DELAY, DECODER_EXPORTS_CROPPING, DecoderDesc, DecoderOpening, DecoderTask, Demuxer, DEMUXER_GENERIC_INDEX, DemuxerDesc,
+  DISPOSITION_ATTACHED_PICTURE, Encoder, ENCODER_DELAY, EncoderDesc, EncoderOpening, Env, Error, FileOpening, Frame, FramePool, FrameSink,
+  isSome, Muxer, MuxerDesc, MuxerOpening, OptionDesc, Packet, PACKET_KEY, PacketSink, Parsed, Parser, ParserDesc, ParserState,
+  Picture, PictureType, PictureWriter, PixelFormat, Probing, Rational, Reader, SampleFormat, SeekMode, setDefaults, setGiven, setPictureProperties, StepDecoder,
+  StepSink, Stream, VideoFrame, Writer
+}
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { take }
+
+// Video ------------------------------------------------------------------------------------------------------------------------------
+// A frame is 0xF5, the kind plus 4 when the stream has B pictures, width and height with 7 bits in each byte, the format, and two bytes below 0x80 for each sample: what is left
+// of it after a prediction from the row above, from two rows further down in the picture before, or from the pictures on both sides.
+const START: u8 = 0xF5
+const HEADER: usize = 7
+const MOST_WIDTH: usize = 256
+
+fn planeCount(f: PixelFormat) -> u32 { return f == PixelFormat.Gray ? 1 : 3 }
+fn widthOf(i: u32, width: u32) -> usize { return i == 0 ? width : (width + 1) / 2 }
+fn hasRow(i: u32, y: u32) -> bool { return i == 0 || y % 2 == 0 }
+
+/// The row that a picture predicts from, counted as a row of luma.
+fn sourceRow(y: u32, height: u32) -> u32 { return y + 2 < height ? y + 2 : y }
+
+fn predict(before: Option<&[u8]>, behind: Option<&[u8]>, out: &mut [u8]) {
+  for (var x: usize = 0; x < out.len; x++) {
+    const a: u32 = match before { .Some(r) => r[x], .None => 0u8, }
+    out[x] = match behind { .Some(r) => @cast<u8>((a + r[x] + 1) >> 1), .None => @cast<u8>(a), }
+  }
+}
+
+owned struct ToyVideo {
+  usesB: bool, gop: i32, params: CodecParams, first: Option<VideoFrame>, waiting: Option<VideoFrame>, last: Option<i64>, sinceKey: i32
+}
+const VIDEO_OPTIONS: [1]OptionDesc = { { .name = "b", .kind = .Bool, .usual = .Number(1), .field = "usesB" } }
+
+fn openVideoEncoder(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> {
+  if (o.params.width > MOST_WIDTH || o.params.height > MOST_WIDTH) return .Err(.InvalidArgument)
+  var v: ToyVideo = {
+    .usesB = false, .gop = o.settings.gop < 0 ? 12 : o.settings.gop, .params = o.params.share(), .first = .None, .waiting = .None, .last = .None, .sinceKey = 0
+  }
+  try setDefaults(o.alloc, &mut v, VIDEO_OPTIONS[..])
+  try setGiven(o.alloc, &mut v, VIDEO_OPTIONS[..], o.options)
+  v.params.videoDelay = v.usesB ? 1 : 0
+  return AnyEncoder.new<ToyVideo>(o.alloc, v)
+}
+
+fn pixels<'a>(f: &'a VideoFrame, i: u32, y: u32) -> &'a [u8] { return f.row(i, i == 0 ? y : y / 2)[..widthOf(i, f.width)] }
+
+/// Each time is that of the picture that went in one step earlier, so no picture is decoded after it is shown.
+fn code(a: SyncAllocRef, f: &VideoFrame, before: Option<&VideoFrame>, behind: Option<&VideoFrame>, usesB: bool) -> Result<Packet, Error> {
+  var size: usize = 0
+  for (var i: u32 = 0; i < planeCount(f.format); i++) size += 2 * widthOf(i, f.width) * (i == 0 ? f.height : (f.height + 1) / 2)
+  var p = try Packet.new(a, HEADER + size)
+  if let .Some(out) = p.data.bytesMut() {
+    const kind: u8 = match before { .None => 1, .Some(_) => match behind { .None => 2, .Some(_) => 3, }, }
+    const head: [7]u8 = {
+      START, usesB ? kind | 4u8 : kind, @cast<u8>(f.width & 127), @cast<u8>(f.width >> 7), @cast<u8>(f.height & 127), @cast<u8>(f.height >> 7),
+      f.format == PixelFormat.Gray ? 0u8 : 1u8,
+    }
+    copyBytes(out, head[..])
+    var at = HEADER
+    for (var y: u32 = 0; y < f.height; y++) {
+      for (var i: u32 = 0; i < planeCount(f.format); i++) {
+        if (!hasRow(i, y)) continue
+        const row = pixels(f, i, y)
+        var guess: [256]u8 = {}
+        const g = guess[..row.len]
+        const from = sourceRow(y, f.height)
+        if let .Some(b) = before {
+          if let .Some(e) = behind { predict(.Some(pixels(b, i, from)), .Some(pixels(e, i, from)), g) }
+          else predict(.Some(pixels(b, i, from)), .None, g)
+        } else if (y >= 2) predict(.Some(pixels(f, i, y - 2)), .None, g)
+        for (var x: usize = 0; x < row.len; x++) {
+          const rest: u8 = @cast<u8>((@cast<u32>(row[x]) + 256 - g[x]) & 255)
+          out[at] = rest >> 4
+          out[at + 1] = rest & 15
+          at += 2
+        }
+      }
+    }
+  }
+  p.pts = f.pts
+  p.duration = f.duration
+  if let .None = before { p.flags = PACKET_KEY }
+  return .Ok(p)
+}
+
+fn give(p: Packet, dts: Option<i64>, out: &mut dyn PacketSink) -> Result<void, Error> {
+  var q = p
+  q.dts = dts
+  return out.packet(q)
+}
+impl Encoder for ToyVideo {
+  fn params(self: &Self) -> &CodecParams { return &self.params }
+  fn encode(self: &mut Self, env: &Env, f: &Frame, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const v = match f { .Video(v) => v.share(), _ => { return .Err(.InvalidArgument) }, }
+    const time = v.pts |> Option.unwrapOr(0i64)
+    const dts = self.usesB ? self.last |> Option.unwrapOr(time - 1) : time
+    const isWaiting = isSome(&self.waiting)
+    self.sinceKey++
+    if (!isWaiting && self.sinceKey >= self.gop) {
+      self.sinceKey = 0
+      self.first = .None
+    }
+    if let .Some(first) = &self.first {
+      if (!isWaiting) {
+        if (self.usesB) {
+          self.waiting = .Some(v)
+          return .Ok()
+        }
+      }
+      try give(try code(env.alloc, &v, .Some(first), .None, self.usesB), .Some(dts), out)
+      if let .Some(between) = &self.waiting {
+        const p = try code(env.alloc, between, .Some(first), .Some(&v), self.usesB)
+        const own = between.pts
+        self.waiting = .None
+        try give(p, own, out)
+      }
+    } else try give(try code(env.alloc, &v, .None, .None, self.usesB), .Some(dts), out)
+    self.last = .Some(time)
+    self.first = .Some(v)
+    return .Ok()
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> {
+    if let .Some(v) = take(&mut self.waiting) {
+      if let .Some(first) = &self.first {
+        return give(try code(env.alloc, &v, .Some(first), .None, self.usesB), self.last, out)
+      }
+    }
+    return .Ok()
+  }
+}
+
+/// It works on several packets at once. A picture that comes between two others is shown at once, and the others wait for the next one.
+owned struct ToyVideoDecoder {
+  params: CodecParams, pool: FramePool, before: Option<Picture>, behind: Option<Picture>, hasShown: bool
+}
+fn openVideoDecoder(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  return AnyDecoder.steps<ToyVideoDecoder>(
+    o.alloc, {
+    .params = o.params.share(), .pool = FramePool.new(), .before = .None, .behind = .None, .hasShown = true
+  }
+  )
+}
+
+owned struct Rows {
+  packet: Packet, writer: PictureWriter, before: Option<Picture>, behind: Option<Picture>, width: u32, height: u32, count: u32
+}
+impl DecoderTask for Rows {
+  fn run(self: &mut Self, env: &Env) -> Result<void, Error> {
+    const data = self.packet.bytes()
+    const w = env.waiter()
+    var at = HEADER
+    for (var y: u32 = 0; y < self.height; y++) {
+      for (var i: u32 = 0; i < self.count; i++) {
+        if (!hasRow(i, y)) continue
+        const width = widthOf(i, self.width)
+        const row: usize = i == 0 ? y : y / 2
+        const from = sourceRow(y, self.height)
+        const fromRow: usize = i == 0 ? from : from / 2
+        var guess: [256]u8 = {}
+        const g = guess[..width]
+        // The chroma of rows 2k and 2k + 1 is there with the first of them.
+        if let .Some(b) = &self.before {
+          const p = try orDamage(b.plane<u8>(i, from + 2, w))
+          if let .Some(e) = &self.behind {
+            const q = try orDamage(e.plane<u8>(i, from + 2, w))
+            predict(.Some(p.row(fromRow)), .Some(q.row(fromRow)), g)
+          } else predict(.Some(p.row(fromRow)), .None, g)
+        } else if (y >= 2) {
+          const own = try orDamage(self.writer.planeAsIs<u8>(i))
+          predict(.Some(own.row(i == 0 ? y - 2 : y / 2 - 1)), .None, g)
+        }
+        var to = match self.writer.plane<u8>(i) { .Some(p) => p, .None => { return .Err(.InvalidData) }, }
+        const out = to.row(row)
+        for (var x: usize = 0; x < width; x++) {
+          out[x] = @cast<u8>((@cast<u32>(g[x]) + (@cast<u32>(data[at]) << 4 | data[at + 1])) & 255)
+          at += 2
+        }
+      }
+      self.writer.report(y + 1, w)
+    }
+    return .Ok()
+  }
+}
+fn orDamage<T>(p: Option<T>) -> Result<T, Error> { return match p { .Some(x) => .Ok(x), .None => .Err(.InvalidData), } }
+
+impl StepDecoder for ToyVideoDecoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn begin(self: &mut Self, env: &Env, packet: &Packet, out: &mut dyn StepSink) -> Result<void, Error> {
+    const d = packet.bytes()
+    if (d.len < HEADER || d[0] != START) return .Err(.InvalidData)
+    const width = d[2] | @cast<u32>(d[3]) << 7
+    const height = d[4] | @cast<u32>(d[5]) << 7
+    const format: PixelFormat = d[6] == 0 ? .Gray : .Yuv420p
+    var size: usize = 0
+    for (var i: u32 = 0; i < planeCount(format); i++) size += 2 * widthOf(i, width) * (i == 0 ? height : (height + 1) / 2)
+    if (width == 0 || height == 0 || width > MOST_WIDTH || d.len != HEADER + size || (d[1] & 3) == 0 || d[1] > 7) return .Err(.InvalidData)
+    const kind: PictureType = (d[1] & 3) == 1 ? .I : (d[1] & 3) == 2 ? .P : .B
+    self.params.width = width
+    self.params.height = height
+    self.params.pixelFormat = format
+    self.params.videoDelay = d[1] >> 2
+
+    var before: Option<Picture> = .None
+    var behind: Option<Picture> = .None
+    if (kind == PictureType.P) before = match &self.behind { .Some(p) => .Some(p.share()), .None => { return .Err(.InvalidData) }, }
+    if (kind == PictureType.B) {
+      before = match &self.before { .Some(p) => .Some(p.share()), .None => { return .Err(.InvalidData) }, }
+      behind = match &self.behind { .Some(p) => .Some(p.share()), .None => { return .Err(.InvalidData) }, }
+    }
+    // Blocks of 16 samples, as in most codecs.
+    const coded = @cast<u32>((width + 15) & ~15u32)
+    const rows = @cast<u32>((height + 15) & ~15u32)
+    var f = try self.pool.get(env.alloc, format, coded, rows)
+    f.crop = { .left = 0, .top = 0, .right = coded - width, .bottom = rows - height }
+    f.kind = kind
+    f.isKey = kind == PictureType.I
+    try setPictureProperties(&mut f, env.alloc, &self.params, .Some(packet))
+    const n = try Picture.start(env.alloc, f)
+    const picture = n.picture
+    const job: Rows = {
+      .packet = packet.share(), .writer = n.writer, .before = before, .behind = behind, .width = width, .height = height, .count = planeCount(format)
+    }
+    if (kind == PictureType.B || self.params.videoDelay == 0) try out.picture(picture.share())
+    if (kind != PictureType.B) {
+      try self.show(out)
+      self.before = take(&mut self.behind)
+      self.behind = .Some(picture)
+      self.hasShown = self.params.videoDelay == 0
+    }
+    return out.task(try AnyTask.new<Rows>(env.alloc, job))
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn StepSink) -> Result<void, Error> { return self.show(out) }
+  fn flush(self: &mut Self) {
+    self.before = .None
+    self.behind = .None
+    self.hasShown = true
+  }
+}
+impl ToyVideoDecoder {
+  fn show(self: &mut Self, out: &mut dyn StepSink) -> Result<void, Error> {
+    if (self.hasShown) return .Ok()
+    self.hasShown = true
+    if let .Some(p) = &self.behind { return out.picture(p.share()) }
+    return .Ok()
+  }
+}
+
+owned struct ToyParser { joiner: Joiner }
+fn openParser(a: SyncAllocRef, p: &CodecParams) -> Result<AnyParser, Error> { return AnyParser.new<ToyParser>(a, { .joiner = Joiner.new(a) }) }
+impl Parser for ToyParser {
+  fn parse<'a>(self: &'a mut Self, a: SyncAllocRef, s: &mut ParserState, params: &mut CodecParams, data: &'a [u8]) -> Result<Parsed<'a>, Error> {
+    var next: Option<i32> = .None
+    var used: i32 = @cast<i32>(data.len)
+    if (!s.isWhole) {
+      for (var i: usize = 0; i < data.len; i++) {
+        if (data[i] != START) continue
+        if (self.joiner.isFound) {
+          next = .Some(@cast<i32>(i))
+          used = @cast<i32>(i)
+          self.joiner.isFound = false
+          break
+        }
+        self.joiner.isFound = true
+      }
+    }
+    const frame: Option<&[u8]> = s.isWhole ? .Some(data) : try self.joiner.join(next, data)
+    if let .Some(f) = frame {
+      if (f.len > 1) {
+        s.kind = f[1] & 3
+        s.isKey = .Some((f[1] & 3) == 1)
+        // The driver needs it for the times of the first packets, before a decoder has seen any.
+        params.videoDelay = f[1] >> 2 & 1
+      }
+      return .Ok({ .used = used, .frame = f })
+    }
+    return .Ok({ .used = used, .frame = {} })
+  }
+}
+
+// Sound ------------------------------------------------------------------------------------------------------------------------------
+// The planes of the frame one behind the other, 64 samples of each channel.
+const CHUNK: u32 = 64
+owned struct ToySound { params: CodecParams }
+fn openSoundEncoder(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> {
+  var s: ToySound = { .params = o.params.share() }
+  s.params.frameSize = CHUNK
+  return AnyEncoder.new<ToySound>(o.alloc, s)
+}
+impl Encoder for ToySound {
+  fn params(self: &Self) -> &CodecParams { return &self.params }
+  fn encode(self: &mut Self, env: &Env, f: &Frame, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const s = match f { .Audio(s) => s, _ => { return .Err(.InvalidArgument) }, }
+    const size: usize = s.samples * 2
+    var p = try Packet.new(env.alloc, size * s.planeCount())
+    if let .Some(to) = p.data.bytesMut() {
+      for (var i: u32 = 0; i < s.planeCount(); i++) copyBytes(to[i * size..][..size], s.plane(i)[..size])
+    }
+    return out.packet(p)
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> { return .Ok() }
+}
+fn openSoundDecoder(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  var s: ToySound = { .params = o.params.share() }
+  s.params.sampleFormat = .S16p
+  return AnyDecoder.new<ToySound>(o.alloc, s)
+}
+impl Decoder for ToySound {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, data: &[u8], out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const channels = self.params.layout.channels
+    if (channels == 0 || data.len % (channels * 2) != 0) return .Err(.InvalidData)
+    const size: usize = data.len / channels
+    var f = try AudioFrame.new(env.alloc, .S16p, self.params.layout, self.params.sampleRate, @cast<u32>(size / 2))
+    for (var i: u32 = 0; i < channels; i++) { if let .Some(to) = f.planeMut(i) { copyBytes(to, data[i * size..][..size]) } }
+    try out.frame(.Audio(f))
+    return .Ok(data.len)
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn flush(self: &mut Self) {}
+}
+
+// The container ----------------------------------------------------------------------------------------------------------------------
+const VIDEO: CodecId = .Mpeg4
+const SOUND: CodecId = .Alac
+const COVER: CodecId = .Png
+
+fn text(w: &mut Writer, t: Option<&[u8]>) {
+  const s: &[u8] = t |> Option.unwrapOr("")
+  w.byte(@cast<u32>(s.len))
+  w.write(s)
+}
+owned struct Text { bytes: [255]u8, len: usize }
+fn readText(io: &mut Reader) -> Text {
+  var t: Text = { {}, 0 }
+  const n: usize = io.byte()
+  t.len = io.read(t.bytes[..n])
+  return t
+}
+
+owned struct ToyMuxer { _none: u8 }
+fn openMuxer(o: &mut MuxerOpening) -> Result<AnyMuxer, Error> {
+  const all = o.file.streams.asSlice()
+  for (var i: usize = 0; i < all.len; i++) {
+    const c = all[i].params.codec
+    if (c != VIDEO && c != SOUND && c != COVER) return .Err(.InvalidArgument)
+  }
+  return AnyMuxer.new<ToyMuxer>(o.alloc, { 0 })
+}
+impl Muxer for ToyMuxer {
+  fn begin(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    out.write("TOYFILE1")
+    text(out, file.metadata.get("title"))
+    const chapters = file.chapters.asSlice()
+    out.byte(@cast<u32>(chapters.len))
+    for (var i: usize = 0; i < chapters.len; i++) {
+      out.le32(@cast<u32>(chapters[i].timeUnit.den))
+      out.le64(@cast<u64>(chapters[i].start))
+      out.le64(@cast<u64>(chapters[i].end |> Option.unwrapOr(chapters[i].start)))
+      text(out, chapters[i].metadata.get("title"))
+    }
+    const all = file.streams.asSlice()
+    out.byte(@cast<u32>(all.len))
+    for (var i: usize = 0; i < all.len; i++) {
+      const p = &all[i].params
+      out.byte(p.codec == VIDEO ? 0u32 : p.codec == SOUND ? 1u32 : 2u32)
+      out.le32(@cast<u32>(all[i].timeUnit.num))
+      out.le32(@cast<u32>(all[i].timeUnit.den))
+      out.le32(all[i].disposition)
+      text(out, all[i].metadata.get("language"))
+      out.le32(p.sampleRate)
+      out.byte(p.layout.channels)
+    }
+    return .Ok()
+  }
+  fn packet(self: &mut Self, env: &Env, file: &Container, p: &Packet, out: &mut Writer) -> Result<void, Error> {
+    const pts = match p.pts { .Some(t) => t, .None => { return .Err(.InvalidArgument) }, }
+    out.byte('P')
+    out.byte(p.stream)
+    out.byte(p.flags & PACKET_KEY)
+    out.le64(@cast<u64>(pts))
+    out.le32(@cast<u32>(p.duration))
+    const side = p.side.get(.SkipSamples) |> Option.unwrapOr("")
+    out.byte(@cast<u32>(side.len))
+    out.write(side)
+    out.le32(@cast<u32>(p.data.len()))
+    out.write(p.bytes())
+    return .Ok()
+  }
+  fn end(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    out.byte('E')
+    return .Ok()
+  }
+}
+
+/// It gives the video in pieces of `piece` bytes, as a transport stream does.
+owned struct ToyDemuxer { piece: i32, left: u32, stream: u32 }
+const DEMUXER_OPTIONS: [1]OptionDesc = {
+  { .name = "piece", .kind = .Int, .usual = .Number(97), .min = 1.0, .max = 100000.0 }
+}
+fn probeToy(p: &Probing) -> u32 {
+  const magic: &[u8] = "TOYFILE1"
+  if (p.head.len < 8) return 0
+  for (var i: usize = 0; i < 8; i++) if (p.head[i] != magic[i]) return 0
+  return 100
+}
+fn openDemuxer(env: &Env, io: &mut Reader, o: &mut FileOpening) -> Result<AnyDemuxer, Error> {
+  const a = env.alloc
+  var d: ToyDemuxer = { .piece = 0, .left = 0, .stream = 0 }
+  try setDefaults(a, &mut d, DEMUXER_OPTIONS[..])
+  try setGiven(a, &mut d, DEMUXER_OPTIONS[..], o.options)
+  io.skip(8)
+  const title = readText(io)
+  if (title.len != 0) try o.file.metadata.set(a, "title", title.bytes[..title.len], 0)
+  const chapters = io.byte()
+  for (var i: u32 = 0; i < chapters; i++) {
+    const den = @cast<i32>(io.le32())
+    const start = @cast<i64>(io.le64())
+    const end = @cast<i64>(io.le64())
+    const name = readText(io)
+    if (den <= 0) return .Err(.InvalidData)
+    try o.file.addChapter(a, i, { 1, den }, start, .Some(end), name.bytes[..name.len])
+  }
+  const count = io.byte()
+  for (var i: u32 = 0; i < count; i++) {
+    const kind = io.byte()
+    var p = CodecParams.new(kind == 0 ? VIDEO : kind == 1 ? SOUND : COVER)
+    const num = @cast<i32>(io.le32())
+    const unit: Rational = { num, @cast<i32>(io.le32()) }
+    if (unit.num <= 0 || unit.den <= 0 || kind > 2) return .Err(.InvalidData)
+    const disposition = io.le32()
+    const language = readText(io)
+    p.sampleRate = io.le32()
+    const channels = io.byte()
+    if (channels > 0) p.layout = ChannelLayout.usual(channels)
+    var s = Stream.new(p, unit)
+    s.disposition = disposition
+    if (language.len != 0) try s.metadata.set(a, "language", language.bytes[..language.len], 0)
+    if (kind == 0) s.parsing = .Full
+    _ = try o.file.add(s)
+  }
+  try io.check()
+  // The cover can be anywhere. `next` leaves it out, and the driver gives it before everything else, also after a seek.
+  const start = io.position()
+  for (var i: u32 = 0; i < count; i++) {
+    if ((o.file.stream(i).disposition & DISPOSITION_ATTACHED_PICTURE) == 0) continue
+    while let .Some(p) = try d.whole(env, o.file, io) {
+      io.skip(d.left)
+      if (p.stream != i) continue
+      o.file.stream(i).picture = .Some(p)
+      break
+    }
+    io.seek(start)
+  }
+  d.left = 0
+  return AnyDemuxer.new<ToyDemuxer>(a, d)
+}
+impl ToyDemuxer {
+  fn whole(self: &mut Self, env: &Env, file: &Container, io: &mut Reader) -> Result<Option<Packet>, Error> {
+    const at = io.position()
+    const mark = io.byte()
+    if (mark == 'E' || io.isEnd()) return .Ok(.None)
+    const stream = io.byte()
+    if (mark != 'P' || stream >= file.streams.len()) return .Err(.InvalidData)
+    const flags = io.byte()
+    const pts = @cast<i64>(io.le64())
+    const duration = io.le32()
+    var side: [255]u8 = {}
+    const length: usize = io.byte()
+    const n = io.read(side[..length])
+    const size = io.le32()
+    try io.check()
+    const isVideo = file.streams.asSlice()[stream].params.codec == VIDEO
+    const piece = @cast<u32>(self.piece)
+    const now = isVideo && size > piece ? piece : size
+    var p = try io.packet(env.alloc, now)
+    self.left = size - now
+    self.stream = stream
+    p.stream = stream
+    p.flags = isVideo ? 0 : flags
+    p.pts = .Some(pts)
+    p.position = .Some(at)
+    if (!isVideo) p.duration = duration
+    if (n != 0) try p.side.setBytes(env.alloc, .SkipSamples, side[..n])
+    return .Ok(.Some(p))
+  }
+}
+impl Demuxer for ToyDemuxer {
+  fn next(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader) -> Result<Option<Packet>, Error> {
+    if (self.left == 0) {
+      while let .Some(p) = try self.whole(env, file, io) {
+        if ((file.streams.asSlice()[p.stream].disposition & DISPOSITION_ATTACHED_PICTURE) == 0) return .Ok(.Some(p))
+      }
+      return .Ok(.None)
+    }
+    const now = self.left < @cast<u32>(self.piece) ? self.left : @cast<u32>(self.piece)
+    var p = try io.packet(env.alloc, now)
+    self.left -= now
+    p.stream = self.stream
+    p.position = .None
+    return .Ok(.Some(p))
+  }
+  fn seek(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader, stream: u32, time: i64, mode: SeekMode) -> Result<Option<i64>, Error> {
+    // The driver goes to a packet of its index, so what is left of the last one does not matter any more.
+    self.left = 0
+    return .Err(.NotSeekable)
+  }
+}
+
+const FORMATS: [2]PixelFormat = { .Gray, .Yuv420p }
+const SAMPLES: [1]SampleFormat = { .S16p }
+const PARSED: [1]CodecId = { .Mpeg4 }
+const DECODERS: [2]DecoderDesc = {
+  {
+    .name = "toyvideo", .codec = .Mpeg4, .flags = DECODER_DELAY | DECODER_EXPORTS_CROPPING, .filters = "", .open = openVideoDecoder
+  },
+  { .name = "toysound", .codec = .Alac, .filters = "", .open = openSoundDecoder },
+}
+const ENCODERS: [2]EncoderDesc = {
+  {
+    .name = "toyvideo", .codec = .Mpeg4, .flags = ENCODER_DELAY, .options = VIDEO_OPTIONS[..], .pixelFormats = FORMATS[..], .open = openVideoEncoder
+  }, {
+    .name = "toysound", .codec = .Alac, .sampleFormats = SAMPLES[..], .open = openSoundEncoder
+  },
+}
+const PARSERS: [1]ParserDesc = { { .codecs = PARSED[..], .open = openParser } }
+const DEMUXERS: [1]DemuxerDesc = {
+  {
+    .name = "toy", .flags = DEMUXER_GENERIC_INDEX, .options = DEMUXER_OPTIONS[..], .extensions = "toy", .probe = .Some(probeToy),
+    .open = openDemuxer
+  },
+}
+const MUXERS: [1]MuxerDesc = {
+  {
+    .name = "toy", .extensions = "toy", .audioCodec = .Alac, .videoCodec = .Mpeg4, .subtitleCodec = .None, .open = openMuxer
+  },
+}
+const SETS: [1]ComponentSet = {
+  {
+    .demuxers = DEMUXERS[..], .muxers = MUXERS[..], .decoders = DECODERS[..], .encoders = ENCODERS[..], .parsers = PARSERS[..]
+  },
+}
+pub fn toys() -> &'static [ComponentSet] { return SETS[..] }

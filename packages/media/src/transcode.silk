@@ -22,9 +22,9 @@
 //! From one file to another, with the packets as they are or decoded and encoded again: the core of the command line.
 import av_codec { checkEncoder, Decoding, Encoding }
 import av_core {
-  CodecId, codecInfo, CodecParams, ComponentSet, Container, DecodeSettings, DEMUXER_NO_TIMES, DEMUXER_TIME_JUMPS, DemuxerDesc, Dictionary, Discard,
-  EncoderDesc, EncodeSettings, Env, Error, Fifo, findDecoder, findEncoder, Frame, FrameSink, Input, MediaKind, MUXER_GLOBAL_HEADER, MuxerDesc, noMemory,
-  Output, Packet, PacketSink, Rational, SampleFormat, Stream, VideoFrame
+  bytesPerSample, CodecId, codecInfo, CodecParams, ComponentSet, Container, DecodeSettings, DEMUXER_NO_TIMES, DEMUXER_TIME_JUMPS, DemuxerDesc, Dictionary, Discard,
+  EncoderDesc, ENCODER_VARIABLE_FRAME_SIZE, EncodeSettings, Env, Error, Fifo, findDecoder, findEncoder, Frame, FrameSink, Input, MediaKind, MUXER_GLOBAL_HEADER, MuxerDesc, noMemory,
+  Output, Packet, PacketSink, pixelInfo, Rational, SampleFormat, Stream, VideoFrame
 }
 import av_demux { Demuxing, DemuxSettings, findFormat, findStreamInfo, Found }
 import av_mux { Muxing, MuxSettings }
@@ -34,6 +34,7 @@ import decoded_times { DecodedTimes, guessLayout }
 import frame_rate { FrameRate, guessRate, PictureSink, usualMethod }
 import input_times { InputTimes }
 import output_times { OutputTimes }
+import sample_fifo { SampleFifo }
 import std.collections.vec { Vec }
 
 /// What happens to the streams of one kind.
@@ -79,6 +80,8 @@ owned struct Route {
   decoded: DecodedTimes,
   rate: FrameRate,
   encoding: Option<Encoding>,
+  /// For an encoder that wants the same number of samples each time.
+  samples: Option<SampleFifo>,
   times: OutputTimes,
   /// The stream for the muxer, when it is known.
   stream: Option<Stream>,
@@ -138,9 +141,15 @@ impl Route {
           p.sampleFormat = s.format
           p.sampleRate = s.sampleRate
           p.layout = s.layout
+          if ((d.flags & ENCODER_VARIABLE_FRAME_SIZE) == 0) p.frameSize = s.samples
         }
       }
-      p.sampleFormat = soundFormat(d, p.sampleFormat)
+      const format = soundFormat(d, p.sampleFormat)
+      // A conversion leaves nothing of what the decoder said.
+      if (format != p.sampleFormat) p.bitsPerRawSample = 0
+      p.sampleFormat = format
+      const most = bytesPerSample(format) * 8
+      if (p.bitsPerRawSample > most) p.bitsPerRawSample = most
       unit = { 1, @cast<i32>(p.sampleRate) }
     } else {
       p.width = known.width
@@ -154,7 +163,15 @@ impl Route {
           p.pixelFormat = v.format
           p.color = v.color
           aspect = v.sampleAspect
+          p.fieldOrder = .Progressive
+          if (v.isInterlaced) {
+            if (d.codec == CodecId.Mjpeg) p.fieldOrder = v.isTopFieldFirst ? .TopTop : .BottomBottom
+            else p.fieldOrder = v.isTopFieldFirst ? .TopBottom : .BottomTop
+          }
         }
+      }
+      if let .Some(i) = pixelInfo(p.pixelFormat) {
+        if (p.bitsPerRawSample > i.components[0].depth) p.bitsPerRawSample = i.components[0].depth
       }
       unit = self.rate.timeUnit()
       p.sampleAspect = .Some(aspect)
@@ -165,12 +182,14 @@ impl Route {
     settings.isBitexact = isBitexact
     settings.hasGlobalHeader = (m.flags & MUXER_GLOBAL_HEADER) != 0
     var none = Dictionary.new()
-    var e = try Encoding.new(env.alloc, d, &p, settings, false, &mut none)
+    var e = try Encoding.new(env.alloc, d, &p, settings, true, &mut none)
     var s = newStream(e.params().share(), unit)
     s.averageRate = self.rate.rate()
     s.sampleAspect = aspect
     self.stream = .Some(s)
     self.unit = unit
+    const size = e.params().frameSize
+    if (self.kind == MediaKind.Audio && size != 0) self.samples = .Some(SampleFifo.new(env.alloc, size))
     self.encoding = .Some(e)
     return .Ok()
   }
@@ -182,10 +201,17 @@ impl Route {
       if (!isOpen) try self.open(env, .Some(&f), m, isBitexact)
       if let .Some(e) = &mut self.encoding {
         var out: Packets = { &mut self.packets }
-        // TODO(port): `-ar`, `-ac` and frames of the size that the encoder wants, with a filter graph.
+        // TODO(port): `-ar`, `-ac` and a sound that changes, with a filter graph.
         if let .Audio(s) = &f {
-          const converted: Frame = .Audio(try convertFrame(env.alloc, s, e.params().sampleFormat))
-          try e.frame(env, &converted, &mut out)
+          if (s.sampleRate != e.params().sampleRate || s.layout.channels != e.params().layout.channels) return .Err(.PatchWelcome)
+          const converted = try convertFrame(env.alloc, s, e.params().sampleFormat)
+          if let .Some(q) = &mut self.samples {
+            try q.push(converted)
+            try encodeQueued(env, q, e, false, &mut out)
+          } else {
+            const any: Frame = .Audio(converted)
+            try e.frame(env, &any, &mut out)
+          }
         } else try e.frame(env, &f, &mut out)
       }
     }
@@ -194,6 +220,7 @@ impl Route {
       if (!isOpen) try self.open(env, .None, m, isBitexact)
       if let .Some(e) = &mut self.encoding {
         var out: Packets = { &mut self.packets }
+        if let .Some(q) = &mut self.samples { try encodeQueued(env, q, e, true, &mut out) }
         try e.drain(env, &mut out)
       }
     }
@@ -247,6 +274,14 @@ impl Route {
     const isEnd = match p { .Some(_) => false, .None => true, }
     return self.encode(env, &mut ready, isEnd, m, isBitexact)
   }
+}
+
+fn encodeQueued(env: &Env, q: &mut SampleFifo, e: &mut Encoding, isEnd: bool, out: &mut dyn PacketSink) -> Result<void, Error> {
+  while let .Some(s) = try q.pop(isEnd) {
+    const f: Frame = .Audio(s)
+    try e.frame(env, &f, out)
+  }
+  return .Ok()
 }
 
 /// The format itself when the encoder has it, and else its first one.
@@ -320,7 +355,7 @@ fn newRoute(env: &Env, sets: &'static [ComponentSet], j: &Job, file: &Demuxing, 
   const encoder = try encoderFor(sets, j.muxer, t, kind)
   var r: Route = {
     .source = at, .kind = kind, .encoder = encoder, .decoding = .None, .decoded = DecodedTimes.new(s, (flags & DEMUXER_NO_TIMES) != 0),
-    .rate = FrameRate.new(usualMethod(j.muxer, file.streamCount() == 1), guessRate(s)), .encoding = .None, .times = OutputTimes.new(), .stream = .None,
+    .rate = FrameRate.new(usualMethod(j.muxer, file.streamCount() == 1), guessRate(s)), .encoding = .None, .samples = .None, .times = OutputTimes.new(), .stream = .None,
     .packets = Fifo<Packet>.new(env.alloc), .unit = s.timeUnit,
   }
   if let .None = encoder {
