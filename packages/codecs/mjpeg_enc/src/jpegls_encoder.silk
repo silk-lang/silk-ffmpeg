@@ -1,0 +1,322 @@
+/*
+ * JPEG-LS encoder
+ * Copyright (c) 2003 Michael Niedermayer
+ * Copyright (c) 2006 Konstantin Shishkov
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/jpeglsenc.c (FFmpeg 9.1).
+//! The encoder of JPEG-LS, without a loss or with an error of 1 or 2.
+import av_bits { BigEndian, BitWriter, BitWriterState, putRiceJpegls }
+import av_core {
+  AnyEncoder, CodecParams, Encoder, ENCODER_FRAME_DURATION, EncoderDesc, EncoderOpening, Env, Error, Frame, median3, noMemory, OptionDesc, Packet,
+  PacketSink, PixelFormat, setOptions, VideoFrame
+}
+import av_mjpeg { JpegLsState, LOG2_RUN }
+import lossless_encoder { packetOf }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+
+[[zeroable]]
+struct Options { pred: i32 }
+
+/// `JPEGLSContext`.
+owned struct JpegLsEncoder {
+  params: CodecParams,
+  near: u32,
+  count: u32,
+  state: JpegLsState,
+  bits: Vec<u8>,
+  scan: Vec<u8>,
+  /// The row above as the decoder has it.
+  above8: Vec<u8>,
+  above16: Vec<u16>,
+}
+
+/// `encode_jpegls_init`.
+fn open(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> {
+  const a = o.alloc.asAllocRef()
+  var options: Options = {}
+  try setOptions<Options>(o.alloc, &mut options, OPTIONS[..], o.options)
+  var p = o.params.share()
+  p.extradata = .None
+  if (p.width > 65535 || p.height > 65535) return .Err(.InvalidArgument)
+  const isDeep = p.pixelFormat == .Gray16le
+  const count: u32 = isDeep || p.pixelFormat == .Gray ? 1 : 3
+  if (@cast<u64>(p.width) * p.height > (0x7FFFFFFFu64 - 16384) / 4 / count) return .Err(.InvalidArgument)
+  const size: usize = p.width * count
+  var above8 = Vec<u8>.new(a)
+  var above16 = Vec<u16>.new(a)
+  if (isDeep) _ = try (above16.pushRepeated(0u16, size) |> Result.mapErr(noMemory))
+  else _ = try (above8.pushRepeated(0u8, size) |> Result.mapErr(noMemory))
+  return AnyEncoder.new<JpegLsEncoder>(o.alloc, {
+    .params = p, .near = @cast<u32>(options.pred), .count = count, .state = {}, .bits = Vec<u8>.new(a), .scan = Vec<u8>.new(a), .above8 = above8,
+    .above16 = above16,
+  })
+}
+
+[[gnu::always_inline]]
+fn size(v: i32) -> i32 { return v < 0 ? -v : v }
+[[gnu::always_inline]]
+fn clip(v: i32, high: i32) -> i32 { return v < 0 ? 0 : v > high ? high : v }
+
+/// `ls_encode_regular`.
+[[gnu::always_inline]]
+fn putRegular(s: &mut JpegLsState, w: &mut BitWriter<BigEndian>, q: usize, given: i32) {
+  var k: u32 = 0
+  while (s.n[q] << k < s.a[q]) k++
+  const isTurned = s.near == 0 && k == 0 && 2 * s.b[q] <= -s.n[q] ? 1 : 0
+  var e = given < 0 ? given + s.range : given
+  var v = 0
+  if (e >= (s.range + 1) >> 1) {
+    e -= s.range
+    v = 2 * size(e) - 1 - isTurned
+  } else v = 2 * e + isTurned
+  putRiceJpegls(w, @cast<u32>(v), k, @cast<u32>(s.limit), @cast<u32>(s.qbpp))
+  _ = s.update(q, e)
+}
+
+/// `ls_encode_runterm`.
+fn putRunEnd(s: &mut JpegLsState, w: &mut BitWriter<BigEndian>, kind: i32, e: i32, taken: i32) {
+  const q: usize = @cast<usize>(365 + kind)
+  const most = s.a[q] + (kind != 0 ? s.n[q] >> 1 : 0)
+  var k: u32 = 0
+  while (s.n[q] << k < most) k++
+  const isTurned = k == 0 && e != 0 && 2 * s.b[q] < s.n[q] ? 1 : 0
+  const v = e < 0 ? -(2 * e) - 1 - kind + isTurned : 2 * e - kind - isTurned
+  putRiceJpegls(w, @cast<u32>(v), k, @cast<u32>(s.limit - taken - 1), @cast<u32>(s.qbpp))
+  if (e < 0) s.b[q]++
+  s.a[q] += (v + 1 - kind) >> 1
+  s.count(q)
+}
+
+/// `ls_encode_run`.
+fn putRun(s: &mut JpegLsState, w: &mut BitWriter<BigEndian>, given: i32, component: usize, goesOn: bool) {
+  var run = given
+  var at = s.runIndex[component]
+  while (run >= 1i32 << LOG2_RUN[at]) {
+    w.put(1, 1)
+    run -= 1i32 << LOG2_RUN[at]
+    if (at < 31) at++
+  }
+  s.runIndex[component] = at
+  if (goesOn) w.put(1u32 + LOG2_RUN[at], @cast<u64>(run))
+  else if (run != 0) w.put(1, 1)
+}
+
+/// The division of an error by the size of a step, rounded to the nearest.
+[[gnu::always_inline]]
+fn steps(s: &JpegLsState, e: i32) -> i32 { return e > 0 ? (s.near + e) / s.twoNear : -(s.near - e) / s.twoNear }
+
+/// `ls_encode_line`: `row` and `above` start with the first sample of the component, and every `step`th one is of it. Turns `above` into this
+/// row.
+fn putLine<P>(s: &mut JpegLsState, w: &mut BitWriter<BigEndian>, above: &mut [P], row: &[P], lastCorner: i32, step: usize, component: usize) {
+  const width = row.len
+  var x: usize = 0
+  var a: i32 = above[0]
+  var c = lastCorner
+  while (x < width) {
+    var b: i32 = above[x]
+    const d: i32 = x + step >= width ? b : above[x + step]
+    const d0 = d - b
+    const d1 = b - c
+    const d2 = c - a
+    if (size(d0) <= s.near && size(d1) <= s.near && size(d2) <= s.near) {
+      const from = a
+      var run = 0
+      while (x < width && size(row[x] - from) <= s.near) {
+        run++
+        above[x] = @cast<P>(a)
+        x += step
+      }
+      putRun(s, w, run, component, x < width)
+      if (x >= width) return
+      b = above[x]
+      const kind = size(a - b) <= s.near ? 1 : 0
+      const guess = kind != 0 ? a : b
+      var e: i32 = row[x] - guess
+      if (kind == 0 && a > b) e = -e
+      if (s.near != 0) {
+        e = steps(s, e)
+        a = clip(kind != 0 || b >= a ? guess + e * s.twoNear : guess - e * s.twoNear, s.maxval)
+      } else a = row[x]
+      above[x] = @cast<P>(a)
+      if (e < 0) e += s.range
+      if (e >= (s.range + 1) >> 1) e -= s.range
+      putRunEnd(s, w, kind, e, LOG2_RUN[s.runIndex[component]])
+      if (s.runIndex[component] > 0) s.runIndex[component]--
+    } else {
+      const context = s.quantize(d0) * 81 + s.quantize(d1) * 9 + s.quantize(d2)
+      const isNegative = context < 0
+      const q = @cast<usize>(isNegative ? -context : context)
+      const middle = median3(a, a + b - c, b)
+      const guess = clip(isNegative ? middle - s.c[q] : middle + s.c[q], s.maxval)
+      var e: i32 = isNegative ? guess - row[x] : row[x] - guess
+      if (s.near != 0) {
+        e = steps(s, e)
+        a = clip(isNegative ? guess - e * s.twoNear : guess + e * s.twoNear, s.maxval)
+      } else a = row[x]
+      above[x] = @cast<P>(a)
+      putRegular(s, w, q, e)
+    }
+    c = b
+    x += step
+  }
+}
+
+impl JpegLsEncoder {
+  /// The rows of `encode_picture_ls`.
+  fn putRows(self: &mut Self, f: &VideoFrame) -> Result<usize, Error> {
+    const width: usize = self.params.width
+    const count: usize = self.count
+    const isTurned = self.params.pixelFormat == .Bgr24
+    const isDeep = self.params.pixelFormat == .Gray16le
+    var corners: [3]i32 = {}
+    var state: Option<BitWriterState> = .None
+    var at: usize = 0
+    // A sample needs `limit` bits at most, and that is 64 for the deepest.
+    const most = width * count * 8 + 64
+    for (var y: usize = 0; y < self.params.height; y++) {
+      const needed = at + most
+      const have = self.bits.len()
+      if (needed > have) _ = try (self.bits.pushRepeated(0u8, needed + needed / 2 - have) |> Result.mapErr(noMemory))
+      const room = self.bits.asMutSlice()
+      var w = match state {
+        .Some(s) => BitWriter<BigEndian>.resume(s, room), .None => BitWriter<BigEndian>.new(room),
+      }
+      if (isDeep) {
+        const above = self.above16.asMutSlice()
+        const corner: i32 = above[0]
+        if let .Some(p) = f.plane<u16>(0) {
+          putLine<u16>(&mut self.state, &mut w, above, p.row(y)[..width], corners[0], 1, 0)
+        }
+        corners[0] = corner
+      } else {
+        const row = f.row(0, @cast<u32>(y))[..width * count]
+        const above = self.above8.asMutSlice()
+        for (var k: usize = 0; k < count; k++) {
+          const i = isTurned ? 2 - k : k
+          const corner: i32 = above[i]
+          putLine<u8>(&mut self.state, &mut w, above[i..], row[i..], corners[i], count, i)
+          corners[i] = corner
+        }
+      }
+      at = w.bytesUp()
+      state = .Some(w.state())
+      if (y + 1 == self.params.height) {
+        const n = w.count()
+        w.put(16, 0)
+        w.flush()
+        return .Ok(n)
+      }
+    }
+    return .Ok(0)
+  }
+
+  /// `encode_picture_ls`.
+  fn picture(self: &mut Self, a: SyncAllocRef, f: &VideoFrame) -> Result<Packet, Error> {
+    const isDeep = self.params.pixelFormat == .Gray16le
+    self.state = {}
+    self.state.near = @cast<i32>(self.near)
+    self.state.bpp = isDeep ? 16 : 8
+    self.state.setParameters(false)
+    self.state.start()
+    for (var i: usize = 0; i < self.above8.len(); i++) self.above8.asMutSlice()[i] = 0
+    for (var i: usize = 0; i < self.above16.len(); i++) self.above16.asMutSlice()[i] = 0
+    const end = try self.putRows(f)
+
+    // A byte of ones is followed by one with 7 bits.
+    const bits = self.bits.asSlice()
+    self.scan.clear()
+    _ = try (self.scan.reserve(end / 7 + 8) |> Result.mapErr(noMemory))
+    for (var at: usize = 0; at < end;) {
+      const w = @cast<u32>(bits[at >> 3]) << 8 | bits[(at >> 3) + 1]
+      const v = @cast<u8>(w >> (8 - @cast<u32>(at & 7)))
+      _ = self.scan.push(v)
+      at += 8
+      if (v != 0xFF) continue
+      const u = @cast<u32>(bits[at >> 3]) << 8 | bits[(at >> 3) + 1]
+      _ = self.scan.push(@cast<u8>((u >> (8 - @cast<u32>(at & 7)) & 0xFF) >> 1))
+      at += 7
+    }
+
+    var h: [40]u8 = {}
+    const n = self.header(&mut h)
+    return packetOf(a, h[..n], self.scan.asSlice(), f)
+  }
+
+  /// The markers SOI, SOF55 and SOS. Only the standard parameters are used, so there is never an LSE.
+  fn header(self: &Self, h: &mut [40]u8) -> usize {
+    const n: usize = self.count
+    const start: [12]u8 = {
+      0xFF, 0xD8, 0xFF, 0xF7, 0, @cast<u8>(8 + 3 * n), @cast<u8>(self.state.bpp), @cast<u8>(self.params.height >> 8), @cast<u8>(self.params.height),
+      @cast<u8>(self.params.width >> 8), @cast<u8>(self.params.width), @cast<u8>(n),
+    }
+    for (var i: usize = 0; i < 12; i++) h[i] = start[i]
+    var at: usize = 12
+    for (var i: usize = 1; i <= n; i++) {
+      h[at] = @cast<u8>(i)
+      h[at + 1] = 0x11
+      at += 3
+    }
+    h[at] = 0xFF
+    h[at + 1] = 0xDA
+    h[at + 3] = @cast<u8>(6 + 2 * n)
+    h[at + 4] = @cast<u8>(n)
+    at += 5
+    for (var i: usize = 1; i <= n; i++) {
+      h[at] = @cast<u8>(i)
+      at += 2
+    }
+    h[at] = @cast<u8>(self.near)
+    h[at + 1] = n > 1 ? 1 : 0
+    return at + 3
+  }
+}
+
+impl Encoder for JpegLsEncoder {
+  fn params(self: &Self) -> &CodecParams { return &self.params }
+
+  fn encode(self: &mut Self, env: &Env, f: &Frame, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const v: &VideoFrame = match f {
+      .Video(v) => v,
+      .Audio(_) | .Subtitle(_) => { return .Err(.InvalidArgument) },
+    }
+    return out.packet(try self.picture(env.alloc, v))
+  }
+
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> { return .Ok() }
+}
+
+const fn methodName(name: &'static [u8], value: i32) -> OptionDesc {
+  return { .name = name, .kind = .Constant, .usual = .Number(value), .unit = "pred" }
+}
+/// The names are FFmpeg's. What they choose is not a prediction: it is how far a sample may be off, 0, 1 or 2.
+const OPTIONS: [4]OptionDesc = {
+  {
+    .name = "pred", .help = "Prediction method", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 2.0, .unit = "pred"
+  },
+  methodName("left", 0),
+  methodName("plane", 1),
+  methodName("median", 2),
+}
+const FORMATS: [4]PixelFormat = { .Bgr24, .Rgb24, .Gray, .Gray16le }
+
+pub const JPEGLS_ENCODER: EncoderDesc = {
+  .name = "jpegls", .codec = .Jpegls, .license = 0, .flags = ENCODER_FRAME_DURATION, .options = OPTIONS[..], .pixelFormats = FORMATS[..], .open = open,
+}

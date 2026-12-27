@@ -1,0 +1,341 @@
+/*
+ * MJPEG decoder
+ * Copyright (c) 2000, 2001 Fabrice Bellard
+ * Copyright (c) 2003 Alex Beregszaszi
+ * Copyright (c) 2003-2004 Michael Niedermayer
+ *
+ * Support for external huffman table, various fixes (AVID workaround),
+ * aspecting, new decode_frame mechanism and apple mjpeg-b support
+ *                                  by Alex Beregszaszi
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of the scans of blocks in libavcodec/mjpegdec.c (FFmpeg 9.1).
+//! Scans of a picture that is made of blocks of 8 x 8 coefficients.
+import av_bits { BigEndian, BitReader, ByteReader, load, save, VlcEntry }
+import av_core { Buffer, clipI16, Error, pixelInfo }
+import context { JpegDecoder, JpegIdct, Target, targetOf }
+
+/// `mjpeg_decode_dc`.
+[[gnu::always_inline]]
+pub fn readDc(r: &mut BitReader<'static, BigEndian>, table: &[VlcEntry]) -> Result<i32, Error> {
+  const code = @cast<u32>(r.readVlc(table, 9, 2))
+  if (code > 16) return .Err(.InvalidData)
+  return .Ok(code != 0 ? r.readDifference(code) : 0)
+}
+
+/// `decode_block`.
+[[gnu::always_inline]]
+fn readBlock(
+  from: &mut BitReader<'static, BigEndian>, block: &mut [64]i16, dc: &[VlcEntry], ac: &[VlcEntry], quant: &[64]u16, scan: &[64]u8, last: &mut i32,
+) -> Result<void, Error> {
+  var r = *from
+  const v = (try readDc(&mut r, dc)) * quant[0] + *last
+  *last = v
+  block[0] = clipI16(v)
+  var i: u32 = 0
+  while (i < 63) {
+    // One load serves the code and the value: `GET_VLC` leaves 16 bits of it at least.
+    var cache = r.cache()
+    var entry = ac[cache >> 23]
+    if (entry.length < 0) {
+      r.skip(9)
+      cache = r.cache()
+      entry = ac[(cache >> @cast<u32>(32 + entry.length)) + @cast<u32>(entry.symbol)]
+    }
+    const code = @cast<u32>(entry.symbol)
+    i += code >> 4
+    const n = code & 15
+    r.skip(@cast<u32>(entry.length) + n)
+    if (n == 0) continue
+    cache <<= @cast<u32>(entry.length)
+    const sign = ~@cast<i32>(cache) >> 31
+    const level = (@cast<i32>((@cast<u32>(sign) ^ cache) >> (32 - n)) ^ sign) - sign
+    if (i > 63) return .Err(.InvalidData)
+    block[scan[i]] = @cast<i16>(level * quant[i])
+  }
+  *from = r
+  return .Ok()
+}
+
+/// `decode_block_progressive`: coefficients `ss` to `se` for the first time.
+fn readFirst(
+  r: &mut BitReader<'static, BigEndian>, block: &mut [64]i16, filled: &mut u8, ac: &[VlcEntry], quant: &[64]u16, scan: &[64]u8, ss: i32, se: i32, al: u32,
+  run: &mut i32,
+) -> Result<void, Error> {
+  if (*run != 0) {
+    *run -= 1
+    return .Ok()
+  }
+  var i = ss
+  while (true) {
+    const code = @cast<u32>(r.readVlc(ac, 9, 2))
+    const skipped = @cast<i32>(code >> 4)
+    const n = code & 15
+    if (n != 0) {
+      i += skipped
+      const level = r.readDifference(n)
+      if (i > se) return .Err(.InvalidData)
+      block[scan[i]] = @cast<i16>(level * (@cast<i32>(quant[i]) << al))
+      if (i == se) break
+    } else if (skipped == 15) {
+      i += 15
+      if (i >= se) return .Err(.InvalidData)
+    } else {
+      // The end of this block and of some that follow.
+      *run = (1i32 << @cast<u32>(skipped)) - 1
+      if (skipped != 0) *run += @cast<i32>(r.read(@cast<u32>(skipped)))
+      break
+    }
+    i++
+  }
+  if (i > *filled) *filled = @cast<u8>(i)
+  return .Ok()
+}
+
+/// `REFINE_BIT`: one more bit of a coefficient that is not 0.
+[[gnu::always_inline]]
+fn refineBit(r: &mut BitReader<'static, BigEndian>, v: &mut i16, quant: u16, al: u32) {
+  const sign = @cast<i32>(*v) >> 15
+  *v = @cast<i16>(*v + ((@cast<i32>(r.readBit()) * ((@cast<i32>(quant) ^ sign) - sign)) << al))
+}
+
+/// `ZERO_RUN`: goes over `skipped` coefficients that are 0 and refines the others on the way. Gives the place of the next one.
+fn passZeros(
+  r: &mut BitReader<'static, BigEndian>, block: &mut [64]i16, quant: &[64]u16, scan: &[64]u8, from: i32, last: i32, se: i32, al: u32, skipped: i32,
+) -> Result<i32, Error> {
+  var i = from
+  var left = skipped
+  for (; ; i++) {
+    if (i > last) {
+      i += left
+      if (i > se) return .Err(.InvalidData)
+      return .Ok(i)
+    }
+    const v = &mut block[scan[i]]
+    if (*v != 0) refineBit(r, v, quant[i], al)
+    else {
+      if (left == 0) return .Ok(i)
+      left--
+    }
+  }
+}
+
+/// `decode_block_refinement`: one more bit of the coefficients `ss` to `se`.
+fn readMore(
+  r: &mut BitReader<'static, BigEndian>, block: &mut [64]i16, filled: &mut u8, ac: &[VlcEntry], quant: &[64]u16, scan: &[64]u8, ss: i32, se: i32, al: u32,
+  run: &mut i32,
+) -> Result<void, Error> {
+  var i = ss
+  const last = se < *filled ? se : @cast<i32>(*filled)
+  if (*run != 0) *run -= 1
+  else {
+    for (; ; i++) {
+      const code = @cast<u32>(r.readVlc(ac, 9, 2))
+      const skipped = @cast<i32>(code >> 4)
+      if ((code & 15) != 0) {
+        const sign = @cast<i32>(r.readBit()) - 1
+        i = try passZeros(r, block, quant, scan, i, last, se, al, skipped)
+        block[scan[i]] = @cast<i16>(((@cast<i32>(quant[i]) << al) ^ sign) - sign)
+        if (i == se) {
+          if (i > *filled) *filled = @cast<u8>(i)
+          return .Ok()
+        }
+      } else if (skipped == 15) i = try passZeros(r, block, quant, scan, i, last, se, al, skipped)
+      else {
+        *run = (1i32 << @cast<u32>(skipped)) - 1
+        if (skipped != 0) *run += @cast<i32>(r.read(@cast<u32>(skipped)))
+        break
+      }
+    }
+    if (i > *filled) *filled = @cast<u8>(i)
+  }
+  for (; i <= last; i++) {
+    const v = &mut block[scan[i]]
+    if (*v != 0) refineBit(r, v, quant[i], al)
+  }
+  return .Ok()
+}
+
+/// The coefficients or the numbers of a component, in a buffer that nobody else has.
+fn partsOf<T>(b: &mut Option<Buffer>) -> &mut [T] {
+  if let .Some(all) = b {
+    if let .Some(bytes) = all.bytesMut() {
+      // SAFETY: a buffer is 64-byte aligned, and any bits are a value of these integers.
+      return unsafe { { .ptr = @cast<*T>(bytes.ptr), .len = bytes.len / Type.sizeOf<T>() } }
+    }
+  }
+  return {}
+}
+
+/// `idct_put` and `shift_output`.
+[[gnu::always_inline]]
+fn putBlock(idct: &JpegIdct, t: &mut Target, at: usize, stride: isize, block: &mut [64]i16, bits: i32, lowres: u32) {
+  match idct {
+    .Bytes(d) => (d.put)(t.bytes, at, stride, block),
+    .Words(d) => {
+      // SAFETY: planes of a buffer with 16 bits start at an even place.
+      const words: &mut [u16] = unsafe { { .ptr = @cast<*u16>(t.bytes.ptr), .len = t.bytes.len / 2 } }
+      const put = d.put
+      put(words, at / 2, stride / 2, block)
+    },
+  }
+  if ((bits & 7) != 0) shiftOutput(t, at, stride, bits, 8 >> lowres)
+}
+
+/// `shift_output`: samples with fewer bits than the format has.
+fn shiftOutput(t: &mut Target, at: usize, stride: isize, bits: i32, size: usize) {
+  for (var y: usize = 0; y < size; y++) {
+    const start = @cast<usize>(@cast<isize>(at) + @cast<isize>(y) * stride)
+    if (bits > 8) {
+      const row = t.bytes[start..][..2 * size]
+      for (var x: usize = 0; x < size; x++) {
+        const v = @cast<u32>(load<u16>(row[2 * x..])) << @cast<u32>(16 - bits)
+        save<u16>(row[2 * x..], @cast<u16>(v))
+      }
+    } else {
+      const row = t.bytes[start..][..size]
+      for (var x: usize = 0; x < size; x++) row[x] = @cast<u8>(@cast<u32>(row[x]) << @cast<u32>(8 - bits))
+    }
+  }
+}
+
+/// `mjpeg_decode_scan`: all blocks of a sequential picture, or the first coefficients of a progressive one.
+pub fn decodeScan(s: &mut JpegDecoder, r: &mut ByteReader) -> Result<void, Error> {
+  var t = match &mut s.picture {
+    .Some(f) => match targetOf(f) { .Some(t) => t, .None => { return .Err(.InvalidArgument) }, }, .None => { return .Err(.InvalidData) },
+  }
+  const info = match pixelInfo(s.params.pixelFormat) { .Some(i) => i, .None => { return .Err(.InvalidData) }, }
+  const chromaWidth = (s.width + (1i32 << info.log2ChromaWidth) - 1) >> info.log2ChromaWidth
+  const chromaHeight = (s.height + (1i32 << info.log2ChromaHeight) - 1) >> info.log2ChromaHeight
+  const pixel: isize = s.bits > 8 ? 2 : 1
+  const count = s.partCount
+  const lowres = s.lowres
+  var block: [64]i16 = {}
+  var marked: usize = 0
+  while (true) {
+    s.entropy.count = -1
+    for (var y: i32 = 0; y < s.mbHeight; y++) for (var x: i32 = 0; x < s.mbWidth; x++) {
+      if (try s.entropy.restart(r)) for (var i: usize = 0; i < count; i++) s.parts[i].lastDc = 4i32 << @cast<u32>(s.bits)
+      if (s.entropy.bits.left() < 0) return .Err(.InvalidData)
+      for (var i: usize = 0; i < count; i++) {
+        const p = &mut s.parts[i]
+        const c = p.plane
+        const stride = s.strides[c]
+        const isChroma = c == 1 || c == 2
+        const widest = isChroma ? chromaWidth : s.width
+        const highest = isChroma ? chromaHeight : s.height
+        const quant = &s.quants[p.quant]
+        const dc = match &s.vlcs[0][p.dc] { .Some(v) => v.table(), .None => { return .Err(.InvalidData) }, }
+        var bx: i32 = 0
+        var by: i32 = 0
+        for (var j: i32 = 0; j < p.blocks; j++) {
+          const column = p.across * x + bx
+          const row = p.down * y + by
+          if (!s.isProgressive) {
+            const ac = match &s.vlcs[1][p.ac] { .Some(v) => v.table(), .None => { return .Err(.InvalidData) }, }
+            block = {}
+            try readBlock(&mut s.entropy.bits, &mut block, dc, ac, quant, &s.scan, &mut p.lastDc)
+            if (8 * column < widest && 8 * row < highest && stride != 0) {
+              var at = (stride * row * 8 + column * 8 * pixel) >> lowres
+              if (s.isInterlaced && s.isBottomField) at += stride >> 1
+              putBlock(&s.idct, &mut t, t.first[c] + @cast<usize>(at), stride, &mut block, s.bits, lowres)
+            }
+          } else {
+            const all = partsOf<[64]i16>(&mut s.blocks[c])
+            const b = &mut all[s.blockStride[c] * row + column]
+            if (s.ah != 0) b[0] = @cast<i16>(b[0] + ((@cast<i32>(s.entropy.bits.readBit()) * quant[0]) << s.al))
+            else {
+              // `decode_dc_progressive`.
+              *b = {}
+              const v = (try readDc(&mut s.entropy.bits, dc)) * (@cast<i32>(quant[0]) << s.al) + p.lastDc
+              p.lastDc = v
+              b[0] = @cast<i16>(v)
+            }
+          }
+          bx++
+          if (bx == p.across) {
+            bx = 0
+            by++
+          }
+        }
+      }
+    }
+    // An AVRn file has both fields in one picture, with this marker between them.
+    const at = r.position()
+    if (!s.isInterlaced || r.left() <= 2 || at <= 2 || at == marked || !isFieldMark(r)) return .Ok()
+    marked = at
+    s.isBottomField = !s.isBottomField
+  }
+}
+
+fn isFieldMark(r: &mut ByteReader) -> bool {
+  _ = r.move (-2)
+  return r.be16u() == 0xFFD1
+}
+
+/// `mjpeg_decode_scan_progressive_ac`.
+pub fn decodeProgressive(s: &mut JpegDecoder, r: &mut ByteReader) -> Result<void, Error> {
+  const p = s.parts[0]
+  const c = p.plane
+  if (s.se < s.ss || s.se > 63) return .Err(.InvalidData)
+  const quant = &s.quants[p.quant]
+  const ac = match &s.vlcs[2][p.ac] { .Some(v) => v.table(), .None => { return .Err(.InvalidData) }, }
+  const blocks = partsOf<[64]i16>(&mut s.blocks[c])
+  const filled = partsOf<u8>(&mut s.lastFilled[c])
+  var run: i32 = 0
+  s.entropy.count = -1
+  for (var y: i32 = 0; y < s.mbHeight; y++) {
+    var at = @cast<usize>(y * s.blockStride[c])
+    for (var x: i32 = 0; x < s.mbWidth; x++) {
+      if (try s.entropy.restart(r)) run = 0
+      const bits = &mut s.entropy.bits
+      if (s.ah != 0) try readMore(bits, &mut blocks[at], &mut filled[at], ac, quant, &s.scan, s.ss, s.se, s.al, &mut run)
+      else try readFirst(bits, &mut blocks[at], &mut filled[at], ac, quant, &s.scan, s.ss, s.se, s.al, &mut run)
+      if (bits.left() < 0) return .Err(.InvalidData)
+      at++
+    }
+  }
+  return .Ok()
+}
+
+/// `mjpeg_idct_scan_progressive_ac`: the samples, when all scans are there.
+pub fn finishProgressive(s: &mut JpegDecoder) {
+  if let .Some(f) = &mut s.picture {
+    if let .Some(target) = targetOf(f) {
+      var t = target
+      const pixel: usize = s.bits > 8 ? 2 : 1
+      for (var c: usize = 0; c < s.count; c++) {
+        const stride = s.strides[c]
+        const h = 8 * (s.mostAcross / s.across[c])
+        const v = 8 * (s.mostDown / s.down[c])
+        const width = (s.width + h - 1) / h
+        const height = (s.height + v - 1) / v
+        const first = t.first[c] + (s.isInterlaced && s.isBottomField ? @cast<usize>(stride >> 1) : 0)
+        const blocks = partsOf<[64]i16>(&mut s.blocks[c])
+        for (var y: i32 = 0; y < height; y++) {
+          var at = first + @cast<usize>(@cast<isize>(y) * stride * 8 >> s.lowres)
+          for (var x: i32 = 0; x < width; x++) {
+            putBlock(&s.idct, &mut t, at, stride, &mut blocks[y * s.blockStride[c] + x], s.bits, s.lowres)
+            at += pixel * 8 >> s.lowres
+          }
+        }
+      }
+    }
+  }
+}
