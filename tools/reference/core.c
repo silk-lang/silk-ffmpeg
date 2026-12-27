@@ -6,7 +6,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <libavcodec/defs.h>
+#include <libavutil/ambient_viewing_environment.h>
+#include <libavutil/dovi_meta.h>
 #include <libavutil/downmix_info.h>
+#include <libavutil/gain_map.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/mathematics.h>
@@ -135,7 +138,20 @@ static uint64_t structs(void)
   sum = mixed(sum, stereo, sizeof(*stereo));
   sum = mixed(sum, &gain, sizeof(gain));
   sum = mixed(sum, &cpb, sizeof(cpb));
-  return mixed(sum, &mix, sizeof(mix));
+  sum = mixed(sum, &mix, sizeof(mix));
+  const AVAmbientViewingEnvironment ambient = { { 314, 10 }, q, { 15635, 50000 } };
+  sum = mixed(sum, &ambient, sizeof(ambient));
+  const AVDOVIDecoderConfigurationRecord dovi = { 1, 0, 8, 6, 1, 0, 1, 4, 3 };
+  sum = mixed(sum, &dovi, sizeof(dovi));
+  AVGainMapParams map;
+  memset(&map, 0, sizeof(map));
+  map.version = 1;
+  map.use_base_color_space = 1;
+  map.alternate_hdr_headroom = q;
+  map.channels[2].alternate_offset = (AVRational){ -1, 64 };
+  map.nb_channels = 3;
+  sum = mixed(sum, &map, sizeof(map));
+  return sum;
 }
 
 // What is lost between pixel formats, and which of two is better, as in packages/core/base/src/pixel_choice.silk.
