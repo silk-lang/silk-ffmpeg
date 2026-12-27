@@ -57,9 +57,9 @@ The drivers were compared with the C functions, in programs outside of this repo
 
 | Driver | Compared | Different |
 | --- | --- | --- |
-| Demuxing with parsers, stream information, decoders and seeks: `avformat_open_input` to `av_seek_frame` | 47,500 files in memory with toy formats | 0 |
+| Demuxing with parsers, stream information, decoders and seeks: `avformat_open_input` to `av_seek_frame` | 50,500 files in memory with toy formats | 0 |
 | Parsers: `av_parser_parse2` with toy parsers | 39,117 lines of output | 0 |
-| Muxing: `avformat_init_output` to `av_write_trailer` | 27,000 streams of packets | 0 |
+| Muxing: `avformat_init_output` to `av_write_trailer` | 30,000 streams of packets | 0 |
 | Graphs: formats and converters | 30,000 | 1, where C has undefined behavior |
 | Graphs: running, with several inputs and outputs | 56,000 | 0 |
 | Text of graphs | 60,000 | 0 |
@@ -69,7 +69,7 @@ The drivers were compared with the C functions, in programs outside of this repo
 What was not compared: filters that a muxer asks for with `check`, and filters that are off for a while (`enable`). They only have tests.
 
 `tests/conformance/src/drivers_test.silk` has all drivers in one path, with and without threads. Its two codecs were also run on 3,000 damaged files, `-O0`, with one thread and with four: no crash and the same frames and errors. Two files were
-different in the order of sound and pictures, where they lie more than 10 seconds apart and the muxer stops waiting. That order depends on the number of threads and not on luck.
+different in the order of sound and pictures, where they lie more than 10 seconds apart and the muxer stops waiting. Without that limit all 3,000 are the same. The order depends on the number of threads and not on luck.
 
 550 damaged WAV files, made from the 38 samples with seeds 1 and 2, were each decoded, copied and written to four outputs, 6,600 comparisons: 6,284 the same. The others are files in codecs that are not ported or that FFmpeg
 reads as another format, and float samples that do not fit (see [Known differences](#known-differences)).
