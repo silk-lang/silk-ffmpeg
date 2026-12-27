@@ -26,7 +26,10 @@ The drawback of the choice: on the main thread of a page a module can only be us
 | --- | --- |
 | Unit of work | One package for each component family: 150 packages. All exist from the start, as stubs that contain nothing |
 | Registry | None. `components()` of each package is constant data; a program lists what it wants. `av_all` and `av_all_gpl` list everything |
-| Decoder | `decode` gives frames to a sink and returns the bytes that it used; `drain` and `flush`. No codec is asked twice for the same thing |
+| Component and driver | A component does what its C file does. What FFmpeg does around it for all of them (`decode.c`, `demux.c`, `mux.c`, `avfiltergraph.c`) is in a driver, once: `av_codec`, `av_demux`, `av_mux`, `av_graph` |
+| Decoder | `decode` gives frames to a sink and returns the bytes that it used; `drain` and `flush`. No codec is asked twice for the same thing. One that can work on several packets at once is a `StepDecoder`, see section 5 |
+| Lookup | A driver finds parsers, decoders and filters among the components that the program lists. A demuxer that needs a parser says so with `Stream.parsing` and depends on none |
+| Options | Each component has a table of names, types, ranges and defaults, as `AVOption`. The field is found by its name when the program is compiled. A name that nobody knows is an error |
 | Player | `av_media.Player` pulls: `next()` returns a frame. `transcode` is the loop of the command line |
 | Input | `readAt(offset, bytes)`, blocking, given by the program. A demuxer borrows it for each call |
 | Output | `create` is called with the first packet and not before, so a run that fails early leaves an old file alone |
@@ -84,7 +87,8 @@ A set can also have a part of a package. This plays WAV and has no muxer and no 
 const LINKED: [2]ComponentSet = { { .demuxers = av_wav.components().demuxers }, { .decoders = av_pcm.components().decoders } }
 ```
 
-A wasm module with a `Player` for the first list has 114,129 bytes (28,369 with gzip), for the second one 55,072 (24,445). Neither has the text of a muxer that it does not name.
+A wasm module with a `Player` for the first list has 299,447 bytes (94,316 with gzip), for the second one 236,974 (89,220). Neither has the text of a muxer that it does not name. The first version had 114,129 and 55,072: what came since is
+the driver of demuxers, which is the same for every format, so a second format adds only itself.
 One decoder of a package cannot be chosen yet, since a package gives its descriptors as one list.
 
 ## 5. From file to frame
@@ -94,11 +98,64 @@ One decoder of a package cannot be chosen yet, since a package gives its descrip
 3. `next` gives packets. `Decoding` finds the decoder for the stream and sends each packet through it, coming back with the rest while bytes are left.
 4. Frames go to a sink: an encoder and a muxer in `transcode`, a queue in `Player`.
 
-`packages/core/base/src/plug.silk` has all interfaces. They were proven with WAV and PCM only. **They are not frozen.** Milestone 1 puts components of other kinds through them first: a parser, a
-bitstream filter, a video codec with delay, a filter with two inputs.
+`packages/core/base/src/plug.silk` has all interfaces. Each of them has a real use: WAV and PCM in the program, and in `tests/conformance/src/toy.silk` a container, a video codec with references in both directions and a
+sound codec, which go through all drivers together. The drivers of demuxing, muxing, graphs and times were compared with the C functions on random files, streams and graphs.
 
-Frame threads will need more: a decoder that splits into `begin`, which reads headers in order, and `run`, which decodes rows and waits for rows of other frames. `Progress`, `Waiter` and `Bands` are there for it. The split
-of H.264, HEVC, VP9 and VVC has to be designed before their bodies are written.
+### What a driver adds
+
+| Driver | Its work, with the C function |
+| --- | --- |
+| `av_demux.Demuxing` | Frames out of pieces (`parse_packet`), missing `dts`, `pts` and durations (`compute_pkt_fields`), times that start again from 0 (`wrap_timestamp`), streams that appear late, the index, seeks (`av_seek_frame`), and `findStreamInfo` |
+| `av_codec.Decoding`, `Encoding` | The filters of a decoder, properties of frames, skipped samples, cropping, the best guess of a time, frame threads; checks of an encoder, silence behind the last sound |
+| `av_codec.Parsing`, `FilterChain` | `av_parser_parse2` with the times of `ff_fetch_timestamp`; a chain from its text |
+| `av_mux.Muxing` | Order of packets by time, times below 0, filters that `check` asks for, tags |
+| `av_graph.Graph` | Formats that filters agree on, converters between them, which filter runs next, ends of streams |
+| `av_media` | What the command line does with times between all these (`fftools`) |
+
+Reasons for what is not obvious:
+
+- **The driver owns the `Reader`, the `Writer` and the `Container`**, and lends them for each call. In the first version a demuxer kept its reader. But the driver has to move it to an entry of the index, and to look for errors of the output
+  behind each call. Now there is one position and one list of streams, as with `AVFormatContext`.
+- **`params` of a decoder can be written by the driver.** In C a parser and a decoder share one `AVCodecContext`: the MPEG-4 parser finds out that there are B pictures, and the first `dts` of the file
+  depends on it. A comparison with C showed the difference at once when each had its own.
+- **A demuxer asks for stream information without knowing who has it.** It adds a stream with what the header says and sets `parsing`. `findStreamInfo` opens the parser and the decoder that are linked, gives them packets, keeps
+  these packets for later, and stops where `avformat_find_stream_info` stops. Without a decoder in the program the rest still works, and it returns false when nothing is known.
+- **Times inside the drivers are `i64`** with one value for "unknown", like `AV_NOPTS_VALUE`, while everything public has `Option<i64>`. `compute_pkt_fields` compares and adds unknown times, and the result of that is part of
+  what framecrc prints.
+- **Side data is stored as the bytes of the C struct**, since framecrc and framemd5 hash these bytes. Typed structs such as `SkipSamples` read and write them.
+- **A filter has two interfaces.** Most filters are a `FrameFilter`: a frame goes in at an input, frames come out. A filter that has to know what waits at which input is a `Filter` with `activate`, as in C. `FrameSync` is `framesync.c`
+  for filters with two or more inputs.
+- **`Encoding` does not cut sound into frames** of the length that the encoder wants. That is `SampleFifo` in `av_media`, as in the command line, or the sink of a graph.
+
+### Several packets at once
+
+`Decoder` is for one packet after the other. `StepDecoder` splits the work where C calls `ff_thread_finish_setup`:
+
+1. `begin` runs for one packet after the other. It reads the headers, finds the references, takes a picture from its `FramePool`, decides which picture is shown next, and puts the rest into tasks.
+2. A task owns all that it needs: the packet, the `PictureWriter`, shares of its references, copies of the headers. It reports rows, and waits only for rows of pictures whose tasks started before.
+3. The driver keeps as many packets under way as there are threads, and gives frames in the order in which `begin` named them, always the same number of packets later. Giving them as soon as they are finished is
+   quicker, but then the order in which a muxer gets sound and pictures depends on luck: a comparison of damaged files found that. With one thread it runs each task at once, and nothing ever waits.
+
+So there is no second decoder context for each thread and no `update_thread_context`. The decoder itself needs no lock, and the compiler checks what goes to another thread.
+A picture is only writable through its writer, and only readable through `plane(i, rows, waiter)`, which waits first. When a writer goes away, after an error too, the picture counts as finished, as with
+`ff_thread_report_progress(INT_MAX)`.
+
+How the four large codecs fit. This was read from their C code and not tried:
+
+| Codec | How C does it | Here |
+| --- | --- | --- |
+| H.264 | `ff_thread_finish_setup` once the header of the last slice that the next packet depends on is read. Rows are reported behind the loop filter, for each field alone. Direct prediction reads motion of the other picture | `begin` parses all slice headers of the packet. `Picture.startFields` gives a writer for each field, which can come in two packets. Motion is a `Table` with its own progress |
+| HEVC | Setup ends after the first slice header and the reference sets. Reports rows minus those that the filters still change. `mvs.c` waits for motion of the picture in the same place. WPP and tiles with `execute2` | The same. Motion and pixels can have separate progress. Rows of WPP are a `forEach` inside the task, which wait for each other with `Progress` |
+| VP9 | If probabilities adapt, the next frame needs those counted in this one. With frame threads C then reads all symbols in a first pass, adapts, ends the setup, and reconstructs in a second pass. The segment map and the motion of the frame before are awaited by rows | The first pass is in `begin`, and its blocks and coefficients move to the task. Else, everything is in the task. The two maps are `Table`s |
+| VVC | One decoder with a task for each CTU and stage, and `VVCProgress` with one counter for motion and one for pixels | One task for each picture, with the stages as jobs. `Table` for motion and `Picture` for pixels are the two counters |
+
+Threads inside one picture are `forEach(env.jobs, n, &job)`, in both kinds of decoder. A task can use it too: an executor lets a thread that waits for its own jobs do them.
+`transcode` turns frame threads on when the program lends more than one thread, as the command line of FFmpeg does.
+
+### What is still open
+
+Groups of streams (`AVStreamGroup`), commands to filters while they run, side data that belongs to a link of a graph, pictures of hardware, and demuxers that open other files, as HLS does. Changes to these interfaces are made in one place and by
+one person at a time, and move all components with them.
 
 ## 6. WebAssembly
 
@@ -123,7 +180,7 @@ Bindings and hardware have no packages yet. They are in `inventory/work.json` wi
 
 | Risk | What we do |
 | --- | --- |
-| The interfaces fit WAV and PCM but not a real video codec | Milestone 1 tests other kinds before the freeze |
+| The interfaces fit small codecs but not H.264, HEVC, VP9 or VVC | Section 5 says how each of them fits. FFV1 and Matroska in milestone 1 are the first real ones; H.264 in milestone 2 is the test of `StepDecoder` |
 | More than about 6 workers gain nothing while each waits for its dependencies | Freeze signatures of `core` first; give codecs recorded packets instead of a demuxer |
 | A codec passes FATE and is wrong elsewhere | Comparison with the C function on random and damaged input; many components have no case in FATE at all |
 | Speed of a whole decoder is unknown | Only kernels were measured. Measure H.264 as soon as it works, in milestone 2 |

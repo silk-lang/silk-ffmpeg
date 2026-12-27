@@ -130,6 +130,8 @@ fn before(at: i32, len: u32) -> bool { return at < len }
 fn beforeFixed(at: i32, len: u32) -> bool { return at < 0 || @cast<u32>(at) < len }
 ```
 
+**Large literals.** A literal without a suffix gets its type from its size, before the sign: `const LEAST: i64 = -0x80000000` is `0x80000000`, since `0x80000000` is a `u32` and `-` wraps. Write `-0x80000000i64`.
+
 **Shifts.** The count is taken modulo the width of the promoted left side: `x << 32` is `x` for 32 bits and `x << 33` is `x << 1`. That is what x86 does and is the same on all backends, but C code that avoids a count of 32 still has a reason. Keep `get_bitsz(0)`-style checks. Shifting a negative number left is defined, `>>` of a signed number copies the sign. `1 << 40` is an `i32` and is refused with `C0119`; write `1i64 << 40`.
 
 **Division** truncates like C. A zero divisor and `INT_MIN / -1` end the program, so check divisors that come from a file.
@@ -315,16 +317,24 @@ component, one function that opens it, and one interface to use it. They are all
 | `FFCodec`, `FFInputFormat`, `FFOutputFormat` | `DecoderDesc`, `EncoderDesc`, `DemuxerDesc`, `MuxerDesc` |
 | `priv_data` and `init` | your own struct, made by `open` |
 | `close` | nothing: the struct owns what it uses |
-| `cb.decode`, `caps_internal`, `AV_CODEC_CAP_DELAY` | `decode` gives frames to a sink and returns the bytes it used, `drain` gives the rest |
+| `AVOption` table, `priv_class` | `const OPTIONS: [N]OptionDesc`, and in `open` `setDefaults` and `setGiven` on your struct. A field is found by the name of the option, or by `.field` |
+| `cb.decode`, `AV_CODEC_CAP_DELAY` | `decode` gives frames to a sink and returns the bytes it used, `drain` gives the rest. `DECODER_*` bits say what the driver has to know |
+| `ff_get_buffer`, `ff_progress_frame_get_buffer` | `FramePool.get`, and `Picture.start` for one that others wait for |
+| `ff_thread_finish_setup` | the end of `StepDecoder.begin`; see section 12 |
 | `avctx->execute2` | `forEach(env.jobs, n, &job)` |
-| `s->pb` | `Reader.new(&mut self.buffer, input)`; the demuxer keeps the buffer and gets the input for each call |
-| `avctx->foo = x` for what the stream says | the fields of each frame |
+| `s->pb` | the `Reader` or `Writer` that comes with each call. It belongs to the driver |
+| `st->`, `s->metadata`, `avpriv_new_chapter` | `file: &mut Container`, which also comes with each call |
+| `avctx->width = x`, `st->codecpar` | `params` of the component. Whoever finds something out writes it there |
+| `need_parsing`, `ffstream(st)->...` | `Stream.parsing`, `Stream.skip`, `Stream.probe`. The driver does the rest |
+| `ff_combine_frame`, `ParseContext` | `av_codec.Joiner` |
+| `ff_framesync_*` | `av_graph.FrameSync` |
 | `extern const FFCodec ff_x_decoder` and `allcodecs.c` | `components()` of the package |
 
 A decoder, shortened from `packages/codecs/pcm/src/pcm.silk`:
 
 ```silk
 impl Decoder for PcmDecoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
   fn decode(self: &mut Self, env: &Env, packet: &Packet, data: &[u8], out: &mut dyn FrameSink) -> Result<usize, Error> {
     ...
     var frame = try AudioFrame.new(env.alloc, self.format, self.layout, self.sampleRate, samples)
@@ -336,19 +346,30 @@ impl Decoder for PcmDecoder {
   fn flush(self: &mut Self) {}
 }
 
-fn open(a: SyncAllocRef, p: &CodecParams) -> Result<AnyDecoder, Error> {
-  if (p.layout.channels == 0) return .Err(.InvalidArgument)
-  return AnyDecoder.new<PcmDecoder>(a, { ... })
+fn open(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  if (o.params.layout.channels == 0) return .Err(.InvalidArgument)
+  return AnyDecoder.new<PcmDecoder>(o.alloc, { ... })
 }
 ```
 
 - `AnyDecoder` owns a state of any type, since a struct cannot hold `*dyn Decoder` yet (item 14). A list in a descriptor is a slice of a
   constant array, `FORMATS[..]`. The address of a single constant is no constant (item 17), so lists hold copies of descriptors.
-- `probe(&[u8]) -> u32` is a function of the descriptor because it runs before anything is open.
+- `probe` is a function of the descriptor because it runs before anything is open.
 - A component has no global state, prints nothing, starts no thread and opens no file. What it needs is in `Env` and `Input`.
 - `open` checks everything that later calls rely on. Later calls check what comes from the data.
-- `packages/formats/wav` is the model for a demuxer and a muxer, `packages/codecs/pcm` for codecs. A video decoder with frames that are out of order, delayed or decoded in
-  parallel has no model here yet; milestone 1 ports one before the interfaces are frozen.
+- `packages/formats/wav` is the model for a demuxer and a muxer, `packages/codecs/pcm` for codecs. `tests/conformance/src/toy.silk` has the shortest form of the others: a video encoder with a delay, a
+  `StepDecoder`, a parser, a bitstream filter, a container with chapters, a cover and an index. `packages/core/graph/src/graph_test.silk` has filters with one and with two inputs.
+
+Rules that C has in other places:
+
+- **A demuxer that is at the end** returns `.Ok(.None)`. `EndOfFile`, which `io.packet` gives when nothing is left, means the same. Any other error ends the file and is reported.
+- **Position of a packet.** An index entry without a known place has position -1, and is there for its time only. The driver cannot go there.
+- **Properties of frames.** The driver fills a frame of a decoder without `DECODER_DELAY` from the packet: times, duration, side data. With a delay the picture that comes out does not belong to the packet that went in, so such a decoder calls
+  `setPictureProperties` itself, where C calls `ff_get_buffer`.
+- **`params` is shared.** The demux driver writes what a parser found into the decoder, as if both had one `AVCodecContext`. So a decoder that uses `videoDelay` reads it from there each time.
+- **A `check` of a muxer** has to look at the packet and not only at the codec, since a copied stream may have gone through the filter already.
+- **`finish` of a `FrameFilter`** is called at each request after the end of the inputs, until it gives nothing. Then the output has ended.
+- **A filter with several inputs** takes `FrameSync` into its struct and `SYNC_OPTIONS` into its table when C uses `FRAMESYNC_DEFINE_CLASS`.
 
 ## 7. Templates and macros
 
@@ -463,7 +484,7 @@ Do not pass the operation as a closure for now: Direct calls it for each pixel, 
 
 ## 8. Planes, slices and raw pointers
 
-`av_core` gives a picture as `VideoFrame` with a `PlaneLayout` for each plane, and `row(plane, y)` to read. For writing blocks a codec wants more. The types below are the design for that; they come with `av_codec` in milestone 1.
+`av_core` gives a picture as `VideoFrame` with a `PlaneLayout` for each plane, and `row(plane, y)` to read. For writing blocks a codec wants more. The types below are in `packages/core/base/src/plane.silk`; this is their shortened form.
 
 A pointer with a `linesize` is a **plane**: where row 0 starts, a signed stride and a size. One constructor checks that every row lies in the buffer. After that, asking for a row costs one comparison:
 
@@ -656,8 +677,9 @@ On LLVM this is 1.27 instructions for each pixel, against 4.95 for the scalar C 
 - `Buffer` (`AVBufferRef`) is shared bytes, aligned to 64 with `PADDING` zero bytes behind them. `share()` is `av_buffer_ref`. `bytesMut()` is `.None` while somebody else owns
   the bytes too, so writing to a shared frame is not possible by accident.
 - `Packet`, `AudioFrame` and `VideoFrame` are owned structs over a `Buffer`. Their `share()` costs a counter. Dropping them is `av_frame_unref`.
-- A reference picture is a shared frame. The decoder that still writes to it is the only owner, until it publishes the frame. With frame threads the writer needs rows that others
-  already read: that is `Bands`, which lends disjoint rows, and `Progress`, which is `ff_thread_report_progress` and `ff_thread_await_progress`.
+- A picture that others wait for is a `Picture`, with one `PictureWriter` or one for each field. Only the writer can change samples, and only `plane(i, rows, waiter)` reads them, after it waited. `finish` gives the `VideoFrame`. A table that
+  the next picture needs, such as motion vectors, is a `Table`. For threads inside one plane there is `Bands`, which lends disjoint rows.
+- `FramePool` gives pictures of a size that is rounded up to blocks. The samples are those of an older picture, as in C. What is to be cut off goes to `crop`, with `DECODER_EXPORTS_CROPPING`.
 - Times are `Option<i64>`. There is no `AV_NOPTS_VALUE`: `.None` cannot be added to a number by mistake.
 - Lists of structs that point at each other, such as DPB entries, use an index into an array.
 
@@ -776,6 +798,8 @@ or `Sequential`, which is also the one for WebAssembly today (item 9).
 - A `Job` is shared by all threads, so it holds what they read, and `Bands` or atomics for what they write. The compiler checks that: `forEach` wants `Sync`.
 - `worker` is a number below `workers()`. Use it to choose scratch memory, as `threadnr` in C.
 - Waiting for another thread is only for `Progress`, with the `Waiter` that the executor provides.
+- **Several packets at once** are for a `StepDecoder`: `begin` reads headers in order and gives tasks. A task may wait for tasks that started before it and for nothing else, or a program with few threads hangs. `Sequential` runs a task at
+  once and stops the program when one would have to wait, so a wrong order shows without threads. [ARCHITECTURE.md](ARCHITECTURE.md), section 5, says how the large codecs fit.
 - An array of atomics in a local must be `var` for now (item 1), or the program crashes.
 - The result must not depend on the number of threads. `packages/native` tests this with the executor, and FATE does it for codecs.
 

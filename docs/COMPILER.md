@@ -162,6 +162,9 @@ most common of codecs scalar *: round, shift and clip to 8 bits; add in place; a
 `const fn dspOf<D>() -> Dsp { return { .add = add<D> } }` fails to link on both backends, because nothing asks for the instance `add<D>`. Likely place: `lang/static_eval.silk`
 and `compile_unit/mono.silk`. It is the natural form of a table of kernels for each bit depth.
 
+`const_fn_address`: the same without a generic. A `const fn` that builds the description of a component names its `open`, a constant calls it, and the link fails with "undefined symbol". It works when the constant names the
+function itself, as an argument of the `const fn`.
+
 ## 16. Alignment and widths
 
 `[[gnu::aligned(64)]]` before `struct` does nothing and says nothing; after `struct` it works. The program returns 65 where 128 is right. Silk has no form for a bit field, an aligned

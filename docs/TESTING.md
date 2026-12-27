@@ -48,6 +48,35 @@ $ sh tools/oracle/run.sh                                  # and with --wasm for 
 
 Sizes in bytes, from builds with `--no-cache`: `ffmpeg` 345,088 with `-O3`, 270,136 with `-O3 --backend=llvm`. `av.wasm` 166,229 (44,513 with gzip), without SIMD 165,329, from LLVM 194,385.
 
+## Results of the interfaces of milestone 1
+
+Compiler 12510-3a453827c733, x86-64 Linux. Tests: 34 in `av_all_gpl`, 36 in `av_native`, 49 in `conformance`, with `-O0`, with `-O3 --no-cache`, and with `--backend=llvm --leak-check --no-cache`. FATE is as above, native and wasm.
+`test.mjs` passed for all three modules.
+
+The drivers were compared with the C functions, in programs outside of this repository that link FFmpeg's objects and give both sides the same random numbers:
+
+| Driver | Compared | Different |
+| --- | --- | --- |
+| Demuxing with parsers, stream information, decoders and seeks: `avformat_open_input` to `av_seek_frame` | 47,500 files in memory with toy formats | 0 |
+| Parsers: `av_parser_parse2` with toy parsers | 39,117 lines of output | 0 |
+| Muxing: `avformat_init_output` to `av_write_trailer` | 27,000 streams of packets | 0 |
+| Graphs: formats and converters | 30,000 | 1, where C has undefined behavior |
+| Graphs: running, with several inputs and outputs | 56,000 | 0 |
+| Text of graphs | 60,000 | 0 |
+| Times of the command line: `ts_fixup`, `audio_ts_process`, `video_frame_process`, `video_sync_process`, `mux_fixup_ts` | 56,000 sequences | 0 |
+| Options, expressions, sizes, rates, times, colors, layouts | 123,704 texts | 6, layouts for ambisonics, which are not ported |
+
+What was not compared: filters that a muxer asks for with `check`, and filters that are off for a while (`enable`). They only have tests.
+
+`tests/conformance/src/drivers_test.silk` has all drivers in one path, with and without threads. Its two codecs were also run on 3,000 damaged files, `-O0`, with one thread and with four: no crash and the same frames and errors. Two files were
+different in the order of sound and pictures, where they lie more than 10 seconds apart and the muxer stops waiting. That order depends on the number of threads and not on luck.
+
+550 damaged WAV files, made from the 38 samples with seeds 1 and 2, were each decoded, copied and written to four outputs, 6,600 comparisons: 6,284 the same. The others are files in codecs that are not ported or that FFmpeg
+reads as another format, and float samples that do not fit (see [Known differences](#known-differences)).
+
+Sizes with `--no-cache`: `ffmpeg` 851,544 with `-O3`, 655,128 with `-O3 --backend=llvm`. `av.wasm` 415,872 (132,694 with gzip), without SIMD 414,876, from LLVM 482,119. They are 2.5 times those of the first version: the drivers do for WAV
+all that they do for any format.
+
 ## FATE
 
 `make fate-list` of the reference build names 6,020 tests. `tests/fate/cases.json` has 1,670 of them as data: all commands, inputs and expected output, 1,613 for tier 1 and 57 for encoders. All 1,670 pass on the reference build through
@@ -76,7 +105,7 @@ Those that belong to one package will stand in its `src/lib.silk`. These are of 
 | Where | C | The port | Why |
 | --- | --- | --- | --- |
 | Float samples to integers that do not fit | `lrintf` gives the smallest number or 0 | the largest or smallest number | Undefined in C. The port checks the range first, so it is the same on all targets. The smallest value that differed was 65,569.3 for 16 bits, where the limit is 65,536 |
-| `-c copy` of a codec that is not PCM, and of an unknown one | written | refused | The port does not know the length of its packets yet |
+| `-c copy` of a codec that is not PCM to WAV | written | refused | The header of such a file is not ported. To `framecrc` it is copied, with other packets where C has a parser |
 | Metadata: INFO, `bext`, ID3, cue points | read, and written to WAV | checked as in C, otherwise ignored | Not ported |
 | `encoder` tag in WAV, `#software:` in text | without `-bitexact` | never | The output is the same with and without the option |
 | More than 64 channels in a file of which no frame can be decoded | refused, 234 | an output without frames | FFmpeg sets up the conversion from the header; the port sees it with the first frame. With frames both refuse it |
