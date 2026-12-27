@@ -1,0 +1,653 @@
+/*
+ * MOV, 3GP, MP4 muxer
+ * Copyright (c) 2003 Thomas Raivio
+ * Copyright (c) 2004 Gildas Bazin <gbazin at videolan dot org>
+ * Copyright (c) 2009 Baptiste Coudurier <baptiste dot coudurier at gmail dot com>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of ff_mov_write_packet and of the functions around it of libavformat/movenc.c (FFmpeg 9.1).
+//! Puts packets into the file or, in a file of fragments, into memory until a fragment is complete.
+import av_core {
+  Buffer, Container, Error, MICROSECONDS, NO_TIME, Packet, PACKET_DISCARD, PACKET_DISPOSABLE, PACKET_KEY, rawTime, scaledTime, someTime, Stream, Writer
+}
+import av_mux { packetPalette, reshapeRows }
+import av_mux_headers { MemoryWriter, writeHevcNals, writeNals, writeObus }
+import boxes { endBox, pushed, startFullBox }
+import brands { putIdentification }
+import cenc { Cenc }
+import dolby { DolbyFrames }
+import fragments { putMoof }
+import moov { putMoov }
+import options {
+  FLAG_DASH, FLAG_DELAY_MOOV, FLAG_EMPTY_MOOV, FLAG_FRAG_DISCONT, FLAG_FRAG_EVERY_FRAME, FLAG_FRAG_KEYFRAME, FLAG_FRAGMENT, FLAG_GLOBAL_SIDX, FLAG_HYBRID_FRAGMENTED,
+  FLAG_NEGATIVE_CTS_OFFSETS, FLAG_SEPARATE_MOOF, FLAG_SKIP_SIDX
+}
+import picture { isAvcIntra }
+import sample_table { sampleTime }
+import state {
+  DISPOSABLE, Entry, isCover, MODE_AVIF, MODE_ISM, MODE_MOV, Mov, PARTIAL_SYNC, SYNC, Track, TRACK_CTTS, TRACK_STPS
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { replace }
+
+/// A packet on its way, with times as C has them.
+owned struct Going { packet: Packet, pts: i64, dts: i64, duration: i64 }
+fn going(p: &Packet) -> Going { return { p.share(), rawTime(p.pts), rawTime(p.dts), p.duration } }
+
+/// `check_pkt`: a time that does not go up, or goes up too much, is not believed.
+fn check(t: &Track, g: &mut Going) -> Result<void, Error> {
+  var from = g.dts
+  if (t.entries.len() != 0) from = t.last().dts
+  else if (t.startDts != NO_TIME && !t.isDiscontinuous) from = t.startDts + t.duration
+  if (t.dtsShift != NO_TIME) from -= t.dtsShift
+  if (g.dts < from || @cast<u64>(g.dts - from) >= 0x7FFFFFFF) {
+    g.dts = from + 1
+    g.pts = NO_TIME
+  }
+  return g.duration < 0 || g.duration > 0x7FFFFFFF ? .Err(.InvalidArgument) : .Ok()
+}
+
+/// `mov_write_single_packet`: ends a fragment in front of the packet when it is time. `unit` is that of the stream.
+pub fn putPacket(m: &mut Mov, file: &Container, at: usize, p: &Packet, out: &mut Writer) -> Result<void, Error> {
+  var g = going(p)
+  const t = &mut m.tracks.asMutSlice()[at]
+  try check(t, &mut g)
+  if (m.has(FLAG_FRAG_DISCONT)) {
+    for (var i: usize = 0; i < m.streams; i++) m.tracks.asMutSlice()[i].isDiscontinuous = true
+    m.flags &= ~FLAG_FRAG_DISCONT
+  }
+  if (m.has(FLAG_NEGATIVE_CTS_OFFSETS)) {
+    const t = &mut m.tracks.asMutSlice()[at]
+    if (t.dtsShift == NO_TIME) t.dtsShift = g.pts - g.dts
+    g.dts += t.dtsShift
+  }
+  const codec = m.tracks.asSlice()[at].params.codec
+  const size = p.data.len()
+  if (codec == .Mp4als || codec == .Aac || codec == .Av1 || codec == .Flac) {
+    if let .Some(b) = p.side.get(.NewExtradata) {
+      const t = &mut m.tracks.asMutSlice()[at]
+      const own = &mut t.extras.asMutSlice()[t.description]
+      if (b.len != 0 && (size == 0 || own.len() == 0)) *own = try Buffer.from(m.alloc, b)
+    }
+  }
+  if (size == 0) {
+    const t = &mut m.tracks.asMutSlice()[at]
+    if (t.startDts == NO_TIME && t.isDiscontinuous) {
+      t.startDts = g.dts
+      t.startCts = g.pts != NO_TIME ? g.pts - g.dts : 0
+    }
+    return .Ok()
+  }
+  var time: i64 = 0
+  {
+    const t = &m.tracks.asSlice()[at]
+    if let .Some(s) = t.stream {
+      if (t.entries.len() != 0 && at < m.streams) time = scaledTime(g.dts - t.entries.asSlice()[0].dts, file.streams.asSlice()[s].timeUnit, MICROSECONDS)
+    }
+  }
+  const isFull = m.o.mostTime != 0 && time >= m.o.mostTime || m.o.mostSize != 0 && @cast<i64>(m.mdatSize + size) >= m.o.mostSize
+  const hasSamples = m.tracks.asSlice()[at].entries.len() != 0
+  const isKey = (p.flags & PACKET_KEY) != 0
+  const isStart = m.has(FLAG_FRAG_KEYFRAME) && m.tracks.asSlice()[at].params.kind == .Video && hasSamples && isKey
+  if ((isFull || isStart || m.has(FLAG_FRAG_EVERY_FRAME)) && time >= m.o.leastTime) {
+    if (hasSamples) {
+      const t = &mut m.tracks.asMutSlice()[at]
+      // The end of this track is known now.
+      t.duration = g.dts - t.startDts
+      t.endPts = g.pts != NO_TIME ? g.pts : g.dts
+      if ((p.flags & PACKET_DISCARD) == 0) t.listEndPts = t.endPts
+      t.isEndReliable = true
+    }
+    // An error here comes out later, as in C.
+    _ = endFragment(m, file, false, out)
+  }
+  return putGoing(m, file, at, g, out)
+}
+
+/// How many samples a packet is: `samples_in_chunk`.
+fn countSamples(t: &Track, b: &[u8]) -> Result<u32, Error> {
+  const p = &t.params
+  if (p.codec == .AmrNb) {
+    const sizes: [16]u8 = { 13, 14, 16, 18, 20, 21, 27, 32, 6, 0, 0, 0, 0, 0, 0, 1 }
+    var at: usize = 0
+    var n: u32 = 0
+    while (at < b.len && n < 100) {
+      at += sizes[b[at] >> 3 & 15]
+      n++
+    }
+    if (n > 1) return .Err(.Io(1))
+    return n == 0 ? .Err(.PatchWelcome) : .Ok(n)
+  }
+  var n: u32 = 1
+  if (p.codec == .AdpcmMs || p.codec == .AdpcmImaWav) n = p.frameSize
+  else if (t.sampleSize != 0) n = @cast<u32>(@cast<i64>(b.len) / t.sampleSize)
+  return @cast<i32>(n) < 1 ? .Err(.PatchWelcome) : .Ok(n)
+}
+
+/// The description that counts from this packet on, which can be a new one.
+fn learnExtra(a: SyncAllocRef, t: &mut Track, p: &Packet) -> Result<void, Error> {
+  const isIntra = isAvcIntra(t.tag)
+  const codec = t.params.codec
+  const first = &mut t.extras.asMutSlice()[0]
+  if (first.len() == 0 && !isIntra && codec != .Dnxhd) if let .Some(b) = &t.params.extradata { *first = b.share() }
+  if (first.len() == 0 && !isIntra) {
+    match codec {
+      .Dnxhd | .H264 | .Hevc | .Vvc | .Vp9 | .Evc | .Lcevc | .Truehd => { *first = p.data.share() }, _ => {},
+    }
+  }
+  if (p.data.len() == 0) return .Ok()
+  const b = match p.side.get(.NewExtradata) { .Some(v) => v, .None => { return .Ok() }, }
+  if (b.len == 0) return .Ok()
+  const all = t.extras.asSlice()
+  for (var i: usize = 0; i < all.len; i++) {
+    if (isSameBytes(all[i].bytes(), b)) {
+      t.description = i
+      return .Ok()
+    }
+  }
+  t.description = all.len
+  return pushed(t.extras.push(try Buffer.from(a, b)))
+}
+fn isSameBytes(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) return false
+  for (var i: usize = 0; i < a.len; i++) if (a[i] != b[i]) return false
+  return true
+}
+/// Whether data have start codes in front of their units.
+fn isCoded(b: &[u8]) -> bool {
+  return b.len > 6 && b[0] == 0 && b[1] == 0 && (b[2] == 1 || b[2] == 0 && b[3] == 1)
+}
+
+/// Writes the data of a packet as the file has them. Returns how much that is.
+fn putData(t: &mut Track, p: &Packet, cenc: &mut Option<Cenc>, out: &mut Writer) -> Result<i64, Error> {
+  const b = p.bytes()
+  const extra = t.extra()
+  const e = extra.bytes()
+  const codec = t.params.codec
+  if (codec == .H264 && e.len != 0 && e[0] != 1 && !isAvcIntra(t.tag) || codec == .Lcevc && e.len != 0 && e[0] != 1) {
+    if let .Some(c) = cenc { return .Ok(@cast<i64>(try c.putCoded(out, b))) }
+    return .Ok(@cast<i64>(writeNals(out, b)))
+  }
+  if (codec == .Hevc && isCoded(e)) {
+    if let .Some(c) = cenc { return .Ok(@cast<i64>(try c.putCoded(out, b))) }
+    var sets: u32 = 0
+    return .Ok(@cast<i64>(t.is("hvc1") ? writeHevcNals(out, b, &mut sets) : writeNals(out, b)))
+  }
+  if (codec == .Vvc && isCoded(e)) return .Ok(@cast<i64>(writeNals(out, b)))
+  // A packet of AV1 that is damaged gives a size that cannot be, as in C.
+  if (codec == .Av1) return .Ok(match writeObus(out, p.padded()) { .Ok(n) => @cast<i64>(n), .Err(_) => BROKEN, })
+  if (codec == .Eia608) {
+    const all = p.padded().withPadding()
+    var n: u32 = 8
+    for (var i: usize = 0; i < b.len; i += 3) if (b[i] == 0xFC) n += 2
+    out.be32(n)
+    out.write("cdat")
+    for (var i: usize = 0; i < b.len; i += 3) if (b[i] == 0xFC) out.write(all[i + 1..i + 3])
+    return .Ok(n)
+  }
+  if (codec != .Ac3 && codec != .Eac3) {
+    if let .Some(c) = cenc {
+      if (codec == .Vvc) return .Err(.PatchWelcome)
+      if (codec == .H264 && e.len > 4) try c.putSized(out, b, @cast<usize>(e[4] & 3) + 1)
+      else if (codec == .Hevc && e.len > 21) try c.putSized(out, b, @cast<usize>(e[21] & 3) + 1)
+      else try c.putWhole(out, b)
+      return .Ok(@cast<i64>(b.len))
+    }
+  }
+  out.write(b)
+  return .Ok(@cast<i64>(b.len))
+}
+/// `AVERROR_INVALIDDATA` as a number.
+const BROKEN: i64 = -1094995529
+
+/// `ff_mov_write_packet`, for a packet of `putPacket` or one that the muxer makes.
+pub fn putOwn(m: &mut Mov, file: &Container, at: usize, p: &Packet, out: &mut Writer) -> Result<void, Error> { return putGoing(m, file, at, going(p), out) }
+fn putGoing(m: &mut Mov, file: &Container, at: usize, given: Going, out: &mut Writer) -> Result<void, Error> {
+  var g = given
+  try check(&m.tracks.asSlice()[at], &mut g)
+  const cts = g.dts - g.pts
+  if (g.pts != NO_TIME && cts != @cast<i32>(cts)) return .Err(.PatchWelcome)
+  if (!m.has(FLAG_FRAGMENT) && m.mode != MODE_AVIF) return addSample(m, file, at, g, out)
+  // The data wait: those of the first fragment in one place when the index comes with them, and else those of each track.
+  const isApart = m.isMoovWritten || m.has(FLAG_EMPTY_MOOV)
+  const a = m.alloc.asAllocRef()
+  if (isApart && m.o.interleave != 0 && m.fragments > 0) {
+    const t = &m.tracks.asSlice()[at]
+    if (@cast<i64>(t.entries.len()) - t.flushed >= m.o.interleave) try interleave(m, at)
+  }
+  var held = replace(isApart ? &mut m.tracks.asMutSlice()[at].data : &mut m.data, .None) |> Option.unwrapOr(MemoryWriter.new(a))
+  var w = held.writer()
+  const r = addSample(m, file, at, g, &mut w)
+  if (isApart) m.tracks.asMutSlice()[at].data = .Some(held)
+  else m.data = .Some(held)
+  return r
+}
+
+fn addSample(m: &mut Mov, file: &Container, at: usize, given: Going, out: &mut Writer) -> Result<void, Error> {
+  var g = given
+  const a = m.alloc
+  const isDash = m.has(FLAG_DASH) && (m.flags & (FLAG_GLOBAL_SIDX | FLAG_SKIP_SIDX)) == 0 || m.mode == MODE_ISM
+  const hasLists = m.editLists
+  const startsAtZero = m.startsAtZero
+  const mode = m.mode
+  const t = &mut m.tracks.asMutSlice()[at]
+  const samples = try countSamples(t, g.packet.bytes())
+  try learnExtra(a, t, &g.packet)
+  const codec = t.params.codec
+  const stream: Option<&Stream> = match t.stream { .Some(i) => .Some(&file.streams.asSlice()[i]), .None => .None, }
+  const b = g.packet.bytes()
+  if (codec == .Aac && b.len > 2 && b[0] == 0xFF && (b[1] & 0xF0) == 0xF0) {
+    // ADTS. Later packets are written, though nobody can play them.
+    if let .Some(s) = stream { if (s.frames == 0) return .Err(.Io(1)) }
+  }
+  if (codec == .Ac3 || codec == .Eac3) {
+    if let .None = &t.dolby { t.dolby = .Some(DolbyFrames.new(a)) }
+    var whole: Option<Packet> = .None
+    g.packet.pts = someTime(g.pts)
+    g.packet.dts = someTime(g.dts)
+    g.packet.duration = g.duration
+    const hasSamples = t.entries.len() != 0
+    if let .Some(d) = &mut t.dolby {
+      if let .Some(s) = stream {
+        whole = try d.take(a, &g.packet, {
+          .isAc3 = codec == .Ac3, .hasSamples = hasSamples, .frameSize = t.params.frameSize, .sampleRate = t.params.sampleRate, .unit = s.timeUnit,
+        })
+      }
+    }
+    match whole {
+      .Some(p) => {
+        // One that waited has its own times.
+        g = going(&p)
+      },
+      .None => { return .Ok() },
+    }
+  }
+  var cenc = replace(&mut t.cenc, .None)
+  const written = putData(t, &g.packet, &mut cenc, out)
+  t.cenc = cenc
+  const size = try written
+  const p = &g.packet
+  if (m.mode == MODE_AVIF && codec == .Av1 && at < 2 && m.avifSize[at] == 0) m.avifSize[at] = @cast<u32>(size)
+
+  const isFirst = t.entries.len() == 0
+  var e: Entry = {
+    .at = out.position() - @cast<u64>(size), .dts = g.dts, .pts = g.pts, .size = @cast<u32>(size), .description = @cast<u32>(t.description), .inChunk = samples,
+    .chunk = 0, .samples = samples, .cts = 0, .flags = 0, .reference = {},
+  }
+  if (isFirst && t.startDts != NO_TIME) {
+    if (!t.isDiscontinuous) {
+      // How long the last sample of the fragment before is has been written, so this one starts there.
+      e.dts = t.startDts + t.duration
+      if (isDash) g.pts = g.dts + t.endPts - e.dts
+    } else {
+      t.endPts = NO_TIME
+      t.listEndPts = NO_TIME
+      t.isDiscontinuous = false
+    }
+  }
+  if (isFirst && t.startDts == NO_TIME && !hasLists && startsAtZero) {
+    // Without an edit list the first sample is shown from the start, and for longer.
+    e.dts = 0
+    t.startDts = 0
+  }
+  if (t.startDts == NO_TIME) {
+    t.startDts = g.dts
+    if (t.isDiscontinuous) {
+      // As if earlier fragments were there already.
+      t.startDts = hasLists ? g.dts - g.pts : 0
+      t.isDiscontinuous = false
+    }
+  }
+  var duration = g.duration
+  if let .Some(s) = stream {
+    if let .Some(b) = p.side.get(.SkipSamples) {
+      if (b.len >= 10 && t.params.frameSize != 0) {
+        const rate = @cast<i32>(t.params.sampleRate)
+        const whole = scaledTime(t.params.frameSize, { 1, rate }, s.timeUnit)
+        if (whole > duration) duration = whole
+        if (hasLists) g.duration = duration
+        const cut = b[4] | @cast<u32>(b[5]) << 8 | @cast<u32>(b[6]) << 16 | @cast<u32>(b[7]) << 24
+        duration -= scaledTime(cut, { 1, rate }, s.timeUnit)
+        if (duration < 0) return .Err(.InvalidData)
+      }
+    }
+  }
+  t.duration = g.dts - t.startDts + g.duration
+  t.endsWithEmpty = false
+  if (g.pts == NO_TIME) g.pts = g.dts
+  if (g.dts != g.pts) t.flags |= TRACK_CTTS
+  const cts = g.pts - g.dts
+  e.cts = @cast<i32>(cts)
+  if (t.startCts == NO_TIME || g.dts <= 0 && t.startCts > cts) t.startCts = cts
+  const end = e.dts + e.cts + duration
+  if (t.endPts == NO_TIME || end > t.endPts) t.endPts = end
+  if ((p.flags & PACKET_DISCARD) == 0) t.listEndPts = t.endPts
+  if (codec == .Vc1) learnVc1(t, p.bytes(), (p.flags & PACKET_KEY) != 0, &mut e)
+  else if (codec == .Truehd) {
+    const b = p.bytes()
+    if (b.len >= 8) {
+      const n = (@cast<usize>(b[0]) << 8 | b[1]) % 4096 * 2
+      if (n >= 8 && n <= b.len && b[4] == 0xF8 && b[5] == 0x72 && b[6] == 0x6F && b[7] == 0xBA) e.flags |= SYNC
+    }
+  } else if ((p.flags & PACKET_KEY) != 0) {
+    e.flags = SYNC
+    if (mode == MODE_MOV && codec == .Mpeg2video && !isFirst) {
+      e.flags = mpeg2Flags(p.bytes())
+      if ((e.flags & PARTIAL_SYNC) != 0) t.flags |= TRACK_STPS
+    }
+  }
+  if (codec != .Vc1 && (e.flags & SYNC) != 0) t.keyFrames++
+  if ((p.flags & PACKET_DISPOSABLE) != 0) {
+    e.flags |= DISPOSABLE
+    t.hasDisposable = true
+  }
+  if let .Some(b) = p.side.get(.Prft) {
+    if (b.len == 16) {
+      var v: u64 = 0
+      for (var i: u32 = 0; i < 8; i++) v |= @cast<u64>(b[i]) << (8 * i)
+      e.reference.wallclock = @cast<i64>(v)
+      e.reference.flags = @cast<i32>(b[8] | @cast<u32>(b[9]) << 8 | @cast<u32>(b[10]) << 16 | @cast<u32>(b[11]) << 24)
+    }
+  }
+  try pushed(t.entries.push(e))
+  t.sampleCount += samples
+  m.mdatSize += @cast<u64>(size)
+  return .Ok()
+}
+
+/// `mov_parse_mpeg2_frame`: whether pictures behind this one can be shown without those in front of it.
+fn mpeg2Flags(b: &[u8]) -> u32 {
+  var code: u32 = 0xFFFFFFFF
+  var isClosed = false
+  for (var i: usize = 0; i + 4 < b.len; i++) {
+    code = code << 8 | b[i]
+    if (code == 0x1B8) isClosed = (b[i + 4] >> 6 & 1) != 0
+    else if (code == 0x100) {
+      const number = @cast<u32>(b[i + 1]) << 2 | b[i + 2] >> 6
+      return number == 0 || isClosed ? SYNC : PARTIAL_SYNC
+    }
+  }
+  return 0
+}
+
+/// `mov_parse_vc1_frame`: a key frame is one that has all headers that other packets have.
+fn learnVc1(t: &mut Track, b: &[u8], isMarked: bool, e: &mut Entry) {
+  var hasSequence = false
+  var hasEntry = false
+  for (var i: usize = 0; i + 4 <= b.len;) {
+    if (b[i] != 0 || b[i + 1] != 0 || b[i + 2] != 1) {
+      i++
+      continue
+    }
+    match b[i + 3] {
+      0x0F => { hasSequence = true },
+      0x0E => { hasEntry = true },
+      0x0B => { t.vc1.hasSlices = true },
+      _ => {},
+    }
+    i += 4
+  }
+  const v = &mut t.vc1
+  const all = t.entries.asMutSlice()
+  if (all.len == 0 && v.isFirstSeen) v.isFirstWritten = true
+  if (all.len == 0 && !v.isFirstWritten) {
+    v.hasFirstSequence = hasSequence
+    v.hasFirstEntry = hasEntry
+    v.isFirstSeen = true
+  } else if (hasSequence && !v.hasSequences || hasEntry && !v.hasEntries) {
+    for (var i: usize = 0; i < all.len; i++) all[i].flags &= ~SYNC
+    t.keyFrames = 0
+    if (hasSequence) v.hasSequences = true
+    if (hasEntry) v.hasEntries = true
+    if (!v.isFirstWritten && (!hasSequence || v.hasFirstSequence) && (!hasEntry || v.hasFirstEntry)) {
+      // The first one had the same headers.
+      all[0].flags |= SYNC
+      t.keyFrames = 1
+    }
+  }
+  const isKey = v.hasSequences && v.hasEntries ? hasSequence && hasEntry : v.hasSequences ? hasSequence : v.hasEntries ? hasEntry : isMarked
+  if (isKey) {
+    e.flags |= SYNC
+    t.keyFrames++
+  }
+}
+
+/// `mov_flush_fragment_interleaving`: puts what a track has into the common data of the fragment.
+fn interleave(m: &mut Mov, at: usize) -> Result<void, Error> {
+  const t = &mut m.tracks.asMutSlice()[at]
+  if let .Some(d) = &mut t.data {
+    if let .None = &m.data { m.data = .Some(MemoryWriter.new(m.alloc.asAllocRef())) }
+    if let .Some(all) = &mut m.data {
+      const from = all.len()
+      var w = all.writer()
+      w.write(try d.bytes())
+      d.clear()
+      const e = t.entries.asMutSlice()
+      for (var i: usize = t.flushed; i < e.len; i++) e[i].at += from
+      t.flushed = @cast<u32>(e.len)
+    }
+  }
+  return .Ok()
+}
+
+/// `mov_finish_fragment`. A file that becomes one without fragments keeps its samples for the index at the end.
+fn finish(m: &mut Mov, at: usize, base: u64) -> Result<void, Error> {
+  const keeps = m.has(FLAG_HYBRID_FRAGMENTED)
+  const t = &mut m.tracks.asMutSlice()[at]
+  if (t.entries.len() == 0) return .Ok()
+  if (keeps) {
+    const isFirst = t.written.len() == 0
+    const all = t.entries.asMutSlice()
+    for (var i: usize = 0; i < all.len; i++) {
+      all[i].at += base + @cast<u64>(t.dataOffset)
+      if (isFirst) {
+        all[i].chunk = 0
+        all[i].inChunk = all[i].samples
+      }
+    }
+    try pushed(t.written.pushSlice(all))
+  }
+  t.entries.clear()
+  t.flushed = 0
+  t.isEndReliable = false
+  return .Ok()
+}
+
+/// `get_moov_size`. An error is for whoever writes the index, and here it counts how far that gets.
+pub fn moovSize(m: &mut Mov, file: &Container) -> Result<u64, Error> {
+  var held = MemoryWriter.new(m.alloc.asAllocRef())
+  var w = held.writer()
+  _ = putMoov(m, file, &mut w)
+  return .Ok(w.position())
+}
+
+/// `mov_auto_flush_fragment`. An index that waited comes first, and then the fragment.
+pub fn endFragment(m: &mut Mov, file: &Container, isForced: bool, out: &mut Writer) -> Result<void, Error> {
+  const hadMoov = m.isMoovWritten
+  try putFragment(m, file, isForced, out)
+  return !hadMoov && m.has(FLAG_DELAY_MOOV) ? putFragment(m, file, isForced, out) : .Ok()
+}
+
+/// The part of `mov_flush_fragment` that finds out how long the last samples are.
+fn guessEnds(m: &mut Mov, file: &Container) {
+  for (var i: usize = 0; i < m.streams; i++) {
+    const t = &mut m.tracks.asMutSlice()[i]
+    if (t.isEndReliable) continue
+    if let .Some(next) = file.streams.asSlice()[i].next {
+      const dts = t.dtsShift != NO_TIME ? next.dts + t.dtsShift : next.dts
+      t.duration = dts - t.startDts
+      t.endPts = next.pts != NO_TIME ? next.pts : dts
+      if ((next.flags & PACKET_DISCARD) == 0) t.listEndPts = t.endPts
+    }
+  }
+  for (var i: usize = 0; i < m.tracks.len(); i++) {
+    const t = &mut m.tracks.asMutSlice()[i]
+    const n = t.entries.len()
+    if (n <= 1 || sampleTime(t, n - 1) != 0) continue
+    // As long as the one before.
+    const guess = sampleTime(t, n - 2)
+    t.duration += guess
+    t.endPts += guess
+  }
+}
+
+/// `mov_flush_fragment`.
+fn putFragment(m: &mut Mov, file: &Container, isForced: bool, out: &mut Writer) -> Result<void, Error> {
+  if (!m.has(FLAG_FRAGMENT)) return .Ok()
+  guessEnds(m, file)
+  if (!m.isMoovWritten) return putFirst(m, file, isForced, out)
+  const count = m.tracks.len()
+  var size: u64 = 0
+  const isMixed = m.o.interleave != 0
+  if (isMixed) {
+    for (var i: usize = 0; i < count; i++) try interleave(m, i)
+    if let .Some(d) = &mut m.data { size = d.len() } else return .Ok()
+  }
+  const isSeparate = m.has(FLAG_SEPARATE_MOOF)
+  var first: Option<usize> = .None
+  for (var i: usize = 0; i < count; i++) {
+    const t = &mut m.tracks.asMutSlice()[i]
+    t.dataOffset = isSeparate || isMixed ? 0 : @cast<i64>(size)
+    if (t.entries.len() == 0) continue
+    if let .Some(d) = &mut t.data { size += d.len() }
+    if let .None = first { first = .Some(i) }
+  }
+  const from = match first { .Some(i) => i, .None => { return .Ok() }, }
+  if (size == 0) return .Ok()
+  var base: u64 = 0
+  for (var i = from; i < count; i++) {
+    if (m.tracks.asSlice()[i].entries.len() == 0) continue
+    if (isSeparate) size = match &mut m.tracks.asMutSlice()[i].data { .Some(d) => d.len(), .None => 0, }
+    if (isSeparate || i == from) {
+      const only: Option<usize> = isSeparate ? .Some(i) : .None
+      try putMoof(m, file, only, size, out)
+      m.fragments++
+      // In C the other tracks of the fragment keep what they noted.
+      if let .Some(e) = &mut m.tracks.asMutSlice()[i].cenc { e.flush() }
+      out.be32(@cast<u32>(size + 8))
+      out.write("mdat")
+      base = out.position()
+    }
+    try finish(m, i, base)
+    const data = isMixed ? &mut m.data : &mut m.tracks.asMutSlice()[i].data
+    if let .Some(d) = data {
+      out.write(try d.bytes())
+      d.clear()
+    }
+  }
+  m.mdatSize = 0
+  return .Ok()
+}
+
+/// The same for the index in front of all fragments, which has the samples of the first one unless it is to be empty.
+fn putFirst(m: &mut Mov, file: &Container, isForced: bool, out: &mut Writer) -> Result<void, Error> {
+  const at = out.position()
+  const count = m.tracks.len()
+  for (var i: usize = 0; i < count; i++) {
+    const t = &m.tracks.asSlice()[i]
+    const isImage = match t.stream { .Some(s) => isCover(&file.streams.asSlice()[s]), .None => false, }
+    if (t.entries.len() == 0 && !isImage && !isForced) return .Ok()
+  }
+  const size = try moovSize(m, file)
+  for (var i: usize = 0; i < count; i++) m.tracks.asMutSlice()[i].dataOffset = @cast<i64>(at + size + 8)
+  const isLate = m.has(FLAG_DELAY_MOOV)
+  if (isLate && !m.has(FLAG_HYBRID_FRAGMENTED)) _ = putIdentification(m, file, out)
+  try putMoov(m, file, out)
+  if (!isLate) {
+    if let .Some(d) = &mut m.data {
+      const b = try d.bytes()
+      out.be32(@cast<u32>(b.len + 8))
+      out.write("mdat")
+      out.write(b)
+      d.clear()
+    }
+  }
+  if (m.has(FLAG_GLOBAL_SIDX)) m.roomAt = @cast<i64>(out.position())
+  m.isMoovWritten = true
+  if (isLate) return .Ok()
+  m.mdatSize = 0
+  for (var i: usize = 0; i < count; i++) try finish(m, i, 0)
+  return .Ok()
+}
+
+/// `mov_write_subtitle_end_packet`: nothing is shown from `dts` on.
+pub fn putEmptySubtitle(m: &mut Mov, file: &Container, at: usize, dts: i64, out: &mut Writer) -> Result<void, Error> {
+  var p = Packet.over(try Buffer.zeroed(m.alloc, 2))
+  p.pts = .Some(dts)
+  p.dts = .Some(dts)
+  return putPacket(m, file, at, &p, out)
+}
+
+/// `mov_write_emsg_tag`: timed ID3 is an event and not a track.
+fn putEvent(file: &Container, p: &Packet, out: &mut Writer) {
+  const at = startFullBox(out, "emsg", 1 << 24)
+  out.be32(@cast<u32>(file.streams.asSlice()[p.stream].timeUnit.den))
+  out.be64(@cast<u64>(rawTime(p.pts)))
+  out.be32(0xFFFFFFFF)
+  out.be32(0)
+  out.write("https://aomedia.org/emsg/ID3\0\0")
+  out.write(p.bytes())
+  endBox(out, at)
+}
+
+/// `mov_write_packet`.
+pub fn take(m: &mut Mov, file: &Container, given: &Packet, out: &mut Writer) -> Result<void, Error> {
+  const s = &file.streams.asSlice()[given.stream]
+  if (s.params.codec == .TimedId3) {
+    putEvent(file, given, out)
+    return .Ok()
+  }
+  const at = match m.trackOf(given.stream) { .Some(i) => i, .None => { return .Err(.InvalidArgument) }, }
+  if (isCover(s)) {
+    if (s.frames == 0) m.tracks.asMutSlice()[at].cover = .Some(given.share())
+    return .Ok()
+  }
+  if (given.data.len() == 0) return putPacket(m, file, at, given, out)
+  // A subtitle track has a sample all the time. When nothing is to be shown, that is an empty one.
+  for (var i: usize = 0; i < m.tracks.len(); i++) {
+    const t = &m.tracks.asSlice()[i]
+    if (t.params.codec != .MovText || t.duration >= rawTime(given.dts) || t.entries.len() != 0 && t.endsWithEmpty) continue
+    const from = t.duration
+    try putEmptySubtitle(m, file, i, from, out)
+    m.tracks.asMutSlice()[i].endsWithEmpty = true
+  }
+  const t = &mut m.tracks.asMutSlice()[at]
+  if (t.mode != MODE_MOV || t.params.kind != .Video) return putPacket(m, file, at, given, out)
+  var p = given.share()
+  var isBehind = false
+  if (t.isUnalignedRgb) {
+    const bits: i64 = t.params.bitsPerCodedSample != 15 ? @cast<i64>(t.params.bitsPerCodedSample) : 16
+    const r = try reshapeRows(m.alloc, given, &t.params, ((@cast<i64>(t.params.width) * bits + 15) >> 4) * 2)
+    if let .Some(q) = r.packet {
+      p = q
+      isBehind = r.hasPalette
+    }
+  }
+  if (t.params.pixelFormat == .Pal8 && !t.isPaletteDone) {
+    if let .Some(colors) = try packetPalette(given, isBehind) {
+      t.palette = .Some(colors)
+      t.isPaletteDone = true
+    }
+  } else if (t.params.codec == .Rawvideo && (t.params.pixelFormat == .Gray || t.params.pixelFormat == .Monob)) {
+    const b = try p.data.own(m.alloc)
+    for (var i: usize = 0; i < b.len; i++) b[i] = ~b[i]
+  }
+  return putPacket(m, file, at, &p, out)
+}
