@@ -1,0 +1,464 @@
+/*
+ * Ogg muxer
+ * Copyright (c) 2007 Baptiste Coudurier <baptiste dot coudurier at free dot fr>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/oggenc.c (FFmpeg 9.1).
+//
+// Not ported: the flush of a muxer without a packet, which the driver does not have. Nothing of FFmpeg's program asks for it.
+import av_core {
+  AnyMuxer, Chapter, Container, copyBytes, Dictionary, DICT_DONT_OVERWRITE, Env, Error, MediaKind, MICROSECONDS, minus, Muxer, MUXER_EQUAL_TIMES,
+  MUXER_NEGATIVE_TIMES, MuxerDesc, MuxerOpening, NO_TIME, noMemory, OptionDesc, Packet, PACKET_KEY, plus, Rational, rawTime, scaledTime, setOptions, Stream,
+  Writer, CodecId, Buffer
+}
+import av_hash { crc }
+import av_headers { FLAC_INFO_SIZE, splitXiphHeaders }
+import av_mux { MUXER_IDENT }
+import av_tags { toNativeKeys, VORBIS_KEYS }
+import logical { PAGE_CONTINUES, PAGE_FIRST, PAGE_LAST, setUnit }
+import std.collections.vec { Vec }
+import std.encoding.endian_be { readU32Be, writeU32Be }
+import std.encoding.endian_le { writeU32Le, writeU64Le }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { replace }
+import vorbis_comment { vorbisComments }
+
+/// 255 pieces of 255 bytes.
+const MOST_BYTES: usize = 65025
+
+const OPTIONS: [2]OptionDesc = {
+  {
+    .name = "serial_offset", .help = "serial number offset, -1 to derive it from the stream headers", .kind = .Int, .usual = .Number(-1), .min = -1.0,
+    .max = 2147483647.0
+  },
+  {
+    .name = "page_duration", .help = "preferred page duration, in microseconds", .kind = .Int64, .usual = .Number(1000000), .min = 0.0, .max = 9223372036854775807.0
+  },
+}
+struct Options { serialOffset: i32, pageDuration: i64 }
+
+/// `OGGPage`.
+owned struct Page {
+  stream: u32, start: i64, granule: i64, flags: u32, count: usize, sizes: [255]u8, data: Vec<u8>
+}
+
+/// `OGGStreamContext`.
+owned struct Track {
+  headers: [3]Option<Buffer>,
+  /// The comments. They change with the pieces of a chain.
+  metadata: Dictionary,
+  pageCounter: u32,
+  /// The bits of a position in Theora that count from the last key frame, and whether positions are those of VP8.
+  shift: u32,
+  isVp8: bool,
+  revision: u32,
+  lastKey: i64,
+  /// How many pages wait.
+  waiting: u32,
+  serial: u32,
+  lastGranule: i64,
+  hasPackets: bool,
+  page: Page,
+}
+
+owned struct OggMuxer {
+  options: Options,
+  isBitexact: bool,
+  seed: u64,
+  tracks: Vec<Track>,
+  /// Pages in the order of their times, until each stream has another one behind them.
+  pages: Vec<Page>,
+  hasFailed: bool,
+}
+
+fn add(out: &mut Vec<u8>, b: &[u8]) -> Result<void, Error> {
+  _ = try (out.pushSlice(b) |> Result.mapErr(noMemory))
+  return .Ok()
+}
+
+/// `ogg_write_vorbiscomment`: the comments behind `front`.
+fn commentsOf(a: SyncAllocRef, front: &[u8], isBitexact: bool, m: &mut Dictionary, isFramed: bool, chapters: &[Chapter]) -> Result<Vec<u8>, Error> {
+  try toNativeKeys(a, m, VORBIS_KEYS[..])
+  const all = try vorbisComments(a, m, isBitexact ? "ffmpeg" : MUXER_IDENT, chapters)
+  var out = Vec<u8>.new(a.asAllocRef())
+  try add(&mut out, front)
+  try add(&mut out, all.asSlice())
+  if (isFramed) try add(&mut out, { 1 })
+  return .Ok(out)
+}
+
+fn newPage(a: SyncAllocRef, stream: u32) -> Page {
+  return {
+    .stream = stream, .start = 0, .granule = 0, .flags = 0, .count = 0, .sizes = {}, .data = Vec<u8>.new(a.asAllocRef())
+  }
+}
+
+/// The headers of a stream. It can change the unit of its times.
+fn buildHeaders(a: SyncAllocRef, s: &mut Stream, t: &mut Track, isBitexact: bool, chapters: &[Chapter]) -> Result<void, Error> {
+  const shared = match &s.params.extradata { .Some(b) => b.share(), .None => try Buffer.zeroed(a, 0), }
+  const extra = shared.padded()
+  const e = extra.bytes()
+  var first = Vec<u8>.new(a.asAllocRef())
+  if (s.params.codec == CodecId.Flac) {
+    // `ogg_build_flac_headers`.
+    if (e.len < FLAC_INFO_SIZE) return .Err(.InvalidArgument)
+    try add(&mut first, { 0x7F, 'F', 'L', 'A', 'C', 1, 0, 0, 1, 'f', 'L', 'a', 'C', 0, 0, 0, 34 })
+    try add(&mut first, e[..FLAC_INFO_SIZE])
+    var second = try commentsOf(a, { 0x84, 0, 0, 0 }, isBitexact, &mut t.metadata, false, {})
+    const size = @cast<u32>(second.len() - 4)
+    writeU32Be(second.asMutSlice(), 0, 0x84000000 | size & 0xFFFFFF)
+    t.headers[1] = .Some(try Buffer.from(a, second.asSlice()))
+  } else if (s.params.codec == CodecId.Speex) {
+    // `ogg_build_speex_headers`: without more headers.
+    if (e.len < 80) return .Err(.InvalidData)
+    try add(&mut first, e[..80])
+    writeU32Le(first.asMutSlice(), 68, 0)
+    const second = try commentsOf(a, {}, isBitexact, &mut t.metadata, false, {})
+    t.headers[1] = .Some(try Buffer.from(a, second.asSlice()))
+  } else if (s.params.codec == CodecId.Opus) {
+    if (e.len < 19) return .Err(.InvalidData)
+    try add(&mut first, e)
+    const second = try commentsOf(a, "OpusTags", isBitexact, &mut t.metadata, false, chapters)
+    t.headers[1] = .Some(try Buffer.from(a, second.asSlice()))
+  } else if (s.params.codec == CodecId.Vp8) {
+    // `ogg_build_vp8_headers`.
+    const aspect = s.params.sampleAspect |> Option.unwrapOr(Rational { 0, 1 })
+    var b: [26]u8 = { 'O', 'V', 'P', '8', '0', 1, 1, 0 }
+    writeU32Be(b[..], 8, s.params.width << 16 | s.params.height & 0xFFFF)
+    writeU32Be(b[..], 12, @cast<u32>(aspect.num) << 8 | (@cast<u32>(aspect.den) >> 16 & 255))
+    writeU32Be(b[..], 16, @cast<u32>(aspect.den) << 16)
+    // The time of a frame has to be one more than that of the frame before.
+    if (s.realRate.num > 0 && s.realRate.den > 0) setUnit(s, @cast<u32>(s.realRate.den), @cast<u32>(s.realRate.num))
+    writeU32Be(b[..], 18, @cast<u32>(s.timeUnit.den))
+    writeU32Be(b[..], 22, @cast<u32>(s.timeUnit.num))
+    try add(&mut first, b[..])
+    if (t.metadata.len() != 0) {
+      const second = try commentsOf(a, { 'O', 'V', 'P', '8', '0', 2, 0x20 }, isBitexact, &mut t.metadata, false, {})
+      t.headers[1] = .Some(try Buffer.from(a, second.asSlice()))
+    }
+    t.isVp8 = true
+  } else {
+    const isVorbis = s.params.codec == CodecId.Vorbis
+    const all = try splitXiphHeaders(extra, isVorbis ? 30 : 42)
+    const h = all[0].bytes()
+    try add(&mut first, h)
+    t.headers[2] = .Some(try Buffer.from(a, all[2].bytes()))
+    const front: &[u8] = isVorbis ? { 3, 'v', 'o', 'r', 'b', 'i', 's' } : { 0x81, 't', 'h', 'e', 'o', 'r', 'a' }
+    const second = try commentsOf(a, front, isBitexact, &mut t.metadata, isVorbis, {})
+    t.headers[1] = .Some(try Buffer.from(a, second.asSlice()))
+    if (!isVorbis) {
+      if (h.len < 42) return .Err(.InvalidData)
+      // The unit is the one in the header of Theora.
+      const den = readU32Be(h, 22)
+      const num = readU32Be(h, 26)
+      if (@cast<u32>(s.timeUnit.num) != num || @cast<u32>(s.timeUnit.den) != den) setUnit(s, num, den)
+      t.shift = @cast<u32>(h[40] & 3) << 3 | h[41] >> 5
+      t.revision = h[9]
+    }
+  }
+  t.headers[0] = .Some(try Buffer.from(a, first.asSlice()))
+  return .Ok()
+}
+
+/// `ogg_init` for one stream.
+fn newTrack(a: SyncAllocRef, file: &mut Container, i: u32, metadata: Dictionary, isBitexact: bool) -> Result<Track, Error> {
+  var t: Track = {
+    .headers = { .None, .None, .None }, .metadata = metadata, .pageCounter = 0, .shift = 0, .isVp8 = false, .revision = 0, .lastKey = 0, .waiting = 0, .serial = 0,
+    .lastGranule = 0, .hasPackets = false, .page = newPage(a, i),
+  }
+  try t.metadata.addAll(a, &file.metadata, DICT_DONT_OVERWRITE)
+  const s = &mut file.streams.asMutSlice()[i]
+  if (s.params.kind == MediaKind.Audio) setUnit(s, 1, s.params.codec == CodecId.Opus ? 48000u32 : s.params.sampleRate)
+  match s.params.codec {
+    .Vorbis | .Theora | .Speex | .Flac | .Opus => { if (s.params.extra().isEmpty()) return .Err(.InvalidData) },
+    .Vp8 => {},
+    _ => { return .Err(.InvalidArgument) },
+  }
+  try buildHeaders(a, s, &mut t, isBitexact, file.chapters.asSlice())
+  return .Ok(t)
+}
+
+fn open(o: &mut MuxerOpening) -> Result<AnyMuxer, Error> {
+  const a = o.alloc
+  var m: OggMuxer = {
+    .options = {}, .isBitexact = o.isBitexact, .seed = o.seed, .tracks = Vec<Track>.new(a.asAllocRef()), .pages = Vec<Page>.new(a.asAllocRef()),
+    .hasFailed = false,
+  }
+  try setOptions<Options>(a, &mut m.options, OPTIONS[..], o.options)
+  for (var i: u32 = 0; i < o.file.streams.len(); i++) {
+    const metadata = o.file.streams.asSlice()[i].metadata.share()
+    const t = try newTrack(a, o.file, i, metadata, o.isBitexact)
+    _ = try (m.tracks.push(t) |> Result.mapErr(noMemory))
+    m.setSerial(i)
+  }
+  return AnyMuxer.new<OggMuxer>(a, m)
+}
+
+impl Track {
+  /// `ogg_granule_to_timestamp`.
+  fn timeOf(self: &Self, granule: i64) -> i64 {
+    if (self.shift != 0) return (granule >> self.shift) + (granule & ((1i64 << self.shift) - 1))
+    return self.isVp8 ? granule >> 32 : granule
+  }
+  /// `ogg_key_granule`.
+  fn isKey(self: &Self, granule: i64) -> bool {
+    return self.shift != 0 && (granule & ((1i64 << self.shift) - 1)) == 0 || self.isVp8 && (granule >> 3 & 0x07FFFFFF) == 0
+  }
+}
+
+impl OggMuxer {
+  /// `av_get_random_seed`.
+  fn random(self: &mut Self) -> u32 {
+    self.seed += 0x9E3779B97F4A7C15
+    var v = self.seed
+    v = (v ^ v >> 30) * 0xBF58476D1CE4E5B9
+    v = (v ^ v >> 27) * 0x94D049BB133111EB
+    return @cast<u32>((v ^ v >> 31) & 0xFFFFFFFF)
+  }
+
+  /// The number of a stream, which no other one of the file has. `ogg_bitexact_serial` makes it from the headers, so that files that
+  /// are put together later mostly differ.
+  fn setSerial(self: &mut Self, i: u32) {
+    var serial: u32 = 0
+    if (!self.isBitexact) serial = self.random()
+    else if (self.options.serialOffset >= 0) serial = i + @cast<u32>(self.options.serialOffset)
+    else {
+      serial = i
+      for (var k: usize = 0; k < 3; k++) if let .Some(h) = &self.tracks.asSlice()[i].headers[k] { serial = crc(.N32Ieee, serial, h.bytes()) }
+    }
+    var k: usize = 0
+    while (k < i) {
+      if (self.tracks.asSlice()[k].serial == serial) {
+        serial = self.isBitexact ? serial + 1 : self.random()
+        k = 0
+      } else k++
+    }
+    self.tracks.asMutSlice()[i].serial = serial
+  }
+
+  /// `ogg_buffer_page`: the page of now waits behind all pages that are not later.
+  fn keepPage(self: &mut Self, env: &Env, file: &Container, i: u32) -> Result<void, Error> {
+    const unit = file.streams.asSlice()[i].timeUnit
+    const t = &mut self.tracks.asMutSlice()[i]
+    const page = replace(&mut t.page, newPage(env.alloc, i))
+    const time = t.timeOf(page.granule)
+    t.page.start = time
+    t.page.granule = -1
+    t.waiting++
+    const now = scaledTime(time, unit, MICROSECONDS)
+    var at: usize = 0
+    while (at < self.pages.len()) {
+      const p = &self.pages.asSlice()[at]
+      // `ogg_compare_granule`.
+      if (p.granule != -1 && page.granule != -1) {
+        if (scaledTime(self.tracks.asSlice()[p.stream].timeOf(p.granule), file.streams.asSlice()[p.stream].timeUnit, MICROSECONDS) > now) break
+      }
+      at++
+    }
+    _ = try (self.pages.insert(at, page) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+
+  /// `ogg_buffer_data`.
+  fn write(self: &mut Self, env: &Env, file: &Container, i: u32, data: &[u8], granule: i64, isHeader: bool) -> Result<void, Error> {
+    const s = &file.streams.asSlice()[i]
+    var flushes = false
+    {
+      // A frame that is not one behind the last one needs its time, and so does a key frame. Only the last frame of a page has one.
+      const t = &self.tracks.asSlice()[i]
+      const isVideo = s.params.codec == CodecId.Theora || s.params.codec == CodecId.Vp8
+      if (isVideo && !isHeader && (t.timeOf(granule) > plus(t.timeOf(t.lastGranule), 1) || t.isKey(granule))) flushes = true
+    }
+    if (flushes && self.tracks.asSlice()[i].page.granule != -1) try self.keepPage(env, file, i)
+    // No packet goes over two pages when it fits into one.
+    const used = self.tracks.asSlice()[i].page.data.len()
+    if (!isHeader && used > 0 && MOST_BYTES - used < data.len) try self.keepPage(env, file, i)
+
+    const all = data.len / 255 + 1
+    var at: usize = 0
+    var done: usize = 0
+    while (done < all) {
+      const t = &mut self.tracks.asMutSlice()[i]
+      const p = &mut t.page
+      const count = all - done < 255 - p.count ? all - done : 255 - p.count
+      if (done != 0 && p.count == 0) p.flags |= PAGE_CONTINUES
+      for (var k: usize = 0; k < count - 1; k++) p.sizes[p.count + k] = 255
+      p.count += count
+      const size = data.len - at < count * 255 ? data.len - at : count * 255
+      p.sizes[p.count - 1] = @cast<u8>(size - (count - 1) * 255)
+      try add(&mut p.data, data[at..][..size])
+      at += size
+      done += count
+      if (done == all) p.granule = granule
+      const start = scaledTime(p.start, s.timeUnit, MICROSECONDS)
+      const isFull = p.count == 255
+      const next = scaledTime(t.timeOf(t.page.granule), s.timeUnit, MICROSECONDS)
+      if (isFull || !isHeader && self.options.pageDuration > 0 && minus(next, start) >= self.options.pageDuration) try self.keepPage(env, file, i)
+    }
+    if (flushes && self.tracks.asSlice()[i].page.granule != -1) try self.keepPage(env, file, i)
+    return .Ok()
+  }
+
+  /// `ogg_write_page`.
+  fn writePage(self: &mut Self, p: &Page, more: u32, out: &mut Writer) {
+    const t = &mut self.tracks.asMutSlice()[p.stream]
+    var b: [282]u8 = { 'O', 'g', 'g', 'S', 0 }
+    b[5] = @cast<u8>(p.flags | more)
+    writeU64Le(b[..], 6, @cast<u64>(p.granule))
+    writeU32Le(b[..], 14, t.serial)
+    writeU32Le(b[..], 18, t.pageCounter)
+    t.pageCounter++
+    b[26] = @cast<u8>(p.count)
+    copyBytes(b[27..], p.sizes[..p.count])
+    const size = 27 + p.count
+    const sum = crc(.N32Ieee, crc(.N32Ieee, 0, b[..size]), p.data.asSlice())
+    writeU32Be(b[..], 22, sum)
+    out.write(b[..size])
+    out.write(p.data.asSlice())
+    t.waiting--
+  }
+
+  /// `ogg_write_pages`: the pages that are in order now, or all of them.
+  fn writePages(self: &mut Self, isAll: bool, isEnd: bool, out: &mut Writer) {
+    while (!self.pages.isEmpty()) {
+      const waiting = self.tracks.asSlice()[self.pages.asSlice()[0].stream].waiting
+      if (waiting < 2 && !isAll) break
+      if let .Some(p) = self.pages.remove(0) { self.writePage(&p, isEnd && waiting == 1 ? PAGE_LAST : 0u32, out) }
+    }
+  }
+
+  /// `ogg_write_header`.
+  fn writeHeaders(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    const count = @cast<u32>(self.tracks.len())
+    for (var i: u32 = 0; i < count; i++) {
+      const h = match &self.tracks.asSlice()[i].headers[0] { .Some(h) => h.share(), .None => { continue }, }
+      try self.write(env, file, i, h.bytes(), 0, true)
+      self.tracks.asMutSlice()[i].page.flags |= PAGE_FIRST
+      try self.keepPage(env, file, i)
+    }
+    for (var i: u32 = 0; i < count; i++) {
+      for (var k: usize = 1; k < 3; k++) {
+        const h = match &self.tracks.asSlice()[i].headers[k] { .Some(h) => h.share(), .None => { continue }, }
+        if (h.len() != 0) try self.write(env, file, i, h.bytes(), 0, true)
+      }
+      try self.keepPage(env, file, i)
+    }
+    // C only does this for the last stream.
+    if (count != 0) self.tracks.asMutSlice()[count - 1].page.start = NO_TIME
+    self.writePages(true, false, out)
+    return .Ok()
+  }
+
+  fn finish(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    for (var i: u32 = 0; i < self.tracks.len(); i++) if (self.tracks.asSlice()[i].page.count != 0) try self.keepPage(env, file, i)
+    self.writePages(true, true, out)
+    return .Ok()
+  }
+
+  /// `ogg_check_new_metadata`: other names in the middle of a file of one stream start the next piece of a chain.
+  fn follow(self: &mut Self, env: &Env, file: &Container, p: &Packet, out: &mut Writer) -> Result<void, Error> {
+    const names = match p.side.get(.StringsMetadata) { .Some(b) => b, .None => { return .Ok() }, }
+    if (!self.tracks.asSlice()[0].hasPackets || self.tracks.len() > 1) return .Ok()
+    match file.streams.asSlice()[0].params.codec { .Vorbis | .Flac | .Opus => {}, _ => { return .Ok() }, }
+    self.hasFailed = true
+    try self.finish(env, file, out)
+    var m = Dictionary.new()
+    try m.unpack(env.alloc, names)
+    var copy = Container.new(env.alloc)
+    copy.metadata = file.metadata.share()
+    _ = try copy.add(file.streams.asSlice()[0].share())
+    for (var i: usize = 0; i < file.chapters.len(); i++) {
+      const c = &file.chapters.asSlice()[i]
+      const same: Chapter = {
+        .id = c.id, .timeUnit = c.timeUnit, .start = c.start, .end = c.end, .metadata = c.metadata.share()
+      }
+      _ = try (copy.chapters.push(same) |> Result.mapErr(noMemory))
+    }
+    self.tracks.asMutSlice()[0] = try newTrack(env.alloc, &mut copy, 0, m, self.isBitexact)
+    self.setSerial(0)
+    try self.writeHeaders(env, file, out)
+    self.hasFailed = false
+    return .Ok()
+  }
+}
+
+impl Muxer for OggMuxer {
+  fn begin(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> { return self.writeHeaders(env, file, out) }
+
+  /// `ogg_write_packet_internal`.
+  fn packet(self: &mut Self, env: &Env, file: &Container, p: &Packet, out: &mut Writer) -> Result<void, Error> {
+    const b = p.bytes()
+    if (b.len == 0 && p.side.len() != 0) return .Ok()
+    if (self.hasFailed) return .Err(.InvalidData)
+    try self.follow(env, file, p, out)
+    const s = &file.streams.asSlice()[p.stream]
+    const t = &mut self.tracks.asMutSlice()[p.stream]
+    const isKey = (p.flags & PACKET_KEY) != 0
+    const start = rawTime(p.pts)
+    const end = plus(start, p.duration)
+    var granule = end
+    if (s.params.codec == CodecId.Theora) {
+      const pts = t.revision < 1 ? start : end
+      if (isKey) t.lastKey = pts
+      var count = @cast<i64>(@cast<i32>(@cast<u32>(@cast<u64>(minus(pts, t.lastKey)) & 0xFFFFFFFF)))
+      if (count >= 1i64 << t.shift) {
+        t.lastKey = plus(t.lastKey, count)
+        count = 0
+      }
+      granule = t.lastKey << t.shift | count
+    } else if (s.params.codec == CodecId.Opus) {
+      granule = plus(end, scaledTime(s.params.initialPadding, { 1, @cast<i32>(s.params.sampleRate) }, s.timeUnit))
+    } else if (s.params.codec == CodecId.Vp8) {
+      // Frames that are not shown are counted up to 3, and the distance is that from the last key frame.
+      const isShown = b.len != 0 && (b[0] >> 4 & 1) != 0
+      const before = t.lastGranule >> 30 & 3
+      const hidden: i64 = isShown ? 3i64 : before == 3 ? 0i64 : before + 1
+      const distance: i64 = isKey ? 0i64 : (t.lastGranule >> 3 & 0x07FFFFFF) + 1
+      granule = end << 32 | hidden << 30 | distance << 3
+    }
+    if (t.page.start == NO_TIME) t.page.start = start
+    try self.write(env, file, p.stream, b, granule, false)
+    self.writePages(false, false, out)
+    const now = &mut self.tracks.asMutSlice()[p.stream]
+    now.lastGranule = granule
+    now.hasPackets = true
+    return .Ok()
+  }
+
+  /// `ogg_write_trailer`.
+  fn end(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> { return self.finish(env, file, out) }
+}
+
+pub const OGG_MUXER: MuxerDesc = {
+  .name = "ogg", .license = 0, .flags = MUXER_NEGATIVE_TIMES | MUXER_EQUAL_TIMES, .options = OPTIONS[..], .extensions = "ogg", .audioCodec = .Flac,
+  .videoCodec = .Theora, .open = open,
+}
+pub const OGA_MUXER: MuxerDesc = {
+  .name = "oga", .license = 0, .flags = MUXER_NEGATIVE_TIMES, .options = OPTIONS[..], .extensions = "oga", .audioCodec = .Flac, .open = open,
+}
+pub const OGV_MUXER: MuxerDesc = {
+  .name = "ogv", .license = 0, .flags = MUXER_NEGATIVE_TIMES | MUXER_EQUAL_TIMES, .options = OPTIONS[..], .extensions = "ogv", .audioCodec = .Flac,
+  .videoCodec = .Vp8, .open = open,
+}
+pub const SPX_MUXER: MuxerDesc = {
+  .name = "spx", .license = 0, .flags = MUXER_NEGATIVE_TIMES, .options = OPTIONS[..], .extensions = "spx", .audioCodec = .Speex, .open = open,
+}
+pub const OPUS_MUXER: MuxerDesc = {
+  .name = "opus", .license = 0, .flags = MUXER_NEGATIVE_TIMES, .options = OPTIONS[..], .extensions = "opus", .audioCodec = .Opus, .open = open,
+}
