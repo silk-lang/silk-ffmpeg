@@ -1,0 +1,444 @@
+/*
+ * generic decoding-related code
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/decode.c and pthread_frame.c (FFmpeg 9.1).
+//! Runs a decoder: packets go in, frames come out in the order in which they are shown.
+//!
+//! What C does with a thread for each packet is a queue here. `begin` of a decoder runs for one packet after the other, its tasks go
+//! to the executor, and the frames of a packet leave when all its tasks have ended. So the result is the same for any number of
+//! threads, and without threads the tasks simply run at once.
+import av_core {
+  AnyDecoder, AnyTask, AnyWork, AudioFrame, CODEC_INTRA_ONLY, codecHas, CodecParams, CODEC_TEXT_SUBTITLE, ComponentSet, DECODER_DELAY,
+  DECODER_PARAM_CHANGE, DECODER_SETS_DTS, DECODER_SETS_PROPERTIES, DecoderDesc, DecoderOpening, DecodeSettings, DETECT_EXPLODE, Dictionary, dropSamples, Env,
+  Error, Executor, Fifo, fillPicture, Frame, FrameSink, MediaKind, noMemory, Packet, PacketSink, ParamChange, Picture, PictureType, Progress, Rational,
+  rescaleTime, setPictureProperties, setSoundProperties, SkipSamples, StepSink, Subtitle, SubtitleContent, VideoFrame, Work
+}
+import chain { FilterChain }
+import std.mem.allocator { SyncAllocRef }
+import std.sync.arc { Arc }
+import std.sync.atomic { AtomicU32, Ordering }
+
+/// `guess_correct_pts`: takes the times of decoding when those of showing go backwards more often.
+[[zeroable]]
+struct Guess { badPts: i64, badDts: i64, lastPts: Option<i64>, lastDts: Option<i64> }
+fn isAfter(t: i64, last: Option<i64>) -> bool {
+  return match last { .Some(l) => t > l, .None => true, }
+}
+impl Guess {
+  fn next(self: &mut Self, pts: Option<i64>, dts: Option<i64>) -> Option<i64> {
+    if let .Some(d) = dts {
+      if (!isAfter(d, self.lastDts)) self.badDts++
+      self.lastDts = dts
+    } else if let .Some(_) = pts { self.lastDts = pts }
+    if let .Some(p) = pts {
+      if (!isAfter(p, self.lastPts)) self.badPts++
+      self.lastPts = pts
+      if let .Some(_) = dts { return self.badPts <= self.badDts ? pts : dts }
+      return pts
+    }
+    if let .Some(_) = dts { self.lastPts = dts }
+    return dts
+  }
+}
+
+/// How far the tasks of one packet are.
+owned struct StepState { ended: Progress, failure: AtomicU32 }
+/// The errors that a task can have, by number: an atomic holds no `Error`.
+fn numberOf(e: Error) -> u32 {
+  return match e {
+    .OutOfMemory => 2,
+    .PatchWelcome => 3,
+    .InvalidArgument => 4,
+    _ => 1,
+  }
+}
+fn errorOf(n: u32) -> Error {
+  return match n {
+    2 => .OutOfMemory,
+    3 => .PatchWelcome,
+    4 => .InvalidArgument,
+    _ => .InvalidData,
+  }
+}
+
+owned struct Running { task: Option<AnyTask>, state: Arc<StepState>, alloc: SyncAllocRef }
+impl Work for Running {
+  fn run(self: &mut Self, jobs: &dyn Executor) {
+    const env = Env.new(self.alloc, jobs)
+    if let .Some(t) = &mut self.task {
+      if let .Err(e) = t.get().run(&env) { self.state.get().failure.store(numberOf(e), Ordering.Relaxed) }
+    }
+    // Its writers end with it, so its pictures are finished before the task counts as ended.
+    self.task = .None
+    self.state.get().ended.count()
+  }
+}
+
+enum Given { Picture(Picture), Frame(Frame) }
+/// A packet whose tasks run, and the frames that come out after it.
+owned struct Step {
+  state: Arc<StepState>, tasks: u32, given: Fifo<Given>, packet: Packet, failure: Option<Error>
+}
+
+struct Collector<'a> { env: &'a Env<'a>, step: &'a mut Step }
+impl<'a> StepSink for Collector<'a> {
+  fn task(self: &mut Self, t: AnyTask) -> Result<void, Error> {
+    const r: Running = { .task = .Some(t), .state = self.step.state.clone(), .alloc = self.env.alloc }
+    const w = try AnyWork.new(self.env.alloc, r)
+    self.step.tasks++
+    if let .Some(back) = self.env.jobs.start(w) {
+      var mine = back
+      mine.run(self.env.jobs)
+    }
+    return .Ok()
+  }
+  fn picture(self: &mut Self, p: Picture) -> Result<void, Error> { return self.step.given.push(.Picture(p)) }
+  fn frame(self: &mut Self, f: Frame) -> Result<void, Error> { return self.step.given.push(.Frame(f)) }
+}
+
+/// Frames that one call of `decode` gives. They count only when the call has no error.
+struct Pending<'a> { frames: &'a mut Fifo<Frame> }
+impl<'a> FrameSink for Pending<'a> {
+  fn frame(self: &mut Self, f: Frame) -> Result<void, Error> { return self.frames.push(f) }
+}
+
+/// `AVCodecContext` of a decoder.
+pub owned struct Decoding {
+  _decoder: AnyDecoder,
+  _desc: &'static DecoderDesc,
+  _chain: FilterChain,
+  _settings: DecodeSettings,
+  _unit: Rational,
+  _guess: Guess,
+  /// `skip_samples`: how many samples of sound still go away.
+  _skip: i64,
+  _steps: Fifo<Step>,
+  /// `frame_num`, and the packets or parts of them that were damaged.
+  pub frames: u64,
+  pub errors: u64,
+  pub lastError: Option<Error>,
+}
+
+struct ToDecoder<'a> { packets: &'a mut Fifo<Packet> }
+impl<'a> PacketSink for ToDecoder<'a> {
+  fn packet(self: &mut Self, p: Packet) -> Result<void, Error> { return self.packets.push(p) }
+}
+
+/// `utf8_check`.
+fn isUtf8(s: &[u8]) -> bool {
+  var i: usize = 0
+  while (i < s.len && s[i] != 0) {
+    const c: u32 = s[i]
+    var n: usize = 1
+    var v = c
+    if (c >= 0x80) {
+      if (c < 0xC0 || c >= 0xFE) return false
+      n = c < 0xE0 ? 2 : c < 0xF0 ? 3 : c < 0xF8 ? 4 : c < 0xFC ? 5 : 6
+      v = c & (0x7Fu32 >> @cast<u32>(n))
+      for (var k: usize = 1; k < n; k++) {
+        if (i + k >= s.len || (s[i + k] & 0xC0) != 0x80) return false
+        v = v << 6 | (s[i + k] & 0x3F)
+      }
+    }
+    const least: u32 = n == 1 ? 0 : n == 2 ? 0x80 : 1u32 << (5 * @cast<u32>(n) - 4)
+    if (v < least || v >= 0x110000 || v == 0xFFFE || v >= 0xD800 && v <= 0xDFFF) return false
+    i += n
+  }
+  return true
+}
+
+impl Decoding {
+  /// `avcodec_open2`. `unit` is the unit of the times of packets. Options that the decoder does not know stay in `options`.
+  pub fn new(
+    env: &Env, sets: &[ComponentSet], desc: &'static DecoderDesc, params: &CodecParams, unit: Rational, settings: DecodeSettings, options: &mut Dictionary
+  ) -> Result<Self, Error> {
+    const a = env.alloc
+    // The filters of a decoder need no unit of time, and C gives them that of MPEG.
+    const chain = try FilterChain.parse(a, sets, desc.filters, params, { 1, 90000 })
+    var known = settings
+    known.hasFrameThreads = settings.hasFrameThreads && env.jobs.workers() > 1
+    var o: DecoderOpening = { .alloc = a, .params = chain.params(), .settings = known, .options = options }
+    const d = try desc.open(&mut o)
+    return .Ok({
+      ._decoder = d, ._desc = desc, ._chain = chain, ._settings = known, ._unit = unit, ._guess = {}, ._skip = 0, ._steps = Fifo<Step>.new(a), .frames = 0,
+      .errors = 0, .lastError = .None,
+    })
+  }
+
+  /// What the decoder knows about the stream by now.
+  pub fn params(self: &Self) -> &CodecParams { return self._decoder.params() }
+
+  /// `avcodec_send_packet` and `avcodec_receive_frame` until there is nothing more. A damaged packet costs its frames and is counted in
+  /// `errors`. Only an error of `out` or of the memory comes back.
+  pub fn packet(self: &mut Self, env: &Env, packet: &Packet, out: &mut dyn FrameSink) -> Result<void, Error> {
+    if (packet.isEmpty()) return .Ok()
+    if (self._chain.isEmpty()) return self.one(env, packet, out)
+    var all = Fifo<Packet>.new(env.alloc)
+    var sink: ToDecoder = { &mut all }
+    const r = self._chain.filter(env, packet.share(), &mut sink)
+    while let .Some(p) = all.pop() { try self.one(env, &p, out) }
+    return self.check(r)
+  }
+
+  /// The end of the stream: the frames that are still inside. A decoder that is used again after it needs `flush`.
+  pub fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> {
+    if (!self._chain.isEmpty()) {
+      var all = Fifo<Packet>.new(env.alloc)
+      var sink: ToDecoder = { &mut all }
+      const r = self._chain.drain(env, &mut sink)
+      while let .Some(p) = all.pop() { try self.one(env, &p, out) }
+      try self.check(r)
+    }
+    const none = try Packet.new(env.alloc, 0)
+    if ((self._desc.flags & DECODER_DELAY) != 0) {
+      match self._decoder.get() {
+        .Whole(d) => {
+          var got = Fifo<Frame>.new(env.alloc)
+          var sink: Pending = { &mut got }
+          const r = d.drain(env, &mut sink)
+          while let .Some(f) = got.pop() { try self.give(env, f, &none, .None, out) }
+          try self.check(r)
+        },
+        .Steps(d) => {
+          var step = try newStep(env.alloc, none.share())
+          var sink: Collector = { env, &mut step }
+          if let .Err(e) = d.drain(env, &mut sink) { step.failure = .Some(e) }
+          try self._steps.push(step)
+        },
+      }
+    }
+    return self.deliver(env, 0, out)
+  }
+
+  /// `avcodec_flush_buffers`, after a seek.
+  pub fn flush(self: &mut Self, env: &Env) {
+    // Tasks refer to pictures only, so they may end later, but an executor should not have to do what nobody wants.
+    while let .Some(s) = self._steps.pop() { s.state.get().ended.await(s.tasks, env.waiter()) }
+    self._decoder.flush()
+    self._chain.flush()
+    self._guess = {}
+    self._skip = 0
+  }
+
+  fn check(self: &mut Self, r: Result<void, Error>) -> Result<void, Error> {
+    if let .Err(e) = r {
+      if (e.isKind(.OutOfMemory)) return .Err(e)
+      self.errors++
+      self.lastError = .Some(e)
+    }
+    return .Ok()
+  }
+
+  /// `decode_simple_internal` for one packet behind the filters.
+  fn one(self: &mut Self, env: &Env, packet: &Packet, out: &mut dyn FrameSink) -> Result<void, Error> {
+    if let .Some(b) = packet.side.get(.ParamChange) {
+      // Damage in it is only an error for those who asked for errors.
+      const isWrong = (self._desc.flags & DECODER_PARAM_CHANGE) == 0 || (match ParamChange.fromBytes(b) { .Ok(_) => false, .Err(_) => true, })
+      if (isWrong && (self._settings.detect & DETECT_EXPLODE) != 0) return self.check(.Err(.InvalidData))
+    }
+    var p = packet.share()
+    const all = packet.bytes()
+    var at: usize = 0
+    while (true) {
+      match self._decoder.get() {
+        .Steps(d) => {
+          var step = try newStep(env.alloc, p)
+          const given = step.packet.share()
+          var sink: Collector = { env, &mut step }
+          if let .Err(e) = d.begin(env, &given, &mut sink) { step.failure = .Some(e) }
+          try self._steps.push(step)
+          // As many packets at once as there are threads.
+          return self.deliver(env, self._settings.hasFrameThreads ? env.jobs.workers() : 0, out)
+        },
+        .Whole(d) => {
+          var got = Fifo<Frame>.new(env.alloc)
+          var sink: Pending = { &mut got }
+          match d.decode(env, &p, all[at..], &mut sink) {
+            .Ok(used) => {
+              while let .Some(f) = got.pop() {
+                try self.give(env, f, &p, .Some(&p), out)
+              }
+              // A packet with pictures is used up whatever the decoder says.
+              at = used >= all.len - at ? all.len : at + used
+              if (self.params().kind != MediaKind.Audio || used == 0 || at >= all.len) return .Ok()
+            },
+            .Err(e) => { return self.check(.Err(e)) },
+          }
+        },
+      }
+      // Only the first frame of a packet has its time.
+      p.pts = .None
+      p.dts = .None
+    }
+  }
+
+  /// `ff_thread_receive_frame`: gives the frames of finished packets, and waits as long as more than `most` packets are under way.
+  fn deliver(self: &mut Self, env: &Env, most: usize, out: &mut dyn FrameSink) -> Result<void, Error> {
+    while (true) {
+      const isReady = match self._steps.at(0) {
+        .Some(s) => s.state.get().ended.isReady(s.tasks),
+        .None => { return .Ok() },
+      }
+      if (!isReady && self._steps.len() <= most) return .Ok()
+      var s = match self._steps.pop() { .Some(s) => s, .None => { return .Ok() }, }
+      s.state.get().ended.await(s.tasks, env.waiter())
+      const n = s.state.get().failure.load(Ordering.Relaxed)
+      if (n != 0) { if let .None = s.failure { s.failure = .Some(errorOf(n)) } }
+      if let .Some(e) = s.failure {
+        try self.check(.Err(e))
+        continue
+      }
+      while let .Some(g) = s.given.pop() {
+        match g {
+          .Frame(f) => { try self.give(env, f, &s.packet, .Some(&s.packet), out) },
+          .Picture(p) => {
+            // All tasks up to this packet have ended, so the picture has no writer any more.
+            p.await(env.waiter())
+            if let .Some(f) = p.finish() { try self.give(env, .Video(f), &s.packet, .Some(&s.packet), out) }
+          },
+        }
+      }
+    }
+  }
+
+  /// What `decode_receive_frame_internal` and `ff_decode_receive_frame` do with a frame. `source` is the packet when the driver sets the
+  /// properties.
+  fn give(self: &mut Self, env: &Env, f: Frame, packet: &Packet, source: Option<&Packet>, out: &mut dyn FrameSink) -> Result<void, Error> {
+    const flags = self._desc.flags
+    const setsProperties = (flags & DECODER_SETS_PROPERTIES) == 0
+    const isDriven = (flags & DECODER_DELAY) == 0
+    const isIntra = codecHas(self._desc.codec, CODEC_INTRA_ONLY)
+    match f {
+      .Video(video) => {
+        var v = video
+        if (isDriven) try setPictureProperties(&mut v, env.alloc, self.params(), setsProperties ? source : .None)
+        else fillPicture(&mut v, self.params())
+        if (isIntra) {
+          v.isKey = true
+          if (v.kind == PictureType.None) v.kind = .I
+        }
+        if ((flags & DECODER_SETS_DTS) == 0) v.dts = packet.dts
+        if (v.isDiscard) return .Ok()
+        v.guessed = self._guess.next(v.pts, v.dts)
+        if (v.width == 0 || v.height == 0) return self.check(.Err(.InvalidData))
+        // A crop that leaves nothing is ignored, as in C.
+        if let .Err(e) = v.applyCrop(self._settings.cropsExactly) {
+          if (!e.isKind(.OutOfRange)) return self.check(.Err(e))
+          v.crop = {}
+        }
+        self.frames++
+        return out.frame(.Video(v))
+      },
+      .Audio(sound) => {
+        var s = sound
+        if (isDriven) try setSoundProperties(&mut s, env.alloc, self.params(), setsProperties ? source : .None)
+        if ((flags & DECODER_SETS_DTS) == 0) s.dts = packet.dts
+        if (!(try self.skipSamples(env, &mut s))) return .Ok()
+        s.guessed = self._guess.next(s.pts, s.dts)
+        if (s.sampleRate == 0) return self.check(.Err(.InvalidData))
+        self.frames++
+        return out.frame(.Audio(s))
+      },
+      .Subtitle(text) => {
+        // `avcodec_decode_subtitle2`.
+        var t = text
+        if (self._unit.num != 0) {
+          if let .Some(p) = packet.pts {
+            if let .None = t.pts { t.pts = rescaleTime(p, self._unit, { 1, 1000000 }, .NearInf) }
+          }
+          if (t.rects().len != 0 && t.end == 0 && packet.duration != 0) {
+            t.end = @cast<u32>((rescaleTime(packet.duration, self._unit, { 1, 1000 }, .NearInf) |> Option.unwrapOr(0i64)) & 0xFFFFFFFF)
+          }
+        }
+        if (codecHas(self._desc.codec, CODEC_TEXT_SUBTITLE)) t.format = 1
+        const rects = t.rects()
+        for (var i: usize = 0; i < rects.len; i++) {
+          if let .Ass(line) = &rects[i].content { if (!isUtf8(line.asSlice())) return self.check(.Err(.InvalidData)) }
+        }
+        self.frames++
+        return out.frame(.Subtitle(t))
+      },
+    }
+  }
+
+  /// `discard_samples`. False when nothing of the frame is left.
+  fn skipSamples(self: &mut Self, env: &Env, f: &mut AudioFrame) -> Result<bool, Error> {
+    var end: u32 = 0
+    var reasons: [2]u8 = {}
+    const all = f.samples
+    const side: Option<SkipSamples> = match f.side.get(.SkipSamples) { .Some(b) => SkipSamples.fromBytes(b), .None => .None, }
+    if let .Some(s) = side {
+      if (s.start != 0) self._skip = @cast<i32>(s.start)
+      if (self._skip < 0) self._skip = 0
+      end = s.end
+      reasons = { s.startReason, s.endReason }
+    }
+    if (self._settings.keepsSkipped) {
+      if (self._skip != 0 || end != 0) {
+        const s: SkipSamples = {
+          .start = @cast<u32>(self._skip), .end = end, .startReason = reasons[0], .endReason = reasons[1]
+        }
+        try f.side.setBytes(env.alloc, .SkipSamples, s.toBytes().asBytes())
+        self._skip = 0
+      }
+      return .Ok(true)
+    }
+    try f.side.remove(env.alloc, .SkipSamples)
+    if (f.isDiscard) {
+      self._skip = self._skip > f.samples ? self._skip - f.samples : 0
+      return .Ok(false)
+    }
+    const rate: Rational = { 1, @cast<i32>(f.sampleRate) }
+    const hasUnit = self._unit.num != 0 && f.sampleRate != 0
+    if (self._skip > 0) {
+      if (f.samples <= self._skip) {
+        self._skip -= f.samples
+        return .Ok(false)
+      }
+      const n = @cast<u32>(self._skip)
+      try dropSamples(f, env.alloc, n)
+      self._skip = 0
+      if (hasUnit) {
+        if let .Some(d) = rescaleTime(n, rate, self._unit, .NearInf) {
+          if let .Some(t) = f.pts { f.pts = .Some(t + d) }
+          if let .Some(t) = f.dts { f.dts = .Some(t + d) }
+          if (f.duration >= d) f.duration -= d
+        } else {
+          f.pts = .None
+          f.dts = .None
+          f.duration = 0
+        }
+      }
+    }
+    if (end > 0 && end <= all) {
+      if (end >= f.samples) return .Ok(false)
+      f.samples -= end
+      if (hasUnit) f.duration = rescaleTime(f.samples, rate, self._unit, .NearInf) |> Option.unwrapOr(0i64)
+    }
+    return .Ok(true)
+  }
+}
+
+fn newStep(a: SyncAllocRef, p: Packet) -> Result<Step, Error> {
+  const s: StepState = { .ended = Progress.new(), .failure = AtomicU32.new(0) }
+  return .Ok({
+    .state = try (Arc.new(a, s) |> Result.mapErr(noMemory)), .tasks = 0, .given = Fifo<Given>.new(a), .packet = p, .failure = .None
+  })
+}

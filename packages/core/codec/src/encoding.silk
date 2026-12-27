@@ -1,0 +1,294 @@
+/*
+ * generic encoding-related code
+ * Audio Frame Queue
+ * Copyright (c) 2012 Justin Ruggles
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/encode.c and audio_frame_queue.c (FFmpeg 9.1).
+//! Runs an encoder: frames go in, packets come out with their times.
+import av_core {
+  AnyEncoder, AudioFrame, bytesPerSample, CODEC_INTRA_ONLY, CODEC_REORDER, codecHas, CodecParams, Dictionary, ENCODER_DELAY, ENCODER_ENDS,
+  ENCODER_SMALL_LAST_FRAME, EncoderDesc, EncoderOpening, EncodeSettings, Env, Error, Fifo, Frame, isPlanar, MediaKind, noMemory, Packet, PACKET_KEY,
+  PacketSink, pixelInfo, Rational, rescaleTime, SampleFormat, SkipSamples
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+
+/// `ff_samples_to_time_base`.
+pub fn samplesToTime(samples: i64, rate: u32, unit: Rational) -> i64 {
+  return rescaleTime(samples, { 1, @cast<i32>(rate) }, unit, .NearInf) |> Option.unwrapOr(0i64)
+}
+
+/// `pad_last_frame`: fills a frame up with silence and says so in its side data.
+fn padded(a: SyncAllocRef, f: &AudioFrame, samples: u32) -> Result<AudioFrame, Error> {
+  var g = try AudioFrame.new(a, f.format, f.layout, f.sampleRate, samples)
+  const channels: usize = isPlanar(f.format) ? 1 : f.layout.channels
+  const size = f.samples * channels * bytesPerSample(f.format)
+  const silence: u8 = f.format == SampleFormat.U8 || f.format == SampleFormat.U8p ? 0x80 : 0
+  for (var i: u32 = 0; i < f.planeCount(); i++) {
+    const from = f.plane(i)
+    if let .Some(to) = g.planeMut(i) {
+      for (var k: usize = 0; k < to.len; k++) to[k] = k < size ? from[k] : silence
+    }
+  }
+  g.pts = f.pts
+  g.dts = f.dts
+  g.duration = f.duration
+  g.side = f.side.share()
+  g.metadata = f.metadata.share()
+  const s: SkipSamples = { .start = 0, .end = samples - f.samples, .startReason = 0, .endReason = 0 }
+  try g.side.setBytes(a, .SkipSamples, s.toBytes().asBytes())
+  return .Ok(g)
+}
+
+fn hasItem<T>(all: &[T], one: T) -> bool {
+  if (all.len == 0) return true
+  for (var i: usize = 0; i < all.len; i++) if (all[i] == one) return true
+  return false
+}
+
+/// The checks of `encode_preinit_video` and `encode_preinit_audio`: whether the encoder takes what it is asked for.
+pub fn checkEncoder(d: &EncoderDesc, p: &CodecParams, unit: Rational) -> Result<void, Error> {
+  if (unit.num <= 0 || unit.den <= 0) return .Err(.InvalidArgument)
+  if (p.kind == MediaKind.Video) {
+    if let .None = pixelInfo(p.pixelFormat) { return .Err(.InvalidArgument) }
+    if (!hasItem(d.pixelFormats, p.pixelFormat) || p.width == 0 || p.height == 0) return .Err(.InvalidArgument)
+  } else if (p.kind == MediaKind.Audio) {
+    if (p.sampleFormat == SampleFormat.None || p.sampleRate == 0 || p.sampleRate > 0x7FFFFFFF || p.layout.channels == 0) return .Err(.InvalidArgument)
+    if (!hasItem(d.sampleFormats, p.sampleFormat) || !hasItem(d.sampleRates, p.sampleRate)) return .Err(.InvalidArgument)
+    var fits = d.layouts.len == 0
+    for (var i: usize = 0; i < d.layouts.len; i++) fits = fits || d.layouts[i].isSame(p.layout)
+    if (!fits) return .Err(.InvalidArgument)
+  }
+  return .Ok()
+}
+
+/// What the driver has to know about the frame whose packets come.
+struct Source { pts: Option<i64>, duration: i64, samples: u32, skip: Option<SkipSamples> }
+
+/// `AVCodecContext` of an encoder.
+pub owned struct Encoding {
+  _encoder: AnyEncoder,
+  _desc: &'static EncoderDesc,
+  _unit: Rational,
+  _usesDurations: bool,
+  /// A frame with fewer samples than the others came, so no other may come.
+  _isLast: bool,
+  pub packets: u64,
+}
+
+owned struct Kept { packets: Fifo<Packet> }
+impl PacketSink for Kept {
+  fn packet(self: &mut Self, p: Packet) -> Result<void, Error> { return self.packets.push(p) }
+}
+
+impl Encoding {
+  /// `avcodec_open2`. `usesDurations` is `AV_CODEC_FLAG_FRAME_DURATION`: the durations of the frames are in the unit of the encoder.
+  pub fn new(
+    a: SyncAllocRef, desc: &'static EncoderDesc, params: &CodecParams, settings: EncodeSettings, usesDurations: bool, options: &mut Dictionary
+  ) -> Result<Self, Error> {
+    try checkEncoder(desc, params, settings.timeUnit)
+    var o: EncoderOpening = { .alloc = a, .params = params, .settings = settings, .options = options }
+    const e = try desc.open(&mut o)
+    return .Ok({
+      ._encoder = e, ._desc = desc, ._unit = settings.timeUnit, ._usesDurations = usesDurations, ._isLast = false, .packets = 0
+    })
+  }
+
+  /// `avcodec_parameters_from_context`: what the muxer gets.
+  pub fn params(self: &mut Self) -> &CodecParams { return self._encoder.get().params() }
+  pub fn timeUnit(self: &Self) -> Rational { return self._unit }
+
+  /// `avcodec_send_frame` and `avcodec_receive_packet` until nothing more comes. A frame that does not fit the encoder is an error.
+  pub fn frame(self: &mut Self, env: &Env, f: &Frame, out: &mut dyn PacketSink) -> Result<void, Error> {
+    match f {
+      .Audio(s) => {
+        const size = self._encoder.get().params().frameSize
+        if (size != 0) {
+          if (self._isLast || s.samples > size) return .Err(.InvalidArgument)
+          if (s.samples < size) {
+            self._isLast = true
+            if ((self._desc.flags & ENCODER_SMALL_LAST_FRAME) == 0) {
+              const full: Frame = .Audio(try padded(env.alloc, s, size))
+              return self.one(env, &full, out)
+            }
+          }
+        }
+      },
+      .Video(v) => {
+        const p = self._encoder.get().params()
+        if (v.format != p.pixelFormat || v.width != p.width || v.height != p.height) return .Err(.InvalidArgument)
+      },
+      .Subtitle(s) => { if (s.start != 0) return .Err(.InvalidArgument) },
+    }
+    return self.one(env, f, out)
+  }
+
+  fn one(self: &mut Self, env: &Env, f: &Frame, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const source: Source = match f {
+      .Audio(s) => Source {
+        .pts = s.pts, .duration = self._usesDurations ? s.duration : 0i64, .samples = s.samples,
+        .skip = match s.side.get(.SkipSamples) { .Some(b) => SkipSamples.fromBytes(b), .None => .None, },
+      },
+      .Video(v) => Source {
+        .pts = v.pts, .duration = self._usesDurations ? v.duration : 0i64, .samples = 0, .skip = .None
+      },
+      .Subtitle(s) => Source { .pts = s.pts, .duration = 0, .samples = 0, .skip = .None },
+    }
+    var kept: Kept = { Fifo<Packet>.new(env.alloc) }
+    try self._encoder.get().encode(env, f, &mut kept)
+    return self.finish(env, &mut kept.packets, .Some(source), out)
+  }
+
+  /// The end of the stream.
+  pub fn drain(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> {
+    if ((self._desc.flags & (ENCODER_DELAY | ENCODER_ENDS)) == 0) return .Ok()
+    var kept: Kept = { Fifo<Packet>.new(env.alloc) }
+    try self._encoder.get().drain(env, &mut kept)
+    return self.finish(env, &mut kept.packets, .None, out)
+  }
+
+  /// `encode_set_packet_props` and the rest of `ff_encode_encode_cb`.
+  fn finish(self: &mut Self, env: &Env, all: &mut Fifo<Packet>, source: Option<Source>, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const hasDelay = (self._desc.flags & ENCODER_DELAY) != 0
+    const ends = (self._desc.flags & ENCODER_ENDS) != 0
+    const isIntra = codecHas(self._desc.codec, CODEC_INTRA_ONLY)
+    const isInOrder = !codecHas(self._desc.codec, CODEC_REORDER) || !hasDelay || ends
+    const padding: i64 = self._encoder.get().params().initialPadding
+    const rate = self._encoder.get().params().sampleRate
+    const size: i64 = self._encoder.get().params().frameSize
+    const isSound = self._encoder.get().params().kind == MediaKind.Audio
+    while let .Some(packet) = all.pop() {
+      var p = packet
+      if (!hasDelay || ends) {
+        if let .Some(s) = source {
+          if let .None = p.pts {
+            p.pts = s.pts
+            if (isSound) {
+              if let .Some(t) = s.pts { p.pts = .Some(t - samplesToTime(padding, rate, self._unit)) }
+            }
+          }
+          if (p.duration == 0) {
+            if (s.duration != 0) p.duration = s.duration
+            else if (isSound) p.duration = samplesToTime(s.samples, rate, self._unit)
+            if let .Some(k) = s.skip {
+              if (isSound) {
+                var rest: i64 = @cast<i32>(k.end)
+                if (rest > 0 && size != 0 && self._isLast) {
+                  p.duration += samplesToTime(padding, rate, self._unit)
+                  const whole = samplesToTime(size, rate, self._unit)
+                  if (p.duration > whole) p.duration = whole
+                  rest = size - (rescaleTime(p.duration, self._unit, { 1, @cast<i32>(rate) }, .NearInf) |> Option.unwrapOr(0i64))
+                }
+                if (@cast<i32>(k.start) > 0 || rest > 0) {
+                  const n: SkipSamples = {
+                    .start = k.start, .end = @cast<u32>(rest & 0xFFFFFFFF), .startReason = k.startReason, .endReason = k.endReason,
+                  }
+                  try p.side.setBytes(env.alloc, .SkipSamples, n.toBytes().asBytes())
+                }
+              }
+            }
+          }
+        }
+      }
+      if (isInOrder) p.dts = p.pts
+      if (isIntra) p.flags |= PACKET_KEY
+      self.packets++
+      try out.packet(p)
+    }
+    return .Ok()
+  }
+}
+
+struct Entry { duration: i64, pts: Option<i64> }
+
+/// `AudioFrameQueue`: the times of sound that waits in an encoder with a delay.
+pub owned struct SampleQueue {
+  _frames: Vec<Entry>,
+  /// Entries behind it are old, but C still reads the first one.
+  _count: usize,
+  _delay: i64,
+  _padding: i64,
+  _rate: u32,
+  _unit: Rational,
+}
+
+impl SampleQueue {
+  /// `ff_af_queue_init`. `padding` is `initial_padding`.
+  pub fn new(a: SyncAllocRef, padding: u32, rate: u32, unit: Rational) -> Self {
+    return {
+      ._frames = Vec<Entry>.new(a.asAllocRef()), ._count = 0, ._delay = padding, ._padding = padding, ._rate = rate, ._unit = unit
+    }
+  }
+
+  /// `ff_af_queue_add`.
+  pub fn add(self: &mut Self, f: &AudioFrame) -> Result<void, Error> {
+    var samples: i64 = f.samples
+    if let .Some(b) = f.side.get(.SkipSamples) {
+      if let .Some(s) = SkipSamples.fromBytes(b) {
+        const rest: i64 = @cast<i32>(s.end)
+        if (rest > 0 && rest < samples) samples -= rest
+      }
+    }
+    var e: Entry = { .duration = samples + self._delay, .pts = .None }
+    if let .Some(t) = f.pts {
+      if let .Some(n) = rescaleTime(t, self._unit, { 1, @cast<i32>(self._rate) }, .NearInf) { e.pts = .Some(n - self._delay) }
+    }
+    self._delay = 0
+    if (self._count < self._frames.len()) self._frames.asMutSlice()[self._count] = e
+    else _ = try (self._frames.push(e) |> Result.mapErr(noMemory))
+    self._count++
+    return .Ok()
+  }
+
+  /// `ff_af_queue_remove`: gives `p` the time of the next `samples` samples, and says which of them are not part of the sound.
+  pub fn take(self: &mut Self, a: SyncAllocRef, samples: u32, p: &mut Packet) -> Result<void, Error> {
+    p.pts = .None
+    const all = self._frames.asMutSlice()
+    if (all.len != 0) {
+      if let .Some(t) = all[0].pts { p.pts = .Some(samplesToTime(t, self._rate, self._unit)) }
+    }
+    var left: i64 = samples
+    var removed: i64 = 0
+    var i: usize = 0
+    while (left != 0 && i < self._count) {
+      const n = all[i].duration < left ? all[i].duration : left
+      all[i].duration -= n
+      left -= n
+      removed += n
+      if let .Some(t) = all[i].pts { all[i].pts = .Some(t + n) }
+      i++
+    }
+    if (i != 0 && all[i - 1].duration != 0) i--
+    for (var k: usize = 0; i != 0 && k + i < self._count; k++) all[k] = all[k + i]
+    self._count -= i
+    if (left != 0 && all.len != 0) { if let .Some(t) = all[0].pts { all[0].pts = .Some(t + left) } }
+    const rest = @cast<i64>(samples) - removed
+    p.duration = samplesToTime(removed, self._rate, self._unit)
+    if (self._padding > 0 || rest > 0) {
+      const start = self._padding < removed ? self._padding : removed
+      const s: SkipSamples = {
+        .start = @cast<u32>(start), .end = @cast<u32>(rest), .startReason = 0, .endReason = 0
+      }
+      try p.side.setBytes(a, .SkipSamples, s.toBytes().asBytes())
+      self._padding = self._padding > removed ? self._padding - removed : 0
+    }
+    return .Ok()
+  }
+}
