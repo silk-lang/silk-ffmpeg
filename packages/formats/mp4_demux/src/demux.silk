@@ -26,6 +26,7 @@
 // Port of libavformat/mov.c (FFmpeg 9.1): opening a file, packets and seeking.
 import audible { openAudible }
 import av_core {
+  SeekIndex,
   AnyDemuxer, Buffer, CodecId, Container, copyBytes, DEMUXER_NO_BYTE_SEEK, DEMUXER_SEEKS_TO_PTS, DEMUXER_SHOWS_IDS, Demuxer, DemuxerDesc,
   DETECT_COMPLIANT, DETECT_EXPLODE, Env, Error, FileOpening, matrixToBytes, NO_TIME, noMemory, Packet, PACKET_DISCARD, PACKET_DISPOSABLE, PACKET_KEY, PacketSides,
   Rational, rawTime, Reader, reduce, rescale, rescaleTime, saturatingAdd, SeekMode, setOptions, someTime, tag
@@ -41,7 +42,7 @@ import heif_items { readPictures }
 import index { nextSample, previousSample, setSample }
 import options { newOptions, OPTIONS, probe }
 import palette { PALETTE_BYTES, paletteText }
-import state { append, goTo, I64_MAX, INT_MAX, Mov, MovOptions, seekTo, Track }
+import state { signedSize, append, goTo, I64_MAX, INT_MAX, Mov, MovOptions, seekTo, Track }
 import std.collections.vec { Vec }
 import std.mem.ops { take }
 import tables { samplesOfRun }
@@ -118,7 +119,7 @@ fn finishStream(m: &mut Mov, file: &mut Container, i: u32) -> Result<void, Error
     s.params.extradata = shared(t, t.lastStsd)
   }
   const p = &mut s.params
-  if (p.kind == .Audio && p.codec == CodecId.Aac) s.skip.now = p.initialPadding
+  if (p.kind == .Audio && p.codec == CodecId.Aac) s.skip.now = @cast<i32>(p.initialPadding)
   if (p.kind == .Video && t.rateFrames > 0 && t.rateDuration > 0) {
     s.averageRate = reduce(@cast<i64>(t.timeScale) * t.rateFrames, t.rateDuration, INT_MAX).value
   }
@@ -180,10 +181,21 @@ fn addSides(m: &mut Mov, file: &mut Container, i: u32) -> Result<void, Error> {
   return .Ok()
 }
 
-/// `size` of `AVIndexEntry`, which has 30 bits with a sign.
-fn signedSize(size: u32) -> i64 { return @cast<i64>(@cast<i32>(size << 2) >> 2) }
-
 /// `mov_find_next_sample`: the stream whose turn it is. The times decide, but from a pipe, and when they are close, the places do.
+/// Nothing was read since a seek to the start: C takes this for a new file and reads the fragments again.
+fn restart(m: &mut Mov, file: &mut Container, io: &mut Reader) -> Result<void, Error> {
+  m.fragments.items.clear()
+  m.fragments.current = -1
+  m.fragments.isComplete = false
+  for (var i: u32 = 0; i < file.streams.len(); i++) {
+    const t = m.track(i)
+    setSample(t, 0)
+    t.ttsIndex = 0
+    file.stream(i).index = SeekIndex.new()
+  }
+  return switchRoot(m, file, io, -1, -1)
+}
+
 fn findNext(m: &mut Mov, file: &Container, isSeekable: bool) -> Option<u32> {
   const isInterleaved = m.options.interleavedRead
   const byPlace = !isInterleaved || !isSeekable
@@ -343,14 +355,17 @@ fn readSample(m: &mut Mov, file: &mut Container, io: &mut Reader, i: u32, positi
     return .Err(.InvalidData)
   }
   if (s.discard == .NonKey && !isKey) return .Ok(.None)
-  var want = size < 0 ? 0i64 : size
+  var want = size
   if (s.params.codec == CodecId.Apv && size > 4) {
     const unit: i64 = io.be32()
     want = size - 4
     if (unit > want && explodes) return .Err(.InvalidData)
     if (unit < want) want = unit
   }
-  const r = s.params.codec == CodecId.Eia608 && size > 8 ? readCaptions(m, io, size) : io.packet(a, @cast<usize>(want))
+  // `size` has 30 bits with a sign in C, and `av_get_packet` has no memory for less than nothing.
+  const r = s.params.codec == CodecId.Eia608 && size > 8
+    ? readCaptions(m, io, size)
+  : size < 0 ? Result<Packet, Error>.Err(.OutOfMemory) : io.packet(a, @cast<usize>(want))
   var p = match r {
     .Ok(p) => p,
     .Err(e) => {
@@ -367,7 +382,10 @@ fn readSample(m: &mut Mov, file: &mut Container, io: &mut Reader, i: u32, positi
 /// `mov_read_packet`.
 fn readPacket(m: &mut Mov, file: &mut Container, io: &mut Reader) -> Result<Packet, Error> {
   const isSeekable = io.isSeekable()
+  // C goes on with the same `AVPacket`, so an unwanted sample passes its duration on to one that has none.
+  var duration: i64 = 0
   while (true) {
+    if (io.reach() == 0) try restart(m, file, io)
     const next = findNext(m, file, isSeekable)
     var position: i64 = 0
     if let .Some(i) = next {
@@ -397,7 +415,9 @@ fn readPacket(m: &mut Mov, file: &mut Container, io: &mut Reader) -> Result<Pack
     const isUnwanted = s.discard == .All
     var p = try Packet.new(m.a, 0)
     if (!isUnwanted) p = match try readSample(m, file, io, i, position, size, e.isKey) { .Some(p) => p, .None => { continue }, }
+    if (isUnwanted) p.duration = duration
     try finishPacket(m, file, i, at, &mut p)
+    duration = p.duration
     if (isUnwanted) continue
     if (m.isAax) openAudible(m, try p.data.own(m.a))
     try openPacket(m, i, &mut p, index)
@@ -433,7 +453,9 @@ fn timeOfFragment(m: &mut Mov, file: &mut Container, i: u32, index: i32) -> i64 
 /// `mov_seek_fragment` with `search_frag_timestamp`: reads the fragment with `time` when that has not been done.
 fn seekFragment(m: &mut Mov, file: &mut Container, io: &mut Reader, i: u32, time: i64) -> Result<void, Error> {
   const count = @cast<i32>(m.fragments.items.len())
-  if (!m.fragments.isComplete || count == 0) return .Ok()
+  if (!m.fragments.isComplete) return .Ok()
+  // C looks at an entry that is not there and reads on.
+  if (count == 0) return switchRoot(m, file, io, -1, 0)
   var low = -1i32
   var high = count
   while (high - low > 1) {
@@ -498,27 +520,28 @@ fn seekStream(m: &mut Mov, file: &mut Container, io: &mut Reader, i: u32, wanted
     time = next
   }
   setSample(t, @cast<i32>(sample))
-  var first: i64 = 0
+  // Counts that are too large wrap, as in C.
+  var first: i32 = 0
   const tts = t.tts.asSlice()
   for (var k: usize = 0; k < tts.len; k++) {
-    const next = first + tts[k].count
+    const next = @cast<i32>(@cast<u32>(first) + tts[k].count)
     if (next > t.currentSample) {
       t.ttsIndex = @cast<i32>(k)
-      t.ttsSample = @cast<i32>(t.currentSample - first)
+      t.ttsSample = @cast<i32>(t.currentSample) - first
       break
     }
     first = next
   }
   if (t.chunkCount == 0) return .Ok(sample)
-  first = 0
+  var start: i64 = 0
   for (var k: usize = 0; k < t.stsc.len(); k++) {
-    const next = first + samplesOfRun(t, k)
+    const next = start + samplesOfRun(t, k)
     if (next > t.currentSample) {
       t.stscIndex = @cast<u32>(k)
-      t.stscSample = @cast<i32>(t.currentSample - first)
+      t.stscSample = @cast<i32>(t.currentSample - start)
       break
     }
-    first = next
+    start = next
   }
   return .Ok(sample)
 }
