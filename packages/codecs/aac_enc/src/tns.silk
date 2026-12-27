@@ -1,0 +1,385 @@
+/*
+ * AAC encoder TNS
+ * Copyright (C) 2015 Rostislav Pehlivanov
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/aacenc_tns.c (FFmpeg 9.1).
+import av_aac { TNS_COEFFICIENTS }
+import av_bits { BigEndian, BitWriter }
+import av_dsp { Lpc, reflectionToLpc }
+import numbers {
+  clip, EIGHT_SHORT_SEQUENCE, FLT_MAX, INFINITY, isFinite, LONG_START_SEQUENCE, LONG_STOP_SEQUENCE, max, min, NOISE_BT, TNS_MAX_ORDER
+}
+import state { Channel, Coder }
+import utils { copy }
+import std.math.single as libm
+
+const TNS_Q_BITS_IS8: i32 = 4
+const TNS_Q_BITS: i32 = 4
+const TNS_WEIGHT_FLOOR: f32 = 0.01f
+const TNS_PREDGAIN_GATE: f32 = 1.4f
+const TNS_PG_CLAMP: f32 = 6.0f
+const TNS_PG_C1_SHORT: f32 = 3.2f
+const TNS_PG_C1_LONG: f32 = 1.4f
+
+/// `tns_min_sfb`
+const FIRST_BANDS: [2][16]u8 = {
+  { 12, 13, 15, 16, 17, 20, 25, 26, 24, 28, 30, 31, 31, 31, 31, 31, },
+  { 2, 2, 2, 3, 3, 4, 6, 6, 8, 10, 10, 12, 12, 12, 12, 12, },
+}
+
+/// `quant_array_idx`: which coefficient is closest.
+fn closest(v: f32) -> i32 {
+  var best: i32 = 0
+  var least: f32 = INFINITY
+  for (var i: i32 = 0; i < 16; i++) {
+    const d = v - TNS_COEFFICIENTS[1][i]
+    if (d * d < least) {
+      least = d * d
+      best = i
+    }
+  }
+  return best
+}
+
+/// `compress_coeffs`: per-bin masking floor for the weighted spectrum
+fn compressCoeffs(coef: &mut [i32], order: i32, cBits: i32) -> i32 {
+  const lowIdx: i32 = cBits != 0 ? 4 : 2
+  const shiftVal: i32 = cBits != 0 ? 8 : 4
+  const highIdx: i32 = cBits != 0 ? 11 : 5
+  // TNS_ENABLE_COEF_COMPRESSION.
+  for (var i: i32 = 0; i < order; i++) if (coef[i] >= lowIdx && coef[i] <= highIdx) return 0
+  for (var i: i32 = 0; i < order; i++) coef[i] -= (coef[i] > highIdx) ? shiftVal : 0
+  return 1
+}
+
+/// `ff_aac_encode_tns_info`: Encode TNS data.
+pub fn aacEncodeTnsInfo(b: &mut BitWriter<BigEndian>, c: &mut Channel) {
+  var coefCompress: i32 = 0
+  const is8: i32 = c.ics.windowSequence[0] == EIGHT_SHORT_SEQUENCE ? 1 : 0
+  const cBits: i32 = is8 != 0 ? (TNS_Q_BITS_IS8 == 4 ? 1 : 0) : (TNS_Q_BITS == 4 ? 1 : 0)
+  if (c.tns.present == 0) return
+  for (var i: i32 = 0; i < c.ics.numWindows; i++) {
+    b.put(2 - is8, @cast<u64>(c.tns.nFilt[i]))
+    if (c.tns.nFilt[i] == 0) continue
+    b.put(1, @cast<u64>(cBits))
+    for (var filt: i32 = 0; filt < c.tns.nFilt[i]; filt++) {
+      b.put(6 - 2 * is8, @cast<u64>(c.tns.length[i][filt]))
+      b.put(5 - 2 * is8, @cast<u64>(c.tns.order[i][filt]))
+      if (c.tns.order[i][filt] == 0) continue
+      b.put(1, @cast<u64>(c.tns.direction[i][filt]))
+      coefCompress = compressCoeffs(c.tns.coefIdx[i][filt][..], c.tns.order[i][filt], cBits)
+      b.put(1, @cast<u64>(coefCompress))
+      const coefLen: i32 = cBits + 3 - coefCompress
+      for (var w: i32 = 0; w < c.tns.order[i][filt]; w++) b.put(coefLen, @cast<u64>(c.tns.coefIdx[i][filt][w]))
+    }
+  }
+}
+
+/// `tns_max_nonpns`: Cap the TNS band range at the first PNS band to avoid TNS+PNS conflicts.
+fn tnsMaxNonpns(c: &Channel, mmm0: i32) -> i32 {
+  var mmm = mmm0
+  for (var w: i32 = 0; w < c.ics.numWindows; w += c.ics.groupLen[w]) {
+    for (var g: i32 = 0; g < mmm; g++) {
+      if (c.bandType[w * 16 + g] == NOISE_BT) {
+        mmm = g
+        break
+      }
+    }
+  }
+  return mmm
+}
+
+/// `ff_aac_apply_tns`: Apply TNS filter
+pub fn aacApplyTns(c: &mut Channel) {
+  var size: i32 = 0
+  var inc: i32 = 0
+  const mmm: i32 = tnsMaxNonpns(c, min(c.ics.tnsMaxBands, c.ics.maxSfb))
+  var lpc: [20]f32 = {}
+  // TNS predicts from the post-M/S and post-I/S coefficients.
+  var hist: [1024]f32 = {}
+  copy(hist[..], c.x[..], 1024)
+  for (var w: i32 = 0; w < c.ics.numWindows; w++) {
+    var bottom: i32 = c.ics.bands
+    for (var filt: i32 = 0; filt < c.tns.nFilt[w]; filt++) {
+      const top: i32 = bottom
+      bottom = max(0, top - c.tns.length[w][filt])
+      const order: i32 = c.tns.order[w][filt]
+      if (order == 0) continue
+      // tns_decode_coef.
+      reflectionToLpc<f32>(c.tns.coef[w][filt][..order], lpc[..])
+      const b0: i32 = min(bottom, mmm)
+      const e0: i32 = min(top, mmm)
+      var start: i32 = c.ics.offsets[b0]
+      const end: i32 = c.ics.offsets[e0]
+      size = end - start
+      if (size <= 0) continue
+      if (c.tns.direction[w][filt] != 0) {
+        inc = -1
+        start = end - 1
+      } else {
+        inc = 1
+      }
+      start += w * 128
+      // AR filter.
+      for (var m: i32 = 0; m < size; m++) {
+        for (var i: i32 = 1; i <= min(m, order); i++) c.x[start] += lpc[i - 1] * hist[start - i * inc]
+        start += inc
+      }
+    }
+  }
+}
+
+/// `quantize_coefs`: c_bits - 1 if 4 bit coefficients, 0 if 3 bit coefficients
+fn quantizeCoefs(coef: &[f64], idx: &mut [i32], lpc: &mut [f32], order: i32) {
+  for (var i: i32 = 0; i < order; i++) {
+    idx[i] = closest(@cast<f32>(coef[i]))
+    lpc[i] = TNS_COEFFICIENTS[1][idx[i]]
+  }
+}
+
+/// `search_for_tns_short_pooled`: Short blocks, pooled per group: one filter per scalefactor group so the shared sf sees uniform residuals
+/// (per-window filters caused silent sub-windows); all-or-none accept.
+fn searchForTnsShortPooled(s: &mut Coder, l: &mut Lpc, c: &mut Channel) {
+  const mmm: i32 = tnsMaxNonpns(c, min(c.ics.tnsMaxBands, c.ics.maxSfb != 0 ? c.ics.maxSfb : c.ics.bands))
+  const sfbStart: i32 = clip(FIRST_BANDS[1][s.samplerateIndex], 0, mmm)
+  const sfbEnd: i32 = clip(c.ics.bands, 0, mmm)
+  const cBits: i32 = TNS_Q_BITS_IS8 == 4 ? 1 : 0
+  var count: i32 = 0
+  c.tns = {}
+  if (sfbEnd - sfbStart <= 0) return
+  const cLo: i32 = c.ics.offsets[sfbStart]
+  const cHi: i32 = c.ics.offsets[sfbEnd]
+  const clen: i32 = cHi - cLo
+  const ordG: i32 = 7
+  if (clen <= 2 * ordG) return
+  for (var wh: i32 = 0; wh < c.ics.numWindows; wh += c.ics.groupLen[wh]) {
+    const gl: i32 = c.ics.groupLen[wh]
+    var coefs: [32]f64 = {}
+    var pooled: [1024]f32 = {}
+    var lpcQ: [20]f32 = {}
+    var ok: i32 = 1
+    // per-window weighted spectra, concatenated over the group.
+    for (var w2: i32 = 0; w2 < gl; w2++) {
+      const w: i32 = wh + w2
+      var maxrms: f32 = 0.0f
+      for (var g: i32 = sfbStart; g < sfbEnd; g++) {
+        const s0: i32 = c.ics.offsets[g]
+        const s1: i32 = c.ics.offsets[g + 1]
+        const rms: f32 = libm.sqrt(max(s.psy.ch[s.curChannel].bands[w * 16 + g].threshold, 0.0f) / @cast<f32>(max(s1 - s0, 1)))
+        maxrms = max(maxrms, rms)
+      }
+      const floorrms: f32 = max(maxrms * TNS_WEIGHT_FLOOR, 1.0e-9f)
+      for (var g: i32 = sfbStart; g < sfbEnd; g++) {
+        const s0: i32 = c.ics.offsets[g]
+        const s1: i32 = c.ics.offsets[g + 1]
+        const rms: f32 = libm.sqrt(max(s.psy.ch[s.curChannel].bands[w * 16 + g].threshold, 0.0f) / @cast<f32>(max(s1 - s0, 1)))
+        const wgt: f32 = 1.0f / max(rms, floorrms)
+        for (var k: i32 = s0; k < s1; k++) pooled[w2 * clen + (k - cLo)] = c.x[w * 128 + k] * wgt
+      }
+    }
+    const gain: f32 = @cast<f32>(l.reflectionOfFloats(pooled[..clen * gl], coefs[..ordG], false))
+    if (!isFinite(gain) || gain < TNS_PREDGAIN_GATE || gain > TNS_PG_CLAMP) continue
+    for (var i: i32 = 0; i < ordG; i++) coefs[i] = -coefs[i]
+    quantizeCoefs(coefs[..], c.tns.coefIdx[wh][0][..], c.tns.coef[wh][0][..], ordG)
+    reflectionToLpc<f32>(c.tns.coef[wh][0][..ordG], lpcQ[..])
+    // Every window must clear the measured post-quantization bar.
+    var gmin: f32 = FLT_MAX
+    for (var w2: i32 = 0; w2 < gl; w2++) {
+      const msrc = pooled[w2 * clen..]
+      var origE: f32 = 0.0f
+      var filtE: f32 = 0.0f
+      for (var m: i32 = 0; m < clen; m++) {
+        var acc: f32 = msrc[m]
+        for (var i: i32 = 1; i <= min(m, ordG); i++) acc += lpcQ[i - 1] * msrc[m - i]
+        origE += msrc[m] * msrc[m]
+        filtE += acc * acc
+      }
+      gmin = min(gmin, origE / max(filtE, 1.0e-9f))
+    }
+    // accept Schmitt, run-scoped: hard entry / easy hold inside short runs (anti-gravel); isolated frames use the base bar.
+    const inRun: i32 = s.hasNmr ? s.nmr.prevWasShort : 0
+    const prevOn: i32 = s.hasNmr ? s.nmr.tns8Prev[s.curChannel & 15] : 0
+    const bar: f32 = TNS_PG_C1_SHORT * (inRun == 0 ? 1.0f : prevOn != 0 ? 0.5f : 1.8f)
+    if (gmin < bar) ok = 0
+    if (ok != 0) {
+      for (var w2: i32 = 0; w2 < gl; w2++) {
+        const w: i32 = wh + w2
+        c.tns.nFilt[w] = 1
+        c.tns.length[w][0] = sfbEnd - sfbStart
+        c.tns.order[w][0] = ordG
+        c.tns.direction[w][0] = 0
+        if (w2 != 0) {
+          c.tns.coefIdx[w][0] = c.tns.coefIdx[wh][0]
+          c.tns.coef[w][0] = c.tns.coef[wh][0]
+        }
+        count++
+      }
+    }
+  }
+  c.tns.present = !(count == 0) ? 1 : 0
+  if (s.hasNmr) s.nmr.tns8Prev[s.curChannel & 15] = !(count == 0) ? 1 : 0
+}
+
+/// `ff_aac_search_for_tns`
+pub fn aacSearchForTns(s: &mut Coder, l: &mut Lpc, c: &mut Channel) {
+  var count: i32 = 0
+  const mmm: i32 = tnsMaxNonpns(c, min(c.ics.tnsMaxBands, c.ics.maxSfb))
+  const is8: i32 = c.ics.windowSequence[0] == EIGHT_SHORT_SEQUENCE ? 1 : 0
+  const cBits: i32 = is8 != 0 ? (TNS_Q_BITS_IS8 == 4 ? 1 : 0) : (TNS_Q_BITS == 4 ? 1 : 0)
+  const sfbStart: i32 = clip(FIRST_BANDS[is8][s.samplerateIndex], 0, mmm)
+  const sfbEnd: i32 = clip(c.ics.bands, 0, mmm)
+  const order: i32 = is8 != 0 ? 7 : 12
+  const slant: i32 = c.ics.windowSequence[0] == LONG_STOP_SEQUENCE ? 1 : c.ics.windowSequence[0] == LONG_START_SEQUENCE ? 0 : 2
+  const sfbLen: i32 = sfbEnd - sfbStart
+  const coefLen: i32 = c.ics.offsets[sfbEnd] - c.ics.offsets[sfbStart]
+  const nFilt: i32 = is8 != 0 ? 1 : order != TNS_MAX_ORDER ? 2 : 3
+  const ordG: i32 = order / nFilt
+  // Apple's accept bar (minimum measured prediction gain): higher on short blocks, where a weak filter's shaped-noise tail spreads across
+  // the 50% overlap.
+  const c1: f32 = is8 != 0 ? TNS_PG_C1_SHORT : TNS_PG_C1_LONG
+  if (coefLen <= 0 || sfbLen <= 0) {
+    c.tns.present = 0
+    return
+  }
+  if (is8 != 0) {
+    searchForTnsShortPooled(s, l, c)
+    return
+  }
+  // time-domain window length backing one coding window: a long MDCT block is fed 2048 windowed samples (current 1024 + overlap), each
+  // short block 256.
+  const tlen: i32 = is8 != 0 ? 256 : 2048
+  var mgain: [8]f32 = {}
+  for (var w: i32 = 0; w < c.ics.numWindows; w++) {
+    var any: i32 = 0
+    // The filter gets ran in the direction of the signal's *temporal* energy, so the quantization noise stays in the loud masked part
+    // rather than spilling into the quiet part.
+    const tw = c.windowed[w * tlen..]
+    var eEarly: f32 = 0.0f
+    var eLate: f32 = 0.0f
+    var ti: i32 = 0
+    for (ti = 0; ti < tlen / 2; ti++) eEarly += tw[ti] * tw[ti]
+    for (; ti < tlen; ti++) eLate += tw[ti] * tw[ti]
+    const tdir: i32 = eEarly > eLate ? 1 : 0
+    // Walk the frequency regions exactly as the decoder does: filter 0 is the topmost band region, each subsequent filter covers the next
+    // region down, clamped to mmm. Each filter gets its own LPC over its own region.
+    var topSfb: i32 = c.ics.bands
+    for (var filt: i32 = 0; filt < nFilt; filt++) {
+      var coefs: [32]f64 = {}
+      var wspec: [1024]f32 = {}
+      var tmp: [1024]f32 = {}
+      var lpcQ: [20]f32 = {}
+      const lenSfb: i32 = (filt == nFilt - 1) ? sfbLen - filt * (sfbLen / nFilt) : sfbLen / nFilt
+      const botSfb: i32 = max(0, topSfb - lenSfb)
+      const gLo: i32 = min(botSfb, mmm)
+      const gHi: i32 = min(topSfb, mmm)
+      const cLo: i32 = c.ics.offsets[gLo]
+      const cHi: i32 = c.ics.offsets[gHi]
+      const clen: i32 = cHi - cLo
+      const dir: i32 = slant != 2 ? slant : tdir
+      var gain: f32 = 0.0f
+      var origE: f32 = 0.0f
+      var filtE: f32 = 0.0f
+      c.tns.length[w][filt] = lenSfb
+      c.tns.order[w][filt] = 0
+      // default: region carries no filter.
+      topSfb = botSfb
+      // Too short for a stable order-ord_g LPC.
+      if (clen <= 2 * ordG) continue
+      // Fit LPC on the perceptually-weighted spectrum X/sqrt(thr), floored to avoid a near-zero threshold blowing up a single bin (Apple).
+      var maxrms: f32 = 0.0f
+      for (var g: i32 = gLo; g < gHi; g++) {
+        const s0: i32 = c.ics.offsets[g]
+        const s1: i32 = c.ics.offsets[g + 1]
+        const rms: f32 = libm.sqrt(max(s.psy.ch[s.curChannel].bands[w * 16 + g].threshold, 0.0f) / @cast<f32>(max(s1 - s0, 1)))
+        maxrms = max(maxrms, rms)
+      }
+      const floorrms: f32 = max(maxrms * TNS_WEIGHT_FLOOR, 1.0e-9f)
+      for (var g: i32 = gLo; g < gHi; g++) {
+        const s0: i32 = c.ics.offsets[g]
+        const s1: i32 = c.ics.offsets[g + 1]
+        const rms: f32 = libm.sqrt(max(s.psy.ch[s.curChannel].bands[w * 16 + g].threshold, 0.0f) / @cast<f32>(max(s1 - s0, 1)))
+        const wgt: f32 = 1.0f / max(rms, floorrms)
+        for (var k: i32 = s0; k < s1; k++) wspec[k - cLo] = c.x[w * 128 + k] * wgt
+      }
+      // Short blocks: unwindowed fit; Hann window zeros the edges of the tiny region, wrecking the LPC. Long blocks keep the window.
+      gain = @cast<f32>(l.reflectionOfFloats(wspec[..clen], coefs[..ordG], true))
+      // Reject below the first gate and above the clamp (poles near unit circle).
+      if (!isFinite(gain) || gain < TNS_PREDGAIN_GATE || gain > TNS_PG_CLAMP) continue
+      // Negate: ff_lpc_calc_ref_coefs_f sign convention is opposite to what ff_aac_apply_tns's MA filter needs; fed unnegated, it
+      // anti-whitens.
+      for (var i: i32 = 0; i < ordG; i++) coefs[i] = -coefs[i]
+      // Quantize, then build the decoder's direct-form LPC.
+      quantizeCoefs(coefs[..], c.tns.coefIdx[w][filt][..], c.tns.coef[w][filt][..], ordG)
+      reflectionToLpc<f32>(c.tns.coef[w][filt][..ordG], lpcQ[..])
+      // Apply the quantized filter to the weighted spectrum and measure gain.
+      const msrc = wspec[..]
+      const inc: i32 = dir != 0 ? -1 : 1
+      const st: i32 = dir != 0 ? clen - 1 : 0
+      for (var m: i32 = 0; m < clen; m++) {
+        const idx: i32 = st + m * inc
+        var acc: f32 = msrc[idx]
+        for (var i: i32 = 1; i <= min(m, ordG); i++) acc += lpcQ[i - 1] * msrc[idx - i * inc]
+        tmp[idx] = acc
+      }
+      for (var m: i32 = 0; m < clen; m++) {
+        origE += msrc[m] * msrc[m]
+        filtE += tmp[m] * tmp[m]
+      }
+      filtE = max(filtE, 1.0e-9f)
+      // Keep only if measured post-quantization gain clears C1 (Apple's outcome gate).
+      if (origE < c1 * filtE) continue
+      c.tns.order[w][filt] = ordG
+      c.tns.direction[w][filt] = dir
+      mgain[w] = origE / filtE
+      any = 1
+    }
+    c.tns.nFilt[w] = any != 0 ? nFilt : 0
+    if (any != 0) count++
+  }
+  // per-window path: group-uniformity gate (mismatched whitening within a shared-sf group silences sub-windows)
+  if (is8 != 0 && count != 0) {
+    const gspread: f32 = 2.0f
+    count = 0
+    for (var w: i32 = 0; w < c.ics.numWindows; w += c.ics.groupLen[w]) {
+      const gl: i32 = c.ics.groupLen[w]
+      var drop: i32 = 0
+      var gmin: f32 = FLT_MAX
+      var gmax: f32 = 0.0f
+      for (var w2: i32 = w; w2 < w + gl; w2++) {
+        if (c.tns.nFilt[w2] == 0 || mgain[w2] <= 0.0f) {
+          drop = 1
+          break
+        }
+        gmin = min(gmin, mgain[w2])
+        gmax = max(gmax, mgain[w2])
+      }
+      if (drop == 0 && gmax > gspread * gmin) drop = 1
+      for (var w2: i32 = w; w2 < w + gl; w2++) {
+        if (drop != 0) {
+          c.tns.nFilt[w2] = 0
+          for (var f2: i32 = 0; f2 < nFilt; f2++) c.tns.order[w2][f2] = 0
+        } else if (c.tns.nFilt[w2] != 0) {
+          count++
+        }
+      }
+    }
+  }
+  c.tns.present = !(count == 0) ? 1 : 0
+}

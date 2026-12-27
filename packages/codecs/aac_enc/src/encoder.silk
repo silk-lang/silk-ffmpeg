@@ -1,0 +1,397 @@
+/*
+ * AAC encoder
+ * Copyright (C) 2008 Konstantin Shishkov
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of the options and the start of libavcodec/aacenc.c (FFmpeg 9.1), and of `ff_psy_init` of libavcodec/psymodel.c.
+import av_aac { Zeroed }
+import av_bits { BigEndian, BitWriter }
+import av_core {
+  AnyEncoder, AudioFrame, Buffer, CodecParams, Encoder, ENCODER_DELAY, ENCODER_SMALL_LAST_FRAME, EncoderDesc, EncoderOpening, Env, Error, Frame,
+  noMemory, OptionDesc, Packet, PACKET_KEY, PacketSink, setOptions, SampleFormat, SkipSamples
+}
+import av_aac { SWB_OFFSETS_1024, SWB_OFFSETS_128 }
+import av_codec { SampleQueue }
+import av_dsp { kbdWindow, Lpc, LpcMethod, sineWindow }
+import av_hash { crc, CrcId }
+import av_headers { MPEG4_SAMPLE_RATES }
+import av_tx { Transform }
+import frame { encodeFrame, FAST, IDENT, NMR, Tools, TWOLOOP }
+import layouts { Arrangement, arrangementFor, CPE, hasHeight, LFE, usualFor }
+import numbers { FF_QP2LAMBDA, max, min }
+import psychoacoustics { psy3gppInit }
+import state { Asked, Coder, Element, Options, WindowChoice }
+import std.collections.vec { Vec }
+import std.math.single as libm
+
+const LOW: i32 = 1
+const MPEG2_LOW: i32 = 128
+const PROFILE_UNKNOWN: i32 = -99
+const BLOCK: usize = 1024
+
+const fn number(name: &'static [u8], help: &'static [u8], usual: i64, max: f64, unit: &'static [u8]) -> OptionDesc {
+  return {
+    .name = name, .help = help, .kind = .Int, .usual = .Number(usual), .min = 0.0, .max = max, .unit = unit
+  }
+}
+const fn named(name: &'static [u8], value: i64, unit: &'static [u8], help: &'static [u8]) -> OptionDesc {
+  return {
+    .name = name, .help = help, .kind = .Constant, .usual = .Number(value), .unit = unit
+  }
+}
+const fn switch_(name: &'static [u8], help: &'static [u8], usual: i64, field: &'static [u8]) -> OptionDesc {
+  return {
+    .name = name, .help = help, .kind = .Bool, .usual = .Number(usual), .min = -1.0, .max = 1.0, .field = field
+  }
+}
+const fn titled(o: OptionDesc, field: &'static [u8]) -> OptionDesc {
+  var r = o
+  r.field = field
+  return r
+}
+const fn below0(o: OptionDesc) -> OptionDesc {
+  var r = o
+  r.min = -2147483648.0
+  return r
+}
+
+/// Those of C, and behind them the ones of `AVCodecContext` that only this encoder has here.
+const OPTIONS: [19]OptionDesc = {
+  titled(number("aac_coder", "Coding algorithm", NMR, 2.0, "coder"), "coder"),
+  named("twoloop", TWOLOOP, "coder", "Two loop searching method"),
+  named("fast", FAST, "coder", "Fast search"),
+  named("nmr", NMR, "coder", "Noise-to-mask ratio scalefactor trellis"),
+  switch_("aac_ms", "Force M/S stereo coding", -1, "midSide"),
+  switch_("aac_is", "Intensity stereo coding", 1, "intensityStereo"),
+  switch_("aac_pns", "Perceptual noise substitution", 1, "pns"),
+  switch_("aac_tns", "Temporal noise shaping", 1, "tns"),
+  switch_("aac_pce", "Forces the use of PCEs", 0, "pce"),
+  titled(number("aac_rc", "Rate-control mode (NMR coder)", 0, 1.0, "aac_rc"), "rc"),
+  named("cbr", 0, "aac_rc", "Constant bitrate (corridor + leaky bucket)"),
+  named("abr", 1, "aac_rc", "Average bitrate (constant-quality target, slow rate servo)"),
+  titled(number("aac_nmr_speed", "NMR coder speed level: 0 = slowest/best, higher trades quality for speed", 0, 4.0, ""), "nmrSpeed"),
+  switch_("aac_allow_71wide", "Allow non-PCE use of 7.1(wide) channel layout", 0, "allow71wide"),
+  number("cutoff", "set cutoff bandwidth", 0, 2147483647.0, ""),
+  titled(number("bt", "Set video bitrate tolerance (in bits/s)", 4000000, 2147483647.0, ""), "tolerance"),
+  below0(number("profile", "Set profile", PROFILE_UNKNOWN, 2147483647.0, "profile")),
+  named("aac_low", LOW, "profile", ""),
+  named("mpeg2_aac_low", MPEG2_LOW, "profile", ""),
+}
+
+struct Settings {
+  coder: i32,
+  midSide: i32,
+  intensityStereo: i32,
+  pns: i32,
+  tns: i32,
+  pce: i32,
+  rc: i32,
+  nmrSpeed: i32,
+  allow71wide: i32,
+  cutoff: i32,
+  tolerance: i32,
+  profile: i32,
+}
+
+/// `put_pce`: which elements there are.
+fn putElements(b: &mut BitWriter<BigEndian>, a: &Arrangement, rateIndex: i32, isBitexact: bool, isHigh: bool) {
+  b.put(4, 0)
+  b.put(2, @cast<u64>(LOW))
+  b.put(4, @cast<u64>(rateIndex))
+  b.put(4, a.counts[0])
+  b.put(4, a.counts[1])
+  b.put(4, a.counts[2])
+  b.put(2, a.counts[3])
+  // Assoc data, CCs, stereo mixdown, mono mixdown and something else.
+  b.put(3, 0)
+  b.put(4, 0)
+  b.put(3, 0)
+  const pairs = a.parts.len - a.counts[3]
+  for (var i: usize = 0; i < a.parts.len; i++) {
+    if (i < pairs) b.put(1, a.parts[i] >> 6)
+    b.put(4, a.parts[i] & 15)
+  }
+  b.align()
+  if (isHigh) {
+    var heights: [16]u8 = {}
+    var h = BitWriter<BigEndian>.new(heights[..])
+    h.put(8, 0xAC)
+    for (var i: usize = 0; i < pairs; i++) h.put(2, a.parts[i] >> 4 & 3)
+    const bits = h.count()
+    h.flush()
+    const bytes = (bits + 7) / 8
+    b.put(8, bytes + 1)
+    b.copyBits(heights[..], bits)
+    b.align()
+    b.put(8, crc(CrcId.N8Atm, 0xFF, heights[..bytes]))
+  } else {
+    const text: &[u8] = isBitexact ? IDENT[..4] : IDENT
+    b.put(8, text.len)
+    b.putText(text)
+  }
+}
+
+/// `AAC_CUTOFF_FROM_BITRATE` for one channel.
+fn cutoffOf(rate: i32, sampleRate: i32) -> i32 {
+  if (rate == 0) return sampleRate / 2
+  return min(min(min(min(max(rate / 5, rate * 15 / 32 - 5500), 3000 + rate / 4), 12000 + rate / 16), 22000), sampleRate / 2)
+}
+
+/// The coding bandwidth, fixed at init time.
+fn bandwidthOf(a: &Asked, o: &Options, lambda: f32) -> i32 {
+  // Ear-tuned, not metric-tuned: Zim rewards HF presence and cannot hear HF graininess, so metric sweeps push this table wide. At these rates
+  // coarse HF reads as beat-synchronous crunch (velvet); FDK sits at 14k and Apple at ~16k for 64 kbps/ch.
+  const rates: [6]i32 = { 24000, 32000, 48000, 64000, 96000, 192000, }
+  const widths: [6]i32 = { 14000, 14000, 15000, 16000, 19500, 22000, }
+  if (a.cutoff > 0) return a.cutoff
+  var rate: i32 = 0
+  if (a.isQscale) {
+    if (o.coder == NMR) {
+      // nd-target VBR: expected per-channel rate from the quality ladder (measured: q=1 ~ 64.5 kbps/ch, x1.27 per doubling)
+      const q = a.globalQuality > 0 ? @cast<f32>(a.globalQuality) / @cast<f32>(FF_QP2LAMBDA) : 1.0f
+      rate = @cast<i32>(66000.0f * libm.pow(q, 0.29f))
+    } else rate = @cast<i32>(@cast<f32>(a.bitRate) / 2.0f * (lambda / 120.0f) * 1.5f)
+  } else rate = @cast<i32>(a.bitRate / @cast<i64>(a.channels))
+  var width: i32 = 0
+  if (o.coder == NMR && rate >= 24000) {
+    var i: usize = 0
+    while (i < 4 && rate > rates[i + 1]) i++
+    width = widths[i] + @cast<i32>(
+      @cast<i64>(widths[i + 1] - widths[i]) * @cast<i64>(rate - rates[i]) / @cast<i64>(rates[i + 1] - rates[i])
+    )
+    width = min(min(width, 22000), a.sampleRate / 2)
+  } else {
+    if (o.pns != 0 || o.intensityStereo != 0) rate = @cast<i32>(@cast<f32>(rate) * 1.15f)
+    width = max(3000, cutoffOf(rate, a.sampleRate))
+  }
+  return min(max(width, 8000), a.sampleRate / 2)
+}
+
+owned struct AacEncoder {
+  params: CodecParams,
+  coder: Zeroed<Coder>,
+  elements: Zeroed<Element>,
+  tools: Tools,
+  tags: &'static [u8],
+  channelOrder: &'static [u8],
+  /// 3072 for each channel: the frame before, that of now, and that behind it.
+  samples: Vec<f32>,
+  windows: Zeroed<WindowChoice>,
+  bytes: Vec<u8>,
+  queue: SampleQueue,
+  /// `remaining_samples` of the queue.
+  left: i64,
+  frames: i64,
+}
+
+/// `aac_encode_init`
+fn open(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> {
+  const a = o.alloc
+  var given: Settings = {
+    .coder = 0, .midSide = 0, .intensityStereo = 0, .pns = 0, .tns = 0, .pce = 0, .rc = 0, .nmrSpeed = 0, .allow71wide = 0, .cutoff = 0,
+    .tolerance = 0, .profile = 0
+  }
+  try setOptions<Settings>(a, &mut given, OPTIONS[..], o.options)
+  var params = o.params.share()
+  const layout = params.layout
+  const channels = @cast<i32>(layout.channels)
+  var config: u32 = 0
+  var tags: &'static [u8] = {}
+  var channelOrder: &'static [u8] = {}
+  if let .Some(u) = usualFor(layout) {
+    // 7.1(wide) needs the list: FFmpeg used to mistag 7.1 as 7.1(wide), and its decoder still takes one for the other.
+    if (given.pce == 0 && (u.config != 7 || given.allow71wide != 0)) {
+      config = u.config
+      tags = u.elements
+      channelOrder = u.channelOrder
+    }
+  }
+  var arrangement: Option<&'static Arrangement> = .None
+  if (config == 0) {
+    arrangement = arrangementFor(layout)
+    if let .Some(x) = arrangement {
+      tags = x.elements
+      channelOrder = x.channelOrder
+    } else return .Err(.InvalidArgument)
+  }
+  if (params.bitRate == 0) {
+    for (var i: usize = 0; i < tags.len; i++) params.bitRate += tags[i] == CPE ? 128000 : tags[i] == LFE ? 16000 : 69000
+  }
+  var rateIndex: i32 = 0
+  while (rateIndex < 13 && MPEG4_SAMPLE_RATES[rateIndex] != params.sampleRate) rateIndex++
+  if (rateIndex == 13) return .Err(.InvalidArgument)
+  params.bitRate = @cast<i64>(min(@cast<f64>(6144 * channels) / 1024.0 * @cast<f64>(params.sampleRate), @cast<f64>(params.bitRate)))
+  if (given.profile == PROFILE_UNKNOWN) given.profile = LOW
+  if (given.profile != LOW && given.profile != MPEG2_LOW) return .Err(.InvalidArgument)
+  if (given.profile == MPEG2_LOW) given.pns = 0
+  params.profile = .Some(LOW)
+
+  var coder = try Zeroed<Coder>.new(a, 1)
+  const s = coder.getMut()
+  s.a = {
+    .bitRate = params.bitRate, .tolerance = given.tolerance, .sampleRate = @cast<i32>(params.sampleRate), .channels = channels,
+    .cutoff = given.cutoff, .isQscale = false, .isBitexact = o.settings.isBitexact, .globalQuality = 0, .frame = 0
+  }
+  if let .Some(q) = o.settings.quality {
+    s.a.isQscale = true
+    s.a.globalQuality = q
+  }
+  s.o = {
+    .coder = given.coder, .pns = given.pns, .tns = given.tns, .pce = given.pce, .midSide = given.midSide,
+    .intensityStereo = given.intensityStereo, .nmrSpeed = given.nmrSpeed, .allow71wide = given.allow71wide, .rc = given.rc
+  }
+  // M/S introduces horrible artifacts with multichannel files, this is temporary.
+  if (channels > 3) s.o.midSide = 0
+  s.hasNmr = given.coder == NMR
+  s.channels = channels
+  s.samplerateIndex = rateIndex
+  s.lambda = s.a.globalQuality > 0 ? @cast<f32>(s.a.globalQuality) : 120.0f
+  s.bandwidth = bandwidthOf(&s.a, &s.o, s.lambda)
+  s.randomState = 0x1f2e3d4c
+  s.q.start()
+  sineWindow(s.windows[0][..1024])
+  sineWindow(s.windows[0][1024..])
+  kbdWindow(s.windows[1][..1024], 4.0f)
+  kbdWindow(s.windows[1][1024..], 6.0f)
+  s.psy.a = s.a
+  s.psy.cutoff = s.bandwidth
+  s.psy.unboundedPe = (s.a.isQscale || s.o.rc == 1) && s.hasNmr ? 1 : 0
+  for (var j: i32 = 0; j < 2; j++) {
+    const offsets = j == 0 ? SWB_OFFSETS_1024[rateIndex] : SWB_OFFSETS_128[rateIndex]
+    s.psy.numBands[j] = @cast<i32>(offsets.len) - 1
+    for (var i: usize = 0; i + 1 < offsets.len; i++) s.psy.bands[j][i] = offsets[i + 1] - offsets[i]
+  }
+  psy3gppInit(&mut s.psy)
+
+  // `put_audio_specific_config`
+  var room: [64]u8 = {}
+  var b = BitWriter<BigEndian>.new(room[..])
+  b.put(5, @cast<u64>(LOW) + 1)
+  b.put(4, @cast<u64>(rateIndex))
+  b.put(4, config)
+  // 1024 samples, no core coder, no extension.
+  b.put(3, 0)
+  if let .Some(x) = arrangement { putElements(&mut b, x, rateIndex, s.a.isBitexact, hasHeight(layout)) }
+  // Explicitly Mark SBR absent.
+  b.put(11, 0x2b7)
+  b.put(5, 5)
+  b.put(1, 0)
+  b.flush()
+  const extraBytes = b.bytes()
+  params.extradata = .Some(try Buffer.from(a, room[..extraBytes]))
+  params.frameSize = 1024
+  params.initialPadding = 1024
+
+  var samples = Vec<f32>.new(a.asAllocRef())
+  _ = try (samples.pushRepeated(0.0f, @cast<usize>(channels) * 3 * BLOCK) |> Result.mapErr(noMemory))
+  var bytes = Vec<u8>.new(a.asAllocRef())
+  _ = try (bytes.pushRepeated(0, @cast<usize>(channels) * 8192) |> Result.mapErr(noMemory))
+  const queue = SampleQueue.new(a, 1024, params.sampleRate, o.settings.timeUnit)
+  return AnyEncoder.new<AacEncoder>(a, {
+    .params = params, .coder = coder, .elements = try Zeroed<Element>.new(a, tags.len),
+    .tools = {
+      .longWindow = try Transform<f32>.new(a, .Mdct, false, 1024, 32768.0, 0),
+      .shortWindow = try Transform<f32>.new(a, .Mdct, false, 128, 32768.0, 0),
+      .lpc = try Lpc.new(a, 2048, 20, LpcMethod.Levinson)
+    },
+    .tags = tags, .channelOrder = channelOrder, .samples = samples, .windows = try Zeroed<WindowChoice>.new(a, @cast<usize>(channels)),
+    .bytes = bytes, .queue = queue, .left = 0, .frames = 0
+  })
+}
+
+impl AacEncoder {
+  /// `copy_input_samples`: the channels in the order of the stream, and silence behind them.
+  fn take(self: &mut Self, f: Option<&AudioFrame>) {
+    const all = self.samples.asMutSlice()
+    for (var c: usize = 0; c < self.channelOrder.len; c++) {
+      const x = all[c * 3 * BLOCK..][..3 * BLOCK]
+      for (var i: usize = 0; i < BLOCK; i++) {
+        x[BLOCK + i] = x[2 * BLOCK + i]
+        x[2 * BLOCK + i] = 0.0f
+      }
+      if let .Some(from) = f {
+        if let .Some(p) = from.samplePlanes<f32>() {
+          const row = p.row(self.channelOrder[c])
+          for (var i: usize = 0; i < from.samples; i++) x[2 * BLOCK + i] = row[i]
+        }
+      }
+    }
+  }
+
+  fn make(self: &mut Self, env: &Env, hasMore: bool, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const s = self.coder.getMut()
+    s.a.frame = self.frames
+    s.psy.a.frame = self.frames
+    const n = try encodeFrame(
+      s, &mut self.tools, self.elements.allMut(), self.tags, self.samples.asMutSlice(), self.windows.allMut(), self.bytes.asMutSlice(), hasMore
+    )
+    var p = try Packet.new(env.alloc, n)
+    if let .Some(to) = p.data.bytesMut() {
+      const from = self.bytes.asSlice()
+      for (var i: usize = 0; i < n; i++) to[i] = from[i]
+    }
+    p.flags |= PACKET_KEY
+    try self.queue.take(env.alloc, 1024, &mut p)
+    self.left -= self.left < 1024 ? self.left : 1024i64
+    return out.packet(p)
+  }
+}
+
+impl Encoder for AacEncoder {
+  fn params(self: &Self) -> &CodecParams { return &self.params }
+
+  fn encode(self: &mut Self, env: &Env, f: &Frame, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const from: &AudioFrame = match f {
+      .Audio(s) => s,
+      .Video(_) | .Subtitle(_) => { return .Err(.InvalidArgument) },
+    }
+    if (
+      from.samples > BLOCK || !from.layout.isSame(self.params.layout) || from.format != self.params.sampleFormat
+    ) return .Err(.InvalidArgument)
+    try self.queue.add(from)
+    if (self.frames == 0) self.left = 1024
+    self.left += from.samples
+    if let .Some(b) = from.side.get(.SkipSamples) {
+      if let .Some(k) = SkipSamples.fromBytes(b) {
+        const rest: i64 = @cast<i32>(k.end)
+        if (rest > 0 && rest < from.samples) self.left -= rest
+      }
+    }
+    self.take(.Some(from))
+    if (self.frames != 0) try self.make(env, true, out)
+    self.frames++
+    return .Ok()
+  }
+
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> {
+    while (self.left > 0) {
+      self.take(.None)
+      if (self.frames != 0) try self.make(env, false, out)
+      self.frames++
+    }
+    return .Ok()
+  }
+}
+
+const FORMATS: [1]SampleFormat = { .Fltp }
+
+pub const AAC_ENCODER: EncoderDesc = {
+  .name = "aac", .codec = .Aac, .license = 0, .flags = ENCODER_DELAY | ENCODER_SMALL_LAST_FRAME, .options = OPTIONS[..],
+  .sampleFormats = FORMATS[..], .sampleRates = MPEG4_SAMPLE_RATES[..13], .open = open,
+}
