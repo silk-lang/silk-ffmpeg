@@ -1,0 +1,158 @@
+/*
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/cbs_h2645.c (FFmpeg 9.1).
+//! What H.264, HEVC and VVC have in common: units between start codes, and slices whose data is only copied.
+import av_bits { BigEndian, BitWriter, ByteReader }
+import av_core { Buffer, CodecId, copyBytes, Error }
+import av_headers { HEVC_NAL_PPS, HEVC_NAL_VPS, NAL_IN_PLACE, NAL_LENGTHS, NalUnits, needsZeroByte }
+import coder { most, NO_SPACE }
+import fragment { Fragment, Part }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.sync.arc { Arc }
+
+/// `CodedBitstreamH2645Context`.
+pub owned struct NalStream {
+  /// Units have lengths, as in MP4, since a header said so.
+  pub isMp4: bool,
+  pub lengthSize: usize,
+  pub nals: NalUnits,
+}
+
+impl NalStream {
+  pub fn new(a: SyncAllocRef) -> Result<Self, Error> { return .Ok({ false, 0, try NalUnits.new(a) }) }
+
+  /// A packet, or extradata with start codes.
+  pub fn splitPacket(self: &mut Self, f: &mut Fragment, a: SyncAllocRef, data: &Buffer, codec: CodecId) -> Result<void, Error> {
+    const flags = NAL_IN_PLACE | (self.isMp4 ? NAL_LENGTHS : 0u32)
+    try self.nals.split(a, data.padded(), self.lengthSize, codec, flags)
+    return addUnits(f, &self.nals, data, 0, codec)
+  }
+
+  /// `count` units with lengths of two bytes, as in the headers of MP4. The reader is behind them afterwards.
+  pub fn splitArray(
+    self: &mut Self, f: &mut Fragment, a: SyncAllocRef, data: &Buffer, r: &mut ByteReader, count: u32, codec: CodecId
+  ) -> Result<void, Error> {
+    const start = r.position()
+    for (var i: u32 = 0; i < count; i++) {
+      if (r.left() < 2 * (count - i)) return .Err(.InvalidData)
+      const size = r.be16()
+      if (r.left() < size) return .Err(.InvalidData)
+      r.skip(size)
+    }
+    try self.nals.split(a, data.padded().after(start).first(r.position() - start), 2, codec, NAL_LENGTHS | NAL_IN_PLACE)
+    return addUnits(f, &self.nals, data, start, codec)
+  }
+}
+
+/// `ff_cbs_h2645_fragment_add_nals`. The units were found in what is behind `start`.
+pub fn addUnits(f: &mut Fragment, nals: &NalUnits, data: &Buffer, start: usize, codec: CodecId) -> Result<void, Error> {
+  const all = nals.units()
+  for (var i: usize = 0; i < all.len; i++) {
+    const u = &all[i]
+    if (codec == CodecId.Hevc && u.layerId > 0 && (u.kind < HEVC_NAL_VPS || u.kind > HEVC_NAL_PPS)) continue
+    const b = nals.data(i, data.padded().after(start)).bytes()
+    var size = b.len
+    while (size > 0 && b[size - 1] == 0) size--
+    if (size == 0) continue
+    try f.append(u.kind, u.isInPlace ? { data.share(), start + u.at, size } : { nals.clean().share(), u.at, size })
+  }
+  return .Ok()
+}
+
+/// `ff_cbs_h2645_write_slice_data`: `data` behind its first `start` bits, and the stop bit where it was.
+pub fn writeSliceData(w: &mut BitWriter<BigEndian>, data: &[u8], start: u32) -> Result<void, Error> {
+  if (w.room() / 8 < @cast<i64>(data.len) + 1) return .Err(.Io(NO_SPACE))
+  var rest = data.len - (start + 7) / 8
+  var at: usize = start / 8
+  if (rest != 0) {
+    if ((start & 7) != 0) {
+      w.put(8 - (start & 7), data[at] & most(8 - (start & 7)))
+      at++
+    }
+    if ((w.count() & 7) == 0) {
+      w.flush()
+      copyBytes(w.rest(), data[at..][..rest])
+      w.skipBytes(rest)
+      return .Ok()
+    }
+    for (; rest > 1; rest--) {
+      w.put(8, data[at])
+      at++
+    }
+  }
+  const last: u32 = rest != 0 ? data[at] : data[at] & most(8 - (start & 7))
+  if (last == 0) return .Err(.InvalidData)
+  const zeros = @cast<u32>(@ctz(@cast<u32>(data[at])))
+  w.put(rest != 0 ? 8 - zeros : 8 - zeros - (start & 7), last >> zeros)
+  w.align()
+  return .Ok()
+}
+
+/// `ff_cbs_h2645_assemble_fragment`: start codes, and bytes that keep the data from looking like one.
+pub fn assembleUnits(f: &Fragment, a: SyncAllocRef, codec: CodecId) -> Result<Buffer, Error> {
+  const all = f.units.asSlice()
+  var size: usize = 0
+  for (var i: usize = 0; i < all.len; i++) {
+    const b = try bytesOf(&all[i].data)
+    size += b.len + 3 + escapes(b) + (needsZeroByte(codec, all[i].kind, i) ? 1 : 0)
+  }
+  var whole = try Buffer.zeroed(a, size)
+  const out = match whole.bytesMut() { .Some(o) => o, .None => { return .Err(.OutOfMemory) }, }
+  var at: usize = 0
+  for (var i: usize = 0; i < all.len; i++) {
+    if (needsZeroByte(codec, all[i].kind, i)) at++
+    out[at + 2] = 1
+    at += 3
+    const b = try bytesOf(&all[i].data)
+    var zeros: u32 = 0
+    for (var k: usize = 0; k < b.len; k++) {
+      if (zeros < 2) zeros = b[k] == 0 ? zeros + 1 : 0
+      else {
+        if (b[k] < 4) {
+          out[at] = 3
+          at++
+        }
+        zeros = b[k] == 0 ? 1 : 0
+      }
+      out[at] = b[k]
+      at++
+    }
+  }
+  return .Ok(whole)
+}
+fn bytesOf<'a>(data: &'a Option<Part>) -> Result<&'a [u8], Error> {
+  return match data { .Some(p) => .Ok(p.bytes()), .None => .Err(.InvalidArgument), }
+}
+/// How many bytes with a 3 `b` needs.
+fn escapes(b: &[u8]) -> usize {
+  var n: usize = 0
+  var zeros: u32 = 0
+  for (var k: usize = 0; k < b.len; k++) {
+    if (zeros < 2) zeros = b[k] == 0 ? zeros + 1 : 0
+    else {
+      if (b[k] < 4) n++
+      zeros = b[k] == 0 ? 1 : 0
+    }
+  }
+  return n
+}
+
+/// A parameter set that a unit names, for as long as the unit is read. Without it the unit is damaged.
+pub fn held<P>(set: &Option<Arc<P>>) -> Result<Arc<P>, Error> { return match set { .Some(p) => .Ok(p.clone()), .None => .Err(.InvalidData), } }

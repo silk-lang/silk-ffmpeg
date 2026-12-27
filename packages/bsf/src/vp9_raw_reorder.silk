@@ -1,0 +1,245 @@
+/*
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/bsf/vp9_raw_reorder.c (FFmpeg 9.1).
+//! Puts the frames of VP9 from a hardware encoder into an order that can be decoded.
+import av_bits { BigEndian, BitReader }
+import av_core {
+  AnyPacketFilter, CodecId, CodecParams, Env, Error, FilterOpening, NO_TIME, noMemory, Packet, PacketFilter, PacketFilterDesc, PacketSink, Padded, Rational, rawTime
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { take }
+
+const CODECS: [1]CodecId = { CodecId.Vp9 }
+/// `FRAME_SLOTS`.
+const SLOTS: usize = 8
+/// One in each slot and the next one.
+const PLACES: usize = SLOTS + 1
+
+/// `VP9RawReorderFrame`. A place that nobody uses has a sequence of 0.
+owned struct Frame {
+  packet: Option<Packet>,
+  needsOutput: bool,
+  needsDisplay: bool,
+  pts: i64,
+  sequence: i64,
+  slots: u32,
+  profile: u32,
+  refresh: u32,
+}
+
+/// `VP9RawReorderContext`. A frame is its place in `frames`.
+owned struct Reorder {
+  params: CodecParams, unit: Rational, frames: Vec<Frame>, slot: [SLOTS]Option<usize>, sequence: i64
+}
+
+fn emptyFrame() -> Frame {
+  return {
+    .packet = .None, .needsOutput = false, .needsDisplay = false, .pts = 0, .sequence = 0, .slots = 0, .profile = 0, .refresh = 0,
+  }
+}
+
+fn open(o: &mut FilterOpening) -> Result<AnyPacketFilter, Error> {
+  var frames = Vec<Frame>.new(o.alloc.asAllocRef())
+  for (var i: usize = 0; i < PLACES; i++) _ = try (frames.push(emptyFrame()) |> Result.mapErr(noMemory))
+  return AnyPacketFilter.new<Reorder>(o.alloc, {
+    .params = o.params.share(), .unit = o.timeUnit, .frames = frames, .slot = { .None, .None, .None, .None, .None, .None, .None, .None }, .sequence = 0,
+  })
+}
+
+/// `vp9_raw_reorder_frame_parse`: `profile` and `refresh`.
+fn readFrame(f: &mut Frame, data: Padded) -> Result<void, Error> {
+  var r = try BitReader<BigEndian>.new(data)
+  if (r.read(2) != 2) return .Err(.InvalidData)
+  const low = r.readBit()
+  f.profile = r.readBit() << 1 | low
+  if (f.profile == 3 && r.readBit() != 0) return .Err(.InvalidData)
+  // A frame that only shows an earlier one.
+  if (r.readBit() != 0) return .Ok()
+  const isInter = r.readBit() != 0
+  const isShown = r.readBit() != 0
+  const isResilient = r.readBit() != 0
+  if (!isInter) {
+    if (r.read(24) != 0x498342) return .Err(.InvalidData)
+    f.refresh = 0xFF
+    return .Ok()
+  }
+  const isIntra = !isShown && r.readBit() != 0
+  if (!isResilient) r.skip(2)
+  if (isIntra) {
+    if (r.read(24) != 0x498342) return .Err(.InvalidData)
+    if (f.profile > 0) {
+      if (f.profile >= 2) r.skip(1)
+      const isRgb = r.read(3) == 7
+      if (!isRgb) r.skip(1)
+      if (f.profile == 1 || f.profile == 3) r.skip(isRgb ? 1u32 : 3u32)
+    }
+  }
+  f.refresh = r.read(8)
+  return .Ok()
+}
+
+impl Reorder {
+  fn free(self: &mut Self, i: usize) { self.frames.asMutSlice()[i] = emptyFrame() }
+
+  /// `vp9_raw_reorder_clear_slot`.
+  fn clearSlot(self: &mut Self, s: usize) {
+    if let .Some(i) = self.slot[s] {
+      const f = &mut self.frames.asMutSlice()[i]
+      f.slots &= ~(1u32 << s)
+      if (f.slots == 0) self.free(i)
+      self.slot[s] = .None
+    }
+  }
+
+  /// `vp9_raw_reorder_make_output`: sends one packet, for the oldest frame that waits. `last` is a frame that must go before the ones behind it.
+  /// It is false when none waits.
+  fn emit(self: &mut Self, a: SyncAllocRef, last: Option<usize>, out: &mut dyn PacketSink) -> Result<bool, Error> {
+    var output = last
+    var display = last
+    const frames = self.frames.asMutSlice()
+    for (var s: usize = 0; s < SLOTS; s++) {
+      if let .Some(i) = self.slot[s] {
+        const f = &frames[i]
+        if (f.needsOutput) {
+          var isOlder = true
+          if let .Some(k) = output { isOlder = f.sequence < frames[k].sequence }
+          if (isOlder) output = .Some(i)
+        }
+        if (f.needsDisplay) {
+          var isEarlier = true
+          if let .Some(k) = display { isEarlier = f.pts < frames[k].pts }
+          if (isEarlier) display = .Some(i)
+        }
+      }
+    }
+    var at: usize = 0
+    var isBoth = false
+    if let .Some(d) = display {
+      at = d
+      if let .Some(n) = output {
+        isBoth = n == d
+        if (frames[n].sequence < frames[d].sequence) at = n
+      }
+    } else if let .Some(n) = output {
+      at = n
+    } else return .Ok(false)
+
+    const f = &mut frames[at]
+    const hasBoth = f.needsOutput && f.needsDisplay && isBoth
+    if (f.needsOutput) {
+      f.needsOutput = false
+      if (hasBoth) f.needsDisplay = false
+      if let .Some(given) = take(&mut f.packet) {
+        var p = given
+        if (!hasBoth) p.pts = p.dts
+        try out.packet(p)
+      }
+      return .Ok(true)
+    }
+    // The frame was sent before it is time to show it. A short frame says "show that one" now.
+    if (f.slots == 0) {
+      f.needsDisplay = false
+      return .Err(.InvalidData)
+    }
+    const s = @cast<u32>(@ctz(f.slots))
+    var p = try Packet.new(a, 2)
+    const b = try p.data.own(a)
+    const head = 8u32 | (f.profile & 1) << 1 | f.profile >> 1 & 1
+    const all: u32 = f.profile == 3 ? head << 12 | 1u32 << 10 | s << 7 : head << 12 | 1u32 << 11 | s << 8
+    b[0] = @cast<u8>(all >> 8)
+    b[1] = @cast<u8>(all)
+    p.pts = .Some(f.pts)
+    p.dts = .Some(f.pts)
+    f.needsDisplay = false
+    try out.packet(p)
+    return .Ok(true)
+  }
+}
+
+impl PacketFilter for Reorder {
+  fn params(self: &Self) -> &CodecParams { return &self.params }
+  fn timeUnit(self: &Self) -> Rational { return self.unit }
+
+  /// `vp9_raw_reorder_filter`, until it wants the next packet.
+  fn filter(self: &mut Self, env: &Env, p: Packet, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const b = p.bytes()
+    if (b.len == 0) return .Err(.InvalidData)
+    // `ENOSYS`: a superframe.
+    if ((b[b.len - 1] & 0xE0) == 0xC0) return .Err(.Io(38))
+    self.sequence++
+    var f = emptyFrame()
+    try readFrame(&mut f, p.padded())
+    f.sequence = self.sequence
+    f.needsOutput = true
+    f.pts = rawTime(p.pts)
+    f.needsDisplay = f.pts != NO_TIME
+    f.packet = .Some(p)
+    const refresh = f.refresh
+    var at: usize = 0
+    while (self.frames.asSlice()[at].sequence != 0) at++
+    self.frames.asMutSlice()[at] = f
+
+    for (var s: usize = 0; s < SLOTS; s++) {
+      if ((refresh >> s & 1) == 0) continue
+      // The last slot of a frame that nobody showed yet: it, and those before it, go now.
+      while (true) {
+        var waits: Option<usize> = .None
+        if let .Some(i) = self.slot[s] {
+          const old = &self.frames.asSlice()[i]
+          if (old.needsDisplay && old.slots == 1u32 << s) waits = .Some(i)
+        }
+        if let .Some(i) = waits {
+          _ = try self.emit(env.alloc, .Some(i), out)
+        } else break
+      }
+      self.clearSlot(s)
+    }
+    for (var s: usize = 0; s < SLOTS; s++) if ((refresh >> s & 1) != 0) self.slot[s] = .Some(at)
+    self.frames.asMutSlice()[at].slots = refresh
+    if (refresh != 0) return .Ok()
+
+    // A frame that no other one needs. C stops when it was shown, or has no time, even when an older one went in its place.
+    while (true) {
+      const sent = self.emit(env.alloc, .Some(at), out)
+      if let .Err(e) = sent {
+        self.free(at)
+        return .Err(e)
+      }
+      if (!self.frames.asSlice()[at].needsDisplay) break
+    }
+    self.free(at)
+    return .Ok()
+  }
+
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> {
+    while (try self.emit(env.alloc, .None, out)) {}
+    return .Ok()
+  }
+
+  /// `vp9_raw_reorder_flush_close`.
+  fn flush(self: &mut Self) {
+    for (var i: usize = 0; i < SLOTS; i++) self.slot[i] = .None
+    for (var i: usize = 0; i < PLACES; i++) self.free(i)
+    self.sequence = 0
+  }
+}
+
+/// Puts frames that come in the order of display into the order of decoding, and shows them later.
+pub const VP9_RAW_REORDER_FILTER: PacketFilterDesc = { .name = "vp9_raw_reorder", .license = 0, .codecs = CODECS[..], .open = open }
