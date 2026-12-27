@@ -1,0 +1,1034 @@
+/*
+ * H.26L/H.264/AVC/JVT/14496-10/... decoder
+ * Copyright (c) 2003 Michael Niedermayer <michaelni@gmx.at>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/h264dec.c, and of the start of fields and slices of h264_slice.c (FFmpeg 9.1).
+//! The decoder: it reads all headers of a packet, decides which pictures the slices refer to and which picture is shown next, and leaves the rest
+//! to a `FieldJob` for each field.
+import av_bits { BigEndian, BitReader, readUe31, readUeLong, readUeOrBad }
+import av_core {
+  AnyDecoder, AnyTask, Buffer, ChromaLocation, CodecParams, ColorPrimaries, ColorSpace, ColorTransfer, Crop, DecodeSettings, DECODER_DELAY, DECODER_EXPORTS_CROPPING, DecoderDesc, DecoderOpening, Dictionary, DETECT_AGGRESSIVE,
+  DETECT_EXPLODE, Env, Error, FramePool, isSaneAspect, noMemory, OptionDesc, Packet, Padded, Picture, PictureType, PictureWriter, PixelFormat, Rational, reduce,
+  setDefaults, setGiven, setPictureProperties, StepDecoder, StepSink, VideoFrame
+}
+import av_dsp { h264ChromaDsp16, h264ChromaDsp8, h264QpelDsp16, h264QpelDsp8, videoDsp16, videoDsp8 }
+import av_headers {
+  H264_NAL_DPA, H264_NAL_DPB, H264_NAL_DPC, H264_NAL_END_SEQUENCE, H264_NAL_IDR_SLICE, H264_NAL_PPS, H264_NAL_SEI, H264_NAL_SLICE, H264_NAL_SPS,
+  NAL_LENGTHS, NalUnit, NalUnits
+}
+import cavlc { TokenCodes }
+import context {
+  Cells, FIRST, Frame, noRows, NO_PARENT, Parent, PLAIN_SCANS, Pixels, SCAN8, SCANS, SliceKind, Weights, WHOLE_FRAME
+}
+import field_job { Copied, FieldJob, Shared, SliceSetup, Source }
+import macroblock { Functions }
+import messages { isAvcc, Messages, stereoMode, Stream }
+import output { exportProperties, FillJob, selectOutput, takeDelayed }
+import parameter_sets { Bits, ParameterSets, PictureSet, SequenceValues }
+import references { buildLists, DirectTables, markReferences, prepareDirect, removeAll, weighImplicitly }
+import slice_header { readHeader, readStart }
+import state {
+  DELAYED, LATE_POC, Motion, MOST_PICTURES, NO_POC, NOBODY, RECOVERED_IDR, RECOVERED_SEI, State, Stored
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { replace, take }
+import std.sync.arc { Arc }
+
+struct Options {
+  isAvc: bool, lengthSize: i32, conceals: i32, x264Build: i32, skipsGray: bool, avoidsGray: bool
+}
+const OPTIONS: [6]OptionDesc = {
+  {
+    .name = "is_avc", .help = "is avc", .kind = .Bool, .usual = .Number(0), .min = 0.0, .max = 1.0, .field = "isAvc"
+  },
+  {
+    .name = "nal_length_size", .help = "nal_length_size", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 4.0, .field = "lengthSize"
+  }, {
+    .name = "enable_er", .help = "Enable error resilience on damaged frames (unsafe)", .kind = .Int, .usual = .Number(-1), .min = -1.0, .max = 1.0,
+    .field = "conceals"
+  }, {
+    .name = "x264_build", .help = "Assume this x264 version if no x264 version found in any SEI", .kind = .Int, .usual = .Number(-1), .min = -1.0,
+    .max = 2147483647.0, .field = "x264Build"
+  },
+  {
+    .name = "skip_gray", .help = "Do not return gray gap frames", .kind = .Bool, .usual = .Number(0), .min = 0.0, .max = 1.0, .field = "skipsGray"
+  }, {
+    .name = "noref_gray", .help = "Avoid using gray gap frames as references", .kind = .Bool, .usual = .Number(1), .min = 0.0, .max = 1.0, .field = "avoidsGray"
+  }
+}
+
+// `AVDISCARD_*`.
+const SKIP_NONREF: i8 = 8
+const SKIP_BIDIR: i8 = 16
+const SKIP_NONINTRA: i8 = 24
+const SKIP_NONKEY: i8 = 32
+const SKIP_ALL: i8 = 48
+
+/// `H264Context`.
+owned struct Decoder {
+  params: CodecParams,
+  settings: DecodeSettings,
+  options: Options,
+  stream: Stream,
+  messages: Messages,
+  d: State,
+  units: NalUnits,
+  frames: FramePool,
+  codes: Arc<TokenCodes>,
+  shared: Option<Arc<Shared>>,
+  /// The field that the slices of the packet belong to so far.
+  job: Option<FieldJob>,
+  /// The size that the container says.
+  given: [2]u32,
+  crop: Crop,
+  /// `has_slice`, `nal_unit_type` and `nal_ref_idc`.
+  hasSlice: bool,
+  unitKind: u32,
+  refIdc: u32,
+  countsEmpty: bool,
+}
+
+pub fn openDecoder(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  const a = o.alloc
+  var options: Options = { false, 0, -1, -1, false, true }
+  try setDefaults(a, &mut options, OPTIONS[..])
+  try setGiven(a, &mut options, OPTIONS[..], o.options)
+  const s = o.settings
+  const isExact = (s.detect & DETECT_EXPLODE) != 0
+  var c: Decoder = {
+    .params = o.params.share(), .settings = s, .options = options,
+    .stream = {
+      .sets = try ParameterSets.new(a), .isAvc = options.isAvc, .lengthSize = @cast<usize>(options.lengthSize), .isExact = isExact, .isStrict = false,
+      .isDecoded = true
+    },
+    .messages = Messages.new(a), .d = try State.new(a), .units = try NalUnits.new(a), .frames = FramePool.new(),
+    .codes = try (Arc.new(a, try TokenCodes.new(a)) |> Result.mapErr(noMemory)), .shared = .None, .job = .None, .given = { o.params.width, o.params.height },
+    .crop = {}, .hasSlice = false, .unitKind = 0, .refIdc = 0, .countsEmpty = (s.bugs & 65536) != 0,
+  }
+  c.d.x264Build = options.x264Build
+  if let .Some(e) = &o.params.extradata {
+    if (e.len() != 0) {
+      if let .Err(x) = c.stream.readExtradata(a, e.padded()) { if (isExact || x.isKind(.OutOfMemory)) return .Err(x) }
+    }
+  }
+  try c.forget()
+  return AnyDecoder.steps<Decoder>(a, c)
+}
+
+/// `non_j_pixfmt`.
+fn withoutRange(f: PixelFormat) -> PixelFormat {
+  return match f { .Yuvj420p => .Yuv420p, .Yuvj422p => .Yuv422p, .Yuvj444p => .Yuv444p, _ => f, }
+}
+
+/// `get_pixel_format`.
+fn formatOf(q: &SequenceValues, p: &CodecParams) -> Result<PixelFormat, Error> {
+  const isRgb = p.color.space == ColorSpace.Rgb
+  const isFullRange = p.color.range == .Jpeg
+  const i: usize = q.chromaFormat == 3 ? (isRgb ? 3 : 2) : q.chromaFormat == 2 ? 1 : 0
+  const eight: [4]PixelFormat = { .Yuv420p, .Yuv422p, .Yuv444p, .Gbrp }
+  const full: [4]PixelFormat = { .Yuvj420p, .Yuvj422p, .Yuvj444p, .Gbrp }
+  const nine: [4]PixelFormat = { .Yuv420p9le, .Yuv422p9le, .Yuv444p9le, .Gbrp9le }
+  const ten: [4]PixelFormat = { .Yuv420p10le, .Yuv422p10le, .Yuv444p10le, .Gbrp10le }
+  const twelve: [4]PixelFormat = { .Yuv420p12le, .Yuv422p12le, .Yuv444p12le, .Gbrp12le }
+  const fourteen: [4]PixelFormat = { .Yuv420p14le, .Yuv422p14le, .Yuv444p14le, .Gbrp14le }
+  if (q.bitDepth == 8) return .Ok(isFullRange ? full[i] : eight[i])
+  if (q.bitDepth == 9) return .Ok(nine[i])
+  if (q.bitDepth == 10) return .Ok(ten[i])
+  if (q.bitDepth == 12) return .Ok(twelve[i])
+  if (q.bitDepth == 14) return .Ok(fourteen[i])
+  return .Err(.InvalidData)
+}
+
+fn isSameAspect(a: Rational, b: Rational) -> bool { return @cast<i64>(a.num) * b.den == @cast<i64>(b.num) * a.den }
+fn aspectOf(p: &CodecParams) -> Rational { return p.sampleAspect |> Option.unwrapOr(Rational { .num = 0, .den = 1 }) }
+
+fn fill<T>(p: &mut [T], stride: usize, width: usize, height: usize, v: T) {
+  for (var y: usize = 0; y < height; y++) {
+    const row = p[y * stride..][..width]
+    for (var x: usize = 0; x < width; x++) row[x] = v
+  }
+}
+
+/// Where the samples of a frame are.
+fn pixelsOf(f: &VideoFrame, isWide: bool) -> Pixels {
+  const size: usize = isWide ? 2 : 1
+  var p = Pixels.none()
+  p.isWide = isWide
+  p.stride = f.planes[0].stride / @cast<isize>(size)
+  p.chromaStride = f.planes[1].stride / @cast<isize>(size)
+  const all = f.data.bytes()
+  for (var i: usize = 0; i < 3; i++) {
+    const l = f.planes[i]
+    const n = @cast<usize>(l.stride) * l.height
+    // SAFETY: the pool has just given the buffer to nobody else, and from now on only the jobs of the picture write to it, each its own rows.
+    p.start[i] = unsafe { @cast<*u8>(all[l.first..][..n].ptr) }
+    p.len[i] = n / size
+  }
+  return p
+}
+
+/// `4 * x` and `4 * y` of a block in its macroblock.
+fn offsetsFor(p: &Pixels) -> [2][48]usize {
+  var o: [2][48]usize = {}
+  for (var i: usize = 0; i < 16; i++) {
+    const n: usize = @cast<usize>(SCAN8[i]) - FIRST
+    const x = 4 * (n & 7)
+    const y = 4 * (n >> 3)
+    for (var f: usize = 0; f < 2; f++) {
+      o[f][i] = x + (y << f) * @cast<usize>(p.stride)
+      o[f][16 + i] = x + (y << f) * @cast<usize>(p.chromaStride)
+      o[f][32 + i] = o[f][16 + i]
+    }
+  }
+  return o
+}
+
+impl Decoder {
+  fn isExact(self: &Self) -> bool { return self.stream.isExact }
+  fn showsAll(self: &Self) -> bool { return self.settings.showsCorrupt || self.settings.showsAll }
+
+  /// `idr`.
+  fn restart(self: &mut Self) {
+    const d = &mut self.d
+    removeAll(d)
+    d.order.prevFrameNum = 0
+    d.order.prevFrameNumOffset = 0
+    d.order.prevPocMsb = 1 << 16
+    d.order.prevPocLsb = -1
+    d.forgetPocs()
+  }
+
+  /// `ff_h264_flush_change`.
+  fn forget(self: &mut Self) -> Result<void, Error> {
+    self.d.lastShown = NO_POC
+    self.d.wasInterlaced = true
+    self.restart()
+    const d = &mut self.d
+    d.order.prevFrameNum = -1
+    if (d.current != NOBODY) {
+      const current = d.current
+      d.atMut(current).reference = 0
+      var i: usize = 0
+      while (i < d.delayed.len()) {
+        if (*d.delayed.at(i) == current) _ = d.delayed.remove(i)
+        else i++
+      }
+    }
+    try d.forgetForConcealment()
+    d.isFirstField = false
+    d.recoveryFrame = -1
+    d.frameRecovered = 0
+    d.sliceCount = 0
+    d.isReset = true
+    return .Ok()
+  }
+
+  /// `init_dimensions`.
+  fn setSize(self: &mut Self, q: &SequenceValues) {
+    const width = 16 * q.mbWidth
+    const height = 16 * q.mbHeight
+    var c: Crop = { q.cropLeft, q.cropTop, q.cropRight, q.cropBottom }
+    var w = width - (c.left + c.right)
+    var h = height - (c.top + c.bottom)
+    const g = self.given
+    const isSame = g[0] > 0 && g[1] > 0 && c.top == 0 && c.left == 0 && (g[0] + 15) / 16 == (w + 15) / 16 && (g[1] + 15) / 16 == (h + 15) / 16
+    if (isSame && g[0] <= w && g[1] <= h) {
+      w = g[0]
+      h = g[1]
+      c = { 0, 0, width - w, height - h }
+    } else self.given = { 0, 0 }
+    self.params.codedWidth = width
+    self.params.codedHeight = height
+    self.params.width = w
+    self.params.height = h
+    self.crop = c
+  }
+
+  /// `h264_slice_header_init`.
+  fn start(self: &mut Self, a: SyncAllocRef, q: &SequenceValues, conceals: bool) -> Result<void, Error> {
+    const p = &mut self.params
+    p.sampleAspect = isSaneAspect(p.width, p.height, q.vui.aspect) ? .Some(q.vui.aspect) : .None
+    if (q.hasTiming) {
+      const den = @cast<i64>(q.timeScale) * (@cast<u32>(self.d.x264Build) < 44 ? 2i64 : 1i64)
+      const r = reduce(@cast<i64>(q.unitsInTick) * 2, den, 1 << 30)
+      p.frameRate = .Some({ r.value.den, r.value.num })
+    }
+    self.d.isFirstField = false
+    self.d.wasInterlaced = true
+    self.d.startPool()
+    self.d.size = { q.mbWidth, q.mbHeight, q.bitDepth, q.chromaFormat }
+    p.bitsPerRawSample = @cast<u32>(q.bitDepth)
+    const bits = @cast<u32>(q.bitDepth)
+    var narrow: Option<Functions<u8>> = .None
+    var wide: Option<Functions<u16>> = .None
+    if (bits == 8) narrow = .Some({ h264QpelDsp8(), h264ChromaDsp8(), videoDsp8() })
+    else {
+      const qpel = match h264QpelDsp16(bits) { .Some(f) => f, .None => { return .Err(.InvalidData) }, }
+      wide = .Some({ qpel, h264ChromaDsp16(), videoDsp16() })
+    }
+    const s = Shared.new(
+      a, &self.d.size, narrow, wide, self.codes.clone(), self.settings.conceal, self.isExact(), (self.settings.detect & DETECT_AGGRESSIVE) != 0,
+      (self.settings.bugs & 16384) != 0, self.settings.skipsPixels()
+    )
+    self.shared = .Some(try (Arc.new(a, s) |> Result.mapErr(noMemory)))
+    self.d.isInitialized = true
+    return .Ok()
+  }
+
+  /// `h264_init_ps`.
+  fn usePictureSet(self: &mut Self, env: &Env) -> Result<void, Error> {
+    const set = match self.stream.sets.picture(self.d.header.pictureSet) { .Some(s) => s, .None => { return .Err(.InvalidData) }, }
+    self.d.pictureSet = .Some(set.clone())
+    const own = &set.get().sequence
+    const q = &own.get().v
+    const size = self.d.size
+    const isSame = match &self.d.sequence { .Some(o) => Arc.ptrEq(o, own), .None => false, }
+    const isOther = size.mbWidth != q.mbWidth || size.mbHeight != q.mbHeight || size.bitDepth != q.bitDepth || size.chromaFormat != q.chromaFormat
+    self.d.sequence = .Some(own.clone())
+    var mustStart = !isSame && isOther
+    if (self.d.isInitialized && (16 * q.mbWidth != self.params.codedWidth || 16 * q.mbHeight != self.params.codedHeight || isOther)) mustStart = true
+    if (self.params.pixelFormat == PixelFormat.None || withoutRange(self.params.pixelFormat) != withoutRange(try formatOf(q, &self.params))) mustStart = true
+    if (!isSameAspect(q.vui.aspect, aspectOf(&self.params))) mustStart = true
+    self.params.profile = .Some(q.fullProfile())
+    self.params.level = .Some(q.level)
+    self.params.references = q.refFrameCount
+    self.params.reorderFrames = .Some(q.reorderFrames)
+    self.setSize(q)
+    const color = &mut self.params.color
+    if (q.vui.hasSignalType) {
+      color.range = (q.vui.isFullRange |> Option.unwrapOr(false)) ? .Jpeg : .Mpeg
+      if (q.vui.hasColors) {
+        const space = Type.enumFrom<ColorSpace>(q.vui.matrix) |> Option.unwrapOr(ColorSpace.Unspecified)
+        if (color.space != space) mustStart = true
+        color.primaries = Type.enumFrom<ColorPrimaries>(q.vui.primaries) |> Option.unwrapOr(ColorPrimaries.Unspecified)
+        color.transfer = Type.enumFrom<ColorTransfer>(q.vui.transfer) |> Option.unwrapOr(ColorTransfer.Unspecified)
+        color.space = space
+      }
+    }
+    if let .Some(n) = self.messages.common.transfer {
+      if let .Some(t) = Type.enumFrom<ColorTransfer>(n) { if (t != ColorTransfer.Unspecified && n != 0 && n != 3) color.transfer = t }
+    }
+    if let .Some(l) = Type.enumFrom<ChromaLocation>(q.vui.location) { color.location = l }
+    if (self.d.isInitialized && !mustStart) return .Ok()
+    const wasInitialized = self.d.isInitialized
+    self.d.isInitialized = false
+    if (wasInitialized) try self.forget()
+    self.params.pixelFormat = try formatOf(q, &self.params)
+    return self.start(env.alloc, q, true)
+  }
+
+  /// `h264_frame_start` without the part that `FieldJob` does. Gives the writer of the picture or of its first field.
+  fn startFrame(self: &mut Self, env: &Env, packet: &Packet) -> Result<PictureWriter, Error> {
+    const a = env.alloc
+    try self.d.releaseUnused(true)
+    self.d.current = NOBODY
+    const i = match self.d.findPlace() { .Some(i) => i, .None => { return .Err(.InvalidData) }, }
+    const h = &self.d.header
+    const isField = self.d.isField()
+    var f = try self.frames.get(a, self.params.pixelFormat, 16 * self.d.size.mbWidth, 16 * self.d.size.mbHeight)
+    try setPictureProperties(&mut f, a, &self.params, .Some(packet))
+    f.isKey = false
+    f.kind = h.isSp ? .Sp : h.isSi ? .Si : h.kind == SliceKind.I ? .I : h.kind == SliceKind.P ? .P : .B
+    f.crop = self.crop
+    const kind = f.kind
+    const pixels = pixelsOf(&f, self.d.size.bitDepth > 8)
+    if (self.settings.isGray && !self.settings.skipsPixels()) {
+      const middle: u8 = 0x80
+      for (var k: usize = 1; k < 3; k++) {
+        const c = pixels.cells(k).all()
+        fill<u8>(c, c.len, c.len, 1, middle)
+      }
+    }
+    const motion = try self.d.newMotion(a)
+    self.d.nextBuffer++
+    var second: Option<PictureWriter> = .None
+    var writer: Option<PictureWriter> = .None
+    var picture: Option<Picture> = .None
+    if (isField) {
+      const n = try Picture.startFields(a, f)
+      const isBottom = self.d.structure == 2
+      picture = .Some(n.picture)
+      if (isBottom) {
+        writer = .Some(n.writers.bottom)
+        second = .Some(n.writers.top)
+      } else {
+        writer = .Some(n.writers.top)
+        second = .Some(n.writers.bottom)
+      }
+    } else {
+      const n = try Picture.start(a, f)
+      picture = .Some(n.picture)
+      writer = .Some(n.writer)
+    }
+    const p = match picture { .Some(p) => p, .None => { return .Err(.InvalidArgument) }, }
+    const stored: Stored = {
+      .picture = p, .motion = motion, .pixels = pixels, .buffer = self.d.nextBuffer, .kind = kind, .reference = 0, .isLong = false, .isMbaff = false,
+      .isFieldPicture = isField, .frameNum = self.d.order.frameNum, .fieldPoc = { LATE_POC, LATE_POC }, .poc = 0, .id = 0, .isReset = false,
+      .isInvalidGap = false, .recovered = 0, .recoveryCount = self.messages.recoveryCount, .isGray = false, .colocated = {}, .second = second,
+    }
+    self.d.pictures.asMutSlice()[i] = .Some(stored)
+    self.d.current = @cast<i32>(i)
+    const now = self.d.at(@cast<i32>(i)).share()
+    try self.d.hold(.Some(now))
+    self.d.nextOutput = NOBODY
+    const q = match &self.d.sequence { .Some(q) => q.clone(), .None => { return .Err(.InvalidArgument) }, }
+    self.d.isMbaff = q.get().v.mayMbaff && !isField
+    if (self.messages.common.x264Build >= 0) self.d.x264Build = self.messages.common.x264Build
+    return match writer { .Some(w) => .Ok(w), .None => .Err(.InvalidArgument), }
+  }
+
+  /// The pictures that are missing between two others, in `h264_field_start`.
+  fn fillGaps(self: &mut Self, env: &Env, packet: &Packet, q: &SequenceValues) -> Result<void, Error> {
+    const all = 1i32 << q.log2MaxFrameNum
+    while (self.d.order.frameNum != self.d.order.prevFrameNum && !self.d.isFirstField && self.d.order.frameNum != (self.d.order.prevFrameNum + 1) % all) {
+      const before = self.d.shortCount != 0 ? self.d.shorts[0] : NOBODY
+      if (!q.allowsGaps) self.d.forgetPocs()
+      const started = self.startFrame(env, packet)
+      if let .Err(e) = started {
+        self.d.isFirstField = false
+        return .Err(e)
+      }
+      _ = started
+      const d = &mut self.d
+      d.order.prevFrameNum = (d.order.prevFrameNum + 1) % all
+      const last = d.order.prevFrameNum
+      const c = d.currentMut()
+      c.frameNum = last
+      c.isInvalidGap = !q.allowsGaps
+      c.second = .None
+      d.isExplicit = false
+      const counts = self.stream.sets.mostReferences()
+      try markReferences(d, &counts, self.params.videoDelay, self.stream.isExact)
+      if (d.shortCount == 0) continue
+      const number = d.order.prevFrameNum
+      const isRecovered = d.frameRecovered != 0
+      const bits = d.size.bitDepth
+      const skips = self.settings.skipsPixels()
+      var copy: Option<Stored> = .None
+      if (before != NOBODY) {
+        const p = d.at(before)
+        const o = &d.at(d.shorts[0]).picture.info
+        const i = &p.picture.info
+        if (o.width == i.width && o.height == i.height && o.format == i.format) copy = .Some(p.share())
+      }
+      const s = d.atMut(d.shorts[0])
+      if let .Some(p) = take(&mut copy) {
+        const poc = p.poc + 2
+        s.pixels = p.pixels
+        s.buffer = p.buffer
+        s.isGray = p.isGray
+        s.poc = poc
+        s.fieldPoc = { poc, poc }
+        var picture = p.picture.share()
+        picture.info.takeProperties(&s.picture.info)
+        s.picture = picture
+      } else if (!isRecovered) {
+        for (var k: usize = 0; k < 3 && !skips; k++) {
+          const v = 1u32 << @cast<u32>(bits - 1)
+          if (s.pixels.isWide) {
+            const c = s.pixels.plane<u16>(k)
+            fill<u16>(c, c.len, c.len, 1, @cast<u16>(v))
+          }
+          else {
+            const c = s.pixels.plane<u8>(k)
+            fill<u8>(c, c.len, c.len, 1, @cast<u8>(v))
+          }
+        }
+        s.isGray = true
+      }
+      s.frameNum = number
+    }
+    return .Ok()
+  }
+
+  /// The second field of a picture that was shown with the first field twice. C writes over what the user has. Here the picture becomes another
+  /// one, and the job of the field copies the samples first.
+  fn drawAgain(self: &mut Self, env: &Env, before: &mut Option<Copied>) -> Result<PictureWriter, Error> {
+    var f = try self.frames.get(env.alloc, self.params.pixelFormat, 16 * self.d.size.mbWidth, 16 * self.d.size.mbHeight)
+    const isBottom = self.d.structure == 2
+    const c = self.d.currentMut()
+    f.takeProperties(&c.picture.info)
+    f.crop = c.picture.info.crop
+    const pixels = pixelsOf(&f, c.pixels.isWide)
+    const n = try Picture.startFields(env.alloc, f)
+    const old = replace(&mut c.picture, n.picture)
+    const from = c.pixels
+    c.pixels = pixels
+    if (isBottom) {
+      *before = .Some({ old, from, n.writers.top })
+      return .Ok(n.writers.bottom)
+    }
+    *before = .Some({ old, from, n.writers.bottom })
+    return .Ok(n.writers.top)
+  }
+
+  /// `h264_field_start`.
+  fn startField(self: &mut Self, env: &Env, packet: &Packet) -> Result<void, Error> {
+    try self.usePictureSet(env)
+    const sequence = match &self.d.sequence { .Some(q) => q.clone(), .None => { return .Err(.InvalidArgument) }, }
+    const q = &sequence.get().v
+    if (q.hasRestriction && self.params.videoDelay < q.reorderFrames) self.params.videoDelay = q.reorderFrames
+    const isIdr = self.unitKind == H264_NAL_IDR_SLICE
+    const refIdc = self.refIdc
+    const wasDroppable = self.d.isDroppable
+    const lastStructure = self.d.structure
+    var isPair = false
+    {
+      const d = &mut self.d
+      const h = &d.header
+      d.isDroppable = refIdc == 0
+      d.structure = h.structure
+      d.order.frameNum = h.frameNum
+      d.order.pocLsb = h.pocLsb
+      d.order.deltaPocBottom = h.deltaPocBottom
+      d.order.deltaPoc = h.deltaPoc
+      if (isIdr) d.pocOffset = h.idrId
+      else if (d.isIntraOnly) d.pocOffset = 0
+      if (d.order.frameNum != d.order.prevFrameNum) {
+        var from = d.order.prevFrameNum
+        const all = 1i32 << q.log2MaxFrameNum
+        const most = @cast<i32>(q.refFrameCount)
+        if (from > d.order.frameNum) from -= all
+        if (d.order.frameNum - from > most) {
+          from = d.order.frameNum - most - 1
+          if (from < 0) from += all
+          d.order.prevFrameNum = from
+        }
+      }
+      isPair = d.isFirstField && d.isField() && d.structure != lastStructure && d.at(d.current).frameNum == d.order.frameNum
+    }
+    if (isPair && (lastStructure == WHOLE_FRAME || wasDroppable != self.d.isDroppable)) {
+      self.d.structure = lastStructure
+      self.d.isDroppable = wasDroppable
+      return .Err(.InvalidData)
+    }
+    try self.fillGaps(env, packet, q)
+    const d = &mut self.d
+    if (d.isFirstField) {
+      if (!d.isField() || d.structure == lastStructure) {
+        d.missingFields++
+        d.currentMut().second = .None
+        d.current = NOBODY
+        d.isFirstField = d.isField()
+      } else {
+        d.missingFields = 0
+        const number = d.order.frameNum
+        const c = d.currentMut()
+        if (c.frameNum != number || (c.reference & DELAYED) != 0) {
+          c.second = .None
+          d.isFirstField = true
+          d.current = NOBODY
+        } else d.isFirstField = false
+      }
+    } else d.isFirstField = d.isField()
+    const isNew = !d.isField() || d.isFirstField
+    var writer: Option<PictureWriter> = .None
+    var before: Option<Copied> = .None
+    if (isNew) {
+      const w = self.startFrame(env, packet)
+      match w {
+        .Ok(w) => { writer = .Some(w) },
+        .Err(e) => {
+          self.d.isFirstField = false
+          return .Err(e)
+        },
+      }
+    } else {
+      try d.releaseUnused(false)
+      writer = take(&mut d.currentMut().second)
+      if let .None = writer { writer = .Some(try self.drawAgain(env, &mut before)) }
+    }
+    const s = &mut self.d
+    var fields = s.at(s.current).fieldPoc
+    const structure = s.structure
+    const poc = try s.order.find(&mut fields, q, structure, refIdc != 0)
+    const h = &s.header
+    s.markings = h.markings
+    s.markingCount = h.markingCount
+    s.isExplicit = h.isExplicit
+    s.isIdr = isIdr
+    const number = s.order.frameNum
+    if (self.messages.recoveryCount >= 0) {
+      const count = self.messages.recoveryCount
+      const mask = (1i32 << q.log2MaxFrameNum) - 1
+      if (number != count || h.kind != SliceKind.I) s.isRecoveryValid = true
+      if (s.recoveryFrame < 0 || ((s.recoveryFrame - number) & mask) > count) {
+        s.recoveryFrame = s.isRecoveryValid ? (number + count) & mask : number
+      }
+    }
+    if (isIdr) s.frameRecovered |= RECOVERED_IDR
+    var recovered: u32 = isIdr ? RECOVERED_IDR : 0
+    if (s.recoveryFrame == number && refIdc != 0) {
+      s.recoveryFrame = -1
+      recovered |= RECOVERED_SEI
+    }
+    recovered |= s.frameRecovered
+    const c = s.currentMut()
+    c.fieldPoc = fields
+    c.poc = poc
+    c.recovered |= recovered
+    if (isIdr) c.picture.info.isKey = true
+    if (!s.isField() || !s.isFirstField || s.missingFields > 1) {
+      try exportProperties(s, &mut self.messages, env.alloc, &self.params, q, self.stream.isExact)
+      const showsAll = self.settings.showsCorrupt || self.settings.showsAll
+      try selectOutput(s, q, &mut self.params.videoDelay, self.stream.isStrict, showsAll)
+    }
+    const w = match writer { .Some(w) => w, .None => { return .Err(.InvalidArgument) }, }
+    var job = try self.newJob(env.alloc, w, isNew)
+    job.before = before
+    self.job = .Some(job)
+    return .Ok()
+  }
+
+  /// All that the slices of the field have in common.
+  fn newJob(self: &Self, a: SyncAllocRef, writer: PictureWriter, isFirst: bool) -> Result<FieldJob, Error> {
+    const d = &self.d
+    const shared = match &self.shared { .Some(s) => s.clone(), .None => { return .Err(.InvalidArgument) }, }
+    const set = match &d.pictureSet { .Some(s) => s.clone(), .None => { return .Err(.InvalidArgument) }, }
+    const v = &set.get().v
+    const q = &set.get().sequence.get().v
+    const dequant = match &set.get().dequant { .Some(t) => t, .None => { return .Err(.InvalidArgument) }, }
+    var pictures = Vec<Option<Picture>>.new(a.asAllocRef())
+    var tables = Vec<Option<Arc<Motion>>>.new(a.asAllocRef())
+    const nothing: Parent = {
+      .pixels = Pixels.none(), .kinds = Cells<u32>.over({}), .motion = { Cells<u32>.over({}), Cells<u32>.over({}) },
+      .refIndex = { Cells<i8>.over({}), Cells<i8>.over({}) }, .frameNum = 0, .fieldPoc = {}, .isLong = false, .isMbaff = false, .isFieldPicture = false,
+      .isCurrent = false, .index = 0,
+    }
+    const own = d.at(d.current)
+    const current = own.parent(@cast<u32>(d.current), true)
+    const mbWidth: usize = d.size.mbWidth
+    var f: Frame = {
+      .mbWidth = @cast<i32>(mbWidth), .mbHeight = @cast<i32>(d.size.mbHeight), .mbStride = mbWidth + 1, .mbCount = d.size.mbWidth * d.size.mbHeight,
+      .origin = 4 * (mbWidth + 1), .bStride = 4 * mbWidth, .structure = d.structure, .isMbaff = d.isMbaff, .isField = d.isField(),
+      .chromaFormat = d.size.chromaFormat, .bitDepth = d.size.bitDepth, .isHigh = d.size.bitDepth > 8, .profile = q.profile, .hasBypass = q.hasBypass,
+      .infers8x8 = q.infers8x8, .has8x8 = v.has8x8, .isCabac = v.isCabac, .isConstrained = v.isConstrained,
+      .hasQpDiff = v.chromaOffset[0] != v.chromaOffset[1], .chromaQp = dequant.chromaQp, .dequant4 = {}, .dequant8 = {}, .x264Build = @cast<u32>(d.x264Build),
+      .countsEmpty = self.countsEmpty, .isGray = self.settings.isGray, .scans = &SCANS, .scansQ0 = q.hasBypass ? &PLAIN_SCANS : &SCANS,
+      .tokens = self.codes.get().tables(), .blockOffset = offsetsFor(&own.pixels), .pixels = own.pixels, .parents = {
+        nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing,
+        nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing,
+        nothing
+      },
+      .parentCount = 37, .current = @cast<u8>(d.current), .poc = own.poc, .fieldPoc = own.fieldPoc, .sliceTable = Cells<u16>.over({}), .kinds = current.kinds,
+      .qscale = own.motion.get().qscaleCells(), .cbp = Cells<u16>.over({}), .chromaMode = Cells<u8>.over({}), .listCount = Cells<u8>.over({}),
+      .counts = Cells<u8>.over({}), .direct = Cells<u8>.over({}), .refIndex = current.refIndex, .motion = current.motion, .toBlock = Cells<u32>.over({}),
+      .toRecent = Cells<u32>.over({}), .ref2frame = Cells<[2][64]i8>.over({}), .rows = noRows(), .waits = self.settings.hasFrameThreads,
+    }
+    for (var i: usize = 0; i < 6; i++) {
+      // SAFETY: the job keeps the set, and with it these tables.
+      f.dequant4[i] = unsafe { { .ptr = dequant.four(i).ptr, .len = dequant.four(i).len } }
+      f.dequant8[i] = unsafe { { .ptr = dequant.eight(i).ptr, .len = dequant.eight(i).len } }
+    }
+    var lastStructure: u8 = 0
+    for (var i: usize = 0; i <= MOST_PICTURES; i++) {
+      const from = i < MOST_PICTURES ? d.pictures.at(i) : &d.lastForConcealment
+      if let .Some(p) = from {
+        f.parents[i] = p.parent(@cast<u32>(i), @cast<i32>(i) == d.current)
+        if (i == MOST_PICTURES) lastStructure = @cast<u8>(p.reference)
+        _ = try (pictures.push(.Some(p.picture.share())) |> Result.mapErr(noMemory))
+        _ = try (tables.push(.Some(p.motion.clone())) |> Result.mapErr(noMemory))
+      } else {
+        _ = try (pictures.push(.None) |> Result.mapErr(noMemory))
+        _ = try (tables.push(.None) |> Result.mapErr(noMemory))
+      }
+    }
+    return .Ok({
+      .shared = shared, .frame = f, .slices = Vec<SliceSetup>.new(a.asAllocRef()), .weights = Vec<Weights>.new(a.asAllocRef()), .data = self.units.clean().share(),
+      .writer = writer, .pictures = pictures, .tables = tables, .pictureSet = set, .lastStructure = lastStructure, .kind = own.kind,
+      .isDroppable = d.isDroppable, .isFirst = isFirst, .before = .None, .mayConceal = false, .conceals = false, .lastLists = {}, .lastCount = {},
+    })
+  }
+
+  /// Gives the slices so far to the driver. `isLast` is the end of the packet, where C conceals errors.
+  fn giveJob(self: &mut Self, env: &Env, isLast: bool, out: &mut dyn StepSink) -> Result<void, Error> {
+    var j = match take(&mut self.job) { .Some(j) => j, .None => { return .Ok() }, }
+    const hasThreads = env.jobs.workers() > 1 && !self.settings.hasFrameThreads
+    j.mayConceal = self.options.conceals > 0 || self.options.conceals < 0 && !hasThreads
+    j.conceals = isLast && j.mayConceal
+    j.lastLists = self.d.lists
+    j.lastCount = self.d.header.refCount
+    return out.task(try AnyTask.new<FieldJob>(env.alloc, j))
+  }
+
+  /// `ff_h264_field_end` without the grain.
+  fn endField(self: &mut Self) -> Result<void, Error> {
+    const d = &mut self.d
+    var r: Result<void, Error> = .Ok()
+    if (!d.isDroppable) {
+      const counts = self.stream.sets.mostReferences()
+      r = markReferences(d, &counts, self.params.videoDelay, self.stream.isExact)
+      d.order.prevPocMsb = d.order.pocMsb
+      d.order.prevPocLsb = d.order.pocLsb
+    }
+    d.order.prevFrameNumOffset = d.order.frameNumOffset
+    d.order.prevFrameNum = d.order.frameNum
+    d.sliceCount = 0
+    return r
+  }
+
+  /// `ff_h264_queue_decode_slice`. Whether the slice is decoded.
+  fn addSlice(self: &mut Self, env: &Env, packet: &Packet, i: usize, out: &mut dyn StepSink) -> Result<bool, Error> {
+    const u = self.units.units()[i]
+    const isFirst = self.d.sliceCount == 0
+    const isExact = self.stream.isExact
+    var position: u32 = 0
+    var used: Option<Arc<PictureSet>> = .None
+    {
+      var r = try Bits.ofBits(self.units.data(i, packet.data.padded()), u.bits)
+      r.skip(8)
+      const d = &mut self.d
+      try readStart(&mut r, &mut d.header, u.kind)
+      const set = match self.stream.sets.picture(d.header.pictureSet) { .Some(s) => s, .None => { return .Err(.InvalidData) }, }
+      const number: Option<i32> = isFirst ? .None : .Some(d.order.frameNum)
+      try readHeader(&mut r, &mut d.header, &mut d.weights, set.get(), u.kind, u.refIdc, number, isExact)
+      if (u.kind == H264_NAL_DPA) {
+        // `h264_parse_slice_id`.
+        const q = &set.get().sequence.get().v
+        if (set.get().v.isCabac) return .Err(.InvalidData)
+        d.header.id = readUeLong(&mut r)
+        if (d.header.id >= q.mbWidth * q.mbHeight >> (d.header.structure != WHOLE_FRAME || q.mayMbaff ? 1u32 : 0u32)) return .Err(.InvalidData)
+      }
+      position = r.position()
+      used = .Some(set)
+    }
+    const set = match take(&mut used) { .Some(s) => s, .None => { return .Err(.InvalidData) }, }
+    if (self.d.header.redundantCount > 0) {
+      self.d.header.refCount = { 0, 0 }
+      return .Ok(false)
+    }
+    if (self.d.header.firstMb == 0) {
+      if (self.d.sliceCount != 0) {
+        const isFrame = !self.d.isField()
+        if (self.d.current != NOBODY && !isFrame && self.d.isFirstField) {
+          try self.giveJob(env, false, out)
+          try self.endField()
+        } else if (self.d.current != NOBODY && isFrame && !self.d.isFirstField && self.unitKind == H264_NAL_IDR_SLICE) {
+          // "Broken frame packetizing"
+          try self.giveJob(env, false, out)
+          const e = self.endField()
+          self.d.current = NOBODY
+          try e
+        } else return .Err(.InvalidData)
+      }
+      if (!self.d.isFirstField) self.d.current = NOBODY
+    }
+    const h = &self.d.header
+    const skip = self.settings.skipFrame
+    if (self.d.sliceCount == 0 && !self.d.isFirstField) {
+      if (skip >= SKIP_NONREF && self.refIdc == 0 || skip >= SKIP_BIDIR && h.kind == SliceKind.B || skip >= SKIP_NONINTRA && h.kind != SliceKind.I ||
+        skip >= SKIP_NONKEY && self.unitKind != H264_NAL_IDR_SLICE && self.messages.recoveryCount < 0 || skip >= SKIP_ALL) return .Ok(false)
+    }
+    if (!isFirst) {
+      const own = match &self.d.pictureSet { .Some(p) => p, .None => { return .Err(.InvalidData) }, }
+      const other = set.get()
+      if (own.get().v.sequenceId != other.v.sequenceId || own.get().v.has8x8 != other.v.has8x8) return .Err(.InvalidData)
+      const isSame = match &self.d.sequence { .Some(q) => Arc.ptrEq(q, &other.sequence), .None => false, }
+      if (!isSame) return .Err(.InvalidData)
+    }
+    if (self.d.sliceCount == 0) try self.startField(env, packet)
+    else if (self.d.structure != h.structure || self.d.isDroppable != (u.refIdc == 0) || self.d.current == NOBODY) return .Err(.InvalidData)
+    try self.setUpSlice(env.alloc, i, u.kind, u.refIdc, position)
+    return .Ok(true)
+  }
+
+  /// `h264_slice_init`.
+  fn setUpSlice(self: &mut Self, a: SyncAllocRef, unit: usize, unitKind: u32, refIdc: u32, position: u32) -> Result<void, Error> {
+    const u = self.units.units()[unit]
+    const d = &mut self.d
+    const h = d.header
+    const set = match &d.pictureSet { .Some(s) => s.clone(), .None => { return .Err(.InvalidArgument) }, }
+    const v = &set.get().v
+    const q = &set.get().sequence.get().v
+    if (d.isIdr && unitKind != H264_NAL_IDR_SLICE) return .Err(.InvalidData)
+    const twice: u32 = d.isField() || d.isMbaff ? 1 : 0
+    const count = d.size.mbWidth * d.size.mbHeight
+    if (h.firstMb << twice >= count || h.firstMb >= count) return .Err(.InvalidData)
+    const isExact = self.stream.isExact
+    var lists = d.lists
+    const built = buildLists(d, &h, &mut lists, isExact)
+    d.lists = lists
+    try built
+    var weights = &mut d.weights
+    if (v.weightedBipred == 2 && h.kind == SliceKind.B) {
+      var w = *weights
+      weighImplicitly(d, &h, &lists, &mut w)
+      d.weights = w
+    }
+    var direct: DirectTables = {}
+    prepareDirect(d, &h, &lists, &mut direct)
+    const skip = self.settings.skipLoopFilter
+    var deblocking = h.deblocking
+    if (skip >= SKIP_ALL || skip >= SKIP_NONKEY && self.unitKind != H264_NAL_IDR_SLICE || skip >= SKIP_NONINTRA && h.kind != SliceKind.I ||
+      skip >= SKIP_BIDIR && h.kind == SliceKind.B || skip >= SKIP_NONREF && refIdc == 0) deblocking = 0
+    const least = h.alphaOffset < h.betaOffset ? h.alphaOffset : h.betaOffset
+    var offset: i32 = v.chromaOffset[0] > v.chromaOffset[1] ? v.chromaOffset[0] : v.chromaOffset[1]
+    if (offset < 0) offset = 0
+    if (d.sliceCount >= 0xFFFE) return .Err(.PatchWelcome)
+    d.sliceCount++
+    const j = match &mut self.job { .Some(j) => j, .None => { return .Err(.InvalidArgument) }, }
+    var at: Option<u32> = .None
+    if (d.weights.use != 0) {
+      at = .Some(@cast<u32>(j.weights.len()))
+      _ = try (j.weights.push(d.weights) |> Result.mapErr(noMemory))
+    }
+    var s: SliceSetup = {
+      .number = @cast<u16>(d.sliceCount), .kind = h.kind, .isSi = h.isSi, .isSpatial = h.isSpatial, .cabacInit = h.cabacInit, .qp = h.qp,
+      .qpThreshold = 15 - least - offset + 6 * (q.bitDepth - 8), .deblocking = deblocking, .alphaOffset = h.alphaOffset, .betaOffset = h.betaOffset,
+      .mbX = @cast<i32>(h.firstMb % d.size.mbWidth), .mbY = @cast<i32>((h.firstMb / d.size.mbWidth << twice) + (d.structure == 2 ? 1u32 : 0u32)),
+      .refCount = h.refCount, .listCount = h.listCount, .list = lists, .toFrame = {}, .direct = direct, .weights = at,
+      .sources = { { u.at, u.len, u.bits, position }, {}, {} }, .isPartitioned = unitKind == H264_NAL_DPA,
+    }
+    var isGray = false
+    for (var l: usize = 0; l < 2; l++) {
+      var ids: [16]i32 = {}
+      for (var i: usize = 0; i < 16; i++) {
+        ids[i] = 60
+        if (l >= h.listCount || i >= h.refCount[l]) continue
+        const p = d.at(lists[l][i].parent)
+        isGray = isGray || p.isGray
+        for (var k: usize = 0; k < d.shortCount; k++) {
+          if (d.at(d.shorts[k]).buffer != p.buffer) continue
+          ids[i] = @cast<i32>(k)
+          break
+        }
+        for (var k: usize = 0; k < d.longCount; k++) {
+          if (d.longs[k] == NOBODY || d.at(d.longs[k]).buffer != p.buffer) continue
+          ids[i] = @cast<i32>(d.shortCount + k)
+          break
+        }
+      }
+      for (var i: usize = 16; i < h.refCount[l] && l < h.listCount; i++) isGray = isGray || d.at(lists[l][i].parent).isGray
+      const t = &mut s.toFrame[l]
+      t[0] = -1
+      t[1] = -1
+      t[18] = -1
+      t[19] = -1
+      for (var i: usize = 0; i < 16; i++) t[i + 2] = @cast<i8>(4 * ids[i] + (lists[l][i].structure & 3))
+      for (var i: usize = 16; i < 48; i++) t[i + 4] = @cast<i8>(4 * ids[(i - 16) >> 1] + (lists[l][i].structure & 3))
+    }
+    if (h.kind == SliceKind.I) d.hasColor = true
+    d.currentMut().isGray = h.kind != SliceKind.I && isGray
+    _ = try (j.slices.push(s) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+
+  /// `h264_attach_partitions`: the partitions B and C behind the partition A of the last slice. Gives the number of the last unit that was taken.
+  fn addPartitions(self: &mut Self, packet: &Packet, first: usize) -> usize {
+    const set = match self.stream.sets.picture(self.d.header.pictureSet) { .Some(s) => s, .None => { return first }, }
+    var i = first
+    while (i + 1 < self.units.units().len) {
+      const u = self.units.units()[i + 1]
+      if (u.kind != H264_NAL_DPB && u.kind != H264_NAL_DPC) break
+      const reader = Bits.ofBits(self.units.data(i + 1, packet.data.padded()), u.bits)
+      if let .Ok(first) = reader {
+        var r = first
+        r.skip(8)
+        const id = readUeLong(&mut r)
+        const redundant: i32 = set.get().v.hasRedundant ? readUeOrBad(&mut r) : 0
+        if (r.left() < 0 || id != self.d.header.id || redundant != self.d.header.redundantCount) break
+        if let .Some(j) = &mut self.job {
+          const n = j.slices.len()
+          if (n != 0) j.slices.asMutSlice()[n - 1].sources[u.kind == H264_NAL_DPB ? 1 : 2] = { u.at, u.len, u.bits, r.position() }
+        }
+      } else break
+      i++
+    }
+    return i
+  }
+
+  /// `get_last_needed_nal`, for what it finds out beside.
+  fn lookAhead(self: &mut Self, data: Padded) {
+    var isIntra = true
+    for (var i: usize = 0; i < self.units.units().len; i++) {
+      const u = self.units.units()[i]
+      if (u.kind != H264_NAL_DPA && u.kind != H264_NAL_IDR_SLICE && u.kind != H264_NAL_SLICE) continue
+      if let .Ok(first) = Bits.new(self.units.data(i, data).after(1)) {
+        var r = first
+        _ = readUeLong(&mut r)
+        const kind = readUe31(&mut r)
+        const k: u32 = kind > 9 ? 0 : kind % 5
+        isIntra = isIntra && (k == 2 || k == 4)
+      }
+    }
+    self.d.isIntraOnly = isIntra
+  }
+
+  /// `decode_nal_units`.
+  fn readUnits(self: &mut Self, env: &Env, packet: &Packet, out: &mut dyn StepSink) -> Result<void, Error> {
+    const a = env.alloc
+    const data = packet.data.padded()
+    const b = data.bytes()
+    self.hasSlice = false
+    self.unitKind = 0
+    self.d.sliceCount = 0
+    self.job = .None
+    if (!self.d.isFirstField) {
+      self.d.current = NOBODY
+      self.messages.reset()
+    }
+    if (self.stream.lengthSize == 4) {
+      const word = (@cast<u32>(b[0]) << 24) | (@cast<u32>(b.len > 1 ? b[1] : 0) << 16) | (@cast<u32>(b.len > 2 ? b[2] : 0) << 8) | (b.len > 3 ? b[3] : 0)
+      if (b.len > 8 && word == 1 && ((@cast<u32>(b[5]) << 24) | (@cast<u32>(b[6]) << 16) | (@cast<u32>(b[7]) << 8) | b[8]) > b.len) self.stream.isAvc = false
+      else if (b.len > 3 && word > 1 && word <= b.len) self.stream.isAvc = true
+    }
+    try self.units.split(a, data, self.stream.lengthSize, .H264, self.stream.isAvc ? NAL_LENGTHS : 0)
+    if (self.settings.hasFrameThreads) self.lookAhead(data)
+    var isCleared = false
+    var taken: usize = 0
+    for (var i: usize = 0; i < self.units.units().len; i++) {
+      const u = self.units.units()[i]
+      if (self.settings.skipFrame >= SKIP_NONREF && u.refIdc == 0 && u.kind != H264_NAL_SEI) continue
+      self.refIdc = u.refIdc
+      self.unitKind = u.kind
+      const bytes = self.units.data(i, data)
+      if (u.kind == H264_NAL_IDR_SLICE || u.kind == H264_NAL_SLICE || u.kind == H264_NAL_DPA) {
+        if (u.kind == H264_NAL_IDR_SLICE) {
+          if (u.len > 1 && (bytes.bytes()[1] & 0xFC) == 0x98) {
+            self.d.lastShown = NO_POC
+            return .Err(.InvalidData)
+          }
+          if (!isCleared) self.restart()
+          isCleared = true
+          self.d.hasRecoveryPoint = true
+        }
+        self.hasSlice = true
+        // Partitions come from JM or its relatives, says `FF_BUG_AUTODETECT`.
+        if (u.kind == H264_NAL_DPA && (self.settings.bugs & 1) != 0) self.countsEmpty = true
+        const r = self.addSlice(env, packet, i, out)
+        match r {
+          .Ok(isAdded) => { if (isAdded && u.kind == H264_NAL_DPA) taken = self.addPartitions(packet, i) },
+          .Err(e) => {
+            self.d.header.refCount = { 0, 0 }
+            if (self.stream.isExact || e.isKind(.OutOfMemory)) return .Err(e)
+          },
+        }
+      } else if (u.kind == H264_NAL_SEI) {
+        const r = self.messages.read(a, bytes.after(1).first((u.bits > 8 ? @cast<usize>(u.bits) - 8 : 0) / 8), &self.stream.sets)
+        self.d.hasRecoveryPoint = self.d.hasRecoveryPoint || self.messages.recoveryCount != -1
+        if let .Err(e) = r { if (self.stream.isExact || e.isKind(.OutOfMemory)) return .Err(e) }
+      } else if (u.kind == H264_NAL_SPS) {
+        if let .Err(e) = self.stream.addSequence(a, &u, bytes, data) { if (e.isKind(.OutOfMemory)) return .Err(e) }
+      } else if (u.kind == H264_NAL_PPS) {
+        if let .Err(e) = self.stream.addPicture(a, &u, bytes) { if (self.stream.isExact || e.isKind(.OutOfMemory)) return .Err(e) }
+      }
+    }
+    _ = taken
+    return .Ok()
+  }
+
+  /// `finalize_frame` and `output_frame`. Whether the picture is shown.
+  fn show(self: &mut Self, env: &Env, i: i32, out: &mut dyn StepSink) -> Result<bool, Error> {
+    const showsAll = self.settings.showsAll
+    if (!self.settings.showsCorrupt && !showsAll && self.d.at(i).recovered == 0) return .Ok(false)
+    if (self.options.skipsGray && self.d.hasColor && self.d.at(i).isGray && !showsAll) return .Ok(false)
+    const s = self.d.atMut(i)
+    if ((s.fieldPoc[0] == LATE_POC || s.fieldPoc[1] == LATE_POC) && !self.settings.skipsPixels()) {
+      const rows: usize = s.picture.info.height
+      const chromaRows: usize = self.d.size.chromaFormat > 1 ? rows : rows / 2
+      const p = self.d.atMut(i)
+      const j: FillJob = {
+        .picture = p.picture.share(), .pixels = p.pixels, .height = { rows, chromaRows, chromaRows }, .missing = p.fieldPoc[0] == LATE_POC ? 0 : 1,
+        .writer = take(&mut p.second),
+      }
+      try out.task(try AnyTask.new<FillJob>(env.alloc, j))
+    }
+    const p = self.d.at(i)
+    var picture = p.picture.share()
+    if let .Some(mode) = stereoMode(&self.messages.common.packing) { try picture.info.metadata.set(env.alloc, "stereo_mode", mode, 0) }
+    if (p.recoveryCount == 0) picture.info.isKey = true
+    try out.picture(picture)
+    return .Ok(true)
+  }
+
+  /// `send_next_delayed_frame`.
+  fn showDelayed(self: &mut Self, env: &Env, out: &mut dyn StepSink) -> Result<bool, Error> {
+    self.d.current = NOBODY
+    self.d.isFirstField = false
+    while let .Some(i) = takeDelayed(&mut self.d) { if (try self.show(env, i, out)) return .Ok(true) }
+    return .Ok(false)
+  }
+
+  /// `h264_decode_frame`.
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, out: &mut dyn StepSink) -> Result<void, Error> {
+    const a = env.alloc
+    const data = packet.data.padded()
+    const b = data.bytes()
+    if let .Some(e) = packet.side.get(.NewExtradata) {
+      const all = try Buffer.from(a, e)
+      _ = self.stream.readExtradata(a, all.padded())
+    }
+    if (self.stream.isAvc && b.len >= 9 && b[0] == 1 && b[2] == 0 && (b[4] & 0xFC) == 0xFC && isAvcc(b)) return self.stream.readExtradata(a, data)
+    const r = self.readUnits(env, packet, out)
+    const hasSlices = self.d.sliceCount != 0
+    if (hasSlices) try self.giveJob(env, true, out)
+    self.job = .None
+    try r
+    if (self.d.current == NOBODY && self.unitKind == H264_NAL_END_SEQUENCE) {
+      _ = try self.showDelayed(env, out)
+      return .Ok()
+    }
+    if (self.d.current == NOBODY || !self.hasSlice) {
+      if (self.settings.skipFrame >= SKIP_NONREF || b.len >= 4 && b[0] == 'Q' && b[1] == '2' && b[2] == '6' && b[3] == '4') return .Ok()
+      return .Err(.InvalidData)
+    }
+    try self.endField()
+    if (self.d.nextOutput != NOBODY) _ = try self.show(env, self.d.nextOutput, out)
+    return .Ok()
+  }
+}
+
+impl StepDecoder for Decoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn begin(self: &mut Self, env: &Env, packet: &Packet, out: &mut dyn StepSink) -> Result<void, Error> {
+    try self.d.forgetForConcealment()
+    if (packet.data.len() == 0) {
+      _ = try self.showDelayed(env, out)
+      return .Ok()
+    }
+    const r = self.decode(env, packet, out)
+    try self.d.forgetForConcealment()
+    return r
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn StepSink) -> Result<void, Error> {
+    try self.d.forgetForConcealment()
+    while (try self.showDelayed(env, out)) {}
+    return .Ok()
+  }
+  fn flush(self: &mut Self) {
+    self.d.delayed.clear()
+    _ = self.forget()
+    self.messages.reset()
+    for (var i: usize = 0; i < MOST_PICTURES; i++) self.d.pictures.asMutSlice()[i] = .None
+    _ = self.d.hold(.None)
+    self.d.current = NOBODY
+    self.d.nextOutput = NOBODY
+    self.d.hasColor = false
+    self.d.startPool()
+    self.d.isInitialized = false
+    self.shared = .None
+  }
+}
+
+pub const H264_DECODER: DecoderDesc = {
+  .name = "h264", .codec = .H264, .license = 0, .flags = DECODER_DELAY | DECODER_EXPORTS_CROPPING, .options = OPTIONS[..],
+  .filters = "", .open = openDecoder,
+}

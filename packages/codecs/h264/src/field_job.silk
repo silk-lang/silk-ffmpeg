@@ -1,0 +1,703 @@
+/*
+ * H.26L/H.264/AVC/JVT/14496-10/... decoder
+ * Copyright (c) 2003 Michael Niedermayer <michaelni@gmx.at>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of decode_slice, ff_h264_execute_decode_slices and what they need, from libavcodec/h264_slice.c, h264dec.c and h264_picture.c (FFmpeg 9.1).
+//! The work of one field or frame: its slices, the deblocking filter and the concealment of what is missing. It owns or shares all that it needs,
+//! so it can run on another thread while the next pictures begin.
+import av_bits { BigEndian, BitReader, CabacDecoder }
+import av_core {
+  ALL_ROWS, Buffer, copyBytes, DecoderTask, Env, Error, forEachOf, noMemory, noWaiting, Padded, Picture, PictureType, PictureWriter, Plane, PlaneLayout, PlaneMut, Waiter
+}
+import av_dsp {
+  Concealable, ConcealMotion, ConcealPicture, ConcealReference, ConcealSettings, Concealment, Directions, ER_MB_END, ER_MB_ERROR
+}
+import cabac { decodeCabac, startStates }
+import cavlc { decodeCavlc, TokenCodes }
+import context {
+  Cells, fill2, fill4, FIRST, Frame, INTERLACED, L0, noRows, packMv, Parent, PART_NOT_AVAILABLE, Pixels, Ref, Rows, SCAN8, SliceContext, SliceKind, Weights,
+  WHOLE_FRAME
+}
+import filter { filterRow }
+import macroblock { Functions, reconstruct }
+import parameter_sets { PictureSet }
+import references { DirectTables, Lists }
+import state { Dimensions, Motion, MOST_PICTURES }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { take }
+import std.sync.arc { Arc }
+import std.sync.locks { Mutex }
+
+/// Where a slice, or a partition of one, is in the units of the packet: the first byte, how many there are, the bits up to the stop bit and
+/// how many of these the header has taken.
+[[zeroable]]
+pub struct Source { pub at: usize, pub len: usize, pub bits: u32, pub position: u32 }
+
+/// What a slice starts with. It is made from the header while the references are as the slice sees them.
+pub struct SliceSetup {
+  pub number: u16,
+  pub kind: SliceKind,
+  pub isSi: bool,
+  pub isSpatial: bool,
+  pub cabacInit: u32,
+  pub qp: i32,
+  pub qpThreshold: i32,
+  pub deblocking: u32,
+  pub alphaOffset: i32,
+  pub betaOffset: i32,
+  pub mbX: i32,
+  pub mbY: i32,
+  pub refCount: [2]u32,
+  pub listCount: u32,
+  pub list: Lists,
+  pub toFrame: [2][64]i8,
+  pub direct: DirectTables,
+  /// The place in `FieldJob.weights`, when it has any.
+  pub weights: Option<u32>,
+  /// The slice, or its partitions A, B and C.
+  pub sources: [3]Source,
+  pub isPartitioned: bool,
+}
+
+/// `ff_h264_alloc_tables`, and the contexts of slices. It has room for one picture and is used again for later ones, with what is in it.
+pub owned struct Workspace {
+  sliceTable: Vec<u16>,
+  cbp: Vec<u16>,
+  chromaMode: Vec<u8>,
+  listCount: Vec<u8>,
+  counts: Vec<u8>,
+  direct: Vec<u8>,
+  toBlock: Vec<u32>,
+  toRecent: Vec<u32>,
+  toFrame: Vec<[2][64]i8>,
+  modes: Vec<i8>,
+  mvd: [2]Vec<u16>,
+  edge: Vec<u8>,
+  other: Vec<u8>,
+  borders: [2]Vec<u8>,
+  contexts: Vec<SliceContext>,
+  concealment: Concealment,
+  dc0: Vec<i16>,
+  dc1: Vec<i16>,
+  dc2: Vec<i16>,
+  intra: Vec<u8>,
+}
+
+/// What stays the same as long as the size of pictures does.
+pub owned struct Shared {
+  pub size: Dimensions,
+  pub narrow: Option<Functions<u8>>,
+  pub wide: Option<Functions<u16>>,
+  pub codes: Arc<TokenCodes>,
+  /// `error_concealment` and `enable_er`.
+  pub conceal: u32,
+  pub isExact: bool,
+  /// `AV_EF_AGGRESSIVE`.
+  pub isAggressive: bool,
+  /// `FF_BUG_TRUNCATED`.
+  pub isCutShort: bool,
+  /// `ff_decode_skip_all_pixels`.
+  pub skipsPixels: bool,
+  _rooms: Mutex<Vec<Workspace>>,
+}
+
+fn filled<T>(a: SyncAllocRef, n: usize, v: T) -> Result<Vec<T>, Error> {
+  var all = Vec<T>.new(a.asAllocRef())
+  _ = try (all.pushRepeated(v, n) |> Result.mapErr(noMemory))
+  return .Ok(all)
+}
+
+fn noContext() -> Result<SliceContext, Error> {
+  const none = Padded.empty()
+  const empty: &'static [u8] = {}
+  const bits = try BitReader<BigEndian>.unchecked(none, 0)
+  const cabac = try CabacDecoder.unchecked(none)
+  var s: SliceContext = {
+    .mb = { {} }, .lumaDc = {}, .counts = {}, .modes = {}, .mv = {}, .refs = {}, .mvd = {}, .direct = {}, .subKinds = {}, .states = {}, .cabac = cabac,
+    .bits = bits, .bitsB = bits, .bitsC = bits, .sources = { empty, empty, empty }, .isPartitioned = false, .hasB = false, .hasC = false, .hasErrors = false, .number = 0,
+    .kind = .I, .isSi = false, .cabacInit = 0, .qp = 0, .chromaQp = {}, .qpThreshold = 0, .lastQpDiff = 0, .deblocking = 0, .alphaOffset = 0, .betaOffset = 0,
+    .prevSkipped = false, .nextSkipped = false, .chromaMode = 0, .lumaMode = 0, .mbX = 0, .mbY = 0, .at = 0, .resyncX = 0, .resyncY = 0, .skipRun = 0,
+    .isField = false, .isMbaffField = false, .isComplex = false, .topLeftAt = 0, .topAt = 0, .topRightAt = 0, .leftAt = {}, .topLeftKind = 0, .topKind = 0,
+    .topRightKind = 0, .leftKind = {}, .leftBlock = 0, .topLeftPartition = 0, .topLeftSamples = 0, .topSamples = 0, .topRightSamples = 0, .leftSamples = 0,
+    .stride = 0, .chromaStride = 0, .transforms = 0, .cbp = 0, .topCbp = 0, .leftCbp = 0, .isSpatial = false, .colParity = 0, .colFieldOffset = 0,
+    .scale = {}, .scaleField = {}, .colToList = {}, .colToListField = {}, .refCount = {}, .listCount = 0, .list = {}, .weights = {}, .pcm = empty,
+    .recentModes = Cells<i8>.over({}), .recentMvd = { Cells<u16>.over({}), Cells<u16>.over({}) }, .edge = Cells<u8>.over({}), .other = Cells<u8>.over({}),
+    .borders = { Cells<u8>.over({}), Cells<u8>.over({}) },
+  }
+  // `ff_h264_slice_context_init`.
+  for (var l: usize = 0; l < 2; l++) {
+    s.refs[l][SCAN8[5] + 1] = PART_NOT_AVAILABLE
+    s.refs[l][SCAN8[7] + 1] = PART_NOT_AVAILABLE
+    s.refs[l][SCAN8[13] + 1] = PART_NOT_AVAILABLE
+  }
+  return .Ok(s)
+}
+
+impl Workspace {
+  fn new(a: SyncAllocRef, d: &Dimensions, stride: usize, conceals: bool, shared: &Shared) -> Result<Self, Error> {
+    const width: usize = d.mbWidth
+    const height: usize = d.mbHeight
+    const mbStride = width + 1
+    const count = mbStride * (height + 5)
+    var toBlock = try filled<u32>(a, count, 0)
+    var toRecent = try filled<u32>(a, count, 0)
+    for (var y: usize = 0; y < height; y++) {
+      for (var x: usize = 0; x < width; x++) {
+        const at = x + (y + 4) * mbStride
+        toBlock.asMutSlice()[at] = @cast<u32>(4 * x + 16 * y * width)
+        toRecent.asMutSlice()[at] = @cast<u32>(8 * ((x + y * mbStride) % (2 * mbStride)))
+      }
+    }
+    const lumaDc = (2 * width + 1) * (2 * height + 1)
+    const chromaDc = mbStride * (height + 1)
+    return .Ok({
+      .sliceTable = try filled<u16>(a, count, 0xFFFF), .cbp = try filled<u16>(a, count, 0), .chromaMode = try filled<u8>(a, count, 0),
+      .listCount = try filled<u8>(a, count, 0), .counts = try filled<u8>(a, 48 * count, 0), .direct = try filled<u8>(a, 4 * count, 0), .toBlock = toBlock,
+      .toRecent = toRecent, .toFrame = try filled<[2][64]i8>(a, 32, [2][64]i8 {}), .modes = Vec<i8>.new(a.asAllocRef()),
+      .mvd = { Vec<u16>.new(a.asAllocRef()), Vec<u16>.new(a.asAllocRef()) }, .edge = Vec<u8>.new(a.asAllocRef()), .other = Vec<u8>.new(a.asAllocRef()),
+      .borders = { Vec<u8>.new(a.asAllocRef()), Vec<u8>.new(a.asAllocRef()) }, .contexts = Vec<SliceContext>.new(a.asAllocRef()),
+      .concealment = try Concealment.new(a, {
+        .mbWidth = width, .mbHeight = height, .mbStride = mbStride, .b8Stride = 2 * width + 1, .isH264 = true, .isOddMpeg2 = false, .isEnabled = conceals && shared.conceal != 0,
+        .guessesMotion = (shared.conceal & 1) != 0, .deblocks = (shared.conceal & 2) != 0, .favorsInter = (shared.conceal & 256) != 0,
+        .stopsAtErrors = shared.isExact, .isReduced = false, .hasSliceThreads = !conceals, .skipTop = 0, .skipBottom = 0,
+      }),
+      .dc0 = try filled<i16>(a, lumaDc, 1024), .dc1 = try filled<i16>(a, chromaDc, 1024), .dc2 = try filled<i16>(a, chromaDc, 1024),
+      .intra = try filled<u8>(a, count, 1),
+    })
+  }
+
+  /// `alloc_scratch_buffers` and the start of a context, for `n` slices at once.
+  fn makeContexts(self: &mut Self, a: SyncAllocRef, n: usize, stride: usize, mbStride: usize, isWide: bool) -> Result<void, Error> {
+    const size: usize = isWide ? 2 : 1
+    const aligned = (stride * size + 32 + 31) & ~31usize
+    const edge = 2 * aligned * 21
+    const other = 16 * 6 * aligned
+    const border = 48 * size * (mbStride + 1)
+    if (self.contexts.len() >= n && self.edge.len() >= n * edge) return .Ok()
+    const old = self.contexts.len()
+    _ = old
+    self.modes = try filled<i8>(a, n * 16 * mbStride, 0)
+    self.edge = try filled<u8>(a, n * edge, 0)
+    self.other = try filled<u8>(a, n * other, 0)
+    for (var i: usize = 0; i < 2; i++) {
+      self.mvd[i] = try filled<u16>(a, n * 16 * mbStride, 0)
+      self.borders[i] = try filled<u8>(a, n * border, 0)
+    }
+    while (self.contexts.len() < n) _ = try (self.contexts.push(try noContext()) |> Result.mapErr(noMemory))
+    for (var i: usize = 0; i < self.contexts.len() && i < n; i++) {
+      const modes = Cells<i8>.over(self.modes.asMutSlice()[i * 16 * mbStride..][..16 * mbStride])
+      const first = Cells<u16>.over(self.mvd[0].asMutSlice()[i * 16 * mbStride..][..16 * mbStride])
+      const second = Cells<u16>.over(self.mvd[1].asMutSlice()[i * 16 * mbStride..][..16 * mbStride])
+      const s = &mut self.contexts.asMutSlice()[i]
+      s.recentModes = modes
+      s.recentMvd = { first, second }
+      s.edge = Cells<u8>.over(self.edge.asMutSlice()[i * edge..][..edge])
+      s.other = Cells<u8>.over(self.other.asMutSlice()[i * other..][..other])
+      s.borders = {
+        Cells<u8>.over(self.borders[0].asMutSlice()[i * border..][..border]), Cells<u8>.over(self.borders[1].asMutSlice()[i * border..][..border])
+      }
+    }
+    return .Ok()
+  }
+}
+
+impl Shared {
+  pub fn new(
+    a: SyncAllocRef, size: &Dimensions, narrow: Option<Functions<u8>>, wide: Option<Functions<u16>>, codes: Arc<TokenCodes>, conceal: u32, isExact: bool,
+    isAggressive: bool, isCutShort: bool, skipsPixels: bool
+  ) -> Self {
+    return {
+      .size = *size, .narrow = narrow, .wide = wide, .codes = codes, .conceal = conceal, .isExact = isExact, .isAggressive = isAggressive, .isCutShort = isCutShort, .skipsPixels = skipsPixels,
+      ._rooms = Mutex<Vec<Workspace>>.new(Vec<Workspace>.new(a.asAllocRef())),
+    }
+  }
+  fn takeRoom(self: &Self) -> Option<Workspace> {
+    var g = self._rooms.lock()
+    return g.getMut().pop()
+  }
+  fn giveRoom(self: &Self, w: Workspace) {
+    var g = self._rooms.lock()
+    // Without memory for the list the room is freed, and the next picture makes another.
+    _ = g.getMut().push(w)
+  }
+}
+
+/// How the slices of a field wait for rows of others.
+struct Waits<'a> { pictures: &'a [Option<Picture>], isField: [37]bool, waiter: &'a dyn Waiter }
+impl<'a> Rows for Waits<'a> {
+  fn await(self: &Self, parent: u32, field: u32, rows: i32) {
+    const n: u32 = rows < 0 ? 0 : @cast<u32>(rows)
+    if let .Some(p) = &self.pictures[parent] {
+      if (self.isField[parent]) _ = p.field<u8>(field, 0, n, self.waiter)
+      else _ = p.plane<u8>(0, n, self.waiter)
+    }
+  }
+}
+
+/// The picture whose samples the one of this job starts with, and who says that the other field is there.
+pub owned struct Copied { pub from: Picture, pub pixels: Pixels, pub writer: PictureWriter }
+
+/// The slices of one field or frame.
+pub owned struct FieldJob {
+  pub shared: Arc<Shared>,
+  /// All but the tables of the workspace.
+  pub frame: Frame,
+  pub slices: Vec<SliceSetup>,
+  pub weights: Vec<Weights>,
+  /// The units of the packet without escapes.
+  pub data: Buffer,
+  pub writer: PictureWriter,
+  /// What `frame.parents` stands for, and what keeps it.
+  pub pictures: Vec<Option<Picture>>,
+  pub tables: Vec<Option<Arc<Motion>>>,
+  pub pictureSet: Arc<PictureSet>,
+  /// `reference` of the picture behind the others.
+  pub lastStructure: u8,
+  /// `pict_type`.
+  pub kind: PictureType,
+  /// No later picture refers to it.
+  pub isDroppable: bool,
+  /// It is a frame, or the first of two fields.
+  pub isFirst: bool,
+  /// What the concealment uses: the lists and counts that the last header of the packet left.
+  pub conceals: bool,
+  pub before: Option<Copied>,
+  /// `enable_er`.
+  pub mayConceal: bool,
+  pub lastLists: Lists,
+  pub lastCount: [2]u32,
+}
+
+// SAFETY: what the pointers of `frame` lead to is kept by `pictures`, `tables`, `pictureSet` and `shared`, and the rows of a picture have one writer.
+unsafe impl Send for FieldJob {}
+
+struct Batch<'a> {
+  job: &'a FieldJob, h: &'a Frame, contexts: Cells<SliceContext>, first: usize, count: usize, isPostponed: bool
+}
+// SAFETY: each index has a context of its own, and `Cells` says how slices share the rest.
+unsafe impl<'a> Sync for Batch<'a> {}
+
+/// How a slice ended: the first and the last macroblock and what is wrong with them.
+struct Ended { fromX: i32, fromY: i32, toX: i32, toY: i32, status: u8, isBad: bool }
+
+fn readerOf(data: &Buffer, s: &Source) -> Result<BitReader<'static, BigEndian>, Error> {
+  var r = try BitReader<BigEndian>.unchecked(sourceOf(data, s), s.bits)
+  r.skip(s.position)
+  return .Ok(r)
+}
+fn sourceOf(data: &Buffer, s: &Source) -> Padded<'static> {
+  const p = data.padded().after(s.at).first(s.len)
+  // SAFETY: the job keeps the buffer longer than the contexts read from it, and nobody writes to it.
+  return unsafe { Padded.assume({ .ptr = p.bytes().ptr, .len = p.bytes().len }) }
+}
+
+impl FieldJob {
+  fn load(self: &Self, h: &Frame, s: &mut SliceContext, u: &SliceSetup) -> Result<void, Error> {
+    s.number = u.number
+    s.kind = u.kind
+    s.isSi = u.isSi
+    s.isSpatial = u.isSpatial
+    s.cabacInit = u.cabacInit
+    s.qp = u.qp
+    s.chromaQp = { h.chromaQp[0][u.qp], h.chromaQp[1][u.qp] }
+    s.qpThreshold = u.qpThreshold
+    s.lastQpDiff = 0
+    s.deblocking = u.deblocking
+    s.alphaOffset = u.alphaOffset
+    s.betaOffset = u.betaOffset
+    s.mbX = u.mbX
+    s.mbY = u.mbY
+    s.resyncX = u.mbX
+    s.resyncY = u.mbY
+    s.refCount = u.refCount
+    s.listCount = u.listCount
+    s.list = u.list
+    s.colParity = u.direct.colParity
+    s.colFieldOffset = u.direct.colFieldOffset
+    s.scale = u.direct.scale
+    s.scaleField = u.direct.scaleField
+    s.colToList = u.direct.colToList
+    s.colToListField = u.direct.colToListField
+    if let .Some(i) = u.weights { s.weights = *self.weights.at(i) }
+    else {
+      s.weights.use = 0
+      s.weights.useChroma = false
+      s.weights.hasLuma = { false, false }
+      s.weights.hasChroma = { false, false }
+    }
+    s.isPartitioned = u.isPartitioned
+    s.hasB = u.sources[1].len != 0
+    s.hasC = u.sources[2].len != 0
+    for (var i: usize = 0; i < 3; i++) s.sources[i] = sourceOf(&self.data, &u.sources[i]).bytes()
+    s.bits = try readerOf(&self.data, &u.sources[0])
+    if (s.hasB) s.bitsB = try readerOf(&self.data, &u.sources[1])
+    if (s.hasC) s.bitsC = try readerOf(&self.data, &u.sources[2])
+    s.isField = h.isField
+    s.isMbaffField = false
+    s.isComplex = h.isMbaff || h.isField || h.isGray
+    s.skipRun = -1
+    s.prevSkipped = false
+    s.nextSkipped = false
+    s.stride = h.pixels.stride
+    s.chromaStride = h.pixels.chromaStride
+    return .Ok()
+  }
+
+  /// `decode_slice`. `isPostponed` leaves the filter for later, and `next` is where another slice begins.
+  fn slice<P, C>(self: &Self, h: &Frame, s: &mut SliceContext, dsp: &Functions<P>, isPostponed: bool, next: i32, w: &dyn Waiter) -> Ended {
+    var firstX = s.mbX
+    const deblocking = s.deblocking
+    if (isPostponed) s.deblocking = 0
+    var e: Ended = { s.resyncX, s.resyncY, 0, 0, ER_MB_ERROR, true }
+    if (h.isCabac) {
+      _ = s.bits.align()
+      const at = @cast<usize>(s.bits.position() / 8)
+      const left = s.bits.left()
+      const n: usize = left > 0 ? (@cast<usize>(left) + 7) / 8 : 0
+      const p = unsafe {
+        Padded.assume(s.sources[0][at < s.sources[0].len ? at : s.sources[0].len..])
+      }
+      const c = CabacDecoder.unchecked(p.first(n < p.len() ? n : p.len()))
+      if let .Ok(d) = c { s.cabac = d }
+      else {
+        // C leaves without a word to the concealment.
+        e.status = 0
+        s.deblocking = deblocking
+        return e
+      }
+      startStates(h, s)
+    }
+    while (true) {
+      e.toX = s.mbX
+      e.toY = s.mbY
+      if (s.mbX + s.mbY * h.mbWidth >= next) return e
+      var isGood = h.isCabac ? decodeCabac<C>(h, s) : decodeCavlc<C>(h, s)
+      if (isGood) reconstruct<P, C>(h, s, dsp)
+      if (isGood && h.isMbaff) {
+        s.mbY++
+        isGood = h.isCabac ? decodeCabac<C>(h, s) : decodeCavlc<C>(h, s)
+        if (isGood) reconstruct<P, C>(h, s, dsp)
+        s.mbY--
+      }
+      var isEnd = false
+      if (h.isCabac) {
+        isEnd = s.cabac.readEnd()
+        if (self.shared.get().isCutShort && s.cabac.left() < -2) {
+          e = { e.fromX, e.fromY, s.mbX - 1, s.mbY, ER_MB_END, false }
+          if (s.mbX >= firstX && !isPostponed) {
+            s.mbX++
+            self.finish<P>(h, s, firstX)
+          }
+          s.deblocking = deblocking
+          return e
+        }
+        if (!isGood || s.cabac.left() < -4) return e
+      } else if (!isGood) return e
+      s.mbX++
+      if (s.mbX >= h.mbWidth) {
+        if (!isPostponed) self.finish<P>(h, s, firstX)
+        s.mbX = 0
+        firstX = 0
+        self.report(h, s, w)
+        s.mbY++
+        if (h.isField || h.isMbaff) {
+          s.mbY++
+          if (h.isMbaff && s.mbY < h.mbHeight) guessField(h, s)
+        }
+        if (!h.isCabac && s.mbY >= h.mbHeight) {
+          const isFine = s.bits.left() == 0 || s.bits.left() > 0 && !self.shared.get().isAggressive
+          e = { e.fromX, e.fromY, isFine ? s.mbX - 1 : s.mbX, s.mbY, ER_MB_END, !isFine }
+          s.deblocking = deblocking
+          return e
+        }
+      }
+      if (h.isCabac) {
+        if (!isEnd && s.mbY < h.mbHeight) continue
+      } else {
+        if (s.bits.left() > 0 || s.skipRun > 0) continue
+        if (s.bits.left() < 0) {
+          e.toX = s.mbX
+          e.toY = s.mbY
+          return e
+        }
+      }
+      e = { e.fromX, e.fromY, s.mbX - 1, s.mbY, ER_MB_END, false }
+      if (s.mbX > firstX && !isPostponed) self.finish<P>(h, s, firstX)
+      s.deblocking = deblocking
+      return e
+    }
+  }
+
+  fn finish<P>(self: &Self, h: &Frame, s: &mut SliceContext, from: i32) {
+    const to = s.mbX
+    filterRow<P>(h, s, from, to)
+  }
+
+  /// `decode_finish_row`.
+  fn report(self: &Self, h: &Frame, s: &SliceContext, w: &dyn Waiter) {
+    if (self.isDroppable || !h.waits || s.hasErrors) return
+    const shift: u32 = h.isField ? 1 : 0
+    const twice: u32 = h.isMbaff ? 1 : 0
+    var top = 16 * (s.mbY >> shift)
+    const all = 16 * h.mbHeight >> shift
+    var height: i32 = 16i32 << twice
+    if (s.deblocking != 0) {
+      const border: i32 = 20i32 << twice
+      if (top + height >= all) height += border
+      top -= border
+    }
+    if (top >= all || top + height < 0) return
+    self.writer.report(@cast<u32>(top + height < all ? top + height : all), w)
+  }
+
+  /// `ff_h264_execute_decode_slices` for all slices.
+  fn all<P, C>(self: &Self, env: &Env, h: &Frame, room: &mut Workspace, dsp: &Functions<P>, workers: usize) {
+    const w = env.waiter()
+    const tables = room.toFrame.asMutSlice()
+    var at: usize = 0
+    while (at < self.slices.len()) {
+      const left = self.slices.len() - at
+      const count = left < workers ? left : workers
+      for (var i: usize = 0; i < count; i++) {
+        const u = self.slices.at(at + i)
+        tables[u.number & 31] = u.toFrame
+      }
+      if (count == 1) {
+        const s = &mut room.contexts.asMutSlice()[0]
+        if let .Ok(_) = self.load(h, s, self.slices.at(at)) {
+          s.hasErrors = room.concealment.hasErrors
+          const e = self.slice<P, C>(h, s, dsp, false, h.mbWidth * h.mbHeight, w)
+          if (e.status != 0 && !h.isField) room.concealment.addSlice(e.fromX, e.fromY, e.toX, e.toY, e.status)
+          else if (e.isBad) room.concealment.hasErrors = true
+        }
+        at++
+        continue
+      }
+      var isPostponed = false
+      for (var i: usize = 0; i < count; i++) {
+        const u = self.slices.at(at + i)
+        if (u.deblocking == 1) isPostponed = true
+        const s = &mut room.contexts.asMutSlice()[i]
+        // A header that was read once can be read again.
+        _ = self.load(h, s, u)
+        s.hasErrors = true
+      }
+      const b: Batch = {
+        self, h, Cells<SliceContext>.over(room.contexts.asMutSlice()), at, count, isPostponed
+      }
+      forEachOf<Batch>(env.jobs, @cast<u32>(count), &b, decodeOne<P, C>)
+      for (var i: usize = 0; isPostponed && i < count; i++) {
+        const s = &mut room.contexts.asMutSlice()[i]
+        const u = self.slices.at(at + i)
+        const lastRow = s.mbY + 1 < h.mbHeight ? s.mbY + 1 : h.mbHeight
+        const lastX = s.mbY >= h.mbHeight ? h.mbWidth : s.mbX
+        const step = h.isField || h.isMbaff ? 2 : 1
+        for (var y = u.mbY; y < lastRow; y += step) {
+          s.mbY = y
+          filterRow<P>(h, s, y > u.mbY ? 0 : u.mbX, y == lastRow - 1 ? lastX : h.mbWidth)
+        }
+      }
+      at += count
+    }
+  }
+
+  /// `h264_field_start` clears the numbers of slices for the rows of the field only.
+  fn clearSlices(self: &Self, h: &Frame, table: &mut [u16]) {
+    const isBottom = h.isField && h.structure == 2
+    const width = h.mbStride - 1
+    for (var y: usize = isBottom ? 1 : 0; y < @cast<usize>(h.mbHeight); y++) {
+      const row = table[h.origin + y * h.mbStride..][..width]
+      for (var x: usize = 0; x < width; x++) row[x] = 0xFFFF
+    }
+  }
+
+  fn decode<P, C>(self: &Self, env: &Env, room: &mut Workspace, workers: usize) -> Result<void, Error> {
+    const dsp = match _functionsOf<P>(self.shared.get()) { .Some(f) => f, .None => { return .Err(.InvalidArgument) }, }
+    const w = env.waiter()
+    var h = self.frame
+    const stride = @cast<usize>(h.pixels.stride)
+    try room.makeContexts(env.alloc, workers < self.slices.len() ? workers : self.slices.len(), stride, h.mbStride, Type.sizeOf<P>() == 2)
+    h.sliceTable = Cells<u16>.over(room.sliceTable.asMutSlice())
+    h.cbp = Cells<u16>.over(room.cbp.asMutSlice())
+    h.chromaMode = Cells<u8>.over(room.chromaMode.asMutSlice())
+    h.listCount = Cells<u8>.over(room.listCount.asMutSlice())
+    h.counts = Cells<u8>.over(room.counts.asMutSlice())
+    h.direct = Cells<u8>.over(room.direct.asMutSlice())
+    h.toBlock = Cells<u32>.over(room.toBlock.asMutSlice())
+    h.toRecent = Cells<u32>.over(room.toRecent.asMutSlice())
+    h.ref2frame = Cells<[2][64]i8>.over(room.toFrame.asMutSlice())
+    var waits: Waits = { .pictures = self.pictures.asSlice(), .isField = {}, .waiter = w }
+    for (var i: usize = 0; i < 37; i++) waits.isField[i] = h.parents[i].isFieldPicture
+    // SAFETY: `h` and all that copies it are gone before `waits` is.
+    h.rows = unsafe { &*@cast<*const Waits>(&waits) }
+    self.clearSlices(&h, room.sliceTable.asMutSlice())
+    if (self.isFirst) room.concealment.start(false)
+    self.all<P, C>(env, &h, room, dsp, workers)
+    if (self.shared.get().isExact && room.concealment.hasErrors) return .Err(.InvalidData)
+    if (self.conceals && self.shared.get().conceal != 0 && !h.isField && self.slices.len() != 0) try self.conceal(&h, room, w)
+    return .Ok()
+  }
+
+  /// The end of `decode_nal_units`: `ff_er_frame_end` for what no slice had.
+  fn conceal(self: &Self, h: &Frame, room: &mut Workspace, w: &dyn Waiter) -> Result<void, Error> {
+    if (room.concealment.count == 0) return .Ok()
+    const s = &mut room.contexts.asMutSlice()[0]
+    s.list = self.lastLists
+    s.refCount = self.lastCount
+    const first = self.lastCount[0] == 0 ? MOST_PICTURES : @cast<usize>(self.lastLists[0][0].parent)
+    const second = self.lastCount[1] == 0 ? MOST_PICTURES + 1 : @cast<usize>(self.lastLists[1][0].parent)
+    if (self.lastCount[0] == 0) {
+      // `use_last_pic`: `last_pic_for_ec` is behind the others.
+      const isThere = first < self.pictures.len() && isPicture(self.pictures.at(first))
+      s.list[0][0] = {
+        .parent = @cast<u8>(MOST_PICTURES), .structure = isThere ? self.lastStructure : 0, .poc = 0, .picId = 0
+      }
+    }
+    const last = self.referenceOf(h, first, w)
+    const next = self.referenceOf(h, second, w)
+    var patch: Patch = { h, s, self.shared.get() }
+    const size = h.mbStride * @cast<usize>(h.mbHeight)
+    var motion: ConcealMotion = {
+      .vectors = { vectorsOf(&h.motion[0]), vectorsOf(&h.motion[1]) }, .references = h.refIndex[0].all()[4 * h.origin..]
+    }
+    const y = 2 * @cast<usize>(h.mbWidth) + 2
+    const c = h.mbStride + 1
+    var picture: ConcealPicture = {
+      .kind = self.kind, .types = h.kinds.all()[h.origin..][..size],
+      .dc = {
+        room.dc0.asMutSlice()[y..], room.dc1.asMutSlice()[c..], room.dc2.asMutSlice()[c..]
+      }, .skipped = {},
+      .intra = room.intra.asMutSlice()[..size], .ppTime = 0, .pbTime = 0, .isPartitioned = false,
+    }
+    _ = try room.concealment.finish(&mut patch, &mut picture, &mut motion, last, next)
+    return .Ok()
+  }
+
+  /// `ff_h264_set_erpic`.
+  fn referenceOf<'a>(self: &'a Self, h: &'a Frame, i: usize, w: &dyn Waiter) -> ConcealReference<'a> {
+    if (i < self.pictures.len()) {
+      if let .Some(p) = self.pictures.at(i) {
+        const from = &h.parents[i]
+        if (from.pixels.isWide == h.pixels.isWide && from.pixels.stride == h.pixels.stride && from.pixels.len[0] == h.pixels.len[0]) {
+          p.await(w)
+          const l: PlaneLayout = {
+            0, from.pixels.stride * (h.isHigh ? 2 : 1), @cast<usize>(16 * h.mbWidth) * (h.isHigh ? 2usize : 1usize), @cast<usize>(16 * h.mbHeight)
+          }
+          const bytes = from.pixels.cells(0).all()
+          return {
+            .luma = Plane<u8>.over(bytes[..], l), .height = @cast<usize>(16 * h.mbHeight), .motion = vectorsOf(&from.motion[0]),
+            .references = from.refIndex[0].all()[4 * h.origin..]
+          }
+        }
+      }
+    }
+    return { .luma = .None, .height = 0, .motion = {}, .references = {} }
+  }
+}
+
+fn isPicture(p: &Option<Picture>) -> bool { return match p { .Some(_) => true, .None => false, } }
+fn vectorsOf(c: &Cells<u32>) -> &'static mut [[2]i16] { return c.typed<[2]i16>() }
+
+impl DecoderTask for FieldJob {
+  fn run(self: &mut Self, env: &Env) -> Result<void, Error> {
+    if let .Some(b) = take(&mut self.before) {
+      b.from.await(env.waiter())
+      for (var i: usize = 0; i < 3; i++) copyBytes(self.frame.pixels.cells(i).all(), b.pixels.cells(i).all())
+    }
+    const shared = self.shared.get()
+    if (shared.skipsPixels) {
+      self.writer.report(ALL_ROWS, env.waiter())
+      return .Ok()
+    }
+    const workers: usize = self.frame.waits || self.mayConceal ? 1 : env.jobs.workers()
+    var room = match shared.takeRoom() {
+      .Some(r) => r, .None => try Workspace.new(env.alloc, &shared.size, 0, self.mayConceal, shared),
+    }
+    const r = self.frame.isHigh ? self.decode<u16, i32>(env, &mut room, workers) : self.decode<u8, i16>(env, &mut room, workers)
+    shared.giveRoom(room)
+    self.writer.report(ALL_ROWS, env.waiter())
+    return r
+  }
+}
+
+fn decodeOne<P, C>(b: &Batch, i: u32, worker: u32) {
+  const all = b.contexts.all()
+  const s = &mut all[i]
+  // Slices must not overlap: each ends where the next one begins.
+  var next = b.h.mbWidth * b.h.mbHeight
+  const own = s.resyncX + s.resyncY * b.h.mbWidth
+  for (var j: usize = 0; j < b.count; j++) {
+    const u = b.job.slices.at(b.first + j)
+    const start = u.mbX + u.mbY * b.h.mbWidth
+    if (j != i && start >= own && start < next) next = start
+  }
+  if let .Some(dsp) = _functionsOf<P>(b.job.shared.get()) { _ = b.job.slice<P, C>(b.h, s, dsp, b.isPostponed, next, noWaiting()) }
+}
+
+/// `h264_er_decode_mb` and the picture for the concealment.
+struct Patch<'a> { h: &'a Frame, s: &'a mut SliceContext, shared: &'a Shared }
+impl<'a> Concealable for Patch<'a> {
+  fn plane(self: &mut Self, i: u32) -> Option<PlaneMut<u8>> {
+    const h = self.h
+    // C counts bytes at every depth, so it only looks at the left half of a picture with more than 8 bits.
+    const isFull = i == 0 || h.chromaFormat == 3
+    const size: usize = h.isHigh ? 2 : 1
+    const l: PlaneLayout = {
+      0, (i == 0 ? h.pixels.stride : h.pixels.chromaStride) * @cast<isize>(size), @cast<usize>(h.mbWidth) * (isFull ? 16 : 8) * size,
+      @cast<usize>(h.mbHeight) * (i == 0 || h.chromaFormat > 1 ? 16 : 8)
+    }
+    return PlaneMut<u8>.over(h.pixels.cells(i).all(), l)
+  }
+  fn predict(self: &mut Self, reference: i32, from: Directions, fours: bool, mv: &[2][4][2]i32, mbX: usize, mbY: usize) {
+    const h = self.h
+    const s = &mut *self.s
+    s.mbX = @cast<i32>(mbX)
+    s.mbY = @cast<i32>(mbY)
+    s.at = h.origin + mbX + mbY * h.mbStride
+    s.counts = {}
+    var ref = reference >= @cast<i32>(s.refCount[0]) ? 0 : reference
+    if (h.parents[s.list[0][ref].parent].pixels.len[0] == 0) ref = 0
+    if ((s.list[0][ref].structure & 3) != 3) return
+    const own = h.refIndex[0].all()[4 * s.at..][..4]
+    for (var i: usize = 0; i < 4; i++) own[i] = @cast<i8>(ref)
+    fill4<i8>(s.refs[0][..], FIRST, 4, @cast<i8>(ref))
+    fill4<u32>(s.mv[0][..], FIRST, 4, packMv(mv[0][0][0], mv[0][0][1]))
+    s.isMbaffField = false
+    s.isField = false
+    if let .Some(dsp) = &self.shared.wide { reconstruct<u16, i32>(h, s, dsp) }
+    if let .Some(dsp) = &self.shared.narrow { reconstruct<u8, i16>(h, s, dsp) }
+  }
+}
+
+fn guessField(h: &Frame, s: &mut SliceContext) {
+  // `predict_field_decoding_flag`.
+  const at = h.origin + @cast<usize>(s.mbX) + @cast<usize>(s.mbY) * h.mbStride
+  var kind: u32 = 0
+  if (h.sliceTable.get(at - 1) == s.number) kind = h.kinds.get(at - 1)
+  else if (h.sliceTable.get(at - h.mbStride) == s.number) kind = h.kinds.get(at - h.mbStride)
+  s.isField = (kind & INTERLACED) != 0
+  s.isMbaffField = s.isField
+}
+
+pub fn _functionsOf<P>(s: &Shared) -> Option<&Functions<P>> {
+  static if (Type.sizeOf<P>() == 1) { return match &s.narrow { .Some(f) => .Some(f), .None => .None, } }
+  else { return match &s.wide { .Some(f) => .Some(f), .None => .None, } }
+}
