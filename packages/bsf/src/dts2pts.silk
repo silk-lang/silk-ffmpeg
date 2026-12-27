@@ -1,0 +1,358 @@
+/*
+ * Copyright (c) 2022 James Almer
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/bsf/dts2pts.c (FFmpeg 9.1): the part for H.264.
+//! Gives packets the time at which their picture is shown, from the times at which they are decoded and the picture order counts of the slices.
+import av_cbs { Coded }
+import av_cbs_h264 { H264Bitstream, H264SliceHeader }
+import av_core {
+  AnyPacketFilter, Buffer, CodecId, CodecParams, Env, Error, Fifo, FilterOpening, noMemory, Packet, PacketFilter, PacketFilterDesc, PacketSink,
+  Rational, rawTime
+}
+import av_h264 { PictureOrder, SequenceValues }
+import av_headers { H264_NAL_IDR_SLICE, H264_NAL_PPS, H264_NAL_SLICE, H264_NAL_SPS }
+import std.collections.vec { Vec }
+import std.mem.ops { replace }
+import std.mem.allocator { SyncAllocRef }
+
+const CODECS: [1]CodecId = { .H264 }
+/// `MAX_DAMAGED_FRAMES`: a damaged frame leaves up to two times behind that nobody takes. The times of so many frames stay before the oldest go.
+const MAX_DAMAGED_FRAMES: i64 = 32
+/// `fifo_size` of H.264: `H264_MAX_DPB_FRAMES * 2 * 2`.
+const DEPTH: usize = 64
+/// `INT_MIN`: no picture yet.
+const NOTHING: i32 = -0x7FFFFFFF - 1
+
+/// `DTS2PTSNode`: the time that the picture with this order count gets.
+struct Node { dts: Option<i64>, duration: i64, poc: i32, gop: i32, serial: i64 }
+/// `DTS2PTSFrame`.
+owned struct Waiting { packet: Packet, poc: i32, pocDiff: i32, gop: i32 }
+
+/// `root`, `nb_nodes` and `serial`: the nodes in the order of `cmp_insert`.
+owned struct Times { nodes: Vec<Node>, serial: i64 }
+
+fn isSame(n: &Node, poc: i32, gop: i32) -> bool { return n.poc == poc && n.gop == gop }
+
+impl Times {
+  /// The first node that is not in front of the one asked for.
+  fn place(self: &Self, poc: i32, gop: i32) -> usize {
+    const all = self.nodes.asSlice()
+    var low: usize = 0
+    var high = all.len
+    while (low < high) {
+      const middle = (low + high) / 2
+      const n = &all[middle]
+      if (n.poc < poc || n.poc == poc && n.gop < gop) low = middle + 1
+      else high = middle
+    }
+    return low
+  }
+  /// `av_tree_find` with `cmp_find`.
+  fn find(self: &Self, poc: i32, gop: i32) -> Option<usize> {
+    const i = self.place(poc, gop)
+    return i < self.nodes.len() && isSame(&self.nodes.asSlice()[i], poc, gop) ? .Some(i) : .None
+  }
+  /// The node asked for, or that of another group with the same order count: the group behind goes first.
+  fn nearest(self: &Self, poc: i32, gop: i32) -> Option<usize> {
+    const all = self.nodes.asSlice()
+    const i = self.place(poc, gop)
+    if (i < all.len && all[i].poc == poc) return .Some(i)
+    return i != 0 && all[i - 1].poc == poc ? .Some(i - 1) : .None
+  }
+  /// `alloc_and_insert_node`.
+  fn add(self: &mut Self, time: Option<i64>, duration: i64, poc: i32, count: i32, gop: i32) -> Result<void, Error> {
+    var dts = time
+    for (var i = 0; i < count; i++) {
+      if (i != 0) if let .Some(t) = dts { dts = .Some(t + duration / count) }
+      const n: Node = { dts, duration, lowered(poc, -i), gop, self.serial++ }
+      const at = self.place(n.poc, gop)
+      if (at < self.nodes.len() && isSame(&self.nodes.asSlice()[at], n.poc, gop)) self.nodes.asMutSlice()[at] = n
+      else _ = try (self.nodes.insert(at, n) |> Result.mapErr(noMemory))
+    }
+    return .Ok()
+  }
+  /// `dec_poc` for all.
+  fn lower(self: &mut Self, by: i32) {
+    const all = self.nodes.asMutSlice()
+    for (var i: usize = 0; i < all.len; i++) all[i].poc = lowered(all[i].poc, by)
+  }
+  /// `find_stalest`, and that one goes.
+  fn dropOldest(self: &mut Self) -> Option<Node> {
+    const all = self.nodes.asSlice()
+    if (all.len == 0) return .None
+    var oldest: usize = 0
+    for (var i: usize = 1; i < all.len; i++) if (all[i].serial < all[oldest].serial) oldest = i
+    return self.nodes.remove(oldest)
+  }
+}
+
+/// `DTS2PTSContext` with `DTS2PTSH264Context`.
+owned struct Dts2Pts {
+  params: CodecParams,
+  unit: Rational,
+  bits: H264Bitstream,
+  waiting: Fifo<Waiting>,
+  times: Times,
+  /// `nb_pending`.
+  pending: i64,
+  /// `nb_frame`.
+  count: i32,
+  gop: i32,
+  isEnding: bool,
+  order: PictureOrder,
+  values: SequenceValues,
+  pocDiff: i32,
+  lastPoc: i32,
+  highestPoc: i32,
+  structure: u32,
+}
+
+/// `ff_cbs_read_packet` with `h264_decompose_unit_types`.
+fn read(k: &mut H264Bitstream, a: SyncAllocRef, data: &Buffer, isHeader: bool) -> Result<void, Error> {
+  k.clear()
+  try k.split(a, data, isHeader)
+  const n = k.fragment.units.len()
+  for (var i: usize = 0; i < n; i++) match k.fragment.units.at(i).kind {
+    H264_NAL_SPS | H264_NAL_PPS | H264_NAL_IDR_SLICE | H264_NAL_SLICE => { try k.readUnit(a, i) },
+    _ => {},
+  }
+  return .Ok()
+}
+
+/// `get_mmco_reset`.
+fn resetsOrder(h: &H264SliceHeader) -> bool {
+  if (h.nalUnitHeader.nalRefIdc == 0 || h.adaptiveRefPicMarkingModeFlag == 0) return false
+  for (var i: usize = 0; i < h.mmco[..].len; i++) match h.mmco[i].memoryManagementControlOperation {
+    0 => { return false },
+    5 => { return true },
+    _ => {},
+  }
+  return false
+}
+
+/// The order counts of a damaged stream can go round.
+fn lowered(v: i32, by: i32) -> i32 { return @cast<i32>(@cast<u32>(v) - @cast<u32>(by)) }
+fn isSameTime(a: Option<i64>, b: Option<i64>) -> bool { return rawTime(a) == rawTime(b) }
+fn distance(a: i64, b: i64) -> i64 { return a < b ? b - a : a - b }
+
+/// `dts2pts_init`.
+fn open(o: &mut FilterOpening) -> Result<AnyPacketFilter, Error> {
+  const a = o.alloc
+  var f: Dts2Pts = {
+    .params = o.params.share(), .unit = o.timeUnit, .bits = try H264Bitstream.new(a), .waiting = Fifo<Waiting>.new(a), .times = {
+      Vec<Node>.new(a.asAllocRef()), 0
+    }, .pending = 0, .count = 0, .gop = 0, .isEnding = false, .order = {}, .values = {}, .pocDiff = 0, .lastPoc = NOTHING, .highestPoc = NOTHING,
+    .structure = 0,
+  }
+  f.count = -@cast<i32>(f.params.videoDelay << 1)
+  if let .Some(b) = &o.params.extradata {
+    // "Failed to parse extradata" is only a warning.
+    if let .Err(e) = read(&mut f.bits, a, b, true) { if (e.isKind(.OutOfMemory)) return .Err(e) }
+    f.bits.clear()
+  }
+  return AnyPacketFilter.new<Dts2Pts>(a, f)
+}
+
+impl Dts2Pts {
+  /// `h264_queue_frame`. A packet waits only once, also with two pictures.
+  fn queue(self: &mut Self, given: &mut Option<Packet>, dts: Option<i64>, duration: i64, poc: i32) -> Result<void, Error> {
+    var diff = self.structure == 3 ? 2i32 : 1i32
+    if (self.values.isFrameOnly && self.pocDiff != 0 && self.pocDiff < diff) diff = self.pocDiff
+    if (poc < 0) {
+      self.times.lower(diff)
+      self.count = lowered(self.count, diff)
+    }
+    // The order counts begin again, as at an IDR slice.
+    if (self.count > self.highestPoc) {
+      self.count = 0
+      self.gop = (self.gop + 1) % 64
+      self.highestPoc = self.lastPoc
+    }
+    try self.times.add(dts, duration, self.count, diff, self.gop)
+    self.count = lowered(self.count, -diff)
+    if let .Some(p) = replace(given, .None) {
+      try self.waiting.push({ p, poc, diff, self.gop })
+      self.pending += diff
+    }
+    return .Ok()
+  }
+
+  /// One slice of `h264_filter`. `poc` is the order count of the picture before in the packet, if there is one.
+  fn slice(self: &mut Self, h: &H264SliceHeader, isIdr: bool) -> Result<i32, Error> {
+    const o = &mut self.order
+    if (isIdr) {
+      o.prevFrameNum = 0
+      o.prevFrameNumOffset = 0
+      o.prevPocMsb = 0
+      o.prevPocLsb = 0
+    }
+    // "No active SPS for a slice".
+    const held = try self.bits.state.activeSpsHeld()
+    const s = held.get()
+    const v = &mut self.values
+    v.isFrameOnly = s.frameMbsOnlyFlag != 0
+    v.log2MaxFrameNum = s.log2MaxFrameNumMinus4 + 4u32
+    v.pocType = s.picOrderCntType
+    v.log2MaxPocLsb = s.log2MaxPicOrderCntLsbMinus4 + 4u32
+    v.offsetForNonRef = s.offsetForNonRefPic
+    v.offsetForTopToBottom = s.offsetForTopToBottomField
+    v.pocCycleLength = s.numRefFramesInPicOrderCntCycle
+    v.offsetForRefFrame = s.offsetForRefFrame
+    self.structure = v.isFrameOnly || h.fieldPicFlag == 0 ? 3u32 : 1u32 + h.bottomFieldFlag
+
+    o.frameNum = h.frameNum
+    o.pocLsb = h.picOrderCntLsb
+    o.deltaPocBottom = h.deltaPicOrderCntBottom
+    o.deltaPoc = h.deltaPicOrderCnt
+    const isReference = h.nalUnitHeader.nalRefIdc != 0
+    var field: [2]i32 = { 0x7FFFFFFF, 0x7FFFFFFF }
+    const poc = try o.find(&mut field, v, self.structure, isReference)
+    const isReset = resetsOrder(h)
+    o.prevFrameNum = isReset ? 0i32 : o.frameNum
+    o.prevFrameNumOffset = isReset ? 0i32 : o.frameNumOffset
+    if (isReference) {
+      o.prevPocMsb = isReset ? 0i32 : o.pocMsb
+      if (isReset) o.prevPocLsb = self.structure == 2 ? 0i32 : field[0]
+      else o.prevPocLsb = o.pocLsb
+    }
+    return .Ok(poc)
+  }
+
+  /// What a picture with another order count says about the distance between two of them.
+  fn measure(self: &mut Self, poc: i32) {
+    if (self.lastPoc == NOTHING) return
+    var diff = distance(self.lastPoc, poc)
+    if (poc < 0 && self.lastPoc == 0) self.pocDiff = 0
+    else if (distance(poc, 0) < self.pocDiff) {
+      diff = distance(poc, 0)
+      self.pocDiff = 0
+    }
+    if ((self.pocDiff == 0 || self.pocDiff > diff) && diff <= 0x7FFFFFFF) {
+      self.pocDiff = @cast<i32>(diff)
+      if (self.pocDiff == 1 && self.values.isFrameOnly) {
+        self.times.lower(1)
+        self.count = lowered(self.count, 2)
+      }
+    }
+  }
+
+  /// `h264_filter`.
+  fn take(self: &mut Self, env: &Env, p: Packet) -> Result<void, Error> {
+    if let .Err(e) = read(&mut self.bits, env.alloc, &p.data, false) {
+      env.say("dts2pts: Failed to parse access unit.")
+      return .Err(e)
+    }
+    const dts = p.dts
+    const duration = p.duration
+    var given: Option<Packet> = .Some(p)
+    var pictures = 0
+    var found: i32 = NOTHING
+    for (var i: usize = 0; i < self.bits.fragment.units.len(); i++) {
+      const kind = self.bits.fragment.units.at(i).kind
+      if (kind != H264_NAL_SLICE && kind != H264_NAL_IDR_SLICE) continue
+      const header = match self.bits.slice(i) { .Some(s) => s.header, .None => { continue }, }
+      const poc = try self.slice(&header, kind == H264_NAL_IDR_SLICE)
+      found = poc
+      if (poc == self.lastPoc) continue
+      if (++pictures > 2) {
+        env.say("dts2pts: More than two pictures in a packet")
+        return .Err(.InvalidData)
+      }
+      self.measure(poc)
+      self.lastPoc = poc
+      if (poc > self.highestPoc) self.highestPoc = poc
+      try self.queue(&mut given, dts, duration, poc)
+    }
+    if (found == NOTHING) {
+      env.say("dts2pts: No slices in access unit")
+      return .Err(.InvalidData)
+    }
+    return .Ok()
+  }
+
+  /// The second half of `dts2pts_filter`: the packet that waits the longest gets its time.
+  fn give(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const w = match self.waiting.pop() { .Some(w) => w, .None => { return .Ok() }, }
+    self.pending -= w.pocDiff
+    var p = w.packet
+    if let .Some(first) = self.times.nearest(w.poc, w.gop) {
+      p.pts = self.times.nodes.asSlice()[first].dts
+      if (!self.isEnding) {
+        // The nodes of both fields go. That of the second has the time of the first and its part of the duration.
+        var dts = p.pts
+        var at: Option<usize> = .Some(first)
+        for (var i = 0; i < w.pocDiff; i++) {
+          const n = match at { .Some(n) => n, .None => { break }, }
+          const node = self.times.nodes.asSlice()[n]
+          if (!isSameTime(node.dts, dts)) break
+          if let .Some(t) = dts { dts = .Some(t + node.duration / w.pocDiff) }
+          _ = self.times.nodes.remove(n)
+          at = self.times.find(lowered(w.poc, -1 - i), w.gop)
+        }
+      }
+    } else {
+      const before: Option<usize> = self.isEnding && w.poc > NOTHING ? self.times.find(w.poc - 1, w.gop) : .None
+      if let .Some(n) = before {
+        const node = self.times.nodes.asSlice()[n]
+        if let .Some(t) = node.dts { p.pts = .Some(t + node.duration) }
+        try self.times.add(p.pts, p.duration, w.poc, w.pocDiff, w.gop)
+      } else env.say("dts2pts: No timestamp for the order count of a picture")
+    }
+    // At the end the nodes stay, so that times can be made from them.
+    while (!self.isEnding && self.times.nodes.len() > @cast<u64>(self.pending + 2 * MAX_DAMAGED_FRAMES)) {
+      if let .None = self.times.dropOldest() { break }
+    }
+    return out.packet(p)
+  }
+}
+
+impl PacketFilter for Dts2Pts {
+  fn params(self: &Self) -> &CodecParams { return &self.params }
+  fn timeUnit(self: &Self) -> Rational { return self.unit }
+  fn filter(self: &mut Self, env: &Env, p: Packet, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const done = self.take(env, p)
+    self.bits.clear()
+    if (self.waiting.len() >= DEPTH) try self.give(env, out)
+    return done
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> {
+    self.isEnding = true
+    while (!self.waiting.isEmpty()) try self.give(env, out)
+    return .Ok()
+  }
+  /// `dts2pts_flush`. The distance of the order counts stays, as in C.
+  fn flush(self: &mut Self) {
+    self.values = {}
+    self.order = {}
+    self.count = -@cast<i32>(self.params.videoDelay << 1)
+    self.lastPoc = NOTHING
+    self.highestPoc = NOTHING
+    self.isEnding = false
+    self.gop = 0
+    while let .Some(_) = self.waiting.pop() {}
+    self.times.nodes.clear()
+    self.pending = 0
+    self.bits.clear()
+    self.bits.state.flush()
+  }
+}
+
+/// Makes presentation times from decoding times. TODO(port) Not ported yet: HEVC, which needs `cbs_h265`.
+pub const DTS2PTS_FILTER: PacketFilterDesc = { .name = "dts2pts", .license = 0, .codecs = CODECS[..], .open = open }
