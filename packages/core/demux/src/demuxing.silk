@@ -1,0 +1,661 @@
+/*
+ * Core demuxing component
+ * Copyright (c) 2000, 2001, 2002 Fabrice Bellard
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/demux.c and demux_utils.c (FFmpeg 9.1): from the packets of a demuxer to those that a program gets.
+//! Runs a demuxer. It keeps the reader of the file, so that a demuxer goes on where it stopped, and adds what the format leaves out:
+//! whole frames, times, durations and an index.
+import av_codec { Parsing }
+import av_core {
+  minus, NO_TIME, rawTime, scaled, someTime,
+  AnyDemuxer, Buffer, CodecId, ComponentSet, Container, DEMUXER_GENERIC_INDEX, DemuxerDesc, Dictionary, Discard, DISPOSITION_ATTACHED_PICTURE, Env,
+  Error, FileOpening, Input, isRelative, MediaKind, noMemory, Packet, PACKET_CORRUPT, PACKET_DISCARD, PACKET_KEY, Parsing as ParseMode, Probing, probe, ReadBuffer, Reader,
+  RELATIVE_TIME, rescaleTime, sameText, saturatingAdd, SkipSamples, Stream
+}
+import probing { closeDecoder, extract }
+import timing { computeFields, Rules, wrapped }
+import track { Queues, Track, Wrapping }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { replace }
+import std.num { clz32 }
+
+/// The options of `AVFormatContext` that change how a file is read. `new` has the defaults.
+pub struct DemuxSettings {
+  /// `-fflags`: `genpts`, `ignidx`, `igndts`, `nofillin`, `noparse`, `nobuffer`, `discardcorrupt` and `bitexact`.
+  pub makesPts: bool,
+  pub ignoresIndex: bool,
+  pub ignoresDts: bool,
+  pub fillsIn: bool,
+  pub parses: bool,
+  pub isUnbuffered: bool,
+  pub dropsCorrupt: bool,
+  pub isBitexact: bool,
+  /// `probesize` in bytes and `analyzeduration` in microseconds: how much is read to find the parameters. 0 is the default of the format.
+  pub probeSize: i64,
+  pub analyzeDuration: i64,
+  /// `fpsprobesize`, -1 for the default, `max_ts_probe` and `max_probe_packets`.
+  pub rateFrames: i32,
+  pub timeFrames: i32,
+  pub probePackets: i32,
+  /// `correct_ts_overflow`.
+  pub unwraps: bool,
+  /// `duration_probesize` and `skip_estimate_duration_from_pts`.
+  pub durationProbeSize: i64,
+  pub skipsDuration: bool,
+}
+impl DemuxSettings {
+  pub fn new() -> Self {
+    return {
+      .makesPts = false, .ignoresIndex = false, .ignoresDts = false, .fillsIn = true, .parses = true, .isUnbuffered = false, .dropsCorrupt = false,
+      .isBitexact = false, .probeSize = 5000000, .analyzeDuration = 0, .rateFrames = -1, .timeFrames = 50, .probePackets = 2500, .unwraps = true,
+      .durationProbeSize = 0, .skipsDuration = false,
+    }
+  }
+}
+
+pub struct ProgramWrap { pub reference: i64, pub wrapping: Wrapping }
+
+/// `AVFormatContext` of an input. The file itself is lent for each call, since the program owns it.
+pub owned struct Demuxing {
+  pub file: Container,
+  pub desc: &'static DemuxerDesc,
+  pub settings: DemuxSettings,
+  pub _sets: &'static [ComponentSet],
+  pub _demuxer: AnyDemuxer,
+  pub _io: ReadBuffer,
+  /// `data_offset`: where the first packet is.
+  pub _dataStart: u64,
+  pub _tracks: Vec<Track>,
+  pub _wraps: Vec<ProgramWrap>,
+  pub _queue: Queues,
+}
+
+/// Names a decoder can be guessed by, from the format that a stream looks like: `fmt_id_type`.
+struct Guess { name: &'static [u8], codec: CodecId, kind: MediaKind }
+const GUESSES: [18]Guess = {
+  { "aac", .Aac, .Audio }, { "ac3", .Ac3, .Audio }, { "aptx", .Aptx, .Audio }, { "av1", .Av1, .Video }, { "dts", .Dts, .Audio },
+  { "dvbsub", .DvbSubtitle, .Subtitle }, { "dvbtxt", .DvbTeletext, .Subtitle }, { "eac3", .Eac3, .Audio }, { "h264", .H264, .Video },
+  { "hevc", .Hevc, .Video }, { "loas", .AacLatm, .Audio }, { "m4v", .Mpeg4, .Video }, { "mjpeg_2000", .Jpeg2000, .Video }, { "mp3", .Mp3, .Audio },
+  { "mpegvideo", .Mpeg2video, .Video }, { "truehd", .Truehd, .Audio }, { "evc", .Evc, .Video }, { "vvc", .Vvc, .Video },
+}
+
+fn log2(n: usize) -> u32 { return 31 - clz32(@cast<u32>(n) | 1) }
+
+impl Demuxing {
+  /// `avformat_open_input` for a format that is known: `findFormat` finds it. The format starts at `start`. Options that the demuxer does
+  /// not know stay in `options`. `sets` is where parsers and decoders come from.
+  // TODO(port): the ID3v2 tag in front of a format with `DEMUXER_ID3`, when `av_tags` has it.
+  pub fn new(
+    env: &Env, sets: &'static [ComponentSet], desc: &'static DemuxerDesc, input: &mut dyn Input, start: u64, name: &[u8], settings: DemuxSettings,
+    options: &mut Dictionary
+  ) -> Result<Self, Error> {
+    const a = env.alloc
+    var file = Container.new(a)
+    var buffer = try ReadBuffer.new(a.asAllocRef())
+    var io = Reader.new(&mut buffer, input)
+    io.seek(start)
+    var o: FileOpening = { .file = &mut file, .options = options, .name = name, .isBitexact = settings.isBitexact }
+    const demuxer = try desc.open(env, &mut io, &mut o)
+    const dataStart = io.position()
+    var d: Self = {
+      .file = file, .desc = desc, .settings = settings, ._sets = sets, ._demuxer = demuxer, ._io = buffer, ._dataStart = dataStart,
+      ._tracks = Vec<Track>.new(a.asAllocRef()), ._wraps = Vec<ProgramWrap>.new(a.asAllocRef()), ._queue = Queues.new(a),
+    }
+    try d._follow(a)
+    try d._queuePictures()
+    d._update()
+    return .Ok(d)
+  }
+
+  pub fn stream(self: &Self, i: u32) -> &Stream { return &self.file.streams.asSlice()[i] }
+  pub fn streamCount(self: &Self) -> u32 { return @cast<u32>(self.file.streams.len()) }
+
+  /// Which packets of a stream nobody wants: `AVStream.discard`. A demuxer need not read them.
+  pub fn setDiscard(self: &mut Self, i: u32, d: Discard) { self.file.stream(i).discard = d }
+
+  /// Streams and programs that the demuxer added get their state.
+  pub fn _follow(self: &mut Self, a: SyncAllocRef) -> Result<void, Error> {
+    while (self._tracks.len() < self.file.streams.len()) {
+      const wanted = @cast<i32>(self.file.streams.asSlice()[self._tracks.len()].probePackets)
+      const usual = self.settings.probePackets
+      _ = try (self._tracks.push(Track.new(a, wanted != 0 && wanted < usual ? wanted : usual)) |> Result.mapErr(noMemory))
+    }
+    while (self._wraps.len() < self.file.programs.len()) {
+      _ = try (self._wraps.push({ NO_TIME, .Ignore }) |> Result.mapErr(noMemory))
+    }
+    return .Ok()
+  }
+
+  /// `update_stream_avctx`: what the demuxer says about a stream goes to the parser and to the decoder that looks at it.
+  pub fn _update(self: &mut Self) {
+    const all = self._tracks.asMutSlice()
+    for (var i: usize = 0; i < all.len; i++) {
+      const t = &mut all[i]
+      const s = &mut self.file.streams.asMutSlice()[i]
+      if (!t.needsUpdate && !s.isChanged) continue
+      closeDecoder(t)
+      if (t.known.codec != s.params.codec) t.parser = .None
+      t.known = s.params.share()
+      t.needsUpdate = false
+      s.isChanged = false
+    }
+  }
+
+  /// `avformat_queue_attached_pictures`.
+  pub fn _queuePictures(self: &mut Self) -> Result<void, Error> {
+    const all = self.file.streams.asSlice()
+    for (var i: usize = 0; i < all.len; i++) {
+      if ((all[i].disposition & DISPOSITION_ATTACHED_PICTURE) == 0 || all[i].discard == Discard.All) continue
+      if let .Some(p) = &all[i].picture {
+        if (p.data.len() == 0) continue
+        var q = p.share()
+        q.stream = @cast<u32>(i)
+        try self._queue.raw.push(q)
+      }
+    }
+    return .Ok()
+  }
+
+  /// `av_find_program_from_stream`: the next program behind `from` that has the stream.
+  fn programOf(self: &Self, from: usize, stream: u32) -> Option<usize> {
+    const all = self.file.programs.asSlice()
+    for (var i = from; i < all.len; i++) {
+      const s = all[i].streams.asSlice()
+      for (var k: usize = 0; k < s.len; k++) if (s[k] == stream) return .Some(i)
+    }
+    return .None
+  }
+
+  /// `av_find_default_stream_index`.
+  pub fn _usualStream(self: &Self) -> Option<u32> {
+    const all = self.file.streams.asSlice()
+    var best: Option<u32> = .None
+    var most: i32 = 0
+    for (var i: usize = 0; i < all.len; i++) {
+      const s = &all[i]
+      var score: i32 = 0
+      if (s.params.kind == MediaKind.Video) {
+        if ((s.disposition & DISPOSITION_ATTACHED_PICTURE) != 0) score -= 400
+        if (s.params.width != 0 && s.params.height != 0) score += 50
+        score += 25
+      }
+      if (s.params.kind == MediaKind.Audio && s.params.sampleRate != 0) score += 50
+      if (self._tracks.asSlice()[i].frames != 0) score += 12
+      if (s.discard != Discard.All) score += 200
+      const isFirst = match best { .None => true, .Some(_) => false, }
+      if (isFirst || score > most) {
+        most = score
+        best = .Some(@cast<u32>(i))
+      }
+    }
+    return best
+  }
+
+  /// `update_wrap_reference`: true when the stream has one now and had none before.
+  fn updateWrap(self: &mut Self, i: u32, p: &Packet) -> bool {
+    const s = &self.file.streams.asSlice()[i]
+    var ref = rawTime(p.dts)
+    if (ref == NO_TIME) ref = rawTime(p.pts)
+    if (self._tracks.asSlice()[i].wrapReference != NO_TIME || s.wrapBits >= 63 || ref == NO_TIME || !self.settings.unwraps) return false
+    const period = 1i64 << s.wrapBits
+    ref &= period - 1
+    const minute = scaled(60, s.timeUnit.den, s.timeUnit.num)
+    // A minute before the first time. A file that starts just before the end of the period has times below 0 instead.
+    var w: ProgramWrap = {
+      minus(ref, minute), ref < period - (period >> 3) || ref < minus(period, minute) ? .Add : .Sub
+    }
+    if let .Some(first) = self.programOf(0, i) {
+      var at: Option<usize> = .Some(first)
+      while let .Some(k) = at {
+        if (self._wraps.asSlice()[k].reference != NO_TIME) {
+          w = self._wraps.asSlice()[k]
+          break
+        }
+        at = self.programOf(k + 1, i)
+      }
+      at = .Some(first)
+      while let .Some(k) = at {
+        if (self._wraps.asSlice()[k].reference != w.reference) {
+          for (var m: usize = 0; m < self.file.programs.asSlice()[k].streams.len(); m++) {
+            const other = self.file.programs.asSlice()[k].streams.asSlice()[m]
+            if (other < self._tracks.len()) self.setWrap(other, w)
+          }
+          self._wraps.asMutSlice()[k] = w
+        }
+        at = self.programOf(k + 1, i)
+      }
+      return true
+    }
+    const at = self._usualStream() |> Option.unwrapOr(0u32)
+    const usual: ProgramWrap = {
+      self._tracks.asSlice()[at].wrapReference, self._tracks.asSlice()[at].wrapping
+    }
+    if (usual.reference != NO_TIME) {
+      self.setWrap(i, usual)
+      return true
+    }
+    for (var m: u32 = 0; m < self._tracks.len(); m++) {
+      if let .None = self.programOf(0, m) { self.setWrap(m, w) }
+    }
+    return true
+  }
+  fn setWrap(self: &mut Self, i: u32, w: ProgramWrap) {
+    const t = &mut self._tracks.asMutSlice()[i]
+    t.wrapReference = w.reference
+    t.wrapping = w.wrapping
+  }
+
+  /// `update_timestamps`.
+  fn unwrap(self: &mut Self, i: u32, p: &mut Packet) {
+    const isNew = self.updateWrap(i, p)
+    const t = &mut self._tracks.asMutSlice()[i]
+    const s = &mut self.file.streams.asMutSlice()[i]
+    if (isNew && t.wrapping == Wrapping.Sub) {
+      if (!isRelative(t.firstDts)) t.firstDts = wrapped(s, t, t.firstDts)
+      if let .Some(v) = s.start { if (!isRelative(v)) s.start = someTime(wrapped(s, t, v)) }
+      if (!isRelative(t.curDts)) t.curDts = wrapped(s, t, t.curDts)
+    }
+    p.dts = someTime(wrapped(s, t, rawTime(p.dts)))
+    p.pts = someTime(wrapped(s, t, rawTime(p.pts)))
+  }
+
+  /// `set_codec_from_probe_data`: the score of the format that the bytes of the stream look like.
+  fn guessCodec(self: &mut Self, i: u32) -> u32 {
+    const t = &mut self._tracks.asMutSlice()[i]
+    const s = &mut self.file.streams.asMutSlice()[i]
+    const head: Probing = { .head = t.probeBytes.asSlice(), .name = "" }
+    if let .Some(found) = probe(self._sets, &head) {
+      for (var k: usize = 0; k < GUESSES[..].len; k++) {
+        const g = GUESSES[k]
+        if (!sameText(g.name, found.demuxer.name)) continue
+        if (g.kind != MediaKind.Audio && s.params.sampleRate != 0) continue
+        if (s.probe > found.score && s.params.codec != g.codec) continue
+        s.params.codec = g.codec
+        s.params.kind = g.kind
+        s.isChanged = true
+        return found.score
+      }
+    }
+    return 0
+  }
+
+  fn isProbing(self: &Self, i: usize) -> bool {
+    return self.file.streams.asSlice()[i].probe != 0 && !self._tracks.asSlice()[i].isProbed
+  }
+
+  /// `probe_codec`. `.None` when there are no more packets to look at.
+  fn probeCodec(self: &mut Self, i: u32, bytes: Option<&[u8]>) -> Result<void, Error> {
+    if (!self.isProbing(i)) return .Ok()
+    const t = &mut self._tracks.asMutSlice()[i]
+    t.probePackets--
+    var added: usize = 0
+    if let .Some(b) = bytes {
+      _ = try (t.probeBytes.pushSlice(b) |> Result.mapErr(noMemory))
+      added = b.len
+    } else t.probePackets = 0
+    const isLast = @cast<i64>(self._queue.rawSize) >= self.settings.probeSize || t.probePackets <= 0
+    const size = t.probeBytes.len()
+    if (!isLast && log2(size) == log2(size - added)) return .Ok()
+    const score = self.guessCodec(i)
+    // `AVPROBE_SCORE_STREAM_RETRY`.
+    if (isLast || self.file.streams.asSlice()[i].params.codec != CodecId.None && score > 24) {
+      const now = &mut self._tracks.asMutSlice()[i]
+      now.probeBytes.clear()
+      now.isProbed = true
+    }
+    return .Ok()
+  }
+
+  /// `ff_read_packet`: the next packet of the demuxer whose codec is known.
+  pub fn _readRaw(self: &mut Self, env: &Env, input: &mut dyn Input) -> Result<Option<Packet>, Error> {
+    while (true) {
+      const head: Option<u32> = match self._queue.raw.at(0) { .Some(p) => .Some(p.stream), .None => .None, }
+      if let .Some(i) = head {
+        if (@cast<i64>(self._queue.rawSize) >= self.settings.probeSize) try self.probeCodec(i, .None)
+        if (!self.isProbing(i)) {
+          const p = self._queue.raw.pop()
+          if let .Some(q) = &p {
+            // An attached picture was never counted.
+            const n = q.data.len()
+            self._queue.rawSize = self._queue.rawSize > n ? self._queue.rawSize - n : 0
+          }
+          return .Ok(p)
+        }
+      }
+      var io = Reader.new(&mut self._io, input)
+      const r = self._demuxer.get().next(env, &mut self.file, &mut io)
+      try self._follow(env.alloc)
+      var failure: Option<Error> = .None
+      const next = try _orNone(r, &mut failure)
+      if let .Some(e) = failure { if let .None = head { return .Err(e) } }
+      if let .Some(got) = next {
+        var p = got
+        const i = p.stream
+        if (i >= self._tracks.len()) return .Err(.InvalidData)
+        if ((p.flags & PACKET_CORRUPT) != 0 && self.settings.dropsCorrupt) continue
+        self.unwrap(i, &mut p)
+        if (!self.isProbing(i) && self._queue.raw.isEmpty()) return .Ok(.Some(p))
+        const data = p.data.share()
+        self._queue.rawSize += data.len()
+        try self._queue.raw.push(p)
+        try self.probeCodec(i, .Some(data.bytes()))
+      } else {
+        if let .None = head { return .Ok(.None) }
+        for (var i: u32 = 0; i < self._tracks.len(); i++) try self.probeCodec(i, .None)
+      }
+    }
+  }
+
+  fn rules(self: &Self, i: usize) -> Rules {
+    const n = self.desc.name
+    return {
+      .flags = self.desc.flags, .name = n, .fillsIn = self.settings.fillsIn, .ignoresDts = self.settings.ignoresDts,
+      .keepsEqualTimes = sameText(n, "mov,mp4,m4a,3gp,3g2,mj2") || sameText(n, "flv"),
+      .isByteTime = self.file.streams.asSlice()[i].parsing == ParseMode.Timestamps,
+    }
+  }
+
+  fn compute(self: &mut Self, i: usize, hasParser: bool, p: &mut Packet, nextDts: i64, nextPts: i64) {
+    const r = self.rules(i)
+    const t = &mut self._tracks.asMutSlice()[i]
+    const s = &mut self.file.streams.asMutSlice()[i]
+    if (hasParser) {
+      const state = match &t.parser { .Some(x) => x.state, .None => { return }, }
+      computeFields(s, t, &mut self._queue, r, .Some(&state), p, nextDts, nextPts)
+    } else computeFields(s, t, &mut self._queue, r, .None, p, nextDts, nextPts)
+  }
+
+  /// `parse_packet`: puts all frames that end in `packet` in the queue. Without a packet it is the end, and the last frame comes out.
+  fn parse(self: &mut Self, a: SyncAllocRef, i: usize, packet: Option<Packet>) -> Result<void, Error> {
+    const isEnd = match &packet { .None => true, .Some(_) => false, }
+    var pkt = match packet { .Some(p) => p, .None => try Packet.new(a, 0), }
+    const all = pkt.data.share()
+    const data = all.bytes()
+    const isWhole = match &self._tracks.asSlice()[i].parser { .Some(p) => p.state.isWhole, .None => { return .Ok() }, }
+    if (data.len == 0 && !isEnd && isWhole) {
+      const dts = rawTime(pkt.dts)
+      const pts = rawTime(pkt.pts)
+      self.compute(i, true, &mut pkt, dts, pts)
+      if (self.file.streams.asSlice()[i].params.codec == CodecId.Theora) try self._queue.parsed.push(pkt.share())
+      return .Ok()
+    }
+    // New extradata counts for this packet only: the parser of the next one has the old again, as in C.
+    var other = pkt.side.data(.NewExtradata)
+    var hasOther = match &other { .Some(_) => true, .None => false, }
+    var at: usize = 0
+    var isMore = isEnd
+    while (at < data.len || isEnd && isMore) {
+      const nextPts = rawTime(pkt.pts)
+      const nextDts = rawTime(pkt.dts)
+      const t = &mut self._tracks.asMutSlice()[i]
+      if (hasOther) {
+        const old = replaceBuffer(&mut t.known.extradata, other)
+        other = old
+      }
+      var frame: Option<Packet> = .None
+      var failure: Option<Error> = .None
+      if let .Some(parser) = &mut t.parser {
+        const position: Option<i64> = match pkt.position { .Some(v) => .Some(@cast<i64>(v)), .None => .None, }
+        match parser.parse(a, &mut t.known, data[at..], pkt.pts, pkt.dts, position) {
+          .Ok(c) => {
+            if (c.frame.len != 0) {
+              if (at == 0 && data.len != 0 && c.frame.ptr == data.ptr) {
+                var b = all.share()
+                b.shorten(c.frame.len)
+                frame = .Some(Packet.over(b))
+              } else frame = .Some(Packet.over(try Buffer.from(a, c.frame)))
+            }
+            at += c.used
+          },
+          .Err(e) => { failure = .Some(e) },
+        }
+      }
+      if (hasOther) {
+        const new = replaceBuffer(&mut t.known.extradata, other)
+        other = new
+      }
+      if let .Some(e) = failure { return .Err(e) }
+      pkt.pts = .None
+      pkt.dts = .None
+      pkt.position = .None
+      if (pkt.side.len() != 0 && t.side.len() == 0) t.side = pkt.side.share()
+      if let .Some(cut) = frame {
+        var o = cut
+        isMore = true
+        const s = &self.file.streams.asSlice()[i]
+        if let .Some(parser) = &t.parser {
+          const x = &parser.state
+          o.side = t.side.share()
+          t.side.clear()
+          o.duration = x.isWhole ? pkt.duration : 0i64
+          if (s.params.kind == MediaKind.Audio) {
+            if (t.known.sampleRate > 0 && o.duration == 0 && x.duration > 0) {
+              o.duration = rawTime(rescaleTime(x.duration, { 1, @cast<i32>(t.known.sampleRate) }, s.timeUnit, .Down))
+            }
+          } else if (s.params.codec == CodecId.Gif && s.timeUnit.num > 0 && s.timeUnit.den > 0 && x.duration != 0) o.duration = x.duration
+          o.stream = @cast<u32>(i)
+          o.pts = x.pts
+          o.dts = x.dts
+          o.position = positionOf(s.parsing == ParseMode.FullRaw ? .Some(x._frame) : x.position)
+          o.flags = pkt.flags & (PACKET_DISCARD | PACKET_CORRUPT)
+          const isKey = match x.isKey {
+            .Some(k) => k, .None => x.kind == 1 || x.kind == 0 && (pkt.flags & PACKET_KEY) != 0,
+          }
+          if (isKey) o.flags |= PACKET_KEY
+        }
+        self.compute(i, true, &mut o, nextDts, nextPts)
+        try self._queue.parsed.push(o)
+      } else isMore = false
+    }
+    if (isEnd) self._tracks.asMutSlice()[i].parser = .None
+    return .Ok()
+  }
+
+  /// `read_frame_internal`: the next frame, with times that may still count from the first packet.
+  pub fn _readFrame(self: &mut Self, env: &Env, input: &mut dyn Input) -> Result<Option<Packet>, Error> {
+    const a = env.alloc
+    var got: Option<Packet> = .None
+    var failure: Option<Error> = .None
+    while (self._queue.parsed.isEmpty()) {
+      const next = try _orNone(self._readRaw(env, input), &mut failure)
+      var p = match next {
+        .Some(p) => p,
+        .None => {
+          for (var i: usize = 0; i < self._tracks.len(); i++) {
+            const hasParser = match &self._tracks.asSlice()[i].parser { .Some(_) => true, .None => false, }
+            if (hasParser && self.file.streams.asSlice()[i].parsing != ParseMode.None) try self.parse(a, i, .None)
+          }
+          break
+        },
+      }
+      const i: usize = p.stream
+      const hasNew = match p.side.get(.NewExtradata) { .Some(_) => true, .None => false, }
+      const t = &mut self._tracks.asMutSlice()[i]
+      const s = &mut self.file.streams.asMutSlice()[i]
+      s.hasPackets = true
+      if (hasNew || t.needsUpdate || s.isChanged) {
+        closeDecoder(t)
+        if (hasNew || t.known.codec != s.params.codec) t.parser = .None
+        t.known = s.params.share()
+        if let .None = t.known.extradata {
+          t.hasLooked = false
+          try extract(env, self._sets, s, t, &p)
+        }
+        t.needsUpdate = false
+        s.isChanged = false
+      }
+      const hasNone = match &t.parser { .None => true, .Some(_) => false, }
+      if (s.parsing != ParseMode.None && hasNone && self.settings.parses) {
+        t.parser = try Parsing.new(a, self._sets, &s.params)
+        if let .Some(x) = &mut t.parser {
+          x.state.isWhole = s.parsing == ParseMode.Headers
+          x.state.isOnce = s.parsing == ParseMode.FullOnce
+          x.state.usesCodecTime = s.parsing == ParseMode.FullRaw
+          x.state.timeUnit = s.timeUnit
+        } else {
+          // Nobody can tell where the frames are, so the packets stay as they are.
+          s.parsing = .None
+        }
+      }
+      const isParsed = s.parsing != ParseMode.None && (match &t.parser { .None => false, .Some(_) => true, })
+      if (!isParsed) {
+        self.compute(i, false, &mut p, NO_TIME, NO_TIME)
+        try self._index(a, &p)
+        got = .Some(p)
+        break
+      }
+      if (s.discard != Discard.All) {
+        try self.parse(a, i, .Some(p))
+        const known = &self._tracks.asSlice()[i].known
+        const now = &mut self.file.streams.asMutSlice()[i].params
+        now.sampleRate = known.sampleRate
+        now.bitRate = known.bitRate
+        now.layout = known.layout
+        now.codec = known.codec
+      }
+    }
+    if let .None = got { got = self._queue.parsed.pop() }
+    if let .Some(found) = got {
+      var p = found
+      try self.addSkips(a, &mut p)
+      return .Ok(.Some(p))
+    }
+    if let .Some(e) = failure { return .Err(e) }
+    return .Ok(.None)
+  }
+
+  /// Says which samples of a packet are not part of the sound.
+  fn addSkips(self: &mut Self, a: SyncAllocRef, p: &mut Packet) -> Result<void, Error> {
+    const s = &mut self.file.streams.asMutSlice()[p.stream]
+    const k = &mut s.skip
+    const by = @cast<i64>(s.timeUnit.num) * s.params.sampleRate
+    var end: i64 = 0
+    if (k.firstDiscard != 0) {
+      if let .Some(t) = p.pts {
+        const at = scaled(isRelative(t) ? t - RELATIVE_TIME : t, by, s.timeUnit.den)
+        const length = scaled(p.duration, by, s.timeUnit.den)
+        const n = length > s.params.frameSize ? length : @cast<i64>(s.params.frameSize)
+        const until = saturatingAdd(at, n)
+        if (n > 0 && until >= k.firstDiscard && at < k.lastDiscard) end = until - k.firstDiscard < n ? until - k.firstDiscard : n
+      }
+    }
+    if (k.start != 0) { if let .Some(t) = p.pts { if (t == 0 || t == RELATIVE_TIME) k.now = k.start } }
+    if (k.now < 0) k.now = 0
+    if (k.now != 0 || end != 0) {
+      const side: SkipSamples = {
+        .start = @cast<u32>(k.now), .end = @cast<u32>(end), .startReason = 0, .endReason = 0
+      }
+      try p.side.setBytes(a, .SkipSamples, side.toBytes().asBytes())
+      k.now = 0
+    }
+    return .Ok()
+  }
+
+  /// `AVFMT_GENERIC_INDEX`.
+  pub fn _index(self: &mut Self, a: SyncAllocRef, p: &Packet) -> Result<void, Error> {
+    if ((self.desc.flags & DEMUXER_GENERIC_INDEX) == 0 || (p.flags & PACKET_KEY) == 0) return .Ok()
+    const s = &mut self.file.streams.asMutSlice()[p.stream]
+    const time = wrapped(s, &self._tracks.asSlice()[p.stream], rawTime(p.dts))
+    if (time == NO_TIME) return .Ok()
+    if let .Some(at) = p.position {
+      try s.index.reduce(a)
+      try s.index.add(a, {
+        .position = at, .time = time, .size = 0, .distance = 0, .isKey = true, .isDiscard = false
+      })
+    }
+    return .Ok()
+  }
+
+  /// `av_read_frame`: the next frame of any stream, `.None` at the end of the file.
+  pub fn next(self: &mut Self, env: &Env, input: &mut dyn Input) -> Result<Option<Packet>, Error> {
+    var p = match try self.pick(env, input) { .Some(p) => p, .None => { return .Ok(.None) }, }
+    try self._index(env.alloc, &p)
+    if let .Some(t) = p.dts { if (isRelative(t)) p.dts = .Some(t - RELATIVE_TIME) }
+    if let .Some(t) = p.pts { if (isRelative(t)) p.pts = .Some(t - RELATIVE_TIME) }
+    return .Ok(.Some(p))
+  }
+
+  fn pick(self: &mut Self, env: &Env, input: &mut dyn Input) -> Result<Option<Packet>, Error> {
+    if (!self.settings.makesPts) {
+      if let .Some(p) = self._queue.packets.pop() { return .Ok(.Some(p)) }
+      return self._readFrame(env, input)
+    }
+    var isEnd = false
+    while (true) {
+      if (!self._queue.packets.isEmpty() && self.makePts(isEnd)) return .Ok(self._queue.packets.pop())
+      if let .Some(p) = try self._readFrame(env, input) { try self._queue.packets.push(p) }
+      else {
+        if (self._queue.packets.isEmpty()) return .Ok(.None)
+        isEnd = true
+      }
+    }
+  }
+
+  /// `-fflags genpts`: gives the first packet that waits the time of the next one that is decoded and not of type B. False when that one
+  /// has to be read first.
+  fn makePts(self: &mut Self, isEnd: bool) -> bool {
+    const q = &self._queue.packets
+    const p = match q.at(0) { .Some(p) => p, .None => { return false }, }
+    const dts = match p.dts { .Some(t) => t, .None => { return true }, }
+    const s = &self.file.streams.asSlice()[p.stream]
+    var pts = rawTime(p.pts)
+    var last = dts
+    const mod = 2u64 << (s.wrapBits - 1)
+    var i: usize = 0
+    while (pts == NO_TIME) {
+      const o = match q.at(i) { .Some(o) => o, .None => { break }, }
+      i++
+      const other = rawTime(o.dts)
+      if (o.stream != p.stream || compareModulo(dts, other, mod) >= 0) continue
+      if (compareModulo(rawTime(o.pts), other, mod) != 0) pts = other
+      if (last != NO_TIME) last = other
+    }
+    if (isEnd && pts == NO_TIME && last != NO_TIME) pts = last + p.duration
+    const isReady = pts != NO_TIME || s.discard == Discard.All || isEnd
+    if let .Some(first) = self._queue.packets.atMut(0) { first.pts = someTime(pts) }
+    return isReady
+  }
+}
+
+/// An error of the file is the end of it for now, and stays in `failure`. Only one of the memory comes back.
+pub fn _orNone(r: Result<Option<Packet>, Error>, failure: &mut Option<Error>) -> Result<Option<Packet>, Error> {
+  if let .Err(e) = r {
+    if (e.isKind(.OutOfMemory)) return .Err(e)
+    *failure = .Some(e)
+    return .Ok(.None)
+  }
+  return r
+}
+
+/// `av_compare_mod`.
+fn compareModulo(a: i64, b: i64, mod: u64) -> i64 {
+  var c = (@cast<u64>(a) - @cast<u64>(b)) & (mod - 1)
+  if (c > mod >> 1) c -= mod
+  return @cast<i64>(c)
+}
+
+fn positionOf(p: Option<i64>) -> Option<u64> {
+  if let .Some(v) = p { if (v >= 0) return .Some(@cast<u64>(v)) }
+  return .None
+}
+
+/// Puts `new` there, and gives back what was there.
+fn replaceBuffer(at: &mut Option<Buffer>, new: Option<Buffer>) -> Option<Buffer> { return replace(at, new) }
