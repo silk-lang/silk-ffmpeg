@@ -45,6 +45,7 @@ milestone of [ROADMAP.md](ROADMAP.md) cannot do without, then speed, then comfor
 | `mut_reload` | What is behind one `&mut` is loaded again after a store through another | speed | bit readers are copied to a local in hot loops |
 | `array_element` | A generic method whose parameter is an array by value is refused: `Vec<[32]u8>.pushRepeated` | bug | `ffv1/src/header.silk` has a struct around the array |
 | `const_rows` | A `const` array of rows is refused as a slice of rows, `&[[2]u8]`, with a message that names the same type twice | bug | the codes of SBR and PS in `av_aac` are two tables |
+| `wasm_pixel_loop` | Direct for wasm leaves a filter between eight rows scalar. It makes vectors of it on x86-64, and of the same filter along a row on both | speed | `_mixSamples` of `av_vp9` takes the most time of VP9 in the default module |
 | `inline_instance` | An `always_inline` function without type parameters stays a call: on Direct where an instance of a generic function of another module calls it, on Direct wasm where it is large or reads a table (320 values for all of a caller, `wasm_inline.silk`), on wasm with LLVM from every other module unless `-flto` is given | speed | such functions have a type that they do not need: `CabacDecoder.read` of `av_bits`, `edges.silk`, `filter.silk` and `idct.silk` of `av_h264`. The LLVM module of `apps/web` has `-flto` |
 
 ## 8. CPU target for one function
