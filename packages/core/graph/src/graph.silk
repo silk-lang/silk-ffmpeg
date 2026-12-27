@@ -1,0 +1,639 @@
+/*
+ * filter graphs
+ * Copyright (c) 2008 Vitor Sessak
+ * Copyright (c) 2007 Bobby Bingham
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+/*
+ * Copyright (c) 2008 Vitor Sessak
+ * Copyright (c) 2011 Stefano Sabatini
+ */
+
+// Port of libavfilter/avfiltergraph.c, avfilter.c, buffersrc.c and buffersink.c (FFmpeg 9.1): a graph, how it is set up and run, and its
+// ends. The notices have the same terms.
+import activation { activate, requestInput }
+import av_core {
+  isSome, allows, AlphaMode, AnyFilter, AudioFrame, ChannelLayout, ChromaLocation, Color, ColorRange, ColorSpace, ComponentSet, DICT_MULTIKEY,
+  Dictionary, Ending, Env, Error, Expression, ExpressionNames, Filter, FILTER_OWN_TIMELINE, FILTER_TIMELINE, FilterCreation, FilterDesc, FilterState, findFilter,
+  FormatKind, FormatQuery, Frame, FrameFilter, hasByte, isEndOfFile, isFullRangeYuv, isRegularYuv, Line, Link, MediaKind, MICROSECONDS, NO_TIME,
+  noMemory, parseOptionText, PIXEL_ALPHA, PIXEL_HARDWARE, PixelFormat, pixelInfo, Place, planeSizes, plus, Rational, rawTime, sameText, SampleFormat,
+  textFrom, VideoFrame
+}
+import links { Core, NO_LINK, Node, NodePads, SetUp }
+import negotiate { agree, Filters, Query }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { replace, take }
+
+/// What a sink takes. An empty list stands for everything.
+pub struct SinkFormats<'a> {
+  pub pixels: &'a [PixelFormat],
+  pub spaces: &'a [ColorSpace],
+  pub ranges: &'a [ColorRange],
+  pub alphas: &'a [AlphaMode],
+  pub locations: &'a [ChromaLocation],
+  pub samples: &'a [SampleFormat],
+  pub rates: &'a [u32],
+  pub layouts: &'a [ChannelLayout],
+}
+
+pub owned struct Allowed { pub kind: FormatKind, pub values: Vec<i32> }
+/// `BufferSourceContext`: where frames come into the graph.
+pub owned struct SourceEnd { pub format: Link, pub hasEnded: bool, pub last: i64, pub missed: u32 }
+/// `BufferSinkContext`: where they come out.
+pub owned struct SinkEnd {
+  pub allowed: Vec<Allowed>, pub layouts: Vec<ChannelLayout>, pub peeked: Option<Frame>
+}
+pub owned enum End { Filter(AnyFilter), Source(SourceEnd), Sink(SinkEnd) }
+
+/// The states of the filters.
+pub owned struct Ends {
+  pub alloc: SyncAllocRef,
+  pub sets: &'static [ComponentSet],
+  pub all: Vec<End>,
+  /// `scale_sws_opts` and `aresample_swr_opts`: options for the filters that a graph adds itself. The first ones also go to each `scale`.
+  pub scaleOptions: Vec<u8>,
+  pub resampleOptions: Vec<u8>,
+}
+
+/// What `run` did.
+pub enum Ran {
+  Worked,
+  /// `EAGAIN`: no filter has anything to do.
+  Idle,
+  /// `FFERROR_BUFFERSRC_EMPTY`: this source needs a frame.
+  Starved(u32),
+}
+
+/// What came out of a sink.
+pub owned enum Pulled {
+  Frame(Frame),
+  /// `EAGAIN`: the sources need more frames first.
+  Later,
+  Ended(Ending),
+}
+
+fn allow(q: &mut dyn FormatQuery, kind: FormatKind, v: i32) -> Result<void, Error> {
+  const values: [1]i32 = { v }
+  return q.allow(.Common, kind, values[..])
+}
+fn allowTwo(q: &mut dyn FormatQuery, kind: FormatKind, v: i32, w: i32) -> Result<void, Error> {
+  const values: [2]i32 = { v, w }
+  return q.allow(.Common, kind, values[..])
+}
+
+/// `query_formats` of buffersrc.c.
+fn sourceFormats(l: &Link, q: &mut dyn FormatQuery) -> Result<void, Error> {
+  if (l.kind == MediaKind.Audio) {
+    try allow(q, .Samples, @cast<i32>(l.sampleFormat))
+    try allow(q, .Rates, @cast<i32>(l.sampleRate))
+    const layouts: [1]ChannelLayout = { l.layout }
+    return q.allowLayouts(.Common, layouts[..])
+  }
+  try allow(q, .Pixels, @cast<i32>(l.pixelFormat))
+  const info = match pixelInfo(l.pixelFormat) { .Some(i) => i, .None => { return .Err(.InvalidArgument) }, }
+  // A matrix and a range only mean something for YUV.
+  if (isRegularYuv(l.pixelFormat)) {
+    try allow(q, .Spaces, @cast<i32>(@cast<u16>(l.color.space)))
+    const range = @cast<i32>(@cast<u16>(isFullRangeYuv(l.pixelFormat) ? ColorRange.Jpeg : l.color.range))
+    // Unknown can turn into limited without a conversion.
+    if (range == @cast<i32>(@cast<u16>(ColorRange.Unspecified))) try allowTwo(q, .Ranges, range, @cast<i32>(@cast<u16>(ColorRange.Mpeg)))
+    else try allow(q, .Ranges, range)
+  }
+  if ((info.flags & PIXEL_ALPHA) != 0) {
+    const mode = @cast<i32>(@cast<u16>(l.color.alpha))
+    if (l.color.alpha == AlphaMode.Unspecified) try allowTwo(q, .Alphas, mode, @cast<i32>(@cast<u16>(AlphaMode.Straight)))
+    else try allow(q, .Alphas, mode)
+  }
+  // Without a place there is nothing to convert from, so it is whatever the others want.
+  if ((info.log2ChromaWidth != 0 || info.log2ChromaHeight != 0) && l.color.location != ChromaLocation.Unspecified) {
+    try allow(q, .Locations, @cast<i32>(@cast<u16>(l.color.location)))
+  }
+  return .Ok()
+}
+
+impl Filters for Ends {
+  fn ask(self: &mut Self, node: u32, q: &mut dyn FormatQuery) -> Result<bool, Error> {
+    if let .Filter(f) = &mut self.all.asMutSlice()[node] {
+      return match f.get() {
+        .Frames(s) => s.formats(q),
+        .Active(s) => s.formats(q),
+      }
+    }
+    if let .Source(s) = &self.all.asSlice()[node] { try sourceFormats(&s.format, q) }
+    if let .Sink(s) = &self.all.asSlice()[node] {
+      for (var lAt: usize = 0; lAt < s.allowed.asSlice().len; lAt++) {
+        const l = &s.allowed.asSlice()[lAt]
+        try q.allow(.Common, l.kind, l.values.asSlice())
+      }
+      if (s.layouts.len() != 0) try q.allowLayouts(.Common, s.layouts.asSlice())
+    }
+    return .Ok(true)
+  }
+
+  fn addConverter(self: &mut Self, core: &mut Core, name: &'static [u8], count: u32) -> Result<u32, Error> {
+    const d = match findFilter(self.sets, name) { .Some(d) => d, .None => { return .Err(.InvalidArgument) }, }
+    var line = Line.new()
+    line.text("auto_")
+    line.text(name)
+    line.text("_")
+    line.number(count, 0)
+    var options = Dictionary.new()
+    if (!sameText(name, "premultiply_dynamic")) {
+      const text = sameText(name, "scale") ? self.scaleOptions.asSlice() : self.resampleOptions.asSlice()
+      try readOptions(self.alloc, d, text, &mut options)
+    }
+    return self.add(core, d, line.asBytes(), &mut options)
+  }
+}
+
+/// `ff_filter_opt_parse`: options as they stand behind the name of a filter.
+pub fn readOptions(a: SyncAllocRef, d: &FilterDesc, text: &[u8], out: &mut Dictionary) -> Result<void, Error> {
+  if (d.inOrder.len != 0) return parseOptionText(a, text, d.inOrder, out)
+  var names = Vec<&'static [u8]>.new(a.asAllocRef())
+  var before: &'static [u8] = {}
+  for (var oAt: usize = 0; oAt < d.options.len; oAt++) {
+    const o = &d.options[oAt]
+    // Several names of one value count once.
+    const field = o.field.len == 0 ? o.name : o.field
+    if (o.kind == .Constant || names.len() != 0 && sameText(field, before)) continue
+    before = field
+    _ = try (names.push(o.name) |> Result.mapErr(noMemory))
+  }
+  return parseOptionText(a, text, names.asSlice(), out)
+}
+
+/// The variables of the option `enable`.
+const TIMES: [4]&'static [u8] = { "t", "n", "w", "h" }
+const TIMELINE: ExpressionNames = { .constants = TIMES[..] }
+
+/// `av_dict_get` and removal of an option that every filter has.
+fn takeOption(a: SyncAllocRef, options: &mut Dictionary, name: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+  var last: Option<Vec<u8>> = .None
+  for (var i: usize = 0; i < options.len(); i++) {
+    const p = options.at(i)
+    if (sameText(p.key, name)) last = .Some(try textFrom(a, p.value))
+  }
+  if (isSome(&last)) try options.remove(a, name, 0)
+  return .Ok(last)
+}
+
+impl Ends {
+  fn push(self: &mut Self, core: &mut Core, name: &[u8], flags: u32, ins: Vec<MediaKind>, outs: Vec<MediaKind>, e: End) -> Result<u32, Error> {
+    var inputs = Vec<u32>.new(self.alloc.asAllocRef())
+    var outputs = Vec<u32>.new(self.alloc.asAllocRef())
+    _ = try (inputs.pushRepeated(NO_LINK, ins.len()) |> Result.mapErr(noMemory))
+    _ = try (outputs.pushRepeated(NO_LINK, outs.len()) |> Result.mapErr(noMemory))
+    const id = @cast<u32>(core.nodes.len())
+    _ = try (self.all.push(e) |> Result.mapErr(noMemory))
+    const n: Node = {
+      .name = try textFrom(self.alloc, name), .inputs = inputs, .outputs = outputs, .inputKinds = ins, .outputKinds = outs, .flags = flags,
+      .ready = 0, .enable = .None, .isDisabled = false,
+    }
+    _ = try (core.nodes.push(n) |> Result.mapErr(noMemory))
+    return .Ok(id)
+  }
+
+  /// `avfilter_graph_create_filter`.
+  pub fn add(self: &mut Self, core: &mut Core, d: &'static FilterDesc, name: &[u8], options: &mut Dictionary) -> Result<u32, Error> {
+    const enable = try takeOption(self.alloc, options, "enable")
+    // The number of threads never changes what comes out.
+    _ = try takeOption(self.alloc, options, "threads")
+    _ = try takeOption(self.alloc, options, "thread_type")
+    if (isSome(&enable) && (d.flags & (FILTER_TIMELINE | FILTER_OWN_TIMELINE)) == 0) return .Err(.PatchWelcome)
+    var ins = Vec<MediaKind>.new(self.alloc.asAllocRef())
+    var outs = Vec<MediaKind>.new(self.alloc.asAllocRef())
+    _ = try (ins.pushSlice(d.inputs) |> Result.mapErr(noMemory))
+    _ = try (outs.pushSlice(d.outputs) |> Result.mapErr(noMemory))
+    var c: FilterCreation = { .alloc = self.alloc, .options = options, .inputs = &mut ins, .outputs = &mut outs }
+    const state = try d.open(&mut c)
+    if (c.options.len() != 0) return .Err(.NoSuchOption)
+    const id = try self.push(core, name, d.flags, ins, outs, .Filter(state))
+    if let .Some(text) = enable {
+      const e = try Expression.parse(self.alloc, text.asSlice(), &TIMELINE)
+      core.nodes.asMutSlice()[id].enable = .Some(e)
+    }
+    return .Ok(id)
+  }
+}
+
+/// A graph of filters. First everything is added and connected, then `configure` once, and then frames go in and come out.
+pub owned struct Graph { _core: Core, _ends: Ends }
+
+impl Graph {
+  pub fn new(a: SyncAllocRef, sets: &'static [ComponentSet]) -> Self {
+    return {
+      ._core = Core.new(a),
+      ._ends = {
+        .alloc = a, .sets = sets, .all = Vec<End>.new(a.asAllocRef()), .scaleOptions = Vec<u8>.new(a.asAllocRef()), .resampleOptions = Vec<u8>.new(a.asAllocRef()),
+      },
+    }
+  }
+
+  pub fn _parts(self: &mut Self) -> GraphParts { return { &mut self._core, &mut self._ends } }
+
+  /// Options for the filters `scale` and `aresample` that `configure` puts between others: `scale_sws_opts` and `aresample_swr_opts`.
+  pub fn setConverterOptions(self: &mut Self, scale: &[u8], resample: &[u8]) -> Result<void, Error> {
+    self._ends.scaleOptions = try textFrom(self._ends.alloc, scale)
+    self._ends.resampleOptions = try textFrom(self._ends.alloc, resample)
+    return .Ok()
+  }
+
+  /// `buffer` and `abuffer`: the frames that `push` gives have the format, the size and the unit of time of `format`.
+  pub fn addSource(self: &mut Self, name: &[u8], format: &Link) -> Result<u32, Error> {
+    if (format.kind == MediaKind.Video) {
+      const info = match pixelInfo(format.pixelFormat) { .Some(i) => i, .None => { return .Err(.InvalidArgument) }, }
+      if ((info.flags & PIXEL_HARDWARE) != 0 || format.width == 0 || format.height == 0) return .Err(.InvalidArgument)
+    } else if (format.kind != MediaKind.Audio || format.sampleFormat == SampleFormat.None || format.sampleRate == 0 || format.sampleRate > 0x7FFFFFFF || format.layout.channels == 0) {
+      return .Err(.InvalidArgument)
+    }
+    if (format.timeUnit.num <= 0 || format.timeUnit.den <= 0) return .Err(.InvalidArgument)
+    var outs = Vec<MediaKind>.new(self._ends.alloc.asAllocRef())
+    _ = try (outs.push(format.kind) |> Result.mapErr(noMemory))
+    return self._ends.push(&mut self._core, name, 0, Vec<MediaKind>.new(self._ends.alloc.asAllocRef()), outs, .Source({ .format = *format, .hasEnded = false, .last = 0, .missed = 0 }))
+  }
+
+  /// `buffersink` and `abuffersink`.
+  pub fn addSink(self: &mut Self, name: &[u8], kind: MediaKind, takes: &SinkFormats) -> Result<u32, Error> {
+    const a = self._ends.alloc
+    var s: SinkEnd = {
+      .allowed = Vec<Allowed>.new(a.asAllocRef()), .layouts = Vec<ChannelLayout>.new(a.asAllocRef()), .peeked = .None
+    }
+    for (var vAt: usize = 0; vAt < takes.pixels.len; vAt++) {
+      const v = takes.pixels[vAt]
+      try s.allow(a, .Pixels, @cast<i32>(v))
+    }
+    for (var vAt: usize = 0; vAt < takes.spaces.len; vAt++) {
+      const v = takes.spaces[vAt]
+      try s.allow(a, .Spaces, @cast<i32>(@cast<u16>(v)))
+    }
+    for (var vAt: usize = 0; vAt < takes.ranges.len; vAt++) {
+      const v = takes.ranges[vAt]
+      try s.allow(a, .Ranges, @cast<i32>(@cast<u16>(v)))
+    }
+    for (var vAt: usize = 0; vAt < takes.alphas.len; vAt++) {
+      const v = takes.alphas[vAt]
+      try s.allow(a, .Alphas, @cast<i32>(@cast<u16>(v)))
+    }
+    for (var vAt: usize = 0; vAt < takes.locations.len; vAt++) {
+      const v = takes.locations[vAt]
+      try s.allow(a, .Locations, @cast<i32>(@cast<u16>(v)))
+    }
+    for (var vAt: usize = 0; vAt < takes.samples.len; vAt++) {
+      const v = takes.samples[vAt]
+      try s.allow(a, .Samples, @cast<i32>(v))
+    }
+    for (var vAt: usize = 0; vAt < takes.rates.len; vAt++) {
+      const v = takes.rates[vAt]
+      try s.allow(a, .Rates, @cast<i32>(v))
+    }
+    _ = try (s.layouts.pushSlice(takes.layouts) |> Result.mapErr(noMemory))
+    var ins = Vec<MediaKind>.new(a.asAllocRef())
+    _ = try (ins.push(kind) |> Result.mapErr(noMemory))
+    return self._ends.push(&mut self._core, name, 0, ins, Vec<MediaKind>.new(a.asAllocRef()), .Sink(s))
+  }
+
+  /// A filter with its options. An option that it does not have is an error.
+  pub fn addFilter(self: &mut Self, d: &'static FilterDesc, name: &[u8], options: &mut Dictionary) -> Result<u32, Error> {
+    return self._ends.add(&mut self._core, d, name, options)
+  }
+
+  /// `avfilter_link`: output `sourcePad` of one filter goes to input `targetPad` of another.
+  pub fn connect(self: &mut Self, source: u32, sourcePad: u32, target: u32, targetPad: u32) -> Result<void, Error> {
+    _ = try self._core.connect(source, sourcePad, target, targetPad)
+    return .Ok()
+  }
+
+  /// `avfilter_graph_get_filter`.
+  pub fn find(self: &Self, name: &[u8]) -> Option<u32> {
+    for (var i: u32 = 0; i < self._core.nodes.len(); i++) {
+      if (sameText(self._core.nodes.asSlice()[i].name.asSlice(), name)) return .Some(i)
+    }
+    return .None
+  }
+  /// `find` gives names a number, and these say what is there: in a graph from a text, or after `configure` with the filters that it added.
+  pub fn filterCount(self: &Self) -> u32 { return @cast<u32>(self._core.nodes.len()) }
+  pub fn nameOf(self: &Self, node: u32) -> &[u8] { return self._core.nodes.asSlice()[node].name.asSlice() }
+
+  pub fn outputCount(self: &Self, node: u32) -> u32 { return @cast<u32>(self._core.nodes.asSlice()[node].outputs.len()) }
+  /// The filter behind output `pad`.
+  pub fn targetOf(self: &Self, node: u32, pad: u32) -> u32 {
+    return self._core.links.asSlice()[self._core.nodes.asSlice()[node].outputs.asSlice()[pad]].target
+  }
+
+  /// `avfilter_graph_config`: all formats are agreed on, and all filters know their sizes and units.
+  pub fn configure(self: &mut Self, env: &Env) -> Result<void, Error> {
+    for (var nAt: usize = 0; nAt < self._core.nodes.asSlice().len; nAt++) {
+      const n = &self._core.nodes.asSlice()[nAt]
+      for (var lAt: usize = 0; lAt < n.inputs.asSlice().len; lAt++) {
+        const l = n.inputs.asSlice()[lAt]
+        if (l == NO_LINK) return .Err(.InvalidArgument)
+      }
+      for (var lAt: usize = 0; lAt < n.outputs.asSlice().len; lAt++) {
+        const l = n.outputs.asSlice()[lAt]
+        if (l == NO_LINK) return .Err(.InvalidArgument)
+      }
+    }
+    try agree(&mut self._core, &mut self._ends)
+    for (var i: u32 = 0; i < self._core.nodes.len(); i++) {
+      if (self._core.nodes.asSlice()[i].outputs.len() == 0) try self.setUp(env, i)
+    }
+    for (var lAt: usize = 0; lAt < self._core.links.asSlice().len; lAt++) {
+      const l = &self._core.links.asSlice()[lAt]
+      // A circle of filters, which C only finds when nothing comes out.
+      if (l.setUp != SetUp.Done) return .Err(.InvalidArgument)
+      if (l.link.kind == MediaKind.Video) _ = try planeSizes(l.link.pixelFormat, l.link.width, l.link.height)
+    }
+    return self._core.collectEnds()
+  }
+
+  /// `ff_filter_config_links`: the inputs of a filter, after everything in front of it.
+  fn setUp(self: &mut Self, env: &Env, node: u32) -> Result<void, Error> {
+    for (var i: usize = 0; i < self._core.nodes.asSlice()[node].inputs.len(); i++) {
+      const link = self._core.nodes.asSlice()[node].inputs.asSlice()[i]
+      const l = &mut self._core.links.asMutSlice()[link]
+      l.now = NO_TIME
+      l.nowMicros = NO_TIME
+      if (l.setUp == SetUp.Done) continue
+      if (l.setUp == SetUp.Running) return .Err(.InvalidArgument)
+      l.setUp = .Running
+      const source = l.source
+      const pad = l.sourcePad
+      const kind = l.link.kind
+      try self.setUp(env, source)
+
+      const first: Option<Link> = self._core.nodes.asSlice()[source].inputs.len() == 0 ? .None : .Some(self._core.links.asSlice()[self._core.nodes.asSlice()[source].inputs.asSlice()[0]].link)
+      if let .Some(f) = first {
+        const k = &mut self._core.links.asMutSlice()[link].link
+        k.timeUnit = f.timeUnit
+      }
+      if let .Some(f) = first {
+        if (kind == MediaKind.Video) {
+          const k = &mut self._core.links.asMutSlice()[link].link
+          k.sampleAspect = f.sampleAspect
+          k.frameRate = f.frameRate
+          k.width = f.width
+          k.height = f.height
+        }
+      }
+      if let .Source(s) = &mut self._ends.all.asMutSlice()[source] {
+        const k = &mut self._core.links.asMutSlice()[link].link
+        k.width = s.format.width
+        k.height = s.format.height
+        k.sampleAspect = s.format.sampleAspect
+        k.timeUnit = s.format.timeUnit
+        k.frameRate = s.format.frameRate
+        if (s.format.layout.order == .Unspecified) s.format.layout = k.layout
+      }
+      try self.configureFilter(env, source, pad)
+
+      const k = &mut self._core.links.asMutSlice()[link].link
+      if (k.kind == MediaKind.Video) {
+        if (isUnset(k.timeUnit)) k.timeUnit = MICROSECONDS
+        // Behind a filter with sound at its first input the ratio stays unknown.
+        if (isUnset(k.sampleAspect) && !isSome(&first)) k.sampleAspect = { 1, 1 }
+        if (k.width == 0 || k.height == 0) return .Err(.InvalidArgument)
+      } else if (isUnset(k.timeUnit)) k.timeUnit = { 1, @cast<i32>(k.sampleRate) }
+      const done = &mut self._core.links.asMutSlice()[link]
+      done.fixed = done.link
+      done.setUp = .Done
+    }
+    return self._core.nodes.asSlice()[node].outputs.len() == 0 ? self.configureFilter(env, node, 0) : .Ok()
+  }
+
+  fn configureFilter(self: &mut Self, env: &Env, node: u32, pad: u32) -> Result<void, Error> {
+    if let .Filter(f) = &mut self._ends.all.asMutSlice()[node] {
+      var links: NodePads = { &mut self._core, node, false }
+      return match f.get() {
+        .Frames(s) => s.configure(env, pad, &mut links),
+        .Active(s) => s.configure(env, pad, &mut links),
+      }
+    }
+    return .Ok()
+  }
+
+  /// What comes out of the filter in front of a sink, once the graph is configured.
+  pub fn sinkFormat(self: &Self, sink: u32) -> &Link {
+    return &self._core.links.asSlice()[self._core.nodes.asSlice()[sink].inputs.asSlice()[0]].link
+  }
+  /// What goes from output `pad` of a filter to the next.
+  pub fn formatOf(self: &Self, node: u32, pad: u32) -> &Link {
+    return &self._core.links.asSlice()[self._core.nodes.asSlice()[node].outputs.asSlice()[pad]].link
+  }
+
+  /// `av_buffersink_set_frame_size`: each frame of this sink has so many samples, except for the last. For encoders that need it.
+  pub fn setFrameSize(self: &mut Self, sink: u32, samples: u32) {
+    const link = self._core.nodes.asSlice()[sink].inputs.asSlice()[0]
+    self._core.links.asMutSlice()[link].link.leastSamples = samples
+    self._core.links.asMutSlice()[link].link.mostSamples = samples
+  }
+
+  /// `ff_filter_graph_run_once`: lets the filter work that has the most reason to.
+  pub fn run(self: &mut Self, env: &Env) -> Result<Ran, Error> {
+    var best: u32 = 0
+    for (var i: u32 = 1; i < self._core.nodes.len(); i++) {
+      if (self._core.nodes.asSlice()[i].ready > self._core.nodes.asSlice()[best].ready) best = i
+    }
+    if (self._core.nodes.len() == 0 || self._core.nodes.asSlice()[best].ready == 0) return .Ok(.Idle)
+    self._core.nodes.asMutSlice()[best].ready = 0
+    if let .Filter(f) = &mut self._ends.all.asMutSlice()[best] {
+      match f.get() {
+        .Frames(s) => { try activate(env, &mut self._core, *s, best) },
+        .Active(s) => {
+          var pads: NodePads = { &mut self._core, best, false }
+          try s.activate(env, &mut pads)
+        },
+      }
+      return .Ok(.Worked)
+    }
+    if let .Source(s) = &mut self._ends.all.asMutSlice()[best] {
+      const link = self._core.nodes.asSlice()[best].outputs.asSlice()[0]
+      if (!s.hasEnded && isSome(&self._core.links.asSlice()[link].ended)) {
+        s.hasEnded = true
+        return .Ok(.Worked)
+      }
+      if (s.hasEnded) {
+        self._core.endLink(link, .EndOfFile, s.last)
+        return .Ok(.Worked)
+      }
+      s.missed++
+      return .Ok(.Starved(best))
+    }
+    return .Ok(.Worked)
+  }
+
+  /// `push_frame`: until no filter has anything to do.
+  fn runAll(self: &mut Self, env: &Env) -> Result<void, Error> {
+    while (true) {
+      if (isIdle(try self.run(env))) return .Ok()
+    }
+    return .Ok()
+  }
+
+  /// `av_buffersrc_add_frame_flags` with `AV_BUFFERSRC_FLAG_PUSH`: gives a frame to a source and lets everything run that can. Returns
+  /// false when the graph wants no more frames from this source.
+  pub fn push(self: &mut Self, env: &Env, source: u32, frame: Frame) -> Result<bool, Error> {
+    var f = frame
+    const link = self._core.nodes.asSlice()[source].outputs.asSlice()[0]
+    const to = self._core.links.asSlice()[link].link
+    if let .Source(s) = &mut self._ends.all.asMutSlice()[source] {
+      s.missed = 0
+      if (s.hasEnded) return .Ok(false)
+      if let .Audio(a) = &mut f {
+        s.last = plus(rawTime(a.pts), a.duration)
+        if (a.layout.order == .Unspecified && a.layout.channels == s.format.layout.channels) a.layout = s.format.layout
+        if (a.format != s.format.sampleFormat || a.sampleRate != s.format.sampleRate || !a.layout.isSame(s.format.layout)) return .Err(.InvalidArgument)
+      }
+      if let .Video(v) = &mut f {
+        s.last = plus(rawTime(v.pts), v.duration)
+        if (v.color.space == ColorSpace.Unspecified) v.color.space = to.color.space
+        if (v.color.range == ColorRange.Unspecified) v.color.range = to.color.range
+        if (v.color.alpha == AlphaMode.Unspecified) v.color.alpha = to.color.alpha
+        if (v.color.location == ChromaLocation.Unspecified) v.color.location = to.color.location
+      }
+    } else return .Err(.InvalidArgument)
+    try self._core.send(link, f)
+    if let .Err(e) = self.runAll(env) { return isEndOfFile(e) ? .Ok(false) : .Err(e) }
+    return .Ok(true)
+  }
+
+  /// `av_buffersrc_close`. Without a time the end is that of the last frame.
+  pub fn close(self: &mut Self, env: &Env, source: u32, at: Option<i64>) -> Result<void, Error> {
+    const link = self._core.nodes.asSlice()[source].outputs.asSlice()[0]
+    if let .Source(s) = &mut self._ends.all.asMutSlice()[source] {
+      s.missed = 0
+      s.hasEnded = true
+      self._core.endLink(link, .EndOfFile, at |> Option.unwrapOr(s.last))
+    } else return .Err(.InvalidArgument)
+    return self.runAll(env)
+  }
+
+  /// `av_buffersrc_get_nb_failed_requests`: how often a filter wanted a frame of this source since the last one.
+  pub fn missedFrames(self: &Self, source: u32) -> u32 {
+    return match &self._ends.all.asSlice()[source] {
+      .Source(s) => s.missed,
+      _ => 0,
+    }
+  }
+  /// `av_buffersrc_get_status`: nobody wants more frames of this source.
+  pub fn isClosed(self: &Self, source: u32) -> bool {
+    const ended = isSome(&self._core.links.asSlice()[self._core.nodes.asSlice()[source].outputs.asSlice()[0]].ended)
+    return match &self._ends.all.asSlice()[source] {
+      .Source(s) => s.hasEnded || ended,
+      _ => true,
+    }
+  }
+
+  /// `av_buffersink_get_frame_flags`: the next frame of a sink. With `mayRun` the filters work until there is one or the sources are empty.
+  pub fn pull(self: &mut Self, env: &Env, sink: u32, mayRun: bool) -> Result<Pulled, Error> {
+    if let .Sink(s) = &mut self._ends.all.asMutSlice()[sink] {
+      if let .Some(f) = take(&mut s.peeked) { return .Ok(.Frame(f)) }
+    } else return .Err(.InvalidArgument)
+    const link = self._core.nodes.asSlice()[sink].inputs.asSlice()[0]
+    var isStarved = false
+    while (true) {
+      const samples = self._core.links.asSlice()[link].link.leastSamples
+      const got = samples != 0 ? try self._core.takeSamples(link, samples, samples) : self._core.takeFrame(link)
+      if let .Some(f) = got { return .Ok(.Frame(f)) }
+      if let .Some(e) = self._core.endOf(link) { return .Ok(.Ended(e)) }
+      if (!mayRun) return .Ok(.Later)
+      if (!self._core.links.asSlice()[link].isWanted) {
+        self._core.askLink(link)
+        continue
+      }
+      const ran = match self.run(env) {
+        .Ok(r) => r,
+        // A filter that has had enough says so with this error, and then no more comes out of the graph now.
+        .Err(e) => { return isEndOfFile(e) ? .Ok(.Ended({ e, .None })) : .Err(e) },
+      }
+      match ran {
+        .Worked => {},
+        .Starved(_) => { isStarved = true },
+        .Idle => {
+          if (isStarved) return .Ok(.Later)
+          self._core.askLink(link)
+        },
+      }
+    }
+    return .Ok(.Later)
+  }
+
+  /// `avfilter_graph_request_oldest`: lets the filters work until the sink that is furthest behind has a frame. True when it has one, false
+  /// when the sources need more frames first, and `None` when all sinks have ended.
+  pub fn requestOldest(self: &mut Self, env: &Env) -> Result<Option<bool>, Error> {
+    while (self._core.oldest.len() != 0) {
+      const link = self._core.oldest.asSlice()[0]
+      const node = self._core.links.asSlice()[link].target
+      var hasEnded = false
+      if let .Sink(_) = &self._ends.all.asSlice()[node] {
+        const got = try self.pull(env, node, true)
+        if let .Ended(e) = &got {
+          if (!isEndOfFile(e.reason)) return .Err(e.reason)
+          hasEnded = true
+        } else {
+          var isThere = false
+          if let .Frame(f) = got {
+            isThere = true
+            if let .Sink(s) = &mut self._ends.all.asMutSlice()[node] { s.peeked = .Some(f) }
+          }
+          return .Ok(.Some(isThere))
+        }
+      } else if let .Some(reason) = requestInput(&mut self._core, link) {
+        if (!isEndOfFile(reason)) return .Err(reason)
+        hasEnded = true
+      }
+      if (hasEnded) {
+        self._core.forget(link)
+        continue
+      }
+      // A filter without outputs that is no sink: until it has got one frame.
+      const before = self._core.links.asSlice()[link].framesOut
+      while (self._core.links.asSlice()[link].framesOut == before) {
+        if (!isIdle(try self.run(env))) continue
+        const l = &self._core.links.asSlice()[link]
+        if (l.isWanted || l.isBlocked || isSome(&l.ended)) return .Ok(.Some(false))
+        _ = requestInput(&mut self._core, link)
+      }
+      return .Ok(.Some(true))
+    }
+    return .Ok(.None)
+  }
+}
+
+/// For `parse`, which works with the parts of a graph.
+pub struct GraphParts<'a> { pub core: &'a mut Core, pub ends: &'a mut Ends }
+
+impl SinkEnd {
+  fn allow(self: &mut Self, a: SyncAllocRef, kind: FormatKind, v: i32) -> Result<void, Error> {
+    const n = self.allowed.len()
+    if (n == 0 || self.allowed.asSlice()[n - 1].kind != kind) _ = try (self.allowed.push({ .kind = kind, .values = Vec<i32>.new(a.asAllocRef()) }) |> Result.mapErr(noMemory))
+    const last = self.allowed.len() - 1
+    _ = try (self.allowed.asMutSlice()[last].values.push(v) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+}
+
+fn isIdle(r: Ran) -> bool {
+  return match r {
+    .Idle => true,
+    _ => false,
+  }
+}
+
+fn isUnset(r: Rational) -> bool { return r.num == 0 && r.den == 0 }

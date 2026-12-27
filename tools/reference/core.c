@@ -137,11 +137,26 @@ static uint64_t structs(void)
   return mixed(sum, &mix, sizeof(mix));
 }
 
+// What is lost between pixel formats, and which of two is better, as in packages/core/base/src/pixel_choice.silk.
+static uint64_t choices(void)
+{
+  uint64_t sum = 0;
+  for (int to = 0; to < 270; to++)
+    for (int from = 0; from < 270; from++)
+    for (int k = 0; k < 2; k++) {
+    int loss = av_get_pix_fmt_loss(to, from, k);
+    sum = sum * 31 + (loss < 0 ? 4095 : loss);
+    sum = sum * 31 + av_find_best_pix_fmt_of_2(to, (to * 7 + from) % 270, from, k, NULL);
+  }
+  return sum;
+}
+
 int main(void)
 {
   printf("math    %" PRIu64 "\n", math());
   printf("images  %" PRIu64 "\n", images());
   printf("numbers %" PRIu64 "\n", numbers());
   printf("structs %" PRIu64 "\n", structs());
+  printf("choices %" PRIu64 "\n", choices());
   return 0;
 }

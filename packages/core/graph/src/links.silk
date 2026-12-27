@@ -1,0 +1,553 @@
+/*
+ * filter layer
+ * Copyright (c) 2007 Bobby Bingham
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+/*
+ * Generic frame queue
+ * Copyright (c) 2016 Nicolas George
+ */
+
+// Port of libavfilter/avfilter.c and framequeue.c (FFmpeg 9.1): the links between filters, and what filters do with them. The two notices
+// have the same terms.
+import av_core {
+  isSome, AudioFrame, bytesPerSample, Dictionary, dropSamples, Ending, Env, Error, Expression, Fifo, FILTER_ANY_FORMAT, FILTER_ANY_SIZE, FilterSetup,
+  Frame, isPlanar, Link, MediaKind, MICROSECONDS, NO_TIME, noMemory, Pads, plus, Rational, rawTime, scaledTime, someTime
+}
+import formats { KINDS, NO_LIST }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+
+/// No link at a pad yet.
+pub const NO_LINK: u32 = 0xFFFFFFFF
+
+/// `ff_filter_set_ready`: the filter with the highest number is next.
+pub const READY_FRAME: u32 = 300
+pub const READY_STATUS: u32 = 200
+pub const READY_ASKED: u32 = 100
+
+pub enum SetUp { No, Running, Done }
+
+pub owned struct LinkState {
+  pub link: Link,
+  /// The filter in front and its pad, and the filter behind.
+  pub source: u32,
+  pub sourcePad: u32,
+  pub target: u32,
+  pub targetPad: u32,
+  /// `incfg` and `outcfg`: what the filter in front can give, and what the one behind can take. `NO_LIST` while it has not said so.
+  pub offers: [KINDS]u32,
+  pub takes: [KINDS]u32,
+  /// Whether the format has been chosen, and whether both filters have been set up.
+  pub hasFormat: bool,
+  pub setUp: SetUp,
+  /// `cfg_w`, `cfg_h` and `cfg_format`: what frames must have, even if a filter changes the link later.
+  pub fixed: Link,
+
+  queue: Fifo<Frame>,
+  queuedSamples: u64,
+  /// The start of the first frame is gone, and then it is never given as it is.
+  isCut: bool,
+  /// `status_in` and `status_out`: that no more frames come, as the filter in front has said, and as the one behind knows already.
+  pub ended: Option<Error>,
+  pub endedAt: i64,
+  pub known: Option<Error>,
+  /// `frame_wanted_out` and `frame_blocked_in`.
+  pub isWanted: bool,
+  pub isBlocked: bool,
+  pub now: i64,
+  /// The same in microseconds. `requestOldest` goes by it.
+  pub nowMicros: i64,
+  pub framesIn: u64,
+  pub framesOut: u64,
+  pub samplesIn: u64,
+  pub samplesOut: u64,
+  /// The place in `Core.oldest`, or -1.
+  age: i32,
+}
+
+pub owned struct Node {
+  pub name: Vec<u8>,
+  /// The links at the pads.
+  pub inputs: Vec<u32>,
+  pub outputs: Vec<u32>,
+  pub inputKinds: Vec<MediaKind>,
+  pub outputKinds: Vec<MediaKind>,
+  /// `FILTER_*` bits.
+  pub flags: u32,
+  pub ready: u32,
+  pub enable: Option<Expression>,
+  pub isDisabled: bool,
+}
+
+/// Everything about a graph but the states of its filters, so that a filter can work with it while it is borrowed itself.
+pub owned struct Core {
+  pub alloc: SyncAllocRef,
+  pub nodes: Vec<Node>,
+  pub links: Vec<LinkState>,
+  /// A heap of the links into filters without outputs, the one with the earliest time first.
+  pub oldest: Vec<u32>,
+}
+
+pub fn samplesOf(f: &Frame) -> u32 {
+  return match f {
+    .Audio(s) => s.samples,
+    _ => 0,
+  }
+}
+
+/// `av_samples_copy`: `count` samples of each channel.
+fn copySamples(to: &mut [u8], toPlane: usize, at: usize, from: &AudioFrame, count: usize) {
+  const step: usize = bytesPerSample(from.format) * (isPlanar(from.format) ? 1 : from.layout.channels)
+  for (var p: u32 = 0; p < from.planeCount(); p++) {
+    const out = to[p * toPlane..][at * step..][..count * step]
+    const row = from.plane(p)
+    for (var i: usize = 0; i < out.len; i++) out[i] = row[i]
+  }
+}
+
+impl Core {
+  pub fn new(a: SyncAllocRef) -> Self {
+    return {
+      .alloc = a, .nodes = Vec<Node>.new(a.asAllocRef()), .links = Vec<LinkState>.new(a.asAllocRef()), .oldest = Vec<u32>.new(a.asAllocRef())
+    }
+  }
+
+  pub fn wake(self: &mut Self, node: u32, ready: u32) {
+    const n = &mut self.nodes.asMutSlice()[node]
+    if (ready > n.ready) n.ready = ready
+  }
+
+  /// `avfilter_link`.
+  pub fn connect(self: &mut Self, source: u32, sourcePad: u32, target: u32, targetPad: u32) -> Result<u32, Error> {
+    if (source >= self.nodes.len() || target >= self.nodes.len()) return .Err(.InvalidArgument)
+    const kind = match self.nodes.asSlice()[source].outputKinds.get(sourcePad) { .Some(k) => *k, .None => { return .Err(.InvalidArgument) }, }
+    const other = match self.nodes.asSlice()[target].inputKinds.get(targetPad) { .Some(k) => *k, .None => { return .Err(.InvalidArgument) }, }
+    if (kind != other || self.nodes.asSlice()[source].outputs.asSlice()[sourcePad] != NO_LINK || self.nodes.asSlice()[target].inputs.asSlice()[targetPad] != NO_LINK) return .Err(.InvalidArgument)
+    const id = @cast<u32>(self.links.len())
+    var none: [KINDS]u32 = {}
+    for (var i: usize = 0; i < KINDS; i++) none[i] = NO_LIST
+    _ = try (self.links.push({
+      .link = Link.new(kind), .source = source, .sourcePad = sourcePad, .target = target, .targetPad = targetPad, .offers = none, .takes = none,
+      .hasFormat = false, .setUp = .No, .fixed = Link.new(kind), .queue = Fifo<Frame>.new(self.alloc), .queuedSamples = 0, .isCut = false, .ended = .None, .endedAt = NO_TIME,
+      .known = .None, .isWanted = false, .isBlocked = false, .now = NO_TIME, .nowMicros = NO_TIME, .framesIn = 0, .framesOut = 0, .samplesIn = 0,
+      .samplesOut = 0, .age = -1,
+    }) |> Result.mapErr(noMemory))
+    self.nodes.asMutSlice()[source].outputs.asMutSlice()[sourcePad] = id
+    self.nodes.asMutSlice()[target].inputs.asMutSlice()[targetPad] = id
+    return .Ok(id)
+  }
+
+  /// `graph_config_pointers`.
+  pub fn collectEnds(self: &mut Self) -> Result<void, Error> {
+    self.oldest.clear()
+    for (var i: usize = 0; i < self.links.len(); i++) self.links.asMutSlice()[i].age = -1
+    for (var i: usize = 0; i < self.nodes.len(); i++) {
+      const n = &self.nodes.asSlice()[i]
+      if (n.outputs.len() != 0) continue
+      for (var lAt: usize = 0; lAt < n.inputs.asSlice().len; lAt++) {
+        const l = n.inputs.asSlice()[lAt]
+        self.links.asMutSlice()[l].age = @cast<i32>(@cast<u32>(self.oldest.len()))
+        _ = try (self.oldest.push(l) |> Result.mapErr(noMemory))
+      }
+    }
+    return .Ok()
+  }
+
+  fn put(self: &mut Self, at: usize, link: u32) {
+    self.oldest.asMutSlice()[at] = link
+    self.links.asMutSlice()[link].age = @cast<i32>(@cast<u32>(at))
+  }
+  fn micros(self: &Self, at: usize) -> i64 { return self.links.asSlice()[self.oldest.asSlice()[at]].nowMicros }
+
+  fn moveUp(self: &mut Self, link: u32, from: usize) {
+    const mine = self.links.asSlice()[link].nowMicros
+    var at = from
+    while (at != 0) {
+      const parent = (at - 1) >> 1
+      if (self.micros(parent) >= mine) break
+      const other = self.oldest.asSlice()[parent]
+      self.put(at, other)
+      at = parent
+    }
+    self.put(at, link)
+  }
+  fn moveDown(self: &mut Self, link: u32, from: usize) {
+    const mine = self.links.asSlice()[link].nowMicros
+    const count = self.oldest.len()
+    var at = from
+    while (2 * at + 1 < count) {
+      var child = 2 * at + 1
+      if (child + 1 < count && self.micros(child + 1) < self.micros(child)) child++
+      if (mine < self.micros(child)) break
+      const other = self.oldest.asSlice()[child]
+      self.put(at, other)
+      at = child
+    }
+    self.put(at, link)
+  }
+  /// Takes the link of a sink out of the heap. While its last frames came it can have moved from the top.
+  pub fn forget(self: &mut Self, link: u32) {
+    const at = self.links.asSlice()[link].age
+    const last = self.oldest.pop() |> Option.unwrapOr(link)
+    if (at >= 0 && @cast<usize>(at) < self.oldest.len()) self.moveDown(last, @cast<usize>(at))
+    self.links.asMutSlice()[link].age = -1
+  }
+
+  /// `update_link_current_pts`.
+  fn reach(self: &mut Self, link: u32, at: i64) {
+    if (at == NO_TIME) return
+    const l = &mut self.links.asMutSlice()[link]
+    l.now = at
+    l.nowMicros = scaledTime(at, l.link.timeUnit, MICROSECONDS)
+    const before = l.age
+    if (before < 0) return
+    self.moveUp(link, @cast<usize>(before))
+    const age = self.links.asSlice()[link].age
+    self.moveDown(link, @cast<usize>(age))
+  }
+
+  /// `filter_unblock`.
+  fn unblock(self: &mut Self, node: u32) {
+    for (var i: usize = 0; i < self.nodes.asSlice()[node].outputs.len(); i++) self.links.asMutSlice()[self.nodes.asSlice()[node].outputs.asSlice()[i]].isBlocked = false
+  }
+
+  /// `ff_avfilter_link_set_in_status`: no more frames come through this link.
+  pub fn endLink(self: &mut Self, link: u32, reason: Error, at: i64) {
+    const l = &mut self.links.asMutSlice()[link]
+    if (isSome(&l.ended)) return
+    l.ended = .Some(reason)
+    l.endedAt = at
+    l.isWanted = false
+    l.isBlocked = false
+    const target = l.target
+    self.unblock(target)
+    self.wake(target, READY_STATUS)
+  }
+
+  /// `link_set_out_status`: the filter behind knows it, or it does not want any more.
+  pub fn acknowledge(self: &mut Self, link: u32, reason: Error, at: i64) {
+    self.links.asMutSlice()[link].known = .Some(reason)
+    self.reach(link, at)
+    const l = &self.links.asSlice()[link]
+    const target = l.target
+    const source = l.source
+    self.unblock(target)
+    self.wake(source, READY_STATUS)
+  }
+
+  /// `ff_inlink_set_status`.
+  pub fn refuseLink(self: &mut Self, link: u32, reason: Error) {
+    const l = &mut self.links.asMutSlice()[link]
+    if (isSome(&l.known)) return
+    l.isWanted = false
+    l.isBlocked = false
+    self.acknowledge(link, reason, NO_TIME)
+    const k = &mut self.links.asMutSlice()[link]
+    k.queue.clear()
+    k.queuedSamples = 0
+    if (!isSome(&k.ended)) k.ended = .Some(reason)
+  }
+
+  /// `ff_inlink_request_frame`.
+  pub fn askLink(self: &mut Self, link: u32) {
+    const l = &mut self.links.asMutSlice()[link]
+    l.isWanted = true
+    const source = l.source
+    self.wake(source, READY_ASKED)
+  }
+
+  /// `ff_filter_frame`.
+  pub fn send(self: &mut Self, link: u32, frame: Frame) -> Result<void, Error> {
+    var f = frame
+    const l = &mut self.links.asMutSlice()[link]
+    const target = l.target
+    const flags = self.nodes.asSlice()[target].flags
+    if let .Video(v) = &f {
+      const sameSize = v.width == l.fixed.width && v.height == l.fixed.height
+      if (v.format != l.fixed.pixelFormat && (flags & FILTER_ANY_FORMAT) == 0 || !sameSize && (flags & FILTER_ANY_SIZE) == 0) return .Err(.InvalidArgument)
+    }
+    if let .Audio(s) = &mut f {
+      if (s.format != l.link.sampleFormat || !s.layout.isSame(l.link.layout) || s.sampleRate != l.link.sampleRate) return .Err(.PatchWelcome)
+      s.duration = scaledTime(s.samples, { 1, @cast<i32>(s.sampleRate) }, l.link.timeUnit)
+    }
+    if (f.kind() != l.link.kind) return .Err(.InvalidArgument)
+    const samples = samplesOf(&f)
+    l.isBlocked = false
+    l.isWanted = false
+    l.framesIn++
+    l.samplesIn += samples
+    l.queuedSamples += samples
+    const added = l.queue.push(f)
+    self.unblock(target)
+    try added
+    self.wake(target, READY_FRAME)
+    return .Ok()
+  }
+
+  pub fn queued(self: &Self, link: u32) -> u32 { return @cast<u32>(self.links.asSlice()[link].queue.len()) }
+  pub fn queuedSamples(self: &Self, link: u32) -> u64 { return self.links.asSlice()[link].queuedSamples }
+  pub fn peek(self: &Self, link: u32, at: u32) -> Option<&Frame> { return self.links.asSlice()[link].queue.at(at) }
+
+  fn popFrame(self: &mut Self, link: u32) -> Option<Frame> {
+    const l = &mut self.links.asMutSlice()[link]
+    const f = match l.queue.pop() { .Some(f) => f, .None => { return .None }, }
+    l.queuedSamples -= samplesOf(&f)
+    l.isCut = false
+    return .Some(f)
+  }
+
+  /// `evaluate_timeline_at_frame`.
+  pub fn isEnabledAt(self: &mut Self, link: u32, pts: Option<i64>) -> bool {
+    const l = &self.links.asSlice()[link]
+    const unit = l.link.timeUnit
+    const t = match pts {
+      .Some(v) => @cast<f64>(v) * (@cast<f64>(unit.num) / @cast<f64>(unit.den)),
+      .None => 0.0 / 0.0,
+    }
+    const values: [4]f64 = {
+      t, @cast<f64>(l.framesOut), @cast<f64>(l.link.width), @cast<f64>(l.link.height)
+    }
+    if let .Some(e) = &mut self.nodes.asMutSlice()[l.target].enable {
+      const v = e.eval(values[..])
+      return v >= 0.5 || v <= -0.5
+    }
+    return true
+  }
+
+  /// `consume_update`.
+  fn taken(self: &mut Self, link: u32, f: &Frame) {
+    const pts = f.pts()
+    self.reach(link, rawTime(pts))
+    const target = self.links.asSlice()[link].target
+    if (self.links.asSlice()[link].targetPad == 0) {
+      const isOn = self.isEnabledAt(link, pts)
+      self.nodes.asMutSlice()[target].isDisabled = !isOn
+    }
+    const l = &mut self.links.asMutSlice()[link]
+    l.framesOut++
+    l.samplesOut += samplesOf(f)
+  }
+
+  /// `ff_inlink_consume_frame`.
+  pub fn takeFrame(self: &mut Self, link: u32) -> Option<Frame> {
+    const f = match self.popFrame(link) { .Some(f) => f, .None => { return .None }, }
+    self.taken(link, &f)
+    return .Some(f)
+  }
+
+  /// `samples_ready`.
+  pub fn isReady(self: &Self, link: u32, least: u32) -> bool {
+    const l = &self.links.asSlice()[link]
+    return l.queue.len() != 0 && (l.queuedSamples >= least || isSome(&l.ended))
+  }
+
+  /// `ff_inlink_consume_samples`.
+  pub fn takeSamples(self: &mut Self, link: u32, least: u32, most: u32) -> Result<Option<Frame>, Error> {
+    const l = &self.links.asSlice()[link]
+    const all = l.queuedSamples
+    if (all < least && (!isSome(&l.ended) || all == 0) || l.queue.len() == 0) return .Ok(.None)
+    const enough = isSome(&l.ended) && all < least ? @cast<u32>(all) : least
+    const f = try self.gather(link, enough, most)
+    self.taken(link, &f)
+    return .Ok(.Some(f))
+  }
+
+  /// `take_samples`: whole frames if their number of samples fits, or else one new frame.
+  fn gather(self: &mut Self, link: u32, least: u32, most: u32) -> Result<Frame, Error> {
+    const l = &mut self.links.asMutSlice()[link]
+    var samples: u32 = 0
+    var frames: u32 = 0
+    while let .Some(f) = l.queue.at(frames) {
+      const n = samplesOf(f)
+      if (frames == 0 && !l.isCut && n >= least && n <= most) {
+        const whole = self.popFrame(link)
+        return match whole {
+          .Some(w) => .Ok(w),
+          .None => .Err(.InvalidArgument),
+        }
+      }
+      if (n > most - samples) {
+        if (samples < least) samples = most
+        break
+      }
+      samples += n
+      frames++
+    }
+    const first = match soundOf(l.queue.at(0)) { .Some(f) => f, .None => { return .Err(.InvalidArgument) }, }
+    var out = try likeFirst(l.link, first, samples, self.alloc)
+    const plane = out.planeSize
+    const unit = l.link.timeUnit
+    var at: u32 = 0
+    for (var i: u32 = 0; i < frames; i++) {
+      const whole = match self.popFrame(link) { .Some(f) => f, .None => { return .Err(.InvalidArgument) }, }
+      const f = match soundOf(.Some(&whole)) { .Some(f) => f, .None => { return .Err(.InvalidArgument) }, }
+      const to = try out.data.own(self.alloc)
+      copySamples(to, plane, at, f, f.samples)
+      at += f.samples
+    }
+    if (at < samples) {
+      const rest = samples - at
+      const k = &mut self.links.asMutSlice()[link]
+      const f = match k.queue.atMut(0) { .Some(f) => f, .None => { return .Err(.InvalidArgument) }, }
+      if let .Audio(s) = f {
+        const to = try out.data.own(self.alloc)
+        copySamples(to, plane, at, s, rest)
+        // `ff_framequeue_skip_samples`.
+        if let .Some(t) = s.pts {
+          s.pts = someTime(plus(t, scaledTime(rest, { 1, @cast<i32>(s.sampleRate) }, unit)))
+        }
+        try dropSamples(s, self.alloc, rest)
+        k.queuedSamples -= rest
+        k.isCut = true
+      }
+    }
+    return .Ok(.Audio(out))
+  }
+
+  /// `guess_status_pts`: when an output ends for a reason that came from the inputs.
+  pub fn endTime(self: &Self, node: u32, reason: Error, unit: Rational) -> i64 {
+    var r: i64 = 0x7FFFFFFFFFFFFFFF
+    const inputs = self.nodes.asSlice()[node].inputs.asSlice()
+    for (var iAt: usize = 0; iAt < inputs.len; iAt++) {
+      const i = inputs[iAt]
+      const l = &self.links.asSlice()[i]
+      if (!isReason(&l.known, reason)) continue
+      const t = scaledTime(l.now, l.link.timeUnit, unit)
+      if (t < r) r = t
+    }
+    if (r != 0x7FFFFFFFFFFFFFFF) return r
+    for (var iAt: usize = 0; iAt < inputs.len; iAt++) {
+      const i = inputs[iAt]
+      const l = &self.links.asSlice()[i]
+      const t = scaledTime(l.endedAt, l.link.timeUnit, unit)
+      if (t < r) r = t
+    }
+    return r == 0x7FFFFFFFFFFFFFFF ? NO_TIME : r
+  }
+
+  /// `ff_inlink_acknowledge_status`. `Some` whenever nothing is left, and not only the first time.
+  pub fn endOf(self: &mut Self, link: u32) -> Option<Ending> {
+    const l = &mut self.links.asMutSlice()[link]
+    if (l.queue.len() != 0) return .None
+    if let .Some(e) = l.known { return .Some({ e, someTime(l.now) }) }
+    const e = match l.ended { .Some(e) => e, .None => { return .None }, }
+    l.known = .Some(e)
+    const at = l.endedAt
+    self.reach(link, at)
+    return .Some({ e, someTime(self.links.asSlice()[link].now) })
+  }
+}
+
+pub fn isReason(status: &Option<Error>, e: Error) -> bool {
+  return match status {
+    .Some(s) => s.isKind(e),
+    .None => false,
+  }
+}
+
+fn soundOf<'a>(f: Option<&'a Frame>) -> Option<&'a AudioFrame> {
+  const x = match f { .Some(x) => x, .None => { return .None }, }
+  return match x {
+    .Audio(s) => .Some(s),
+    _ => .None,
+  }
+}
+
+/// A frame for `samples` samples with the properties of the first that goes into it.
+fn likeFirst(link: Link, first: &AudioFrame, samples: u32, a: SyncAllocRef) -> Result<AudioFrame, Error> {
+  var out = try AudioFrame.new(a, link.sampleFormat, link.layout, link.sampleRate, samples)
+  out.pts = first.pts
+  out.guessed = first.guessed
+  out.dts = first.dts
+  out.duration = first.duration
+  out.isCorrupt = first.isCorrupt
+  out.isDiscard = first.isDiscard
+  out.side = first.side.share()
+  out.metadata = first.metadata.share()
+  return .Ok(out)
+}
+
+/// What a filter sees of the graph.
+pub struct NodePads<'a> { pub core: &'a mut Core, pub node: u32, pub hasGiven: bool }
+impl NodePads {
+  pub fn inLink(self: &Self, i: u32) -> u32 { return self.core.nodes.asSlice()[self.node].inputs.asSlice()[i] }
+  pub fn outLink(self: &Self, i: u32) -> u32 { return self.core.nodes.asSlice()[self.node].outputs.asSlice()[i] }
+}
+impl Pads for NodePads {
+  fn inputCount(self: &Self) -> u32 { return @cast<u32>(self.core.nodes.asSlice()[self.node].inputs.len()) }
+  fn outputCount(self: &Self) -> u32 { return @cast<u32>(self.core.nodes.asSlice()[self.node].outputs.len()) }
+  fn input(self: &Self, i: u32) -> &Link { return &self.core.links.asSlice()[self.inLink(i)].link }
+  fn output(self: &Self, i: u32) -> &Link { return &self.core.links.asSlice()[self.outLink(i)].link }
+
+  fn queued(self: &Self, i: u32) -> u32 { return self.core.queued(self.inLink(i)) }
+  fn queuedSamples(self: &Self, i: u32) -> u64 { return self.core.queuedSamples(self.inLink(i)) }
+  fn peek(self: &Self, i: u32, at: u32) -> Option<&Frame> { return self.core.peek(self.inLink(i), at) }
+  fn take(self: &mut Self, i: u32) -> Option<Frame> {
+    const link = self.inLink(i)
+    return self.core.takeFrame(link)
+  }
+  fn takeSamples(self: &mut Self, env: &Env, i: u32, least: u32, most: u32) -> Result<Option<Frame>, Error> {
+    const link = self.inLink(i)
+    return self.core.takeSamples(link, least, most)
+  }
+  fn ended(self: &mut Self, i: u32) -> Option<Ending> {
+    const link = self.inLink(i)
+    return self.core.endOf(link)
+  }
+  fn ask(self: &mut Self, i: u32) {
+    const link = self.inLink(i)
+    self.core.askLink(link)
+  }
+  fn refuse(self: &mut Self, i: u32, reason: Error) {
+    const link = self.inLink(i)
+    self.core.refuseLink(link, reason)
+  }
+
+  fn isWanted(self: &Self, i: u32) -> bool { return self.core.links.asSlice()[self.outLink(i)].isWanted }
+  fn refused(self: &Self, i: u32) -> Option<Error> { return self.core.links.asSlice()[self.outLink(i)].ended }
+  fn give(self: &mut Self, i: u32, f: Frame) -> Result<void, Error> {
+    const link = self.outLink(i)
+    self.hasGiven = true
+    return self.core.send(link, f)
+  }
+  fn end(self: &mut Self, i: u32, e: Ending) {
+    const link = self.outLink(i)
+    self.core.endLink(link, e.reason, rawTime(e.at))
+  }
+  fn again(self: &mut Self) {
+    const node = self.node
+    self.core.wake(node, READY_ASKED)
+  }
+  fn isEnabled(self: &Self) -> bool { return !self.core.nodes.asSlice()[self.node].isDisabled }
+}
+impl FilterSetup for NodePads {
+  fn inputCount(self: &Self) -> u32 { return @cast<u32>(self.core.nodes.asSlice()[self.node].inputs.len()) }
+  fn outputCount(self: &Self) -> u32 { return @cast<u32>(self.core.nodes.asSlice()[self.node].outputs.len()) }
+  fn input(self: &Self, i: u32) -> &Link { return &self.core.links.asSlice()[self.inLink(i)].link }
+  fn output(self: &mut Self, i: u32) -> &mut Link {
+    const link = self.outLink(i)
+    return &mut self.core.links.asMutSlice()[link].link
+  }
+  fn wantSamples(self: &mut Self, i: u32, least: u32, most: u32) {
+    const link = self.inLink(i)
+    self.core.links.asMutSlice()[link].link.leastSamples = least
+    self.core.links.asMutSlice()[link].link.mostSamples = most
+  }
+}

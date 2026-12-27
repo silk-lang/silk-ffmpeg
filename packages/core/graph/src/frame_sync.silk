@@ -1,0 +1,274 @@
+/*
+ * Copyright (c) 2013 Nicolas George
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public License
+ * as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with FFmpeg; if not, write to the Free Software Foundation, Inc.,
+ * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavfilter/framesync.c (FFmpeg 9.1): which frames of several inputs belong together, for filters such as `overlay` and `hstack`.
+import av_core {
+  isSome, Ending, Error, Frame, gcd, isEndOfFile, MICROSECONDS, noMemory, OptionDesc, Pads, plus, Rational, rawTime, rescaleTime, scaledTime, someTime
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { take }
+
+/// `FFFrameSyncExtMode`: what happens before the first and after the last frame of an input. `Stop`: nothing comes out. `Nothing`: the
+/// others go on without it. `Repeat`: its first or last frame stays.
+pub enum Beyond : u8 { Stop, Nothing, Repeat }
+
+/// The options that these filters have in common: a filter calls `setOptions` once with its own table and once with `SYNC_OPTIONS`.
+pub struct SyncOptions { pub eofAction: i32, pub shortest: bool, pub repeatLast: bool, pub tsSyncMode: i32 }
+
+pub const SYNC_OPTIONS: [9]OptionDesc = {
+  {
+    .name = "eof_action", .field = "eofAction", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 2.0, .unit = "eof_action"
+  },
+  { .name = "repeat", .kind = .Constant, .usual = .Number(0), .unit = "eof_action" },
+  { .name = "endall", .kind = .Constant, .usual = .Number(1), .unit = "eof_action" },
+  { .name = "pass", .kind = .Constant, .usual = .Number(2), .unit = "eof_action" },
+  { .name = "shortest", .kind = .Bool },
+  {
+    .name = "repeatlast", .field = "repeatLast", .kind = .Bool, .usual = .Number(1)
+  },
+  {
+    .name = "ts_sync_mode", .field = "tsSyncMode", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 1.0, .unit = "ts_sync_mode"
+  },
+  { .name = "default", .kind = .Constant, .usual = .Number(0), .unit = "ts_sync_mode" },
+  { .name = "nearest", .kind = .Constant, .usual = .Number(1), .unit = "ts_sync_mode" },
+}
+const EOF_REPEAT: i32 = 0
+const EOF_END_ALL: i32 = 1
+const EOF_PASS: i32 = 2
+
+/// `FFFrameSyncIn`. Frames only come out when an input with the highest `sync` has a new one. 0 is for an input that is just looked at.
+pub struct SyncInput { pub before: Beyond, pub after: Beyond, pub sync: u32 }
+
+const FOR_TWO: [2]SyncInput = { { .Stop, .Repeat, 2 }, { .Nothing, .Repeat, 1 } }
+
+enum State { Start, Running, Ended }
+const NOWHERE: i64 = 0x7FFFFFFFFFFFFFFF
+
+owned struct Input {
+  rule: SyncInput, unit: Rational, state: State, frame: Option<Frame>, next: Option<Frame>, at: Option<i64>, nextAt: Option<i64>, hasNext: bool,
+  isNearest: bool,
+}
+
+pub owned struct FrameSync {
+  _ins: Vec<Input>,
+  _unit: Rational,
+  _level: u32,
+  _isReady: bool,
+  _hasEnded: bool,
+  _nearest: bool,
+  _now: Option<i64>,
+}
+
+/// `av_gcd_q` with the limits that `ff_framesync_configure` gives.
+fn commonUnit(a: Rational, b: Rational) -> Rational {
+  const g = gcd(a.den, b.den)
+  const least = @cast<i64>(a.den / @cast<i32>(g)) * b.den
+  return least < 500000 ? { @cast<i32>(gcd(a.num, b.num)), @cast<i32>(least) } : MICROSECONDS
+}
+
+impl FrameSync {
+  /// `ff_framesync_init` and `ff_framesync_configure`, for a filter with one output. The rules and the units of time have the order of the
+  /// inputs. `unit` is 0/0 for one in which all times of the inputs with a `sync` can be said.
+  pub fn new(a: SyncAllocRef, rules: &[SyncInput], units: &[Rational], unit: Rational, options: &SyncOptions) -> Result<Self, Error> {
+    if (rules.len != units.len) return .Err(.InvalidArgument)
+    const shortest = options.shortest || options.repeatLast && options.eofAction == EOF_END_ALL
+    const repeats = options.repeatLast && options.eofAction != EOF_PASS
+    var s: FrameSync = {
+      ._ins = Vec<Input>.new(a.asAllocRef()), ._unit = unit, ._level = 0xFFFFFFFF, ._isReady = false, ._hasEnded = false, ._nearest = options.tsSyncMode == 1,
+      ._now = .None,
+    }
+    for (var i: usize = 0; i < rules.len; i++) {
+      var r = rules[i]
+      if (!repeats && i != 0) {
+        r.after = .Nothing
+        r.sync = 0
+      }
+      if (shortest) r.after = .Stop
+      const n: Input = {
+        .rule = r, .unit = units[i], .state = .Start, .frame = .None, .next = .None, .at = .None, .nextAt = .None, .hasNext = false, .isNearest = false,
+      }
+      _ = try (s._ins.push(n) |> Result.mapErr(noMemory))
+      if (unit.num == 0 && r.sync != 0) s._unit = s._unit.num == 0 ? units[i] : commonUnit(s._unit, units[i])
+    }
+    if (s._unit.num == 0) return .Err(.InvalidArgument)
+    _ = s.updateLevel()
+    return .Ok(s)
+  }
+
+  /// `ff_framesync_init_dualinput`: a main input and one that is put onto it.
+  pub fn forTwo(a: SyncAllocRef, main: Rational, second: Rational, unit: Rational, options: &SyncOptions) -> Result<Self, Error> {
+    const units: [2]Rational = { main, second }
+    return Self.new(a, FOR_TWO[..], units[..], unit, options)
+  }
+
+  /// `time_base`: the unit of the times of all frames.
+  pub fn unit(self: &Self) -> Rational { return self._unit }
+  /// The time of the frames that belong together now.
+  pub fn now(self: &Self) -> Option<i64> { return self._now }
+
+  /// `framesync_sync_level_update`. False when no input is left that counts.
+  fn updateLevel(self: &mut Self) -> bool {
+    var level: u32 = 0
+    for (var iAt: usize = 0; iAt < self._ins.asSlice().len; iAt++) {
+      const i = &self._ins.asSlice()[iAt]
+      if (i.state != State.Ended && i.rule.sync > level) level = i.rule.sync
+    }
+    if (self._nearest) {
+      for (var i: usize = 0; i < self._ins.len(); i++) {
+        const n = &mut self._ins.asMutSlice()[i]
+        n.isNearest = n.rule.sync < level
+      }
+    }
+    if (level == 0) return false
+    self._level = level
+    return true
+  }
+
+  fn end(self: &mut Self, pads: &mut dyn Pads, at: Option<i64>) {
+    self._hasEnded = true
+    self._isReady = false
+    pads.end(0, { .EndOfFile, at })
+  }
+
+  /// `consume_from_fifos`: false while an input has no next frame.
+  fn fill(self: &mut Self, pads: &mut dyn Pads) -> bool {
+    var active: u32 = 0
+    var missing: u32 = 0
+    for (var i: u32 = 0; i < self._ins.len(); i++) {
+      if (self._ins.asSlice()[i].hasNext || self._ins.asSlice()[i].state == State.Ended) continue
+      active++
+      if let .Some(f) = pads.take(i) {
+        const n = &mut self._ins.asMutSlice()[i]
+        // C keeps the number for a missing time.
+        n.nextAt = match f.pts() {
+          .Some(t) => rescaleTime(t, n.unit, self._unit, .NearInf),
+          .None => .None,
+        }
+        n.next = .Some(withTime(f, n.nextAt))
+        n.hasNext = true
+      } else if let .Some(e) = pads.ended(i) {
+        self._ins.asMutSlice()[i].rule.sync = 0
+        if (!self.updateLevel()) self.end(pads, isEndOfFile(e.reason) ? e.at : .None)
+        const n = &mut self._ins.asMutSlice()[i]
+        n.next = .None
+        n.nextAt = .Some(NOWHERE)
+        if (n.state == State.Running && n.rule.after != Beyond.Repeat) n.nextAt = .Some(plus(rawTime(n.at), 1))
+        n.hasNext = true
+      } else missing++
+    }
+    if (missing == 0) return true
+    if (missing == active && !pads.isWanted(0)) return false
+    for (var i: u32 = 0; i < self._ins.len(); i++) {
+      if (!self._ins.asSlice()[i].hasNext && self._ins.asSlice()[i].state != State.Ended) pads.ask(i)
+    }
+    return false
+  }
+
+  /// `ff_framesync_activate`, up to `on_event`: true when frames belong together now. The filter takes them with `get`, gives what it makes
+  /// of them, and calls `done`.
+  pub fn advance(self: &mut Self, pads: &mut dyn Pads) -> bool {
+    if let .Some(reason) = pads.refused(0) {
+      for (var i: u32 = 0; i < self._ins.len(); i++) pads.refuse(i, reason)
+      return false
+    }
+    while (!self._isReady && !self._hasEnded) {
+      if (!self.fill(pads)) return false
+      var t = NOWHERE
+      var isAny = false
+      for (var iAt: usize = 0; iAt < self._ins.asSlice().len; iAt++) {
+        const i = &self._ins.asSlice()[iAt]
+        if (!i.hasNext) continue
+        const at = rawTime(i.nextAt)
+        if (at < t) t = at
+      }
+      if (t == NOWHERE) {
+        self.end(pads, .None)
+        break
+      }
+      var isStopped = false
+      for (var k: usize = 0; k < self._ins.len(); k++) {
+        const i = &mut self._ins.asMutSlice()[k]
+        const next = rawTime(i.nextAt)
+        var isDue = i.hasNext && next == t || i.rule.before == Beyond.Repeat && i.state == State.Start
+        if (!isDue && i.isNearest && i.hasNext && next != NOWHERE) { if let .Some(before) = i.at { isDue = next - t < t - before } }
+        if (!isDue) continue
+        i.frame = take(&mut i.next)
+        i.at = i.nextAt
+        i.nextAt = .None
+        i.hasNext = false
+        i.state = isSome(&i.frame) ? .Running : .Ended
+        if (i.rule.sync == self._level && isSome(&i.frame)) self._isReady = true
+        if (i.state == State.Ended && i.rule.after == Beyond.Stop) isStopped = true
+        if (isStopped) self.end(pads, .None)
+      }
+      if (self._isReady) {
+        for (var iAt: usize = 0; iAt < self._ins.asSlice().len; iAt++) {
+          const i = &self._ins.asSlice()[iAt]
+          if (i.state == State.Start && i.rule.before == Beyond.Stop) self._isReady = false
+        }
+      }
+      self._now = .Some(t)
+    }
+    return self._isReady && !self._hasEnded
+  }
+
+  /// `ff_framesync_get_frame`: the frame of input `i` that belongs to now. `None` before its first and after its last.
+  pub fn get(self: &Self, i: u32) -> Option<&Frame> {
+    return match &self._ins.asSlice()[i].frame {
+      .Some(f) => .Some(f),
+      .None => .None,
+    }
+  }
+
+  /// The same frame for the filter to keep. Its samples have another owner if they are needed again.
+  pub fn takeFrame(self: &mut Self, i: u32) -> Option<Frame> {
+    const mine = self._ins.asSlice()[i].hasNext ? rawTime(self._ins.asSlice()[i].nextAt) : NOWHERE
+    var isNeeded = false
+    for (var k: usize = 0; k < self._ins.len(); k++) {
+      const other = &self._ins.asSlice()[k]
+      if (k != i && other.rule.sync != 0 && (!other.hasNext || rawTime(other.nextAt) < mine)) isNeeded = true
+    }
+    self._isReady = false
+    if (!isNeeded) return take(&mut self._ins.asMutSlice()[i].frame)
+    return match &self._ins.asSlice()[i].frame {
+      .Some(f) => .Some(f.share()),
+      .None => .None,
+    }
+  }
+
+  /// The frames of now have been used.
+  pub fn done(self: &mut Self) { self._isReady = false }
+
+  /// `mainpic->pts` of `ff_framesync_dualinput_get`: now, in the unit of the output.
+  pub fn outTime(self: &Self, unit: Rational) -> Option<i64> {
+    return match self._now {
+      .Some(t) => someTime(scaledTime(t, self._unit, unit)),
+      .None => .None,
+    }
+  }
+}
+
+fn withTime(given: Frame, t: Option<i64>) -> Frame {
+  var f = given
+  if let .Video(v) = &mut f { v.pts = t }
+  if let .Audio(s) = &mut f { s.pts = t }
+  return f
+}
