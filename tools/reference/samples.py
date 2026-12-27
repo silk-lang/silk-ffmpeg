@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""samples.py REFERENCE_FFMPEG DIRECTORY
+
+Writes small WAV files, ordinary ones and odd ones, and what the reference FFmpeg makes of them: NAME.decoded and NAME.copied are the
+framecrc text without and with "-c copy", and "index" has a line with NAME and the exit codes of both. "written" has lines with NAME, an
+encoder and the MD5 sum of the WAV file that comes out. The files are the same on every
+run. The tests in tests/conformance and apps/web read them, so nobody needs FFmpeg or Python to run a test.
+"""
+
+import hashlib, math, os, random, struct, subprocess, sys
+
+reference, out = sys.argv[1:]
+os.makedirs(out, exist_ok=True)
+R = random.Random(7)
+
+
+def chunk(t, b, size=None, big=False, pad=True):
+    n = len(b) if size is None else size
+    return t + struct.pack(">I" if big else "<I", n) + b + (b"\0" if pad and len(b) & 1 else b"")
+
+
+def fmt(tag, ch, rate, bits, extra=None, ba=None, br=None, big=False):
+    ba = ba if ba is not None else (bits + 7) // 8 * ch
+    br = br if br is not None else rate * ba
+    e = ">" if big else "<"
+    b = struct.pack(e + "HHIIHH", tag, ch, rate, br, ba, bits)
+    if extra is not None:
+        b += struct.pack(e + "H", len(extra)) + extra
+    return b
+
+
+G = bytes.fromhex("000010008000 00aa00389b71".replace(" ", ""))
+
+
+def ext(tag, mask, bits, guid=G):
+    return struct.pack("<HII", bits, mask, tag) + guid
+
+
+def riff(*cs, head=b"RIFF", size=None, big=False):
+    b = b"WAVE" + b"".join(cs)
+    return head + struct.pack(">I" if big else "<I", len(b) if size is None else size) + b
+
+
+rnd = lambda n: bytes(R.getrandbits(8) for _ in range(n))
+files = {}
+
+
+def data(n=2400):
+    return rnd(n)
+
+
+files["u8_mono"] = riff(chunk(b"fmt ", fmt(1, 1, 2000, 8)), chunk(b"data", data(1001)))
+files["s16_stereo"] = riff(chunk(b"fmt ", fmt(1, 2, 2000, 16)), chunk(b"data", data()))
+files["s24_5.1_ext"] = riff(chunk(b"fmt ", fmt(0xFFFE, 6, 2000, 24, ext(1, 0x3F, 24))), chunk(b"data", data(3600)))
+files["s32_3ch"] = riff(chunk(b"fmt ", fmt(1, 3, 2000, 32)), chunk(b"data", data()))
+files["s20_ext"] = riff(chunk(b"fmt ", fmt(0xFFFE, 2, 2000, 24, ext(1, 3, 20))), chunk(b"data", data()))
+files["s64"] = riff(chunk(b"fmt ", fmt(1, 1, 2000, 64)), chunk(b"data", data()))
+fl = b"".join(struct.pack("<f", math.sin(i / 9) * 1.3) for i in range(600))
+dl = b"".join(struct.pack("<d", math.sin(i / 9) * 1.1) for i in range(600))
+files["f32"] = riff(chunk(b"fmt ", fmt(3, 2, 2000, 32, b"")), chunk(b"fact", struct.pack("<I", 300)), chunk(b"data", fl))
+files["f64"] = riff(chunk(b"fmt ", fmt(3, 1, 2000, 64, b"")), chunk(b"data", dl))
+files["f16_old"] = riff(
+    chunk(b"fmt ", fmt(1, 1, 2000, 32, struct.pack("<H", 1))),
+    chunk(b"data", b"".join(struct.pack("<f", i * 50.0 - 9000) for i in range(400))),
+)
+files["f24_old"] = riff(
+    chunk(b"fmt ", fmt(1, 1, 2000, 24, ba=4)),
+    chunk(b"data", b"".join(struct.pack("<f", i * 9000.0 - 900000) for i in range(400))),
+)
+files["alaw"] = riff(chunk(b"fmt ", fmt(6, 1, 2000, 8, b"")), chunk(b"data", data(1000)))
+files["mulaw_stereo"] = riff(chunk(b"fmt ", fmt(7, 2, 2000, 8, b"")), chunk(b"data", data(1000)))
+files["rifx"] = riff(
+    chunk(b"fmt ", fmt(1, 2, 2000, 16, big=True), big=True), chunk(b"data", data(), big=True), head=b"RIFX", big=True
+)
+d = data(2000)
+files["rf64"] = riff(
+    chunk(b"ds64", struct.pack("<QQQI", 2100, len(d), 500, 0)),
+    chunk(b"fmt ", fmt(1, 2, 2000, 16)),
+    chunk(b"data", d, 0xFFFFFFFF),
+    head=b"RF64",
+    size=0xFFFFFFFF,
+)
+files["bw64"] = riff(
+    chunk(b"ds64", struct.pack("<QQQI", 2100, len(d), 0, 0)),
+    chunk(b"fmt ", fmt(1, 2, 2000, 16)),
+    chunk(b"data", d, 0xFFFFFFFF),
+    head=b"BW64",
+    size=0xFFFFFFFF,
+)
+files["truncated"] = files["s16_stereo"][:1555]
+files["size_0"] = riff(chunk(b"fmt ", fmt(1, 2, 2000, 16)), chunk(b"data", data(), 0))
+files["size_max"] = riff(chunk(b"fmt ", fmt(1, 2, 2000, 16)), chunk(b"data", data(), 0xFFFFFFFF), size=0xFFFFFFFF)
+files["list_and_two_data"] = riff(
+    chunk(b"LIST", b"INFOISFT" + struct.pack("<I", 5) + b"port\0\0"),
+    chunk(b"junk", b"abc"),
+    chunk(b"fmt ", fmt(1, 1, 2000, 16)),
+    chunk(b"data", data(801)),
+    chunk(b"data", data(600)),
+    chunk(b"LIST", b"INFO"),
+)
+files["id3"] = b"ID3\x04\0\0" + bytes([0, 0, 1, 5]) + bytes(133) + files["s16_stereo"]
+files["last_block_short"] = riff(chunk(b"fmt ", fmt(1, 2, 2000, 24)), chunk(b"data", data(1204)))
+files["size_too_big"] = riff(chunk(b"fmt ", fmt(1, 1, 2000, 16)), chunk(b"data", data(1500), 99999))
+files["fmt14"] = riff(chunk(b"fmt ", fmt(1, 1, 2000, 8)[:14]), chunk(b"data", data(700)))
+files["wrong_rate"] = riff(chunk(b"fmt ", fmt(1, 2, 2000, 16, br=123)), chunk(b"data", data(1200)))
+files["mask_other_count"] = riff(chunk(b"fmt ", fmt(0xFFFE, 2, 2000, 16, ext(1, 0x3F, 16))), chunk(b"data", data(1200)))
+files["mask_quad_side"] = riff(chunk(b"fmt ", fmt(0xFFFE, 4, 2000, 16, ext(1, 0x603, 16))), chunk(b"data", data(1200)))
+files["block_align_0"] = riff(chunk(b"fmt ", fmt(1, 1, 2000, 16, ba=0)), chunk(b"data", data(1200)))
+files["no_data"] = riff(chunk(b"fmt ", fmt(1, 1, 2000, 16)), chunk(b"junk", bytes(40)))
+files["no_fmt"] = riff(chunk(b"junk", bytes(40)), chunk(b"data", data(100)))
+files["fmt_late"] = riff(chunk(b"data", data(1000)), chunk(b"fmt ", fmt(1, 1, 2000, 16)))
+files["bits_12"] = riff(chunk(b"fmt ", fmt(1, 1, 2000, 12)), chunk(b"data", data(1000)))
+files["channels_0"] = riff(chunk(b"fmt ", fmt(1, 0, 2000, 16, ba=2)), chunk(b"data", data(1000)))
+files["channels_70"] = riff(chunk(b"fmt ", fmt(1, 70, 2000, 16)), chunk(b"data", data(4200)))
+files["rate_high"] = riff(chunk(b"fmt ", fmt(1, 1, 192000, 16)), chunk(b"data", data(40000)))
+# The last packet is less than one sample of all channels, so it has no time.
+files["last_packet_short"] = riff(chunk(b"fmt ", fmt(1, 8, 200, 24)), chunk(b"data", data(3 * 16 * 24 + 21)))
+# FFmpeg converts no more than 64 channels, and it writes nothing when the first frame fails.
+files["channels_65_u8"] = riff(chunk(b"fmt ", fmt(1, 65, 2000, 8)), chunk(b"data", data(6500)))
+files["bext_short"] = riff(chunk(b"bext", bytes(400)), chunk(b"fmt ", fmt(1, 1, 2000, 16)), chunk(b"data", data(1000)))
+files["cue_cut"] = riff(chunk(b"fmt ", fmt(1, 1, 2000, 16)), chunk(b"data", data(1000)), chunk(b"cue ", struct.pack("<I", 9) + bytes(30), 220))
+
+FLAGS = "-flags +bitexact -fflags +bitexact".split()
+with open(f"{out}/index", "w") as index:
+    for name, b in files.items():
+        path = f"{out}/{name}.wav"
+        open(path, "wb").write(b)
+        codes = []
+        for kind, options in ("decoded", []), ("copied", ["-c", "copy"]):
+            r = subprocess.run(
+                [reference, "-nostdin", "-v", "error", *FLAGS, "-i", path, *FLAGS, *options, "-f", "framecrc", "-"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            open(f"{out}/{name}.{kind}", "wb").write(r.stdout)
+            codes.append(r.returncode)
+        index.write(f"{name} {codes[0]} {codes[1]}\n")
+with open(f"{out}/written", "w") as written:
+    for name in "u8_mono", "s24_5.1_ext", "rate_high":
+        for codec in "copy", "pcm_s16le", "pcm_s24le", "pcm_f32le", "pcm_alaw", "pcm_u8":
+            path = f"{out}/{name}.new.wav"
+            subprocess.run(
+                [reference, "-nostdin", "-v", "error", "-y", *FLAGS, "-i", f"{out}/{name}.wav", *FLAGS, "-c", codec, path],
+                check=True,
+            )
+            written.write(f"{name} {codec} {hashlib.md5(open(path, 'rb').read()).hexdigest()}\n")
+            os.remove(path)

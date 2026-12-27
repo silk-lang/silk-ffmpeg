@@ -1,0 +1,5 @@
+#!/bin/sh
+# Coverage build of the reference: run in an empty directory. $1 = FFmpeg source, $2 = this folder.
+clang -O1 -c -o "$2/covrt.o" "$2/covrt.c"
+"$1/configure" --cc=clang --disable-x86asm --disable-inline-asm --disable-autodetect --enable-zlib --disable-doc --disable-ffplay --disable-debug --disable-encoders --disable-hwaccels --disable-filters --enable-encoder='aac,apng,ass,flac,mjpeg,movtext,opus,pcm_alaw,pcm_f32le,pcm_f64le,pcm_mulaw,pcm_s16be,pcm_s16le,pcm_s24be,pcm_s24le,pcm_s32be,pcm_s32le,pcm_s8,pcm_u8,png,rawvideo,subrip,vorbis,wrapped_avframe' --enable-filter='scale,aresample,format,aformat,null,anull,trim,atrim,setpts,asetpts,setsar,setdar,split,asplit,crop,transpose,hflip,vflip,pad,fps,pan,concat,select,aselect,metadata,nullsrc,nullsink,anullsrc,anullsink,color,testsrc,testsrc2,sine,aevalsrc,amovie,movie,settb,asettb,asetnsamples,setparams,avgblur,anullsink,buffer' --optflags=-O1 --extra-cflags='-fsanitize-coverage=inline-8bit-counters' --extra-ldflags="$2/covrt.o"
+make -j2 ffmpeg ffprobe

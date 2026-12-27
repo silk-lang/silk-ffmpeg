@@ -1,0 +1,150 @@
+// The JavaScript half of av.wasm. It needs no bundler and nothing of node, and it knows no format or codec.
+//
+// A source of bytes is `{ size, read(at, length) }`. `size` may be undefined. `read` returns up to `length` bytes as a Uint8Array, and an
+// empty one at the end. When it returns a promise, the engine needs JSPI (WebAssembly.Suspending), and every call into the module
+// returns a promise too. Without JSPI run the module in a worker with `fromUrlSync` or with bytes in memory.
+
+export class MediaError extends Error {
+  constructor(code, text) { super(text || `error ${code}`); this.name = 'MediaError'; this.code = code }
+}
+
+export const fromBytes = (bytes) => ({ size: bytes.length, read: (at, n) => bytes.subarray(at, at + n) })
+
+/** For Blob and File. */
+export const fromBlob = (blob) => ({ size: blob.size, read: async (at, n) => new Uint8Array(await blob.slice(at, at + n).arrayBuffer()) })
+
+/** Ranges of a URL. The server has to support them. */
+export const fromUrl = async (url) => {
+  const head = await fetch(url, { headers: { range: 'bytes=0-0' } })
+  await head.arrayBuffer()
+  if (head.status !== 206) throw new MediaError(5, `${url}: the server answers ${head.status} to a range`)
+  const size = Number(head.headers.get('content-range').split('/')[1])
+  return {
+    size,
+    read: async (at, n) => {
+      if (at >= size) return new Uint8Array()
+      const r = await fetch(url, { headers: { range: `bytes=${at}-${Math.min(at + n, size) - 1}` } })
+      if (r.status !== 206) throw new MediaError(5, `${url}: ${r.status}`)
+      return new Uint8Array(await r.arrayBuffer())
+    },
+  }
+}
+
+/** The same for workers, where a request may block. */
+export const fromUrlSync = (url) => {
+  const get = (range) => {
+    const x = new XMLHttpRequest()
+    x.open('GET', url, false)
+    x.responseType = 'arraybuffer'
+    x.setRequestHeader('range', range)
+    x.send()
+    if (x.status !== 206) throw new MediaError(5, `${url}: ${x.status}`)
+    return x
+  }
+  const size = Number(get('bytes=0-0').getResponseHeader('content-range').split('/')[1])
+  return { size, read: (at, n) => at >= size ? new Uint8Array() : new Uint8Array(get(`bytes=${at}-${Math.min(at + n, size) - 1}`).response) }
+}
+
+/** A file in memory that the module writes. */
+class Written {
+  #bytes = new Uint8Array(1 << 12); #length = 0
+  write(b) {
+    if (this.#length + b.length > this.#bytes.length) {
+      const more = new Uint8Array(Math.max(this.#bytes.length * 2, this.#length + b.length))
+      more.set(this.#bytes); this.#bytes = more
+    }
+    this.#bytes.set(b, this.#length); this.#length += b.length
+  }
+  rewrite(at, b) { this.#bytes.set(b, at) }
+  get bytes() { return this.#bytes.subarray(0, this.#length) }
+}
+
+export class Module {
+  #x; #files = []; #log = []; #error = null; #async; #paths = {}
+
+  /** `module` is a WebAssembly.Module. Set `async` when a source answers with promises. */
+  static async load(module, { async = false } = {}) {
+    if (async && !WebAssembly.Suspending) throw new MediaError(38, 'this engine has no JSPI, so sources must answer at once')
+    const m = new Module()
+    m.#async = async
+    const at = (p, n) => new Uint8Array(m.#x.memory.buffer, p, n)
+    const text = (p, n) => new TextDecoder().decode(at(p, n))
+    const place = (to, n, b) => { if (b.length > n) return -5; at(to, n).set(b); return b.length }
+    const guard = (f) => { try { return f() } catch (e) { m.#error = e; return -5 } }
+    const read = (id, offset, to, n) => m.#files[id].read(Number(offset), n)
+    const env = {
+      growMemory: (pages) => { try { return m.#x.memory.grow(pages) } catch { return -1 } },
+      hostLog: (p, n) => { m.#log.push(text(p, n)); return 0 },
+      hostOpen: (p, n, forWriting) => {
+        const path = text(p, n)
+        if (forWriting) m.#paths[path] = new Written()
+        else if (!Object.hasOwn(m.#paths, path)) return -2
+        return m.#files.push(m.#paths[path]) - 1
+      },
+      hostSize: (id) => BigInt(m.#files[id].size ?? -1),
+      hostReadAt: async
+        ? new WebAssembly.Suspending(async (id, offset, to, n) => {
+          try { return place(to, n, await read(id, offset, to, n)) } catch (e) { m.#error = e; return -5 }
+        })
+        : (id, offset, to, n) => guard(() => place(to, n, read(id, offset, to, n))),
+      hostWrite: (id, p, n) => guard(() => { m.#files[id].write(at(p, n)); return 0 }),
+      hostRewrite: (id, offset, p, n) => guard(() => { m.#files[id].rewrite(Number(offset), at(p, n)); return 0 }),
+    }
+    m.#x = (await WebAssembly.instantiate(module, { env })).exports
+    return m
+  }
+
+  #call(name, ...args) {
+    this.#log = []; this.#error = null
+    return (this.#async ? WebAssembly.promising(this.#x[name]) : this.#x[name])(...args)
+  }
+  #fail(code) { return this.#error ?? new MediaError(code, this.#log.join(': ')) }
+
+  /** The command line: `args` as for ffmpeg, `files` a source for each input path. "-" is the output that `text` has. */
+  async run(args, files = {}) {
+    const bytes = new TextEncoder().encode(args.map((a) => a + '\0').join(''))
+    this.#files = []; this.#paths = { ...files }
+    const p = this.#x.av_alloc(bytes.length)
+    if (!p && bytes.length) throw new MediaError(244, 'Out of memory')
+    new Uint8Array(this.#x.memory.buffer, p, bytes.length).set(bytes)
+    try {
+      const code = await this.#call('av_command', p, bytes.length)
+      if (this.#error) throw this.#error
+      const written = Object.fromEntries(Object.entries(this.#paths).filter(([, f]) => f instanceof Written).map(([k, f]) => [k, f.bytes]))
+      return { code, log: this.#log, files: written, text: written['-'] ? new TextDecoder().decode(written['-']) : '' }
+    } finally { this.#x.av_free(p, bytes.length) }
+  }
+
+  /** Decoded sound of the first stream that can be decoded. One player for each `Module` at a time. */
+  async open(source) {
+    this.#files = [source]
+    const session = await this.#call('av_player_open', 0)
+    if (!session) throw this.#fail(this.#x.av_failure())
+    return new Player({
+      next: async () => {
+        const r = await this.#call('av_player_next', session)
+        if (r < 0) throw this.#fail(-r)
+        if (r === 0) return null
+        const v = new DataView(this.#x.memory.buffer, this.#x.av_sound(), 32)
+        const [data, planeSize, samples, channels, sampleRate, hasTime] = [0, 4, 8, 12, 16, 20].map((o) => v.getUint32(o, true))
+        return {
+          samples, sampleRate, time: hasTime ? v.getFloat64(24, true) : null,
+          // Views into the module that end with the next call. Copy what has to stay, as AudioBuffer.copyToChannel does.
+          channels: Array.from({ length: channels }, (_, i) => new Float32Array(this.#x.memory.buffer, data + i * planeSize, samples)),
+        }
+      },
+      seek: async (seconds) => { const r = await this.#call('av_player_seek', session, seconds); if (r < 0) throw this.#fail(-r) },
+      close: () => this.#x.av_player_close(session),
+    })
+  }
+  get memoryBytes() { return this.#x.memory.buffer.byteLength }
+}
+
+class Player {
+  #p
+  constructor(p) { this.#p = p }
+  next() { return this.#p.next() }
+  seek(seconds) { return this.#p.seek(seconds) }
+  close() { this.#p?.close(); this.#p = null }
+  async *[Symbol.asyncIterator]() { for (let f; (f = await this.next());) yield f }
+}

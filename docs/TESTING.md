@@ -1,0 +1,107 @@
+# Testing
+
+The reference is FFmpeg 9.1, built in plain C. Where C gives exact output, the port gives the same bytes. Where C uses floats, FFmpeg's own tolerances apply and are not widened.
+
+## What there is
+
+| Layer | Command | Needs | What it finds |
+| --- | --- | --- | --- |
+| Tests of packages | `silk test -j 2` | only Silk | mistakes in a function, against tables and checksums that C programs in `tools/reference` made |
+| Samples | the same command, `tests/conformance` | only Silk | any change in decoded sound, packets or times of 38 files |
+| WebAssembly | `node apps/web/test.mjs [MODULE]` | node | a wasm module that differs from the native program |
+| Browser | `node apps/web/browser_test.mjs` | Chrome or Chromium | broken reading in a worker or with JSPI |
+| FATE | `sh tools/oracle/run.sh` | FFmpeg's source, a C compiler | any difference in what is ported, by FFmpeg's own cases |
+
+## Results of the first version
+
+Compiler 12363-952ecb15c3dd, x86-64 Linux, node 22.24, Chrome 159, December 2026.
+
+```text
+$ silk build -j 2
+Built web:build  177 modules
+Built ffmpeg:build  201 modules
+Finished 2/2 jobs
+
+$ silk test -j 2
+av_all_gpl   13 passed, 0 failed
+av_native    15 passed, 0 failed
+conformance  19 passed, 0 failed
+Finished 3/3 jobs
+
+$ node apps/web/test.mjs apps/web/out/av.wasm
+38 samples decoded and copied, written, played and sought; 1536 KiB of memory
+
+$ node apps/web/browser_test.mjs
+worker: 4 of 4 the same
+page, JSPI: 4 of 4 the same
+
+$ sh tools/oracle/run.sh                                  # and with --wasm for each of the three modules
+{'pass': 5, 'skip': 4}
+```
+
+- The output of `silk test` is shortened here. The first two programs repeat the 13 tests of `av_core`. All three passed with `-O3 --no-cache`, on Direct and with `--backend=llvm --leak-check`.
+- `cd apps/web && silk build --target web_scalar` makes the module without SIMD, `--target web_llvm` the one from LLVM. `test.mjs` gives the same line for them, but for the memory.
+- Of the five FATE cases that pass, three use the port: `acodec-pcm-alaw`, `acodec-pcm-mulaw`, `acodec-pcm-s16le`. The other two run only `ffprobe`, for which the runner takes the reference program until the port has one.
+  The four that are skipped need the seek program.
+- Direct comparison with the reference program, `framecrc` of decoded and of copied packets: all 38 samples are equal, 76 of 76.
+- Damaged and odd files: see [Fuzzing](#fuzzing).
+
+Sizes in bytes, from builds with `--no-cache`: `ffmpeg` 345,088 with `-O3`, 270,136 with `-O3 --backend=llvm`. `av.wasm` 166,229 (44,513 with gzip), without SIMD 165,329, from LLVM 194,385.
+
+## FATE
+
+`make fate-list` of the reference build names 6,020 tests. `tests/fate/cases.json` has 1,670 of them as data: all commands, inputs and expected output, 1,613 for tier 1 and 57 for encoders. All 1,670 pass on the reference build through
+the same runner, so a case that fails on the port is a difference of the port. `cases-av1.json` adds 18 AV1 files, since FFmpeg has no AV1 decoder in C.
+
+```sh
+sh tools/oracle/reference.sh PATH/TO/ffmpeg-9.1     # once: the reference build and the generated inputs, in $SILK_FFMPEG_CACHE
+python3 -I tools/oracle/fetch_samples.py --cases tests/fate/cases.json --lock tests/fate/samples.lock.json \
+  --dest ~/.cache/silk-ffmpeg/fate-suite --select '^(wav-|probe-format-codec-trac11581|seek-bad)'
+sh tools/oracle/run.sh                              # native
+sh tools/oracle/run.sh --wasm apps/web/out/av.wasm  # wasm
+```
+
+- `run.sh` asks the program for its components and runs the cases whose components all exist. So the cases of a package switch on when the package fills its `components()`.
+- A few generated inputs are made from samples. Run `reference.sh` again after fetching samples for new cases; it only makes what is missing.
+- **Samples are never committed.** All of tier 1 needs 1,041 files with 581 MB. The lock file has the size and SHA-256 of each.
+- `tests/fate/fast.json` orders the cases by how much new code they reach for each millisecond: `--fast tests/fate/fast.json` picks a set that runs in seconds.
+- `tools/oracle/bisect_case.py` finds where a decoder goes wrong: packets, headers, key frames, without loop filter, all. It names the frame, plane and block.
+- Cases that call FFmpeg's seek program are skipped until the port has one (milestone 1). Seeking in WAV is tested in `tests/conformance/src/seek_test.silk` instead, against the
+  output of `tools/reference/seek.c`.
+
+## Known differences
+
+Those that belong to one package will stand in its `src/lib.silk`. These are of the first version:
+
+| Where | C | The port | Why |
+| --- | --- | --- | --- |
+| Float samples to integers that do not fit | `lrintf` gives the smallest number or 0 | the largest or smallest number | Undefined in C. The port checks the range first, so it is the same on all targets. The smallest value that differed was 65,569.3 for 16 bits, where the limit is 65,536 |
+| `-c copy` of a codec that is not PCM, and of an unknown one | written | refused | The port does not know the length of its packets yet |
+| Metadata: INFO, `bext`, ID3, cue points | read, and written to WAV | checked as in C, otherwise ignored | Not ported |
+| `encoder` tag in WAV, `#software:` in text | without `-bitexact` | never | The output is the same with and without the option |
+| More than 64 channels in a file of which no frame can be decoded | refused, 234 | an output without frames | FFmpeg sets up the conversion from the header; the port sees it with the first frame. With frames both refuse it |
+| WAV output of a codec that WAV cannot hold | leaves 20 bytes or an empty file, 218 | leaves nothing, 218 | |
+| Output that is the input under another name, `./a.wav` for `a.wav` | replaces it while it is read | refused | The input would be lost |
+| Damaged files that another demuxer of FFmpeg takes | H.263, VVC, JPEG XL and others | `InvalidData` | Not ported |
+| Options | many | an error for each that is not ported | See rule 2 in [AGENTS.md](../AGENTS.md) |
+
+## Fuzzing
+
+There is no fuzzer in the repository yet. Before a component is listed: change bytes of its headers, cut the files, and compare the exit code and output with C. Use the program of `silk build`
+without options: it is `-O0`, and an index out of bounds ends it with exit code 134. `silk build -fbounds-checks` is ignored (COMPILER item 25). Run the same files on `silk build -O3 --no-cache`, which has no
+checks: its results must be the same.
+
+For WAV, 3,400 files were made: 16 formats of 8 to 64 bits, 1 to 65 channels, rates from 1 to 2^31 - 1, odd and cut-off sizes, wrong `fact`, `ds64`, `bext` and masks, and up to 8 changed places in the header.
+Each was decoded and copied, 6,800 comparisons for each program:
+
+| Comparisons | |
+| -: | - |
+| 6,437 | the same exit code and the same bytes |
+| 211 | copying a codec that is not PCM |
+| 106 | float samples that do not fit |
+| 27 | files that FFmpeg reads as another format, or in a codec that is not ported |
+| 19 | more than 64 channels and no frame |
+
+- The programs of `-O0`, `-O3` and LLVM `-O3` never differed from each other. None stopped at a bounds check, crashed or ran out of time. Valgrind found nothing in 125 of the files on LLVM `-O3`.
+- The three wasm modules gave the same as the native program for the first 1,900 files, 3,800 of 3,800 each, and the player read, sought and closed them without a trap.
+- 600 files through a pipe gave the same kinds of difference and no others.
