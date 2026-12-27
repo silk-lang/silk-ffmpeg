@@ -98,7 +98,7 @@ On wasm, both backends: the checksums of the tests of `av_hash` and `av_tx` (wit
 
 ## FATE
 
-`make fate-list` of the reference build names 6,020 tests. `tests/fate/cases.json` has 1,670 of them as data: all commands, inputs and expected output, 1,613 for tier 1 and 57 for encoders. All 1,670 pass on the reference build through
+`make fate-list` of the reference build names 6,020 tests. `tests/fate/cases.json` has 1,755 of them as data: all commands, inputs and expected output, 75 for the first filters (tier `0f`), 1,623 for tier 1 and 57 for encoders. All 1,755 pass on the reference build through
 the same runner, so a case that fails on the port is a difference of the port. `cases-av1.json` adds 18 AV1 files, since FFmpeg has no AV1 decoder in C.
 
 ```sh
