@@ -86,6 +86,22 @@ write(
     ],
 )
 
+E = "libavcodec/vorbis_enc_data.h"
+e = tables(E)
+books = nest(e["cvectors"])
+shapes = [[dim, length, entries, places] for dim, length, entries, places, *_ in books]
+write(
+    "vorbis/src/encoder_tables.silk",
+    [E],
+    [
+        table("BOOK_LENGTHS", "u8", nest(e["codebooks"]), "`codebooks`: the lengths of the codes of all books."),
+        table("BOOK_VALUES", "u8", nest(e["quant_tables"]), "`quant_tables`: the numbers of the vectors of the books that have some."),
+        table("BOOKS", "u16", shapes, "`cvectors`: the size of a vector, the entries with a length, all entries, and `lookup`."),
+        table("BOOK_SCALES", "f32", [(b[4:] + [0, 0])[:2] for b in books], "`cvectors`: `min` and `delta`"),
+        table("FLOOR_CLASSES", "i8", [[*c[:3], *(c[3] + [0] * 3)[:4]] for c in nest(e["floor_classes"])], "`floor_classes`: the points, `subclass`, `masterbook`, and the books."),
+    ],
+)
+
 O = "libavcodec/opus/tab.c"
 o = tables(O)
 kinds = {name: kind for kind, name in re.findall(r"const\s+(\w+),?\s+(\w+)\)?\s*\[", text(O))}
