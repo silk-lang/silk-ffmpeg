@@ -1,0 +1,318 @@
+/*
+ * Raw Video Decoder
+ * Copyright (c) 2001 Fabrice Bellard
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/rawdec.c (FFmpeg 9.1).
+//! The decoder `rawvideo`: pictures that are not compressed. Most of it is about how containers lay them out in memory.
+import av_bits { BigEndian, BitReader, copySwapped16, copySwapped32 }
+import av_core {
+  AnyDecoder, applyParamChange, Buffer, CodecParams, copyBytes, Decoder, DECODER_PARAM_CHANGE, DecoderDesc, DecoderOpening, Env, Error, Frame,
+  FrameSink, isPictureSize, OptionDesc, Packet, Padded, PIXEL_BIG_ENDIAN, PIXEL_PALETTE, pixelInfo, PixelFormat, PlaneLayout, planeSizes,
+  PlaneSizes, sameText, setOptions, tag, VideoFrame, bitsPerPixel
+}
+import av_codec { rawFormat }
+import std.encoding.endian { readU16Be, readU16Le, writeU16Be, writeU16Le }
+
+const PALETTE: usize = 1024
+/// A tag such as `BIT\x10`: samples with fewer than 16 bits side by side. The last byte says in which units the bytes are swapped.
+const BITS: u32 = tag("BIT\0")
+const TAG_BITS: u32 = 0xFFFFFF
+
+owned struct RawVideo {
+  /// -1 when nobody said it.
+  top: i32,
+  params: CodecParams,
+  /// The lowest row comes first.
+  isFlipped: bool,
+  isMono: bool,
+  isNutMono: bool,
+  isNutPalette: bool,
+  isYuv2: bool,
+  palette: [PALETTE]u8,
+}
+
+fn isOneOf(v: u32, all: &[&'static [u8]]) -> bool {
+  for (var i: usize = 0; i < all.len; i++) if (v == tag(all[i])) return true
+  return false
+}
+
+const BOTTOM_UP: [3]&'static [u8] = { "cyuv", "\x03\0\0\0", "WRAW" }
+const SWAPPED: [4]&'static [u8] = { "YV12", "YV16", "YV24", "YVU9" }
+const AT_END: [2]&'static [u8] = { "AV1x", "AVup" }
+/// Formats whose rows may be filled up to 4 bytes.
+const FILLED: [9]PixelFormat = { .Rgb24, .Bgr24, .Gray, .Rgb555le, .Rgb555be, .Rgb565le, .Monow, .Monob, .Pal8 }
+
+const OPTIONS: [1]OptionDesc = {
+  {
+    .name = "top", .help = "top field first", .kind = .Bool, .usual = .Number(-1), .min = -1.0, .max = 1.0
+  },
+}
+
+/// `raw_init_decoder`.
+fn open(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  var p = o.params.share()
+  const t = p.tag
+  if (t == tag("raw ") || t == tag("NO16")) p.pixelFormat = rawFormat(.MovBits, p.bitsPerCodedSample)
+  else if (t == tag("WRAW")) p.pixelFormat = rawFormat(.AviBits, p.bitsPerCodedSample)
+  else if (t != 0 && (t & TAG_BITS) != BITS) p.pixelFormat = rawFormat(.Letters, t)
+  else if (p.pixelFormat == PixelFormat.None && p.bitsPerCodedSample != 0) p.pixelFormat = rawFormat(.AviBits, p.bitsPerCodedSample)
+  const f = p.pixelFormat
+  if let .None = pixelInfo(f) { return .Err(.InvalidArgument) }
+
+  const e = p.extra().bytes()
+  const isFlipped = e.len >= 9 && sameText(e[e.len - 9..], "BottomUp\0") || isOneOf(t, BOTTOM_UP[..])
+  var d: RawVideo = {
+    .top = -1, .params = p, .isFlipped = isFlipped, .isMono = f == PixelFormat.Monow || f == PixelFormat.Monob,
+    .isNutMono = t == tag("B1W0") || t == tag("B0W1"), .isNutPalette = t == tag("PAL\x08"), .isYuv2 = t == tag("yuv2") && f == PixelFormat.Yuyv422,
+    .palette = {},
+  }
+  // With two colors the first one is white.
+  if (d.params.bitsPerCodedSample == 1) for (var i: usize = 0; i < 4; i++) d.palette[i] = 0xFF
+  try setOptions(o.alloc, &mut d, OPTIONS[..], o.options)
+  return AnyDecoder.new<RawVideo>(o.alloc, d)
+}
+
+/// `av_image_get_buffer_size` without room between rows. A palette counts.
+fn tightSize(s: &PlaneSizes) -> Result<usize, Error> {
+  var all: u64 = 0
+  for (var i: usize = 0; i < 4; i++) all += @cast<u64>(s.rowBytes[i]) * s.rows[i]
+  return all > 0x7FFFFFFF ? .Err(.InvalidArgument) : .Ok(@cast<usize>(all))
+}
+
+fn upTo(v: usize, unit: usize) -> usize { return (v + unit - 1) / unit * unit }
+
+/// `SCALE16`: a sample with `bits` bits on the scale of 16 bits.
+fn scaled(v: u32, bits: u32) -> u32 { return (v << (16 - bits) | v >> (2 * bits - 16)) & 0xFFFF }
+
+impl RawVideo {
+  /// Samples of 1, 2, 4 or 8 bits, a byte for each of them, or for eight that are black or white.
+  fn small(self: &mut Self, env: &Env, packet: &Packet, data: &[u8], stride: usize) -> Result<VideoFrame, Error> {
+    const width: usize = self.params.width
+    const height: usize = self.params.height
+    const bits: usize = self.isMono || self.isNutPalette || self.params.bitsPerCodedSample == 8 ? 8 : self.params.bitsPerCodedSample
+    var f = try VideoFrame.new(env.alloc, self.params.pixelFormat, self.params.width, self.params.height)
+    if (!self.isMono) self.takePalette(packet, data)
+    if let .Some(p) = f.planeMut<u8>(0) {
+      var to = p
+      for (var y: usize = 0; y < height; y++) {
+        const from = data[y * stride..][..stride]
+        const row = to.row(y)
+        if (bits == 8) copyBytes(row, from)
+        else for (var x: usize = 0; x < width; x++) {
+          const at = x * bits
+          row[x] = @cast<u8>(from[at / 8] >> @cast<u8>(8 - bits - at % 8) & ((1u8 << @cast<u8>(bits)) - 1))
+        }
+      }
+    }
+    if (!self.isMono) self.givePalette(&mut f, self.palette[..])
+    return .Ok(f)
+  }
+
+  /// `ff_copy_palette`, and the palette that NUT has behind the picture.
+  fn takePalette(self: &mut Self, packet: &Packet, data: &[u8]) {
+    if let .Some(p) = packet.side.get(.Palette) {
+      if (p.len == PALETTE) {
+        copyBytes(self.palette[..], p)
+        return
+      }
+    }
+    if (!self.isNutPalette) return
+    const all = @cast<usize>(self.params.width) * self.params.height
+    if (data.len > all && data.len - all <= PALETTE) copyBytes(self.palette[..], data[all..])
+  }
+
+  fn givePalette(self: &Self, f: &mut VideoFrame, from: &[u8]) {
+    if let .Some(p) = f.planeMut<u8>(1) {
+      var to = p
+      copyBytes(to.row(0), from)
+    }
+  }
+
+  /// Samples of 9 to 15 bits in 16, or without a gap between them: `scale16be` and `scale16le`.
+  fn wide(self: &Self, env: &Env, data: Padded, size: usize, isBig: bool) -> Result<Buffer, Error> {
+    const from = data.bytes()
+    const bits = self.params.bitsPerCodedSample
+    var b = try Buffer.zeroed(env.alloc, size)
+    const out = match b.bytesMut() { .Some(o) => o, .None => { return .Err(.OutOfMemory) }, }
+    if ((self.params.tag & TAG_BITS) != BITS) {
+      for (var i: usize = 0; i + 1 < from.len; i += 2) {
+        if (isBig) writeU16Be(out, i, @cast<u16>(scaled(readU16Be(from, i), bits)))
+        else writeU16Le(out, i, @cast<u16>(scaled(readU16Le(from, i), bits)))
+      }
+      return .Ok(b)
+    }
+    const swap = self.params.tag >> 24
+    var turned: Buffer = try Buffer.zeroed(env.alloc, swap == 0 ? 0 : from.len)
+    if (swap != 0) {
+      if (swap != 16 && swap != 32) return .Err(.InvalidData)
+      if let .Some(t) = turned.bytesMut() { _ = swap == 16 ? copySwapped16(t, from) : copySwapped32(t, from) }
+    }
+    var r = try BitReader<BigEndian>.new(swap == 0 ? data : turned.padded())
+    const count = @cast<usize>(self.params.width) * self.params.height
+    for (var i: usize = 0; i < count; i++) {
+      const v = @cast<u16>(scaled(r.read(bits), bits))
+      if (isBig) writeU16Be(out, i * 2, v)
+      else writeU16Le(out, i * 2, v)
+    }
+    return .Ok(b)
+  }
+
+  /// `raw_decode`.
+  fn picture(self: &mut Self, env: &Env, packet: &Packet, data: Padded) -> Result<VideoFrame, Error> {
+    const p = &self.params
+    if (p.width == 0 || p.height == 0) return .Err(.InvalidData)
+    const width: usize = p.width
+    const height: usize = p.height
+    const from = data.bytes()
+    const stride = self.isNutMono ? (width + 7) / 8 : self.isNutPalette ? width : from.len / height
+    if (stride == 0 || from.len < stride * height) return .Err(.InvalidData)
+    const f = p.pixelFormat
+    const info = match pixelInfo(f) { .Some(i) => i, .None => { return .Err(.InvalidArgument) }, }
+
+    const coded = p.bitsPerCodedSample
+    const isPalette = f == PixelFormat.Pal8
+    const isSmall = (coded == 8 || coded == 4 || coded == 2 || coded == 1 || coded == 0 && (self.isNutPalette || self.isMono)) && (self.isMono || isPalette) &&
+      (p.tag == 0 || p.tag == tag("raw ") || self.isNutMono || self.isNutPalette)
+    if (isSmall) {
+      const bits: usize = self.isMono ? 1 : coded != 0 ? coded : 8
+      if (stride < (width * bits + 7) / 8) return .Err(.InvalidData)
+      // The rows are filled up to 16 bytes, and that has to be a size that can be.
+      const wide = self.isMono ? upTo((width + 7) / 8, 16) * 8 : upTo(width, 16)
+      _ = try tightSize(&try planeSizes(f, @cast<u32>(wide), p.height))
+      if (!isPictureSize(p.width, p.height, 0x7FFFFFFFFFFFFFFF)) return .Err(.InvalidArgument)
+      var out = try self.small(env, packet, from, stride)
+      if (self.isFlipped) out.planes[0] = out.planes[0].flipped()
+      return .Ok(out)
+    }
+
+    const sizes = try planeSizes(f, p.width, p.height)
+    const size = try tightSize(&sizes)
+    if (!isPictureSize(p.width, p.height, 0x7FFFFFFFFFFFFFFF)) return .Err(.InvalidArgument)
+    const isNarrow = bitsPerPixel(info) == 16 && coded > 8 && coded < 16
+    const isPacked = (p.tag & TAG_BITS) == BITS
+    const isAtEnd = isOneOf(p.tag, AT_END[..])
+    const least = size - (isPalette ? PALETTE : 0usize)
+    // Packed samples that end too early are 0.
+    if (from.len < least && !(isPacked && isNarrow)) return .Err(.InvalidArgument)
+    var samples = isNarrow ? try self.wide(env, data, from.len > size ? from.len : size, (info.flags & PIXEL_BIG_ENDIAN) != 0)
+    : from.len == packet.data.len() ? packet.data.share() : try Buffer.from(env.alloc, from)
+    // The Avid codecs have something in front of the picture. A picture that is too short was refused above.
+    const start: usize = isAtEnd && from.len > size ? from.len - size : 0
+
+    var planes: [4]PlaneLayout = {}
+    var at = start
+    for (var i: usize = 0; i < 4; i++) {
+      planes[i] = { at, sizes.rowBytes[i], sizes.rowBytes[i], sizes.rows[i] }
+      at += @cast<usize>(sizes.rowBytes[i]) * sizes.rows[i]
+    }
+    const filled = upTo(sizes.rowBytes[0], 4)
+    var mayBeFilled = false
+    for (var i: usize = 0; i < FILLED[..].len; i++) mayBeFilled = mayBeFilled || FILLED[i] == f
+    if (mayBeFilled && filled * height <= from.len) planes[0].stride = @cast<isize>(filled)
+    if (f == PixelFormat.Nv12 && p.tag == tag("NV12")) {
+      const chroma = upTo(sizes.rowBytes[1], 4)
+      if (filled * height + chroma * ((height + 1) / 2) <= from.len) {
+        planes[1].first += (filled - sizes.rowBytes[0]) * height
+        planes[0].stride = @cast<isize>(filled)
+        planes[1].stride = @cast<isize>(chroma)
+      }
+    }
+    if (self.isFlipped) planes[0] = planes[0].flipped()
+    if (isOneOf(p.tag, SWAPPED[..])) {
+      const v = planes[1]
+      planes[1] = planes[2]
+      planes[2] = v
+    }
+    if (p.tag == tag("I420") && ((width | height) & 1) == 0 && (width + 1) * (height + 1) * 3 / 2 == from.len) {
+      // Some writers count one more row and column.
+      const more = (width + 1) * (height + 1) - width * height
+      planes[1].first += more
+      planes[2].first += more * 5 / 4
+    }
+
+    if (isPalette) {
+      const hasOwn = from.len >= size
+      const old = VideoFrame.over(samples, f, p.width, p.height, &planes)
+      var out = try VideoFrame.new(env.alloc, f, p.width, p.height)
+      if let .Some(q) = out.planeMut<u8>(0) {
+        var to = q
+        for (var y: u32 = 0; y < p.height; y++) copyBytes(to.row(y), old.row(0, y))
+      }
+      self.takePalette(packet, from)
+      self.givePalette(&mut out, hasOwn ? from[start + width * height..] : self.palette[..])
+      return .Ok(out)
+    }
+    if (self.isYuv2 || p.tag == tag("b64a") && f == PixelFormat.Rgba64be) _ = try samples.own(env.alloc)
+    var out = VideoFrame.over(samples, f, p.width, p.height, &planes)
+    if let .None = out.plane<u8>(0) { return .Err(.InvalidData) }
+    if (self.isYuv2) {
+      if let .Some(q) = out.planeMut<u8>(0) {
+        var to = q
+        for (var y: usize = 0; y < height; y++) {
+          const row = to.row(y)
+          for (var x: usize = 0; x < width; x++) row[2 * x + 1] ^= 0x80
+        }
+      }
+    } else if (p.tag == tag("b64a") && f == PixelFormat.Rgba64be) {
+      if let .Some(q) = out.planeMut<u8>(0) {
+        var to = q
+        for (var y: usize = 0; y < height; y++) turn(to.row(y), 2)
+      }
+    }
+    return .Ok(out)
+  }
+}
+
+/// Every 8 bytes begin at byte `by` of the old ones and go on at the front: alpha moves from one side to the other.
+pub fn turn(row: &mut [u8], by: usize) {
+  for (var x: usize = 0; x + 8 <= row.len; x += 8) {
+    var old: [8]u8 = {}
+    copyBytes(old[..], row[x..])
+    for (var i: usize = 0; i < 8; i++) row[x + i] = old[(i + by) % 8]
+  }
+}
+
+impl Decoder for RawVideo {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    applyParamChange(&mut self.params, packet)
+    var f = try self.picture(env, packet, data)
+    if (self.top >= 0) {
+      f.isInterlaced = true
+      if (self.top == 1) f.isTopFieldFirst = true
+    }
+    match self.params.fieldOrder {
+      .TopTop | .TopBottom => {
+        f.isInterlaced = true
+        f.isTopFieldFirst = true
+      },
+      .BottomBottom | .BottomTop => { f.isInterlaced = true },
+      _ => {},
+    }
+    try out.frame(.Video(f))
+    return .Ok(data.len())
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn flush(self: &mut Self) {}
+}
+
+pub const RAWVIDEO_DECODER: DecoderDesc = {
+  .name = "rawvideo", .codec = .Rawvideo, .license = 0, .flags = DECODER_PARAM_CHANGE, .options = OPTIONS[..], .filters = "", .open = open,
+}

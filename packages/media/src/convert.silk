@@ -1,0 +1,853 @@
+/*
+ * Muxer/output file setup.
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of the parts of fftools/ffmpeg_mux_init.c, ffmpeg_demux.c, ffmpeg_filter.c and ffmpeg_opt.c (FFmpeg 9.1) that set up a run: which
+// streams are read, what they go through, and what the options say about them.
+//! From several inputs through filter graphs to one output: the core of the command line.
+import av_codec { Decoding }
+import av_core {
+  ChannelLayout, CodecId, codecInfo, ComponentSet, DEMUXER_SEEKS_TO_PTS, DEMUXER_TIME_JUMPS, DemuxerDesc, DecoderDesc, DecodeSettings, Dictionary, Discard,
+  DISPOSITION_ATTACHED_PICTURE, DEMUXER_NO_TIMES, EncoderDesc, ENCODER_VARIABLE_FRAME_SIZE, EncodeSettings, Env, Error, Fifo, findDecoder, findDecoderNamed,
+  findEncoder, findEncoderNamed, findOption, isSome, Line, Link, MediaKind, minus, MUXER_GLOBAL_HEADER, MuxerDesc, NO_TIME, noMemory, Output, Packet,
+  parseDuration, parseInteger, parseQuantity, parseRate, parseSize, PixelFormat, pixelFormatNamed, plus, Rational, SampleFormat, sampleFormatNamed, sameText,
+  sameTextAnyCase, startsWith, Stream, textFrom
+}
+import av_demux { Demuxing, DemuxSettings, findFormat, findStreamInfo, Found, seekWithin }
+import av_graph { OpenPad, OpenPads }
+import choice { chooseStreams }
+import decoded_times { DecodedTimes, guessLayout }
+import filtering { Filtering, Made, openPads, Wanted }
+import frame_rate { guessRate, RateMethod, usualMethod }
+import given { Given, givenFile, givenFor, meansStream, Shown }
+import input_times { InputTimes }
+import output_times { OutputTimes }
+import session { Inputs, Origin, Part, Route, Session, Source, Taker, Track, Work }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import sync_queue { SyncQueue }
+
+/// Options have the long names of FFmpeg, such as `c`, `filter`, `frames`, `t`, `ss` and `map`, and else those of the components.
+pub struct InputPlan<'a> {
+  pub name: &'a [u8],
+  /// `-f`, when the format is not to be found out.
+  pub demuxer: Option<&'static DemuxerDesc>,
+  pub options: &'a [Given<'a>],
+}
+
+pub struct Conversion<'a> {
+  pub inputs: &'a [InputPlan<'a>],
+  /// `-filter_complex`.
+  pub graphs: &'a [&'a [u8]],
+  pub muxer: &'static MuxerDesc,
+  pub options: &'a [Given<'a>],
+}
+
+/// What happened. `failure` is why reading stopped before the end of an input: what was read until then is written.
+[[zeroable]]
+pub owned struct Report {
+  pub frames: u64, pub errors: u64, pub hasTooManyErrors: bool, pub failure: Option<Error>
+}
+
+/// `-bitexact` in the values of `-flags` and `-fflags`. Nothing else is known.
+fn isBitexact(options: &[Given], name: &[u8]) -> Result<bool, Error> {
+  const v = match givenFile(options, name) { .Some(x) => x, .None => { return .Ok(false) }, }
+  if (sameText(v, "bitexact") || sameText(v, "+bitexact")) return .Ok(true)
+  return .Err(.PatchWelcome)
+}
+
+fn timeGiven(options: &[Given], name: &[u8]) -> Result<Option<i64>, Error> {
+  return match givenFile(options, name) {
+    .Some(v) => .Ok(.Some(try parseDuration(v))),
+    .None => .Ok(.None),
+  }
+}
+
+/// `-t`, or `-to` from `start` on.
+fn lengthGiven(options: &[Given], start: Option<i64>) -> Result<Option<i64>, Error> {
+  const length = try timeGiven(options, "t")
+  if let .Some(t) = length { if (t < 0) return .Err(.InvalidArgument) }
+  if (isSome(&length)) return .Ok(length)
+  if let .Some(end) = try timeGiven(options, "to") {
+    const from = start |> Option.unwrapOr(0i64)
+    if (end <= from) return .Err(.InvalidArgument)
+    return .Ok(.Some(minus(end, from)))
+  }
+  return .Ok(.None)
+}
+
+fn numberOf(text: &[u8]) -> Result<f64, Error> {
+  const n = try parseQuantity(text)
+  if (n.used != text.len || n.used == 0) return .Err(.InvalidArgument)
+  return .Ok(n.value)
+}
+
+fn shownOf(s: &Stream) -> Shown {
+  const p = &s.params
+  const isUsable = match p.kind {
+    .Audio => p.sampleRate != 0 && p.layout.channels != 0 && p.sampleFormat != SampleFormat.None,
+    .Video => p.width != 0 && p.height != 0 && p.pixelFormat != PixelFormat.None,
+    _ => true,
+  }
+  return {
+    .kind = p.kind, .isPicture = (s.disposition & DISPOSITION_ATTACHED_PICTURE) != 0, .isUsable = isUsable && p.codec != CodecId.None,
+  }
+}
+
+fn isOneOf(name: &[u8], all: &[&'static [u8]]) -> bool {
+  for (var i: usize = 0; i < all.len; i++) if (sameText(all[i], name)) return true
+  return false
+}
+
+const INPUT_OPTIONS: [19]&'static [u8] = {
+  "c", "t", "to", "ss", "itsoffset", "r", "s", "pix_fmt", "ar", "ac", "ch_layout", "flags", "fflags", "vn", "an", "sn", "dn", "accurate_seek", "noaccurate_seek",
+}
+const OUTPUT_OPTIONS: [30]&'static [u8] = {
+  "c", "map", "vn", "an", "sn", "dn", "t", "to", "ss", "frames", "r", "s", "pix_fmt", "fps_mode", "filter", "ar", "ac", "ch_layout", "sample_fmt", "shortest",
+  "shortest_buf_duration", "flags", "fflags", "b", "g", "bf", "q", "strict", "compression_level", "slices",
+}
+
+/// What specifiers can ask about the streams of a file.
+pub fn shownAll(a: SyncAllocRef, file: &Demuxing) -> Result<Vec<Shown>, Error> {
+  var all = Vec<Shown>.new(a.asAllocRef())
+  for (var i: u32 = 0; i < file.streamCount(); i++) _ = try (all.push(shownOf(file.stream(i))) |> Result.mapErr(noMemory))
+  return .Ok(all)
+}
+
+/// `ifile_open` and `ist_add`.
+fn openSource(w: &mut Work, sets: &'static [ComponentSet], at: u32, plan: &InputPlan) -> Result<Source, Error> {
+  const env = w.env
+  const a = env.alloc
+  const o = plan.options
+  const input = w.inputs.input(at)
+  const found = match plan.demuxer {
+    .Some(d) => Found { d, 0, 0 }, .None => try findFormat(a, sets, input, plan.name),
+  }
+  const table = found.demuxer.options
+  var options = Dictionary.new()
+  for (var i: usize = 0; i < o.len; i++) {
+    if (!isOneOf(o[i].name, INPUT_OPTIONS[..]) && isSome(&findOption(table, o[i].name))) try options.set(a, o[i].name, o[i].value, 0)
+  }
+  // `-r` and the others are options of a demuxer for a format without headers. They count more than its own names.
+  const names: [4]&'static [u8] = { "r", "ar", "ac", "ch_layout" }
+  const theirs: [4]&'static [u8] = { "framerate", "sample_rate", "ch_layout", "ch_layout" }
+  if (isSome(&plan.demuxer)) {
+    for (var i: usize = 0; i < 4; i++) {
+      if (!isSome(&findOption(table, theirs[i]))) continue
+      if let .Some(v) = givenFile(o, names[i]) {
+        if (i == 2) {
+          const n = parseInteger(v, 10)
+          if (n.used != v.len || n.value <= 0 || n.value > 1024) return .Err(.InvalidArgument)
+          var text = Line.new()
+          text.number(n.value, 0)
+          text.text("C")
+          try options.set(a, theirs[i], text.asBytes(), 0)
+        } else try options.set(a, theirs[i], v, 0)
+      }
+    }
+  }
+  if let .Some(v) = givenFile(o, "s") { try options.set(a, "video_size", v, 0) }
+  if let .Some(v) = givenFile(o, "pix_fmt") { try options.set(a, "pixel_format", v, 0) }
+  var settings = DemuxSettings.new()
+  settings.isBitexact = try isBitexact(o, "fflags")
+  var file = try Demuxing.new(env, sets, found.demuxer, input, found.start, plan.name, settings, &mut options)
+  // What the demuxer does not know.
+  if (options.len() != 0) return .Err(.NoSuchOption)
+  _ = try findStreamInfo(&mut file, env, input)
+
+  const start = try timeGiven(o, "ss")
+  const length = try lengthGiven(o, start)
+  const shift = try timeGiven(o, "itsoffset")
+  const flags = found.demuxer.flags
+  if let .Some(t) = start {
+    var to = plus(t, file.file.start |> Option.unwrapOr(0i64))
+    if ((flags & DEMUXER_SEEKS_TO_PTS) == 0) {
+      var isDelayed = false
+      for (var i: u32 = 0; i < file.streamCount(); i++) isDelayed = isDelayed || file.stream(i).params.videoDelay != 0
+      if (isDelayed) to = minus(to, 3000000 / 23)
+    }
+    // "could not seek to position" is a warning.
+    match seekWithin(&mut file, env, input, .None, -0x7FFFFFFFFFFFFFFF - 1, to, to, false) {
+      .Ok(_) => {},
+      .Err(e) => { if (e.isKind(.OutOfMemory)) return .Err(e) },
+    }
+  }
+
+  const kinds: [4]MediaKind = { .Video, .Audio, .Subtitle, .Data }
+  const offs: [4]&'static [u8] = { "vn", "an", "sn", "dn" }
+  var tracks = Vec<Track>.new(a.asAllocRef())
+  const shown = try shownAll(a, &file)
+  for (var i: u32 = 0; i < file.streamCount(); i++) {
+    for (var k: usize = 0; k < 4; k++) if (isSome(&givenFile(o, offs[k])) && file.stream(i).params.kind == kinds[k]) file.setDiscard(i, Discard.All)
+    var forced: Rational = { 0, 0 }
+    if (file.stream(i).params.kind == MediaKind.Video) {
+      if let .Some(v) = try givenFor(o, "r", shown.asSlice(), i) {
+        forced = try parseRate(a, v)
+        if (forced.num <= 0 || forced.den <= 0) return .Err(.InvalidArgument)
+      }
+    }
+    var times = DecodedTimes.new(file.stream(i), (flags & DEMUXER_NO_TIMES) != 0)
+    if (forced.num != 0) times.force(forced)
+    _ = try (tracks.push({ .decoding = .None, .times = times, .forced = forced }) |> Result.mapErr(noMemory))
+  }
+  const times = InputTimes.new(a, &file.file, false, start, shift |> Option.unwrapOr(0i64))
+  return .Ok({ .file = file, .times = times, .length = length, .tracks = tracks, .hasEnded = false })
+}
+
+/// The state of `of_open` while the streams of the output are found.
+owned struct Setup<'a> {
+  alloc: SyncAllocRef,
+  sets: &'static [ComponentSet],
+  plan: &'a Conversion<'a>,
+  session: Session,
+  /// What the streams of the output are so far, for the specifiers of options.
+  shown: Vec<Shown>,
+  /// For each stream of the output.
+  wanted: Vec<Wanted>,
+  hasThreads: bool,
+}
+
+impl<'a> Setup<'a> {
+  /// The place of a graph that is only for one stream, or of one from `-filter_complex`.
+  fn addGraph(self: &mut Self, text: Option<&[u8]>) -> Result<u32, Error> {
+    const at = @cast<u32>(self.session.parts.len())
+    var pads: OpenPads = {
+      .inputs = Vec<OpenPad>.new(self.alloc.asAllocRef()), .outputs = Vec<OpenPad>.new(self.alloc.asAllocRef())
+    }
+    if let .Some(t) = text { pads = try openPads(self.alloc, self.sets, t) }
+    var takers = Vec<Taker>.new(self.alloc.asAllocRef())
+    const outputs = isSome(&text) ? pads.outputs.len() : 1usize
+    for (var i: usize = 0; i < outputs; i++) _ = try (takers.push(.Nobody) |> Result.mapErr(noMemory))
+    const p: Part = {
+      .filtering = try Filtering.new(self.alloc, self.sets, text), .made = Fifo<Made>.new(self.alloc), .pads = pads,
+      .origins = Vec<Origin>.new(self.alloc.asAllocRef()), .takers = takers,
+    }
+    _ = try (self.session.parts.push(p) |> Result.mapErr(noMemory))
+    return .Ok(at)
+  }
+
+  fn isTaken(self: &Self, graph: u32, output: u32) -> bool {
+    return match self.session.parts.asSlice()[graph].takers.asSlice()[output] { .Nobody => false, _ => true, }
+  }
+
+  /// `ist_use`: opens the decoder of a stream.
+  fn decode(self: &mut Self, env: &Env, file: u32, stream: u32) -> Result<void, Error> {
+    const s = &mut self.session.sources.asMutSlice()[file]
+    s.file.setDiscard(stream, Discard.Default)
+    if (isSome(&s.tracks.asSlice()[stream].decoding)) return .Ok()
+    const o = self.plan.inputs[file].options
+    const shown = try shownAll(self.alloc, &s.file)
+    const from = s.file.stream(stream)
+    var desc: Option<&'static DecoderDesc> = findDecoder(self.sets, from.params.codec)
+    var known = from.params.share()
+    if let .Some(name) = try givenFor(o, "c", shown.asSlice(), stream) {
+      desc = findDecoderNamed(self.sets, name)
+      if let .Some(d) = desc {
+        // "Invalid decoder type".
+        if let .Some(i) = codecInfo(d.codec) { if (i.kind != from.params.kind) return .Err(.InvalidArgument) }
+        known.codec = d.codec
+      }
+    }
+    const d = match desc { .Some(x) => x, .None => { return .Err(.NotFound) }, }
+    guessLayout(&mut known)
+    var settings = DecodeSettings.new()
+    settings.isBitexact = try isBitexact(o, "flags")
+    settings.hasFrameThreads = self.hasThreads
+    var options = Dictionary.new()
+    for (var i: usize = 0; i < o.len; i++) {
+      if (isOneOf(o[i].name, INPUT_OPTIONS[..]) || !isSome(&findOption(d.options, o[i].name))) continue
+      if (try meansStream(o[i].streams, shown.asSlice(), stream)) try options.set(self.alloc, o[i].name, o[i].value, 0)
+    }
+    const decoding = try Decoding.new(env, self.sets, d, &known, from.timeUnit, settings, &mut options)
+    if (options.len() != 0) return .Err(.NoSuchOption)
+    s.tracks.asMutSlice()[stream].decoding = .Some(decoding)
+    return .Ok()
+  }
+
+  /// `ist_filter_add`: the next input of a graph gets the frames of a stream.
+  fn feed(self: &mut Self, env: &Env, graph: u32, file: u32, stream: u32) -> Result<void, Error> {
+    try self.decode(env, file, stream)
+    const s = &mut self.session.sources.asMutSlice()[file]
+    const from = s.file.stream(stream)
+    const track = &mut s.tracks.asMutSlice()[stream]
+    const kind = from.params.kind
+    // TODO(port): subtitles as pictures, `sub2video`.
+    if (kind != MediaKind.Video && kind != MediaKind.Audio) return .Err(.PatchWelcome)
+    const isForced = track.forced.num != 0
+    const rate = kind == MediaKind.Video ? (isForced ? track.forced : guessRate(from)) : Rational { 0, 0 }
+    var l = Link.new(kind)
+    l.timeUnit = track.times.unit()
+    l.frameRate = rate
+    if let .Some(d) = &mut track.decoding {
+      const p = d.params()
+      l.width = p.width
+      l.height = p.height
+      l.pixelFormat = p.pixelFormat
+      l.color = p.color
+      l.sampleAspect = from.sampleAspect.num != 0 ? from.sampleAspect : (p.sampleAspect |> Option.unwrapOr(Rational { 0, 1 }))
+      l.sampleFormat = p.sampleFormat
+      l.sampleRate = p.sampleRate
+      l.layout = p.layout
+      if (kind == MediaKind.Audio) l.timeUnit = { 1, @cast<i32>(p.sampleRate) }
+    }
+    const isAccurate = !isSome(&givenFile(self.plan.inputs[file].options, "noaccurate_seek"))
+    const start: Option<i64> = isSome(&givenFile(self.plan.inputs[file].options, "ss")) && isAccurate ? .Some(0) : .None
+    const part = &mut self.session.parts.asMutSlice()[graph]
+    try part.filtering.addInput(kind, rate, isForced, start, s.length, .Some(l))
+    _ = try (part.origins.push(.Stream(file, stream)) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+
+  /// The input `input` of a graph gets what another graph gives.
+  fn chain(self: &mut Self, graph: u32, input: u32, from: u32, output: u32) -> Result<void, Error> {
+    const kind = self.session.parts.asSlice()[from].pads.outputs.asSlice()[output].kind
+    if (self.session.parts.asSlice()[graph].pads.inputs.asSlice()[input].kind != kind) return .Err(.InvalidArgument)
+    self.session.parts.asMutSlice()[from].takers.asMutSlice()[output] = .Graph(graph, input)
+    const part = &mut self.session.parts.asMutSlice()[graph]
+    try part.filtering.addInput(kind, { 0, 0 }, false, .None, .None, .None)
+    _ = try (part.origins.push(.Graph(from, output)) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+
+  /// `fg_complex_bind_input`.
+  fn bindInput(self: &mut Self, env: &Env, graph: u32, input: u32) -> Result<void, Error> {
+    const kind = self.session.parts.asSlice()[graph].pads.inputs.asSlice()[input].kind
+    const label = try textFrom(self.alloc, self.session.parts.asSlice()[graph].pads.inputs.asSlice()[input].label.asSlice())
+    const text = label.asSlice()
+    if (startsWith(text, "dec:")) return .Err(.PatchWelcome)
+    for (var g: u32 = 0; g < self.session.parts.len(); g++) {
+      if (g == graph) continue
+      for (var i: u32 = 0; i < self.session.parts.asSlice()[g].pads.outputs.len(); i++) {
+        if (self.isTaken(g, i)) continue
+        if (text.len == 0 || sameText(self.session.parts.asSlice()[g].pads.outputs.asSlice()[i].label.asSlice(), text)) return self.chain(graph, input, g, i)
+      }
+    }
+    if (text.len != 0) {
+      const n = parseInteger(text, 0)
+      if (n.value < 0 || n.value >= @cast<i64>(self.session.sources.len())) return .Err(.InvalidArgument)
+      const file = @cast<u32>(n.value)
+      const rest = text[n.used..]
+      const spec = rest.len != 0 && rest[0] == ':' ? rest[1..] : rest
+      const shown = try shownAll(self.alloc, &self.session.sources.asSlice()[file].file)
+      for (var i: u32 = 0; i < shown.len(); i++) {
+        const k = shown.asSlice()[i].kind
+        if (k != kind && !(k == MediaKind.Subtitle && kind == MediaKind.Video)) continue
+        if (try meansStream(spec, shown.asSlice(), i)) return self.feed(env, graph, file, i)
+      }
+      return .Err(.InvalidArgument)
+    }
+    // `ist_find_unused`.
+    for (var f: u32 = 0; f < self.session.sources.len(); f++) {
+      for (var i: u32 = 0; i < self.session.sources.asSlice()[f].file.streamCount(); i++) {
+        const s = self.session.sources.asSlice()[f].file.stream(i)
+        if (s.params.kind != kind || self.isOff(f, kind) || self.isUsed(f, i)) continue
+        return self.feed(env, graph, f, i)
+      }
+    }
+    return .Err(.InvalidArgument)
+  }
+
+  /// `-vn` and the others in front of an input.
+  fn isOff(self: &Self, file: u32, kind: MediaKind) -> bool { return isKindOff(self.plan.inputs[file].options, kind) }
+
+  fn isUsed(self: &Self, file: u32, stream: u32) -> bool {
+    if (isSome(&self.session.sources.asSlice()[file].tracks.asSlice()[stream].decoding)) return true
+    for (var i: usize = 0; i < self.session.routes.len(); i++) {
+      if let .Some(o) = self.session.routes.asSlice()[i].source { if let .Stream(f, s) = o { if (f == file && s == stream) return true } }
+    }
+    return false
+  }
+
+  /// `choose_encoder`: none for a copy.
+  fn encoderFor(self: &Self, kind: MediaKind, at: usize) -> Result<Option<&'static EncoderDesc>, Error> {
+    if let .Some(name) = try givenFor(self.plan.options, "c", self.shown.asSlice(), at) {
+      if (sameText(name, "copy")) return .Ok(.None)
+      if let .Some(e) = findEncoderNamed(self.sets, name) {
+        if let .Some(i) = codecInfo(e.codec) { if (i.kind == kind) return .Ok(.Some(e)) }
+        return .Err(.InvalidArgument)
+      }
+      return .Err(.NotFound)
+    }
+    const m = self.plan.muxer
+    const usual = match kind {
+      .Video => m.videoCodec, .Audio => m.audioCodec, .Subtitle => m.subtitleCodec, _ => { return .Ok(.None) },
+    }
+    if let .Some(e) = findEncoder(self.sets, usual) { return .Ok(.Some(e)) }
+    return .Err(.NotFound)
+  }
+
+  /// `new_stream_video` and `new_stream_audio`: what the options want from the graph.
+  fn wantedFor(self: &Self, kind: MediaKind, at: usize, e: &'static EncoderDesc, source: Option<Origin>) -> Result<Wanted, Error> {
+    const o = self.plan.options
+    const all = self.shown.asSlice()
+    var w = Wanted.anything()
+    w.encoder = .Some(e)
+    w.start = self.session.start
+    w.length = self.session.length
+    if (kind == MediaKind.Audio) {
+      if let .Some(v) = try givenFor(o, "sample_fmt", all, at) {
+        w.sampleFormat = sampleFormatNamed(v)
+        if (w.sampleFormat == SampleFormat.None) return .Err(.InvalidArgument)
+      }
+      if let .Some(v) = try givenFor(o, "ar", all, at) {
+        const n = try numberOf(v)
+        if (!(n >= 0.0 && n < 2147483648.0)) return .Err(.InvalidArgument)
+        w.sampleRate = @cast<u32>(n)
+      }
+      if let .Some(v) = try givenFor(o, "ac", all, at) {
+        const n = try numberOf(v)
+        if (!(n >= 0.0 && n <= 1024.0)) return .Err(.InvalidArgument)
+        w.layout = ChannelLayout.unspecified(@cast<u32>(n))
+      }
+      if let .Some(v) = try givenFor(o, "ch_layout", all, at) { w.layout = try ChannelLayout.fromText(self.alloc, v) }
+      return .Ok(w)
+    }
+    if let .Some(v) = try givenFor(o, "s", all, at) {
+      const size = try parseSize(v)
+      w.width = @cast<u32>(size.width)
+      w.height = @cast<u32>(size.height)
+    }
+    if let .Some(v) = try givenFor(o, "pix_fmt", all, at) {
+      var name = v
+      if (name.len != 0 && name[0] == '+') {
+        w.keepsFormats = true
+        name = name[1..]
+      }
+      if (name.len != 0) {
+        w.pixelFormat = pixelFormatNamed(name)
+        if (w.pixelFormat == PixelFormat.None) return .Err(.InvalidArgument)
+      }
+    }
+    w.rate = try self.rateGiven(at)
+    const hasRate = w.rate.num != 0
+    // A file with one stream, whose first picture may be late.
+    var isAlone = false
+    if let .Some(x) = source {
+      if let .Stream(f, _) = x {
+        isAlone = self.session.sources.asSlice()[f].file.streamCount() == 1 && !isSome(&givenFile(self.plan.inputs[f].options, "itsoffset"))
+      }
+    }
+    w.method = hasRate ? (isAlone ? RateMethod.ConstantBehindFirst : RateMethod.Constant) : usualMethod(self.plan.muxer, isAlone)
+    if let .Some(v) = try givenFor(o, "fps_mode", all, at) {
+      if (sameTextAnyCase(v, "auto")) return .Ok(w)
+      if (sameTextAnyCase(v, "cfr")) w.method = .Constant
+      else if (hasRate) return .Err(.InvalidArgument)
+      else if (sameTextAnyCase(v, "vfr")) w.method = .Variable
+      else if (sameTextAnyCase(v, "passthrough")) w.method = .AsIs
+      else return .Err(.InvalidArgument)
+    }
+    return .Ok(w)
+  }
+
+  /// `ost_add`. A stream comes from an input, or from an output of a graph.
+  fn addRoute(self: &mut Self, env: &Env, kind: MediaKind, source: Option<Origin>, given: Option<Origin>) -> Result<void, Error> {
+    const at = self.shown.len()
+    const o = self.plan.options
+    _ = try (self.shown.push({ .kind = kind, .isPicture = false, .isUsable = true }) |> Result.mapErr(noMemory))
+    const encoder = try self.encoderFor(kind, at)
+    const text = try givenFor(o, "filter", self.shown.asSlice(), at)
+    var r: Route = {
+      .kind = kind, .source = source, .graph = 0, .encoder = encoder, .options = Dictionary.new(), .settings = EncodeSettings.new({ 0, 1 }), .bitRate = 0,
+      .most = .None, .encoding = .None, .times = OutputTimes.new(), .stream = .None, .packets = Fifo<Packet>.new(self.alloc), .unit = { 0, 1 }, .last = NO_TIME,
+      .encodeLine = .None, .muxLine = .None, .isFed = true, .isDrained = false, .hasEnded = false,
+    }
+    if let .Some(v) = try givenFor(o, "frames", self.shown.asSlice(), at) {
+      const n = try numberOf(v)
+      if (!(n >= 0.0 && n < 0x1p63)) return .Err(.InvalidArgument)
+      r.most = .Some(@cast<u64>(n))
+    }
+    if let .Some(e) = encoder {
+      if (kind != MediaKind.Video && kind != MediaKind.Audio) return .Err(.PatchWelcome)
+      const wanted = try self.wantedFor(kind, at, e, source)
+      try self.setEncoder(&mut r, e, at)
+      var taken: u32 = 0
+      if let .Some(x) = given {
+        // "-vf/-af/-filter and -filter_complex cannot be used together for the same stream".
+        if (isSome(&text)) return .Err(.InvalidArgument)
+        if let .Graph(g, i) = x {
+          r.graph = g
+          taken = i
+        }
+      } else if let .Some(x) = source {
+        const g = try self.addGraph(text)
+        const pads = &self.session.parts.asSlice()[g].pads
+        if (isSome(&text)) {
+          if (pads.inputs.len() != 1 || pads.outputs.len() != 1 || pads.inputs.asSlice()[0].kind != kind || pads.outputs.asSlice()[0].kind != kind) return .Err(.InvalidArgument)
+        }
+        if let .Stream(f, s) = x { try self.feed(env, g, f, s) }
+        r.graph = g
+      }
+      const p = &mut self.session.parts.asMutSlice()[r.graph]
+      p.takers.asMutSlice()[taken] = .Route(@cast<u32>(at))
+      _ = try (self.wanted.push(wanted) |> Result.mapErr(noMemory))
+    } else {
+      _ = try (self.wanted.push(Wanted.anything()) |> Result.mapErr(noMemory))
+      // A filter for a copy, or a copy of what a graph gives.
+      if (isSome(&text) || isSome(&given)) return .Err(.InvalidArgument)
+      if let .Some(x) = source {
+        if let .Stream(f, s) = x {
+          self.session.sources.asMutSlice()[f].file.setDiscard(s, Discard.Default)
+          const from = &self.session.sources.asSlice()[f]
+          const own = try self.rateGiven(at)
+          copyStream(&mut r, from.file.stream(s), kind != MediaKind.Video ? { 0, 0 } : own.num != 0 ? own : from.tracks.asSlice()[s].forced)
+        }
+      }
+    }
+    _ = try (self.session.routes.push(r) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+
+  /// `-r` for stream `at` of the output, or 0/0.
+  fn rateGiven(self: &Self, at: usize) -> Result<Rational, Error> {
+    const v = match try givenFor(self.plan.options, "r", self.shown.asSlice(), at) { .Some(x) => x, .None => { return .Ok({ 0, 0 }) }, }
+    const rate = try parseRate(self.alloc, v)
+    return rate.num > 0 && rate.den > 0 ? .Ok(rate) : .Err(.InvalidArgument)
+  }
+
+  /// The options of `AVCodecContext`, and those of the encoder.
+  fn setEncoder(self: &Self, r: &mut Route, e: &'static EncoderDesc, at: usize) -> Result<void, Error> {
+    const o = self.plan.options
+    const all = self.shown.asSlice()
+    r.settings.isBitexact = try isBitexact(o, "flags")
+    r.settings.hasGlobalHeader = (self.plan.muxer.flags & MUXER_GLOBAL_HEADER) != 0
+    if let .Some(v) = try givenFor(o, "b", all, at) {
+      const n = try numberOf(v)
+      if (!(n >= 0.0 && n < 0x1p63)) return .Err(.InvalidArgument)
+      r.bitRate = @cast<i64>(n)
+    }
+    if let .Some(v) = try givenFor(o, "g", all, at) { r.settings.gop = try integerOf(v) }
+    if let .Some(v) = try givenFor(o, "bf", all, at) { r.settings.bFrames = try integerOf(v) }
+    if let .Some(v) = try givenFor(o, "compression_level", all, at) { r.settings.compression = .Some(try integerOf(v)) }
+    if let .Some(v) = try givenFor(o, "slices", all, at) {
+      const n = try integerOf(v)
+      if (n < 0) return .Err(.InvalidArgument)
+      r.settings.slices = @cast<u32>(n)
+    }
+    if let .Some(v) = try givenFor(o, "q", all, at) {
+      const q = try numberOf(v)
+      // Below 0 it is as if nobody had said it. `FF_QP2LAMBDA` is 118.
+      if (!(q < 18000000.0)) return .Err(.InvalidArgument)
+      if (q >= 0.0) r.settings.quality = .Some(@cast<i32>(118.0 * q))
+    }
+    if let .Some(v) = try givenFor(o, "strict", all, at) {
+      if (sameText(v, "experimental") || sameText(v, "-2")) r.settings.isExperimental = true
+      else if (!isOneOf(v, NORMAL[..])) return .Err(.PatchWelcome)
+    }
+    for (var i: usize = 0; i < o.len; i++) {
+      if (isOneOf(o[i].name, OUTPUT_OPTIONS[..]) || !isSome(&findOption(e.options, o[i].name))) continue
+      if (try meansStream(o[i].streams, all, at)) try r.options.set(self.alloc, o[i].name, o[i].value, 0)
+    }
+    return .Ok()
+  }
+
+  /// `-map`. False when there is none, or none that means something.
+  fn mapManually(self: &mut Self, env: &Env) -> Result<bool, Error> {
+    const o = self.plan.options
+    var isMapped = false
+    for (var i: usize = 0; i < o.len; i++) {
+      if (!sameText(o[i].name, "map")) continue
+      var v = o[i].value
+      if (v.len != 0 && v[0] == '-') continue
+      if (v.len != 0 && v[0] == '[') {
+        var end: usize = 1
+        while (end < v.len && v[end] != ']') end++
+        const label = v[1..end]
+        var isFound = false
+        for (var g: u32 = 0; g < self.plan.graphs.len && !isFound; g++) {
+          for (var k: u32 = 0; k < self.session.parts.asSlice()[g].pads.outputs.len() && !isFound; k++) {
+            const pad = &self.session.parts.asSlice()[g].pads.outputs.asSlice()[k]
+            if (self.isTaken(g, k) || pad.label.len() == 0 || !sameText(pad.label.asSlice(), label)) continue
+            isFound = true
+            isMapped = true
+            const kind = pad.kind
+            try self.addRoute(env, kind, .None, .Some(.Graph(g, k)))
+          }
+        }
+        if (!isFound) return .Err(.InvalidArgument)
+        continue
+      }
+      const isOptional = v.len != 0 && v[v.len - 1] == '?'
+      if (isOptional) v = v[..v.len - 1]
+      const n = parseInteger(v, 0)
+      if (n.used == 0 || n.value < 0 || n.value >= @cast<i64>(self.session.sources.len())) return .Err(.InvalidArgument)
+      const file = @cast<u32>(n.value)
+      const spec = specOf(v[n.used..])
+      const shown = try shownAll(self.alloc, &self.session.sources.asSlice()[file].file)
+      var isFound = false
+      for (var k: u32 = 0; k < shown.len(); k++) {
+        if (!try meansStream(spec, shown.asSlice(), k)) continue
+        // "Stream is disabled and cannot be mapped".
+        if (self.isOff(file, shown.asSlice()[k].kind)) {
+          if (isOptional) continue
+          return .Err(.InvalidArgument)
+        }
+        isFound = true
+        isMapped = true
+        if (try self.isUnmapped(i, file, k, shown.asSlice())) continue
+        const kind = shown.asSlice()[k].kind
+        if (isKindOff(o, kind)) continue
+        try self.addRoute(env, kind, .Some(.Stream(file, k)), .None)
+      }
+      if (!isFound && !isOptional) return .Err(.InvalidArgument)
+    }
+    return .Ok(isMapped)
+  }
+
+  /// Whether a later `-map -` takes a stream out again.
+  fn isUnmapped(self: &Self, from: usize, file: u32, stream: u32, shown: &[Shown]) -> Result<bool, Error> {
+    const o = self.plan.options
+    for (var i = from + 1; i < o.len; i++) {
+      if (!sameText(o[i].name, "map") || o[i].value.len == 0 || o[i].value[0] != '-') continue
+      const v = o[i].value[1..]
+      const n = parseInteger(v, 0)
+      if (n.value == file && try meansStream(specOf(v[n.used..]), shown, stream)) return .Ok(true)
+    }
+    return .Ok(false)
+  }
+
+  /// `map_auto_video` and the others: the best stream of each kind, from all inputs.
+  fn mapUsual(self: &mut Self, env: &Env, isDone: &[bool]) -> Result<void, Error> {
+    const o = self.plan.options
+    var picture: Option<Origin> = .None
+    var sound: Option<Origin> = .None
+    var text: Option<Origin> = .None
+    var mostPicture: i64 = 0
+    var mostSound: i64 = 0
+    for (var f: u32 = 0; f < self.session.sources.len(); f++) {
+      const file = &mut self.session.sources.asMutSlice()[f].file
+      // The choice passes over streams that nobody may read.
+      for (var i: u32 = 0; i < file.streamCount(); i++) {
+        const kind = file.stream(i).params.kind
+        if (!isKindOff(self.plan.inputs[f].options, kind)) file.setDiscard(i, Discard.Default)
+      }
+      const c = chooseStreams(file.file.streams.asSlice(), self.plan.muxer, self.sets)
+      if let .Some(i) = c.picture {
+        if (c.pictureScore > mostPicture) {
+          mostPicture = c.pictureScore
+          picture = .Some(.Stream(f, i))
+        }
+      }
+      if let .Some(i) = c.sound {
+        if (c.soundScore > mostSound) {
+          mostSound = c.soundScore
+          sound = .Some(.Stream(f, i))
+        }
+      }
+      if let .Some(i) = c.text { if (!isSome(&text)) text = .Some(.Stream(f, i)) }
+    }
+    if (isSome(&picture) && !isDone[0] && !isKindOff(o, .Video)) try self.addRoute(env, .Video, picture, .None)
+    if (isSome(&sound) && !isDone[1] && !isKindOff(o, .Audio)) try self.addRoute(env, .Audio, sound, .None)
+    if (isSome(&text) && !isKindOff(o, .Subtitle)) try self.addRoute(env, .Subtitle, text, .None)
+    return .Ok()
+  }
+
+  /// `setup_sync_queues`.
+  fn addQueues(self: &mut Self) -> Result<void, Error> {
+    const isShortest = isSome(&givenFile(self.plan.options, "shortest"))
+    var most: i64 = 10000000
+    if let .Some(v) = givenFile(self.plan.options, "shortest_buf_duration") {
+      const seconds = try numberOf(v)
+      if (!(seconds >= 0.0 && seconds < 1.0e12)) return .Err(.InvalidArgument)
+      most = @cast<i64>(seconds * 1000000.0)
+    }
+    const all = self.session.routes.asMutSlice()
+    var encoded: usize = 0
+    var isLimited = false
+    var isEncoderLimited = false
+    var hasFixedSize = false
+    for (var i: usize = 0; i < all.len; i++) {
+      isLimited = isLimited || isSome(&all[i].most)
+      if let .Some(e) = all[i].encoder {
+        encoded++
+        isEncoderLimited = isEncoderLimited || isSome(&all[i].most)
+        hasFixedSize = hasFixedSize || all[i].kind == MediaKind.Audio && (e.flags & ENCODER_VARIABLE_FRAME_SIZE) == 0
+      }
+    }
+    if (!(all.len > 1 && isShortest || isLimited || hasFixedSize)) return .Ok()
+    if (isShortest && encoded > 1 || isEncoderLimited || hasFixedSize) {
+      var q = SyncQueue.new(self.alloc, most)
+      for (var i: usize = 0; i < all.len; i++) {
+        if (isSome(&all[i].encoder)) all[i].encodeLine = .Some(try q.add(isShortest || isSome(&all[i].most), all[i].most))
+      }
+      self.session.encodeQueue = .Some(q)
+    }
+    if (all.len > encoded) {
+      var q = SyncQueue.new(self.alloc, most)
+      for (var i: usize = 0; i < all.len; i++) all[i].muxLine = .Some(try q.add(isShortest || isSome(&all[i].most), all[i].most))
+      self.session.muxQueue = .Some(q)
+    }
+    return .Ok()
+  }
+
+  /// Each option has to mean something to somebody.
+  fn checkOptions(self: &mut Self) -> Result<void, Error> {
+    const o = self.plan.options
+    for (var i: usize = 0; i < o.len; i++) {
+      if (isOneOf(o[i].name, OUTPUT_OPTIONS[..])) continue
+      var isKnown = false
+      for (var k: usize = 0; k < self.session.routes.len(); k++) {
+        if (isSome(&self.session.routes.asSlice()[k].options.get(o[i].name))) isKnown = true
+      }
+      if (isSome(&findOption(self.plan.muxer.options, o[i].name))) {
+        isKnown = true
+        try self.session.muxerOptions.set(self.alloc, o[i].name, o[i].value, 0)
+      }
+      if (!isKnown) return .Err(.NoSuchOption)
+    }
+    for (var f: usize = 0; f < self.plan.inputs.len; f++) {
+      const given = self.plan.inputs[f].options
+      const s = &self.session.sources.asSlice()[f]
+      for (var i: usize = 0; i < given.len; i++) {
+        if (isOneOf(given[i].name, INPUT_OPTIONS[..]) || isSome(&findOption(s.file.desc.options, given[i].name))) continue
+        var isKnown = false
+        for (var k: u32 = 0; k < s.file.streamCount(); k++) {
+          if (!isSome(&s.tracks.asSlice()[k].decoding)) continue
+          if let .Some(d) = findDecoder(self.sets, s.file.stream(k).params.codec) { isKnown = isKnown || isSome(&findOption(d.options, given[i].name)) }
+        }
+        if (!isKnown) return .Err(.NoSuchOption)
+      }
+    }
+    return .Ok()
+  }
+}
+
+const NORMAL: [4]&'static [u8] = { "normal", "0", "unofficial", "-1" }
+
+fn specOf<'a>(s: &'a [u8]) -> &'a [u8] { return s.len != 0 && s[0] == ':' ? s[1..] : s }
+
+fn integerOf(text: &[u8]) -> Result<i32, Error> {
+  const n = try numberOf(text)
+  if (!(n >= -2147483648.0 && n <= 2147483647.0)) return .Err(.OutOfRange)
+  return .Ok(@cast<i32>(n))
+}
+
+fn isKindOff(o: &[Given], kind: MediaKind) -> bool {
+  return match kind {
+    .Video => isSome(&givenFile(o, "vn")),
+    .Audio => isSome(&givenFile(o, "an")),
+    .Subtitle => isSome(&givenFile(o, "sn")),
+    .Data => isSome(&givenFile(o, "dn")),
+    _ => false,
+  }
+}
+
+/// `streamcopy_init`. `rate` is from `-r`, or 0/0.
+fn copyStream(r: &mut Route, s: &Stream, rate: Rational) {
+  var p = s.params.share()
+  guessLayout(&mut p)
+  // TODO(port): the tag, when the muxer has another one for the same codec.
+  if (p.codec == CodecId.Mp3 && (p.blockAlign == 1 || p.blockAlign == 1152 || p.blockAlign == 576) || p.codec == CodecId.Ac3) p.blockAlign = 0
+  const isForced = rate.num != 0
+  var out = Stream.new(p, isForced ? Rational { rate.den, rate.num } : s.timeUnit)
+  out.averageRate = isForced ? rate : s.averageRate
+  if (s.params.kind == MediaKind.Video) {
+    const aspect = s.sampleAspect.num != 0 ? s.sampleAspect : (s.params.sampleAspect |> Option.unwrapOr(Rational { 0, 1 }))
+    out.sampleAspect = aspect
+    out.params.sampleAspect = .Some(aspect)
+    out.realRate = s.realRate
+  }
+  r.stream = .Some(out)
+  r.unit = s.timeUnit
+}
+
+/// Does what `c` says. The inputs of `files` are in the order of `c.inputs`.
+pub fn convert(env: &Env, sets: &'static [ComponentSet], c: &Conversion, files: &mut dyn Inputs, output: &mut dyn Output) -> Result<Report, Error> {
+  const a = env.alloc
+  var w = Work.new(env, files, output)
+  const start = try timeGiven(c.options, "ss")
+  const length = try lengthGiven(c.options, start)
+  var s: Setup = {
+    .alloc = a, .sets = sets, .plan = c, .shown = Vec<Shown>.new(a.asAllocRef()), .wanted = Vec<Wanted>.new(a.asAllocRef()), .hasThreads = env.jobs.workers() > 1,
+    .session = {
+      .sources = Vec<Source>.new(a.asAllocRef()), .parts = Vec<Part>.new(a.asAllocRef()), .routes = Vec<Route>.new(a.asAllocRef()), .muxer = c.muxer, .sets = sets,
+      .muxerOptions = Dictionary.new(), .isBitexact = try isBitexact(c.options, "fflags"), .muxing = .None, .encodeQueue = .None, .muxQueue = .None, .start = start,
+      .length = length, .failure = .None,
+    },
+  }
+  for (var i: u32 = 0; i < c.inputs.len; i++) {
+    const source = try openSource(&mut w, sets, i, &c.inputs[i])
+    _ = try (s.session.sources.push(source) |> Result.mapErr(noMemory))
+  }
+  for (var i: usize = 0; i < c.graphs.len; i++) _ = try s.addGraph(.Some(c.graphs[i]))
+  for (var g: u32 = 0; g < c.graphs.len; g++) {
+    for (var i: u32 = 0; i < s.session.parts.asSlice()[g].pads.inputs.len(); i++) try s.bindInput(env, g, i)
+  }
+
+  // `create_streams`.
+  var isDone: [2]bool = { false, false }
+  for (var g: u32 = 0; g < c.graphs.len; g++) {
+    for (var i: u32 = 0; i < s.session.parts.asSlice()[g].pads.outputs.len(); i++) {
+      const pad = &s.session.parts.asSlice()[g].pads.outputs.asSlice()[i]
+      if (pad.label.len() != 0 || s.isTaken(g, i)) continue
+      const kind = pad.kind
+      isDone[kind == MediaKind.Video ? 0 : 1] = true
+      try s.addRoute(env, kind, .None, .Some(.Graph(g, i)))
+    }
+  }
+  if (!try s.mapManually(env)) try s.mapUsual(env, isDone[..])
+  // "Output file does not contain any stream".
+  if (s.session.routes.len() == 0) return .Err(.InvalidArgument)
+
+  for (var g: u32 = 0; g < s.session.parts.len(); g++) {
+    const count = @cast<u32>(s.session.parts.asSlice()[g].takers.len())
+    for (var i: u32 = 0; i < count; i++) {
+      const p = &mut s.session.parts.asMutSlice()[g]
+      match p.takers.asSlice()[i] {
+        // "Filter ... has an unconnected output".
+        .Nobody => { return .Err(.InvalidArgument) },
+        .Route(r) => {
+          try p.filtering.addOutput(s.shown.asSlice()[r].kind, &s.wanted.asSlice()[r])
+        },
+        .Graph(_, _) => {
+          const wanted = Wanted.anything()
+          try p.filtering.addOutput(p.pads.outputs.asSlice()[i].kind, &wanted)
+        },
+      }
+    }
+  }
+  try s.addQueues()
+  try s.checkOptions()
+  for (var f: u32 = 0; f < s.session.sources.len(); f++) {
+    for (var i: u32 = 0; i < s.session.sources.asSlice()[f].file.streamCount(); i++) {
+      if (!s.isUsed(f, i)) s.session.sources.asMutSlice()[f].file.setDiscard(i, Discard.All)
+    }
+    const x = &mut s.session.sources.asMutSlice()[f]
+    const o = c.inputs[f].options
+    const from = try timeGiven(o, "ss")
+    const shift = (try timeGiven(o, "itsoffset")) |> Option.unwrapOr(0i64)
+    x.times = InputTimes.new(a, &x.file.file, (x.file.desc.flags & DEMUXER_TIME_JUMPS) != 0, from, shift)
+  }
+
+  const ran = s.session.run(&mut w)
+  var report: Report = {}
+  report.failure = s.session.failure
+  for (var f: usize = 0; f < s.session.sources.len(); f++) {
+    const x = &s.session.sources.asSlice()[f]
+    for (var i: usize = 0; i < x.tracks.len(); i++) {
+      if let .Some(d) = &x.tracks.asSlice()[i].decoding {
+        report.frames += d.frames
+        report.errors += d.errors
+        report.hasTooManyErrors = report.hasTooManyErrors || d.errors * 3 > (d.frames + d.errors) * 2
+      }
+    }
+  }
+  // `sch_stop` asks the decoders before the encoders and the muxer.
+  if let .Err(e) = ran { if (!report.hasTooManyErrors || e.isKind(.OutOfMemory)) return .Err(e) }
+  return .Ok(report)
+}

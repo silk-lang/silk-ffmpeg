@@ -55,7 +55,7 @@ Done when a page plays an MP4, and the H.264, AAC and MP4 cases pass.
 
 HEVC, VP8, VP9, VVC, Opus, Vorbis, MP3, MPEG-TS, Ogg, WebP, GIF, subtitles, scaling, essential filters, HTTP. **AV1** runs beside it as its own track. After milestone 1, packages of milestones 2 and 3 can be ported side by side.
 
-Done when the 1,613 cases of tier 1, the 57 encoder cases and the 18 AV1 cases in `tests/fate` pass. The first full release.
+Done when the 1,623 cases of tier 1, the 57 encoder cases and the 18 AV1 cases in `tests/fate` pass. The first full release.
 
 ### 4. Speed
 

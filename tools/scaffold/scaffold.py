@@ -87,13 +87,13 @@ write(
 )
 
 members = {p["name"]: p["directory"] for p in layout} | {
-    "av_all": "packages/all_lgpl", "av_all_gpl": "packages/all_gpl", "ffmpeg": "apps/ffmpeg", "web": "apps/web", "conformance": "tests/conformance",
+    "av_all": "packages/all_lgpl", "av_all_gpl": "packages/all_gpl", "ffmpeg": "apps/ffmpeg", "ffprobe": "apps/ffprobe", "seek": "apps/seek", "web": "apps/web", "conformance": "tests/conformance",
 }  # fmt: skip
 write(
     "silk.work.toml",
     "version = 1\n\n# Written by tools/scaffold/scaffold.py.\n[members]\n"
     + "".join(f'{n} = "{d}"\n' for n, d in sorted(members.items(), key=lambda m: m[1]))
-    + '\n[defaults]\nbuild = ["ffmpeg:build", "web:build"]\ntest = ["av_all_gpl:test", "av_native:test", "conformance:test"]\n',
+    + '\n[defaults]\nbuild = ["ffmpeg:build", "ffprobe:build", "seek:build", "web:build"]\ntest = ["av_all_gpl:test", "av_native:test", "conformance:test"]\n',
 )
 
 later = collections.Counter(c[4] for c in components if c[2] == "4")

@@ -3,7 +3,9 @@
 import { readFileSync, writeFileSync, writeSync } from 'node:fs'
 import { fromBytes, Module } from './av.mjs'
 
-const [module, ...args] = process.argv.slice(2)
+const [module, ...given] = process.argv.slice(2)
+// `-/name FILE`: the value of the option is what the file has.
+const args = given.map((a, i) => a.startsWith('-/') ? '-' + a.slice(2) : given[i - 1]?.startsWith('-/') ? readFileSync(a, 'utf8') : a)
 const m = await Module.load(new WebAssembly.Module(readFileSync(module)))
 const inputs = {}
 args.forEach((a, i) => { if (a === '-i') try { inputs[args[i + 1]] = fromBytes(new Uint8Array(readFileSync(args[i + 1] === '-' ? 0 : args[i + 1]))) } catch {} })

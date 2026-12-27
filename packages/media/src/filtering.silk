@@ -1,0 +1,600 @@
+/*
+ * ffmpeg filter configuration
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of the parts of fftools/ffmpeg_filter.c (FFmpeg 9.1) that run a filter graph between decoders and encoders. The rate of the output
+// is in `frame_rate`.
+//! A filter graph of the command line: it is set up when its inputs are known, again when they change, and it says which input to read.
+import av_core {
+  AlphaMode, AudioFrame, ChannelLayout, ChannelOrder, ChromaLocation, ColorRange, ColorSpace, ComponentSet, DICT_APPEND, Dictionary, EncoderDesc, Env,
+  Error, Fifo, findFilter, FormatKind, Frame, isSome, Line, Link, MediaKind, MICROSECONDS, minus, NO_TIME, noMemory, PixelFormat, plus, Rational,
+  rawTime, SampleFormat, scaledTime, someTime, textFrom, VideoFrame
+}
+import av_graph { Graph, OpenPad, OpenPads, parseFilters, Pulled, SinkFormats }
+import frame_rate { FrameRate, PictureSink, RateMethod }
+import sound_converter { SOUND_CONVERTERS }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+
+/// Something for the owner of an output.
+pub owned enum Product {
+  /// The number is `bitsPerRawSample`: what the decoder says about the samples, when no filter has changed them.
+  Frame(Frame, u32),
+  /// The end comes and there was no frame: an encoder can still say what the stream is.
+  Shape(Link),
+  End,
+}
+pub owned struct Made { pub output: u32, pub what: Product }
+
+/// `OutputFilterOptions`.
+pub struct Wanted {
+  /// What it takes. Without an encoder it is another graph, which takes everything.
+  pub encoder: Option<&'static EncoderDesc>,
+  /// `-pix_fmt`, `-s`, `-sample_fmt`, `-ar`, `-ac` and `-ch_layout`.
+  pub pixelFormat: PixelFormat,
+  /// `-pix_fmt +`: no conversion at all, and whatever comes.
+  pub keepsFormats: bool,
+  pub width: u32,
+  pub height: u32,
+  pub sampleFormat: SampleFormat,
+  pub sampleRate: u32,
+  pub layout: ChannelLayout,
+  /// `-ss` and `-t` of the output, in microseconds.
+  pub start: Option<i64>,
+  pub length: Option<i64>,
+  pub method: RateMethod,
+  pub rate: Rational,
+}
+impl Wanted {
+  pub fn anything() -> Self {
+    return {
+      .encoder = .None, .pixelFormat = .None, .keepsFormats = false, .width = 0, .height = 0, .sampleFormat = .None, .sampleRate = 0,
+      .layout = ChannelLayout.unspecified(0), .start = .None, .length = .None, .method = .AsIs, .rate = { 0, 0 },
+    }
+  }
+}
+
+owned struct Waiting { frame: Frame, unit: Rational, rawBits: u32 }
+
+/// `InputFilterPriv`.
+owned struct GraphInput {
+  kind: MediaKind,
+  node: u32,
+  /// What the frames are, once there was one.
+  known: Option<Link>,
+  /// What the decoder said about the stream, for a stream without frames.
+  fallback: Option<Link>,
+  rate: Rational,
+  /// `IFILTER_FLAG_CFR`: each picture is one step of the time.
+  isConstant: bool,
+  start: Option<i64>,
+  length: Option<i64>,
+  waiting: Fifo<Waiting>,
+  /// The end has come from the front, and the graph wants no more.
+  hasEnded: bool,
+  isClosed: bool,
+  rawBits: u32,
+}
+
+/// `OutputFilterPriv`.
+owned struct GraphOutput {
+  kind: MediaKind,
+  node: u32,
+  wanted: Wanted,
+  /// What the graph gave when it was set up the first time. It stays when the graph changes.
+  chosen: Option<Link>,
+  rate: FrameRate,
+  isFixed: bool,
+  next: i64,
+  hasEnded: bool,
+}
+
+/// What `step` found.
+pub enum Need { Input(u32), Nothing, End }
+
+pub owned struct Filtering {
+  _alloc: SyncAllocRef,
+  _sets: &'static [ComponentSet],
+  /// Without a text, the only input goes to the only output.
+  _text: Option<Vec<u8>>,
+  _graph: Option<Graph>,
+  _inputs: Vec<GraphInput>,
+  _outputs: Vec<GraphOutput>,
+  _hasFrame: bool,
+  _keepsSamples: bool,
+  _isDone: bool,
+}
+
+struct Pictures<'a> { all: &'a mut Fifo<Made>, output: u32, rawBits: u32 }
+impl<'a> PictureSink for Pictures<'a> {
+  fn picture(self: &mut Self, f: VideoFrame) -> Result<void, Error> {
+    return self.all.push({ .output = self.output, .what = .Frame(.Video(f), self.rawBits) })
+  }
+}
+
+fn isRate(r: Rational) -> bool { return r.num > 0 && r.den > 0 }
+fn inverse(r: Rational) -> Rational { return { r.den, r.num } }
+
+fn linkOf(f: &Frame, unit: Rational) -> Link {
+  var l = Link.new(f.kind())
+  l.timeUnit = unit
+  match f {
+    .Video(v) => {
+      l.width = v.width
+      l.height = v.height
+      l.pixelFormat = v.format
+      l.sampleAspect = v.sampleAspect
+      l.color = v.color
+    },
+    .Audio(a) => {
+      l.timeUnit = { 1, @cast<i32>(a.sampleRate) }
+      l.sampleFormat = a.format
+      l.sampleRate = a.sampleRate
+      l.layout = a.layout
+    },
+    .Subtitle(_) => {},
+  }
+  return l
+}
+
+/// The cases in which `send_frame` sets the graph up again.
+fn isChanged(l: &Link, f: &Frame) -> bool {
+  return match f {
+    .Video(v) => l.pixelFormat != v.format || l.width != v.width || l.height != v.height || l.color.space != v.color.space || l.color.range != v.color.range
+      || l.color.alpha != v.color.alpha || l.color.location != v.color.location,
+    .Audio(a) => l.sampleFormat != a.format || l.sampleRate != a.sampleRate || !l.layout.isSame(a.layout),
+    .Subtitle(_) => true,
+  }
+}
+
+/// The names that a graph has open, from its text: what `fg_create` finds out.
+pub fn openPads(a: SyncAllocRef, sets: &'static [ComponentSet], text: &[u8]) -> Result<OpenPads, Error> {
+  var g = Graph.new(a, sets)
+  return parseFilters(&mut g, text)
+}
+
+impl Filtering {
+  pub fn new(a: SyncAllocRef, sets: &'static [ComponentSet], text: Option<&[u8]>) -> Result<Self, Error> {
+    const own: Option<Vec<u8>> = match text { .Some(t) => .Some(try textFrom(a, t)), .None => .None, }
+    return .Ok({
+      ._alloc = a, ._sets = sets, ._text = own, ._graph = .None, ._inputs = Vec<GraphInput>.new(a.asAllocRef()),
+      ._outputs = Vec<GraphOutput>.new(a.asAllocRef()), ._hasFrame = false, ._keepsSamples = true, ._isDone = false,
+    })
+  }
+
+  /// `rate` is the one of a stream of pictures, and `isConstant` is for `-r`. `start` and `length` are for `-ss` and `-t` in front of the
+  /// input, in microseconds. `fallback` is what is known without a frame.
+  pub fn addInput(self: &mut Self, kind: MediaKind, rate: Rational, isConstant: bool, start: Option<i64>, length: Option<i64>, fallback: Option<Link>) -> Result<void, Error> {
+    const i: GraphInput = {
+      .kind = kind, .node = 0, .known = .None, .fallback = fallback, .rate = rate, .isConstant = isConstant, .start = start, .length = length,
+      .waiting = Fifo<Waiting>.new(self._alloc), .hasEnded = false, .isClosed = false, .rawBits = 0,
+    }
+    _ = try (self._inputs.push(i) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+
+  pub fn addOutput(self: &mut Self, kind: MediaKind, wanted: &Wanted) -> Result<void, Error> {
+    var possible: &'static [Rational] = {}
+    if let .Some(e) = wanted.encoder { possible = e.frameRates }
+    const o: GraphOutput = {
+      .kind = kind, .node = 0, .wanted = *wanted, .chosen = .None,
+      .rate = FrameRate.new(wanted.method, wanted.rate, wanted.start |> Option.unwrapOr(0i64), possible), .isFixed = false, .next = 0, .hasEnded = false,
+    }
+    _ = try (self._outputs.push(o) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+
+  pub fn isClosed(self: &Self, input: u32) -> bool {
+    return self._isDone || self._inputs.asSlice()[input].isClosed || self._inputs.asSlice()[input].hasEnded
+  }
+  pub fn isDone(self: &Self) -> bool { return self._isDone }
+
+  /// The unit of the times of an output, and the rate of its pictures. Both are known when the first product comes.
+  pub fn unitOf(self: &Self, output: u32) -> Rational {
+    const o = &self._outputs.asSlice()[output]
+    if (o.kind == MediaKind.Video) return o.rate.timeUnit()
+    return match &o.chosen {
+      .Some(l) => Rational { 1, @cast<i32>(l.sampleRate) }, .None => Rational { 0, 1 },
+    }
+  }
+  pub fn rateOf(self: &Self, output: u32) -> Rational { return self._outputs.asSlice()[output].rate.rate() }
+
+  /// Nobody wants more of this output. The graph is done when that is so for all of them.
+  pub fn refuse(self: &mut Self, output: u32) {
+    self._outputs.asMutSlice()[output].hasEnded = true
+    for (var i: usize = 0; i < self._outputs.len(); i++) if (!self._outputs.asSlice()[i].hasEnded) return
+    self._isDone = true
+  }
+
+  /// `ifilter_has_all_input_formats`.
+  fn knowsInputs(self: &Self) -> bool {
+    for (var i: usize = 0; i < self._inputs.len(); i++) if (!isSome(&self._inputs.asSlice()[i].known)) return false
+    return true
+  }
+
+  fn addTrim(self: &Self, g: &mut Graph, kind: MediaKind, start: Option<i64>, length: Option<i64>, node: &mut u32, pad: &mut u32) -> Result<void, Error> {
+    if (!isSome(&start) && !isSome(&length)) return .Ok()
+    const d = match findFilter(self._sets, kind == MediaKind.Video ? "trim" : "atrim") { .Some(f) => f, .None => { return .Err(.NotFound) }, }
+    var o = Dictionary.new()
+    // The options are durations, and a text without a unit is in seconds.
+    if let .Some(t) = length { try o.set(self._alloc, "durationi", micros(t).asBytes(), 0) }
+    if let .Some(t) = start { try o.set(self._alloc, "starti", micros(t).asBytes(), 0) }
+    const next = try g.addFilter(d, "trim", &mut o)
+    try g.connect(*node, *pad, next, 0)
+    *node = next
+    *pad = 0
+    return .Ok()
+  }
+
+  /// `configure_filtergraph`.
+  fn configure(self: &mut Self, env: &Env, out: &mut Fifo<Made>) -> Result<void, Error> {
+    self._graph = .None
+    var g = Graph.new(self._alloc, self._sets)
+    g.useConverters(SOUND_CONVERTERS[..])
+    var ins = Vec<OpenPad>.new(self._alloc.asAllocRef())
+    var outs = Vec<OpenPad>.new(self._alloc.asAllocRef())
+    if let .Some(t) = &self._text {
+      const open = try parseFilters(&mut g, t.asSlice())
+      ins = open.inputs
+      outs = open.outputs
+      if (ins.len() != self._inputs.len() || outs.len() != self._outputs.len()) return .Err(.InvalidArgument)
+    }
+    // The end of the way so far, for a graph without a text.
+    var from: u32 = 0
+    var fromPad: u32 = 0
+    for (var i: usize = 0; i < self._inputs.len(); i++) {
+      const known = match &self._inputs.asSlice()[i].known { .Some(l) => *l, .None => { return .Err(.InvalidData) }, }
+      var node = try g.addSource("in", &known)
+      self._inputs.asMutSlice()[i].node = node
+      var pad: u32 = 0
+      try self.addTrim(&mut g, self._inputs.asSlice()[i].kind, self._inputs.asSlice()[i].start, self._inputs.asSlice()[i].length, &mut node, &mut pad)
+      if (isSome(&self._text)) try g.connect(node, pad, ins.asSlice()[i].node, ins.asSlice()[i].pad)
+      else {
+        from = node
+        fromPad = pad
+      }
+    }
+    for (var i: usize = 0; i < self._outputs.len(); i++) {
+      var node = isSome(&self._text) ? outs.asSlice()[i].node : from
+      var pad = isSome(&self._text) ? outs.asSlice()[i].pad : fromPad
+      const o = &self._outputs.asSlice()[i]
+      const w = o.wanted
+      var width = w.width
+      var height = w.height
+      if let .Some(l) = &o.chosen {
+        width = l.width
+        height = l.height
+      }
+      if ((width != 0 || height != 0) && o.kind == MediaKind.Video) {
+        if let .Some(d) = findFilter(self._sets, "scale") {
+          var size = Line.new()
+          size.number(width, 0)
+          size.text("x")
+          size.number(height, 0)
+          var options = Dictionary.new()
+          try options.set(self._alloc, "size", size.asBytes(), 0)
+          const next = try g.addFilter(d, "scaler_out", &mut options)
+          try g.connect(node, pad, next, 0)
+          node = next
+          pad = 0
+        }
+      }
+      try self.addTrim(&mut g, o.kind, w.start, w.length, &mut node, &mut pad)
+      const sink = try addSink(&mut g, o)
+      try g.connect(node, pad, sink, 0)
+      self._outputs.asMutSlice()[i].node = sink
+    }
+    if (self.keepsFormats()) g.refuseConverters()
+    try g.configure(env)
+    self._keepsSamples = g.keepsSamples()
+    for (var i: usize = 0; i < self._outputs.len(); i++) {
+      const o = &mut self._outputs.asMutSlice()[i]
+      const l = *g.sinkFormat(o.node)
+      const width = match &o.chosen { .Some(c) => c.width, .None => o.wanted.width, }
+      const height = match &o.chosen { .Some(c) => c.height, .None => o.wanted.height, }
+      // TODO(port): another size needs the filter `scale`.
+      if (o.kind == MediaKind.Video && (width != 0 && width != l.width || height != 0 && height != l.height)) return .Err(.PatchWelcome)
+      o.chosen = .Some(l)
+      if (o.kind == MediaKind.Video) o.rate.expect(l.timeUnit, l.frameRate)
+    }
+    self._graph = .Some(g)
+
+    var hasEnd = false
+    for (var i: usize = 0; i < self._inputs.len(); i++) {
+      while let .Some(w) = self._inputs.asMutSlice()[i].waiting.pop() {
+        self._inputs.asMutSlice()[i].rawBits = w.rawBits
+        _ = try self.give(env, @cast<u32>(i), w.frame, w.unit)
+      }
+    }
+    for (var i: usize = 0; i < self._inputs.len(); i++) {
+      if (!self._inputs.asSlice()[i].hasEnded) continue
+      const node = self._inputs.asSlice()[i].node
+      if let .Some(x) = &mut self._graph { try x.close(env, node, .None) }
+      hasEnd = true
+    }
+    // The end goes on to the outputs.
+    if (hasEnd) if let .Some(x) = &mut self._graph { _ = try x.requestOldest(env) }
+    return .Ok()
+  }
+
+  fn keepsFormats(self: &Self) -> bool {
+    for (var i: usize = 0; i < self._outputs.len(); i++) if (self._outputs.asSlice()[i].wanted.keepsFormats) return true
+    return false
+  }
+
+  /// The times of a frame go to the unit of the source, and the frame into the graph.
+  fn give(self: &mut Self, env: &Env, input: u32, given: Frame, unit: Rational) -> Result<bool, Error> {
+    const to = match &self._inputs.asSlice()[input].known { .Some(l) => l.timeUnit, .None => { return .Err(.InvalidArgument) }, }
+    const node = self._inputs.asSlice()[input].node
+    var f = given
+    match &mut f {
+      .Video(v) => {
+        v.pts = someTime(scaledTime(rawTime(v.pts), unit, to))
+        v.duration = scaledTime(v.duration, unit, to)
+      },
+      .Audio(a) => {
+        a.pts = someTime(scaledTime(rawTime(a.pts), unit, to))
+        a.duration = scaledTime(a.duration, unit, to)
+      },
+      .Subtitle(_) => { return .Err(.PatchWelcome) },
+    }
+    if let .Some(g) = &mut self._graph {
+      const isWanted = try g.push(env, node, f)
+      if (!isWanted) self._inputs.asMutSlice()[input].isClosed = true
+      return .Ok(isWanted)
+    }
+    return .Err(.InvalidArgument)
+  }
+
+  /// `send_frame`, with times in `unit`. False when the graph wants no more from this input.
+  pub fn frame(self: &mut Self, env: &Env, input: u32, f: Frame, unit: Rational, rawBits: u32, out: &mut Fifo<Made>) -> Result<bool, Error> {
+    if (self.isClosed(input)) return .Ok(false)
+    const i = &mut self._inputs.asMutSlice()[input]
+    if (f.kind() != i.kind) return .Err(.InvalidArgument)
+    const isNew = match &i.known { .Some(l) => isChanged(l, &f), .None => true, }
+    if (isNew) {
+      var l = linkOf(&f, i.isConstant ? inverse(i.rate) : unit)
+      l.frameRate = i.rate
+      i.known = .Some(l)
+    }
+    if (isNew || !isSome(&self._graph)) {
+      if (!self.knowsInputs()) {
+        try self._inputs.asMutSlice()[input].waiting.push({ .frame = f, .unit = unit, .rawBits = rawBits })
+        return .Ok(true)
+      }
+      if (isSome(&self._graph)) {
+        // What is still inside comes out of the old graph.
+        try self.reap(env, out)
+        if let .Some(g) = &mut self._graph { _ = try g.requestOldest(env) }
+        try self.reap(env, out)
+      }
+      try self.configure(env, out)
+    }
+    self._inputs.asMutSlice()[input].rawBits = rawBits
+    return self.give(env, input, f, unit)
+  }
+
+  /// What the frames would have been, from a graph in front that ends without one.
+  pub fn expect(self: &mut Self, input: u32, l: &Link) { self._inputs.asMutSlice()[input].fallback = .Some(*l) }
+
+  /// `send_eof`. `at` is where the last frame ended, in `unit`.
+  pub fn end(self: &mut Self, env: &Env, input: u32, at: Option<i64>, unit: Rational, out: &mut Fifo<Made>) -> Result<void, Error> {
+    const i = &mut self._inputs.asMutSlice()[input]
+    if (i.hasEnded || self._isDone) return .Ok()
+    i.hasEnded = true
+    const node = i.node
+    if (isSome(&self._graph)) {
+      const to = match &i.known { .Some(l) => l.timeUnit, .None => unit, }
+      const time: Option<i64> = match at { .Some(t) => someTime(scaledTime(t, unit, to)), .None => .None, }
+      if let .Some(g) = &mut self._graph { try g.close(env, node, time) }
+      return .Ok()
+    }
+    if (!isSome(&i.known)) {
+      if let .Some(l) = &i.fallback {
+        const isPicture = l.kind == MediaKind.Video && l.pixelFormat != PixelFormat.None && l.width != 0 && l.height != 0
+        const isSound = l.kind == MediaKind.Audio && l.sampleFormat != SampleFormat.None && l.sampleRate != 0 && l.layout.channels != 0
+        if (isPicture || isSound) i.known = .Some(*l)
+      }
+      // "Cannot determine format of input ... after EOF".
+      if (!isSome(&i.known)) return .Err(.InvalidData)
+      if (self.knowsInputs()) return self.configure(env, out)
+    }
+    return .Ok()
+  }
+
+  /// `fg_output_step` for everything that is ready.
+  fn reap(self: &mut Self, env: &Env, out: &mut Fifo<Made>) -> Result<void, Error> {
+    for (var i: u32 = 0; i < self._outputs.len(); i++) {
+      while (true) {
+        var next: Option<Frame> = .None
+        var isEnd = false
+        const node = self._outputs.asSlice()[i].node
+        if let .Some(g) = &mut self._graph {
+          match try g.pull(env, node, false) {
+            .Frame(f) => { next = .Some(f) },
+            .Later => {},
+            .Ended(_) => { isEnd = true },
+          }
+        }
+        if (isEnd) try self.endOutput(i, out)
+        const f = match next { .Some(x) => x, .None => { break }, }
+        if (!self._outputs.asSlice()[i].hasEnded) try self.deliver(i, f, out)
+      }
+    }
+    return .Ok()
+  }
+
+  /// `fg_output_frame` with a frame.
+  fn deliver(self: &mut Self, output: u32, given: Frame, out: &mut Fifo<Made>) -> Result<void, Error> {
+    const link = match &self._graph {
+      .Some(g) => *g.sinkFormat(self._outputs.asSlice()[output].node), .None => { return .Ok() },
+    }
+    // TODO(port): which of several decoders a frame comes from.
+    const rawBits = self._keepsSamples && self._inputs.len() != 0 ? self._inputs.asSlice()[0].rawBits : 0u32
+    const o = &mut self._outputs.asMutSlice()[output]
+    var f = given
+    if let .Video(v) = &mut f {
+      if (v.duration == 0 && isRate(link.frameRate)) v.duration = scaledTime(1, inverse(link.frameRate), link.timeUnit)
+      o.rate.choose(link.timeUnit, link.frameRate)
+      const n = out.len()
+      var sink: Pictures = { out, output, rawBits }
+      try o.rate.picture(.Some(v.share()), link.timeUnit, &mut sink)
+      if (sink.all.len() != n) self._hasFrame = true
+      return .Ok()
+    }
+    if let .Audio(a) = &mut f {
+      const unit: Rational = { 1, @cast<i32>(a.sampleRate) }
+      if let .Some(t) = a.pts {
+        a.pts = .Some(minus(scaledTime(t, link.timeUnit, unit), scaledTime(o.wanted.start |> Option.unwrapOr(0i64), MICROSECONDS, unit)))
+      } else a.pts = .Some(o.next)
+      a.duration = a.samples
+      o.next = plus(rawTime(a.pts), a.duration)
+      self._hasFrame = true
+    }
+    return out.push({ .output = output, .what = .Frame(f, rawBits) })
+  }
+
+  /// `fg_output_frame` without one, and `close_output`.
+  fn endOutput(self: &mut Self, output: u32, out: &mut Fifo<Made>) -> Result<void, Error> {
+    if (self._outputs.asSlice()[output].hasEnded) return .Ok()
+    const o = &mut self._outputs.asMutSlice()[output]
+    if (o.kind == MediaKind.Video && self._hasFrame) {
+      var sink: Pictures = { out, output, 0 }
+      try o.rate.picture(.None, o.rate.timeUnit(), &mut sink)
+    }
+    if (!self._hasFrame) if let .Some(l) = &o.chosen { try out.push({ .output = output, .what = .Shape(*l) }) }
+    self.refuse(output)
+    return out.push({ .output = output, .what = .End })
+  }
+
+  /// `read_frames`: takes what is ready, lets the graph work, and says what it needs to go on.
+  pub fn step(self: &mut Self, env: &Env, out: &mut Fifo<Made>) -> Result<Need, Error> {
+    if (self._isDone) return .Ok(.End)
+    if (!isSome(&self._graph)) {
+      if (self.knowsInputs()) try self.configure(env, out)
+      else {
+        for (var i: u32 = 0; i < self._inputs.len(); i++) {
+          const x = &self._inputs.asSlice()[i]
+          if (!isSome(&x.known) && !x.hasEnded) return .Ok(.Input(i))
+        }
+        return .Err(.InvalidData)
+      }
+    }
+    try self.reap(env, out)
+    if (self._isDone) return .Ok(.End)
+    var got: Option<bool> = .None
+    if let .Some(g) = &mut self._graph {
+      got = try g.requestOldest(env)
+      for (var i: usize = 0; i < self._inputs.len(); i++) {
+        const x = &mut self._inputs.asMutSlice()[i]
+        if (g.isClosed(x.node)) x.isClosed = true
+      }
+    }
+    if let .Some(isThere) = got {
+      if (isThere) {
+        try self.reap(env, out)
+        return .Ok(self._isDone ? Need.End : Need.Nothing)
+      }
+      // `choose_input`.
+      var best: Option<u32> = .None
+      var most: u32 = 0
+      for (var i: u32 = 0; i < self._inputs.len(); i++) {
+        const x = &self._inputs.asSlice()[i]
+        if (x.hasEnded || x.isClosed) continue
+        const missed = match &self._graph { .Some(g) => g.missedFrames(x.node), .None => 0u32, }
+        if (!isSome(&best) || missed > most) {
+          best = .Some(i)
+          most = missed
+        }
+      }
+      if let .Some(i) = best { return .Ok(.Input(i)) }
+      return .Err(.InvalidData)
+    }
+    try self.finish(out)
+    return .Ok(.End)
+  }
+
+  /// All outputs end.
+  fn finish(self: &mut Self, out: &mut Fifo<Made>) -> Result<void, Error> {
+    for (var i: u32 = 0; i < self._outputs.len(); i++) try self.endOutput(i, out)
+    self._isDone = true
+    return .Ok()
+  }
+}
+
+/// A number of microseconds as an option of the kind `Duration` reads it.
+fn micros(t: i64) -> Line {
+  var l = Line.new()
+  l.number(t, 0)
+  l.text("us")
+  return l
+}
+
+/// `choose_pix_fmts` and the others: what the encoder takes and the command line wants, or what was chosen before.
+fn addSink(g: &mut Graph, o: &GraphOutput) -> Result<u32, Error> {
+  const w = &o.wanted
+  var pixel: [1]PixelFormat = { w.pixelFormat }
+  var space: [1]ColorSpace = { .Unspecified }
+  var range: [1]ColorRange = { .Unspecified }
+  var alpha: [1]AlphaMode = { .Unspecified }
+  var location: [1]ChromaLocation = { .Unspecified }
+  var sample: [1]SampleFormat = { w.sampleFormat }
+  var rate: [1]u32 = { w.sampleRate }
+  var layout: [1]ChannelLayout = { w.layout }
+  if let .Some(l) = &o.chosen {
+    pixel[0] = l.pixelFormat
+    space[0] = l.color.space
+    range[0] = l.color.range
+    alpha[0] = l.color.alpha
+    location[0] = l.color.location
+    sample[0] = l.sampleFormat
+    rate[0] = l.sampleRate
+    layout[0] = l.layout
+  }
+  var f: SinkFormats = {}
+  if let .Some(e) = w.encoder {
+    if (!w.keepsFormats) f.pixels = e.pixelFormats
+    f.spaces = e.spaces
+    f.ranges = e.ranges
+    f.samples = e.sampleFormats
+    f.rates = e.sampleRates
+    f.layouts = e.layouts
+    // `set_channel_layout`: a number of channels takes the layout that the encoder has for it, or else the usual one.
+    if (!isSome(&o.chosen) && w.layout.channels != 0 && w.layout.order == ChannelOrder.Unspecified) {
+      layout[0] = ChannelLayout.usual(w.layout.channels)
+      for (var i: usize = 0; i < e.layouts.len; i++) {
+        if (e.layouts[i].channels != w.layout.channels) continue
+        layout[0] = e.layouts[i]
+        break
+      }
+    }
+  }
+  if (o.kind == MediaKind.Video) {
+    if (pixel[0] != PixelFormat.None) f.pixels = pixel[..]
+    if (space[0] != ColorSpace.Unspecified) f.spaces = space[..]
+    if (range[0] != ColorRange.Unspecified) f.ranges = range[..]
+    if (alpha[0] != AlphaMode.Unspecified) f.alphas = alpha[..]
+    if (location[0] != ChromaLocation.Unspecified) f.locations = location[..]
+  } else {
+    if (sample[0] != SampleFormat.None) f.samples = sample[..]
+    if (rate[0] != 0) f.rates = rate[..]
+    if (layout[0].channels != 0) f.layouts = layout[..]
+  }
+  return g.addSink("out", o.kind, &f)
+}

@@ -58,7 +58,8 @@ packages/tool       the command line as a library, for native and wasm
 packages/native     files and threads of an operating system
 packages/wasm       memory and input of a wasm host
 packages/all_lgpl, packages/all_gpl
-apps/ffmpeg, apps/web
+apps/ffmpeg, apps/ffprobe, apps/web
+apps/seek           the program that FATE seeks with
 ```
 
 - Dependencies point downwards: apps, `tool`, `media`, components, `core`. A component may also use another family, as in C:

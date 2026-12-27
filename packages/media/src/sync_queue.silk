@@ -1,0 +1,275 @@
+/*
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of fftools/sync_queue.c (FFmpeg 9.1).
+//! Streams that end together: a frame comes out when no stream that sets the end can still end in front of it.
+import av_core {
+  compareTimes, Error, Fifo, Frame, MICROSECONDS, minus, NO_TIME, noMemory, Packet, plus, Rational, rawTime, scaledTime
+}
+import sample_fifo { SampleFifo }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+
+/// `SyncQueueFrame`. The queue in front of the encoders has frames, and the one in front of the muxer packets.
+pub owned enum Timed { Frame(Frame), Packet(Packet) }
+
+/// `SyncQueueStream`.
+owned struct Line {
+  waiting: Fifo<Timed>,
+  /// Sound, which is cut into frames of the size that the encoder wants.
+  sound: SampleFifo,
+  unit: Rational,
+  /// `head_ts`: the end of the last frame that came.
+  head: i64,
+  isLimiting: bool,
+  isFinished: bool,
+  sent: u64,
+  samplesSent: u64,
+  most: Option<u64>,
+}
+
+pub owned struct SyncQueue {
+  _alloc: SyncAllocRef,
+  _lines: Vec<Line>,
+  _isFinished: bool,
+  /// The limiting stream that is furthest behind, and the finished one that ended first.
+  _head: Option<u32>,
+  _headFinished: Option<u32>,
+  _hasLimiting: bool,
+  /// `buf_size_us`.
+  _most: i64,
+}
+
+/// What `take` found.
+pub owned enum Turn {
+  Out(u32, Timed),
+  Later,
+  /// No stream has anything left, and none gets more.
+  End,
+}
+
+impl Line {
+  fn hasFrame(self: &Self) -> bool { return !self.waiting.isEmpty() || self.sound.queued() != 0 }
+
+  /// `frame_end` of the next sound, as if its frame had `samples`, or with those that it has when that is 0.
+  fn soundEnd(self: &Self, samples: u64) -> i64 {
+    return match self.sound.head() {
+      .Some(h) => plus(plus(rawTime(h.pts), h.gone), samples != 0 ? @cast<i64>(samples) : h.samples),
+      .None => NO_TIME,
+    }
+  }
+}
+
+fn endOf(t: &Timed) -> i64 {
+  return match t {
+    .Packet(p) => plus(rawTime(p.pts), p.duration),
+    .Frame(f) => match f {
+      .Video(v) => plus(rawTime(v.pts), v.duration),
+      .Audio(a) => plus(rawTime(a.pts), a.samples),
+      .Subtitle(_) => NO_TIME,
+    },
+  }
+}
+
+impl SyncQueue {
+  /// `sq_alloc`. A stream waits no more than `most` microseconds for the others.
+  pub fn new(a: SyncAllocRef, most: i64) -> Self {
+    return {
+      ._alloc = a, ._lines = Vec<Line>.new(a.asAllocRef()), ._isFinished = false, ._head = .None, ._headFinished = .None, ._hasLimiting = false, ._most = most
+    }
+  }
+
+  /// `sq_add_stream` and `sq_limit_frames`. The other streams end with a limiting one.
+  pub fn add(self: &mut Self, isLimiting: bool, most: Option<u64>) -> Result<u32, Error> {
+    const id = @cast<u32>(self._lines.len())
+    _ = try (self._lines.push({
+      .waiting = Fifo<Timed>.new(self._alloc), .sound = SampleFifo.new(self._alloc, 0), .unit = { 1, 1 }, .head = NO_TIME, .isLimiting = isLimiting,
+      .isFinished = false, .sent = 0, .samplesSent = 0, .most = most,
+    }) |> Result.mapErr(noMemory))
+    self._hasLimiting = self._hasLimiting || isLimiting
+    if let .Some(n) = most { if (n == 0) self.finish(id) }
+    return .Ok(id)
+  }
+
+  /// `sq_frame_samples`: frames of `stream` have to have so many samples.
+  pub fn setFrameSize(self: &mut Self, stream: u32, samples: u32) { self._lines.asMutSlice()[stream].sound.setSize(samples) }
+
+  fn compare(self: &Self, a: u32, b: u32) -> i32 {
+    const x = &self._lines.asSlice()[a]
+    const y = &self._lines.asSlice()[b]
+    return compareTimes(x.head, x.unit, y.head, y.unit)
+  }
+
+  /// `finish_stream`: no more frames come for this stream.
+  pub fn finish(self: &mut Self, stream: u32) {
+    self._lines.asMutSlice()[stream].isFinished = true
+    if (self._lines.asSlice()[stream].isLimiting && self._lines.asSlice()[stream].head != NO_TIME) {
+      const isFirst = match self._headFinished { .Some(h) => self.compare(stream, h) < 0, .None => true, }
+      if (isFirst) self._headFinished = .Some(stream)
+      const head = self._headFinished |> Option.unwrapOr(stream)
+      // The others end too when they are ahead of it.
+      for (var i: u32 = 0; i < self._lines.len(); i++) {
+        if (i != head && self._lines.asSlice()[i].head != NO_TIME && self.compare(head, i) <= 0) self._lines.asMutSlice()[i].isFinished = true
+      }
+    }
+    for (var i: usize = 0; i < self._lines.len(); i++) if (!self._lines.asSlice()[i].isFinished) return
+    self._isFinished = true
+  }
+
+  pub fn finishAll(self: &mut Self) {
+    for (var i: u32 = 0; i < self._lines.len(); i++) self.finish(i)
+  }
+
+  /// `queue_head_update`.
+  fn updateHead(self: &mut Self) {
+    if let .None = self._head {
+      var first: Option<u32> = .None
+      for (var i: u32 = 0; i < self._lines.len(); i++) {
+        const l = &self._lines.asSlice()[i]
+        if (!l.isLimiting) continue
+        if (l.head == NO_TIME) return
+        if let .None = first { first = .Some(i) }
+      }
+      self._head = first
+    }
+    var head = self._head |> Option.unwrapOr(0u32)
+    for (var i: u32 = 0; i < self._lines.len(); i++) {
+      const l = &self._lines.asSlice()[i]
+      if (l.isLimiting && l.head != NO_TIME && self.compare(i, head) < 0) head = i
+    }
+    self._head = .Some(head)
+  }
+
+  /// `stream_update_ts`.
+  fn advance(self: &mut Self, stream: u32, time: i64) {
+    const l = &mut self._lines.asMutSlice()[stream]
+    if (time == NO_TIME || l.head != NO_TIME && l.head >= time) return
+    l.head = time
+    const isLimiting = l.isLimiting
+    if let .Some(f) = self._headFinished { if (self.compare(f, stream) <= 0) self.finish(stream) }
+    const isHead = match self._head { .Some(h) => h == stream, .None => true, }
+    if (isLimiting && isHead) self.updateHead()
+  }
+
+  /// `sq_send`, with times in `unit`. False when the stream has ended already, and then the frame is gone.
+  pub fn send(self: &mut Self, stream: u32, t: Timed, unit: Rational) -> Result<bool, Error> {
+    const l = &mut self._lines.asMutSlice()[stream]
+    if (l.isFinished) return .Ok(false)
+    if (unit.num != l.unit.num || unit.den != l.unit.den) {
+      if (l.head != NO_TIME) l.head = scaledTime(l.head, l.unit, unit)
+      l.unit = unit
+    }
+    const time = endOf(&t)
+    match t {
+      .Packet(p) => {
+        try l.waiting.push(.Packet(p))
+        l.sent++
+      },
+      .Frame(f) => {
+        match f {
+          .Audio(a) => {
+            l.samplesSent += a.samples
+            if (l.sound.size() != 0) l.sent = l.samplesSent / l.sound.size()
+            else l.sent++
+            try l.sound.push(a)
+          },
+          .Video(v) => {
+            try l.waiting.push(.Frame(.Video(v)))
+            l.sent++
+          },
+          .Subtitle(x) => {
+            try l.waiting.push(.Frame(.Subtitle(x)))
+            l.sent++
+          },
+        }
+      },
+    }
+    const hasAll = match l.most { .Some(n) => l.sent >= n, .None => false, }
+    self.advance(stream, time)
+    if (hasAll) self.finish(stream)
+    return .Ok(true)
+  }
+
+  /// `receive_for_stream`.
+  fn takeOf(self: &mut Self, stream: u32) -> Result<Turn, Error> {
+    const l = &self._lines.asSlice()[stream]
+    const isEnd = l.isFinished
+    const isSound = l.sound.queued() != 0
+    if (l.hasFrame() && (!isSound || l.sound.size() <= l.sound.queued() || l.isFinished)) {
+      var end = NO_TIME
+      if (isSound) end = l.soundEnd(l.isFinished && l.sound.queued() < l.sound.size() ? l.sound.queued() : l.sound.size())
+      else if let .Some(t) = l.waiting.at(0) { end = endOf(t) }
+      var isFree = end == NO_TIME || !self._hasLimiting
+      if let .Some(h) = self._head {
+        const head = &self._lines.asSlice()[h]
+        isFree = isFree || compareTimes(end, l.unit, head.head, head.unit) <= 0
+      }
+      if (isFree) {
+        if (isSound) {
+          if let .Some(a) = try self._lines.asMutSlice()[stream].sound.pop(isEnd) { return .Ok(.Out(stream, .Frame(.Audio(a)))) }
+        } else if let .Some(t) = self._lines.asMutSlice()[stream].waiting.pop() { return .Ok(.Out(stream, t)) }
+      }
+    }
+    return self._isFinished || isEnd && !self._lines.asSlice()[stream].hasFrame() ? .Ok(.End) : .Ok(.Later)
+  }
+
+  fn takeAny(self: &mut Self) -> Result<Turn, Error> {
+    var ended: u32 = 0
+    for (var i: u32 = 0; i < self._lines.len(); i++) {
+      const t = try self.takeOf(i)
+      if let .Out(_, _) = &t { return .Ok(t) }
+      if let .End = &t { ended++ }
+    }
+    return ended == self._lines.len() ? .Ok(.End) : .Ok(.Later)
+  }
+
+  /// `overflow_heartbeat`: when a stream waits for too long, the others count as if they were behind its first frame.
+  fn overflows(self: &mut Self) -> bool {
+    var most: Option<u32> = .None
+    for (var i: u32 = 0; i < self._lines.len(); i++) {
+      if (self._lines.asSlice()[i].head == NO_TIME) continue
+      const isAhead = match most { .Some(m) => self.compare(m, i) < 0, .None => true, }
+      if (isAhead) most = .Some(i)
+    }
+    const at = match most { .Some(m) => m, .None => { return false }, }
+    const l = &self._lines.asSlice()[at]
+    const unit = l.unit
+    const head = l.head
+    var tail = NO_TIME
+    if let .Some(h) = l.sound.head() { tail = l.soundEnd(h.samples < l.sound.size() ? l.sound.size() : 0) }
+    for (var i: usize = 0; i < l.waiting.len() && tail == NO_TIME; i++) if let .Some(t) = l.waiting.at(i) { tail = endOf(t) }
+    if (tail == NO_TIME || tail >= head || scaledTime(minus(head, tail), unit, MICROSECONDS) < self._most) return false
+    tail++
+    for (var i: u32 = 0; i < self._lines.len(); i++) {
+      const o = &self._lines.asSlice()[i]
+      if (i == at || o.isFinished || o.head != NO_TIME && compareTimes(tail, unit, o.head, o.unit) <= 0) continue
+      var time = scaledTime(tail, unit, o.unit)
+      if (o.head != NO_TIME && time < o.head + 1) time = o.head + 1
+      self.advance(i, time)
+    }
+    return true
+  }
+
+  /// `sq_receive` for any stream. `unitOf` is the unit of the times.
+  pub fn take(self: &mut Self) -> Result<Turn, Error> {
+    const t = try self.takeAny()
+    if let .Later = &t { if (self.overflows()) return self.takeAny() }
+    return .Ok(t)
+  }
+  pub fn unitOf(self: &Self, stream: u32) -> Rational { return self._lines.asSlice()[stream].unit }
+}
