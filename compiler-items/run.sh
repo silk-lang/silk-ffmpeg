@@ -25,6 +25,7 @@ for name in ${@:-$(ls -d */)}; do
   case $name in
     wasm_math) for f in sin pow floor; do wasm $name $f.silk; done ;;
     wasm_llvm_simd) wasm $name main.silk -msimd128 ;;
+    wasm_stale_array) say $name "wasm direct" "$("${NODE:-node}" $name/t.mjs 2>&1 | first)" ;;
     wasm_*|no_memory_grow) wasm $name main.silk ;;
     test_on_wasm) sh $name/repro.sh 2>&1 | grep -v '^$' | head -4 | cut -c1-150 | sed "s/^/$name  /" ;;
     test_target_ignored) say $name direct "$(cd $name && silk test --root . --backend=direct --target wasm32-unknown-unknown t.silk 2>&1 | tail -1)" ;;
