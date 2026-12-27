@@ -1,0 +1,547 @@
+/*
+ * muxing functions for use within FFmpeg
+ * Copyright (c) 2000, 2001, 2002 Fabrice Bellard
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/mux.c (FFmpeg 9.1).
+//! Runs a muxer: checks the streams, completes times, puts the packets of all streams in order, and moves times that start below 0.
+import av_codec { FilterChain }
+import av_core {
+  AnyMuxer, bitsPerSample, CodecId, CodecParams, compareTimes, ComponentSet, Container, DICT_IGNORE_SUFFIX, Dictionary, Env, Error, Fifo,
+  isIntraOnly, MediaKind, MICROSECONDS, minus, MUXER_EQUAL_TIMES, MUXER_NEGATIVE_TIMES, MUXER_NO_FILE, MUXER_NO_SIZE, MUXER_NO_STREAMS, MUXER_NO_TIMES,
+  MUXER_ONE_OF_EACH, MUXER_ONLY_USUAL_CODECS, MuxerDesc, MuxerOpening, NO_TIME, noMemory, Output, Packet, PACKET_KEY, PacketCheck, PacketSink, plus,
+  Rational, rawTime, rescaleTime, scaled, scaledTime, someTime, soundDuration, StartTime, Stream, tag, tagOf, WriteBuffer, Writer
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+
+/// `MAX_REORDER_DELAY`.
+const MOST_DELAY: usize = 16
+const NO_TIMES: [17]i64 = {
+  NO_TIME, NO_TIME, NO_TIME, NO_TIME, NO_TIME, NO_TIME, NO_TIME, NO_TIME, NO_TIME, NO_TIME, NO_TIME, NO_TIME, NO_TIME, NO_TIME, NO_TIME, NO_TIME,
+  NO_TIME,
+}
+
+/// The options of `AVFormatContext` for output, with the defaults of the command line.
+pub struct MuxSettings {
+  /// `avoid_negative_ts`.
+  pub startTime: StartTime,
+  /// `output_ts_offset` and `max_interleave_delta`, in microseconds.
+  pub offset: i64,
+  pub mostWaiting: i64,
+  /// `audio_preload`: sound is written this many microseconds early.
+  pub audioPreload: i64,
+  /// `-fflags autobsf`: filters that the muxer asks for.
+  pub hasAutoFilters: bool,
+  pub isBitexact: bool,
+  /// `strict_std_compliance` of at least "normal".
+  pub isStrict: bool,
+}
+impl MuxSettings {
+  pub fn new() -> Self {
+    return {
+      .startTime = .Auto, .offset = 0, .mostWaiting = 10000000, .audioPreload = 0, .hasAutoFilters = true, .isBitexact = false, .isStrict = true,
+    }
+  }
+}
+
+/// `FFFrac`: a time and the part of a unit behind it.
+struct Fraction { whole: i64, num: i64, den: i64 }
+impl Fraction {
+  fn new(den: i64) -> Self { return { den >> 1 >= den ? 1i64 : 0i64, den >> 1 >= den ? 0i64 : den >> 1, den } }
+  fn add(self: &mut Self, by: i64) {
+    var n = plus(self.num, by)
+    if (n < 0) {
+      self.whole = plus(self.whole, n / self.den)
+      n = n % self.den
+      if (n < 0) {
+        n += self.den
+        self.whole--
+      }
+    } else if (n >= self.den) {
+      self.whole = plus(self.whole, n / self.den)
+      n = n % self.den
+    }
+    self.num = n
+  }
+}
+
+/// The part of `FFStream` for a muxer.
+owned struct Track {
+  /// Unlike in C, a stream of another kind has none, and then nothing is added.
+  next: Option<Fraction>,
+  times: [17]i64,
+  curDts: i64,
+  isIntra: bool,
+  isChecked: bool,
+  chain: Option<FilterChain>,
+  /// `mux_ts_offset`.
+  offset: i64,
+}
+
+enum Moving { Unknown, Known, Never }
+
+/// `AVFormatContext` for output.
+pub owned struct Muxing {
+  /// The streams, with the time units that the muxer chose. Packets come in these units.
+  pub file: Container,
+  _desc: &'static MuxerDesc,
+  _sets: &'static [ComponentSet],
+  _muxer: AnyMuxer,
+  _settings: MuxSettings,
+  _startsAtPts: bool,
+  _tracks: Vec<Track>,
+  /// The packets that wait, in their order.
+  _queue: Vec<Packet>,
+  /// `nb_interleaved_streams`.
+  _together: usize,
+  _moving: Moving,
+  _buffer: WriteBuffer,
+}
+
+fn upper(t: u32) -> u32 {
+  var r: u32 = 0
+  for (var i: u32 = 0; i < 32; i += 8) {
+    const c = t >> i & 0xFF
+    r |= (c >= 'a' && c <= 'z' ? c - 32 : c) << i
+  }
+  return r
+}
+
+/// `validate_codec_tag`: a tag that is in the table has to be there for this codec. A codec that is in the table with another tag needs
+/// `-strict unofficial`.
+fn isTagFine(d: &MuxerDesc, p: &CodecParams, isStrict: bool) -> bool {
+  const wanted = upper(p.tag)
+  var other = false
+  var hasTag = false
+  for (var n: usize = 0; n < d.tags.len; n++) {
+    const table = d.tags[n]
+    for (var i: usize = 0; i < table.len; i++) {
+      if (upper(table[i].tag) == wanted) {
+        if (table[i].codec == p.codec) return true
+        other = true
+      }
+      if (table[i].codec == p.codec) hasTag = true
+    }
+  }
+  return !other && !(hasTag && isStrict)
+}
+
+/// The checks of `init_muxer` for one stream.
+fn checkStream(d: &MuxerDesc, s: &mut Stream, isStrict: bool) -> Result<void, Error> {
+  const p = &mut s.params
+  if (s.timeUnit.num == 0) {
+    const isSound = p.kind == MediaKind.Audio && p.sampleRate != 0
+    s.timeUnit = isSound ? Rational { 1, @cast<i32>(p.sampleRate) } : Rational { 1, 90000 }
+    s.wrapBits = isSound ? 64u32 : 33u32
+  }
+  if (p.kind == MediaKind.Audio) {
+    if (p.sampleRate == 0) return .Err(.InvalidArgument)
+    if (p.blockAlign == 0) {
+      const n = @cast<i64>(p.layout.channels) * bitsPerSample(p.codec) >> 3
+      if (n > 0x7FFFFFFF) return .Err(.InvalidArgument)
+      p.blockAlign = @cast<u32>(n)
+    }
+  } else if (p.kind == MediaKind.Video) {
+    if ((p.width == 0 || p.height == 0) && (d.flags & MUXER_NO_SIZE) == 0) return .Err(.InvalidArgument)
+    const a = s.sampleAspect
+    const b = p.sampleAspect |> Option.unwrapOr(Rational { 0, 1 })
+    if (a.num != 0 && a.den != 0 && b.num != 0 && b.den != 0) {
+      const x = @cast<f64>(a.num) / @cast<f64>(a.den)
+      const y = @cast<f64>(b.num) / @cast<f64>(b.den)
+      if ((x > y ? x - y : y - x) > 0.004 * x) return .Err(.InvalidArgument)
+    }
+  }
+  if (d.tags.len != 0) {
+    if (p.tag != 0 && p.codec == CodecId.Rawvideo) {
+      const usual = tagOf(d.tags, p.codec) |> Option.unwrapOr(0u32)
+      if ((usual == 0 || usual == tag("raw ")) && !isTagFine(d, p, isStrict)) p.tag = 0
+    }
+    if (p.tag != 0) {
+      if (!isTagFine(d, p, isStrict)) return .Err(.InvalidData)
+    } else p.tag = tagOf(d.tags, p.codec) |> Option.unwrapOr(0u32)
+  }
+  return .Ok()
+}
+
+struct Held<'a> { packets: &'a mut Fifo<Packet> }
+impl<'a> PacketSink for Held<'a> {
+  fn packet(self: &mut Self, p: Packet) -> Result<void, Error> { return self.packets.push(p) }
+}
+
+impl Muxing {
+  /// `avformat_init_output`. The streams of `file` are what is written: no more can come. `options` keeps what the muxer does not know.
+  pub fn new(
+    env: &Env, sets: &'static [ComponentSet], desc: &'static MuxerDesc, given: Container, settings: MuxSettings, options: &mut Dictionary
+  ) -> Result<Self, Error> {
+    const a = env.alloc
+    var file = given
+    const n = file.streams.len()
+    if (n == 0 && (desc.flags & MUXER_NO_STREAMS) == 0) return .Err(.InvalidArgument)
+    var tracks = Vec<Track>.new(a.asAllocRef())
+    var together: usize = 0
+    // How many there are of video, sound and text.
+    var counts: [3]u32 = {}
+    for (var i: usize = 0; i < n; i++) {
+      const s = &mut file.streams.asMutSlice()[i]
+      try checkStream(desc, s, settings.isStrict)
+      if ((desc.flags & (MUXER_ONE_OF_EACH | MUXER_ONLY_USUAL_CODECS)) != 0) {
+        var usual = CodecId.None
+        var count: u32 = 0
+        const kind: Option<usize> = match s.params.kind { .Video => .Some(0), .Audio => .Some(1), .Subtitle => .Some(2), _ => .None, }
+        if let .Some(k) = kind {
+          counts[k]++
+          count = counts[k]
+          usual = k == 0 ? desc.videoCodec : k == 1 ? desc.audioCodec : desc.subtitleCodec
+        }
+        if (usual == CodecId.None) return .Err(.InvalidArgument)
+        if ((desc.flags & MUXER_ONLY_USUAL_CODECS) != 0 && s.params.codec != usual) return .Err(.InvalidArgument)
+        if ((desc.flags & MUXER_ONE_OF_EACH) != 0 && count > 1) return .Err(.InvalidArgument)
+      }
+      if (s.params.kind != MediaKind.Attachment && s.params.codec != CodecId.Smpte2038) together++
+      const t: Track = {
+        .next = .None, .times = NO_TIMES, .curDts = NO_TIME, .isIntra = isIntraOnly(s.params.codec), .isChecked = false, .chain = .None, .offset = 0,
+      }
+      _ = try (tracks.push(t) |> Result.mapErr(noMemory))
+    }
+    if (settings.isBitexact) try file.metadata.remove(a, "encoder", 0)
+    else try file.metadata.set(a, "encoder", "Lavf63.16.100", 0)
+    while (true) {
+      const i = file.metadata.find("encoder-", 0, DICT_IGNORE_SUFFIX) |> Option.unwrapOr(file.metadata.len())
+      if (i == file.metadata.len()) break
+      const all = file.metadata.share()
+      try file.metadata.remove(a, all.at(i).key, 0)
+    }
+    var start = settings.startTime
+    var startsAtPts = false
+    var o: MuxerOpening = {
+      .alloc = a, .file = &mut file, .options = options, .isBitexact = settings.isBitexact, .startTime = &mut start, .startsAtPts = &mut startsAtPts,
+    }
+    const muxer = try desc.open(&mut o)
+    var kept = settings
+    kept.startTime = start
+    return .Ok({
+      .file = file, ._desc = desc, ._sets = sets, ._muxer = muxer, ._settings = kept, ._startsAtPts = startsAtPts, ._tracks = tracks,
+      ._queue = Vec<Packet>.new(a.asAllocRef()), ._together = together, ._moving = .Unknown, ._buffer = WriteBuffer.new(a.asAllocRef()),
+    })
+  }
+
+  /// `avformat_write_header`.
+  pub fn begin(self: &mut Self, env: &Env, output: &mut dyn Output) -> Result<void, Error> {
+    if ((self._desc.flags & MUXER_NO_FILE) == 0) try output.create()
+    var w = Writer.new(&mut self._buffer, output)
+    try self._muxer.get().begin(env, &self.file, &mut w)
+    try w.check()
+    // `init_pts`: the header may have changed the units.
+    for (var i: usize = 0; i < self._tracks.len(); i++) {
+      const s = &self.file.streams.asSlice()[i]
+      const num: i64 = s.timeUnit.num
+      const den: Option<i64> = match s.params.kind {
+        .Audio => .Some(num * s.params.sampleRate),
+        .Video => .Some(num * s.timeUnit.den),
+        _ => .None,
+      }
+      if let .Some(d) = den {
+        if (d <= 0) return .Err(.InvalidData)
+        self._tracks.asMutSlice()[i].next = .Some(Fraction.new(d))
+      }
+    }
+    if (self._settings.startTime == StartTime.Auto) {
+      self._settings.startTime = (self._desc.flags & (MUXER_NEGATIVE_TIMES | MUXER_NO_TIMES)) != 0 ? StartTime.AsIs : StartTime.NotNegative
+    }
+    self._moving = self._settings.startTime == StartTime.AsIs ? Moving.Never : Moving.Unknown
+    return .Ok()
+  }
+
+  /// `guess_pkt_duration`.
+  fn guessDuration(self: &Self, p: &mut Packet) {
+    const s = &self.file.streams.asSlice()[p.stream]
+    if (p.duration < 0 && s.params.kind != MediaKind.Subtitle) p.duration = 0
+    if (p.duration != 0) return
+    if (s.params.kind == MediaKind.Video) {
+      if (s.averageRate.num > 0 && s.averageRate.den > 0) {
+        p.duration = scaledTime(1, { s.averageRate.den, s.averageRate.num }, s.timeUnit)
+      } else if (@cast<i64>(s.timeUnit.num) * 1000 > s.timeUnit.den) p.duration = 1
+    } else if (s.params.kind == MediaKind.Audio) {
+      const n = soundDuration(&s.params, p.data.len())
+      if (n != 0 && s.params.sampleRate != 0) p.duration = scaledTime(n, { 1, @cast<i32>(s.params.sampleRate) }, s.timeUnit)
+    }
+  }
+
+  /// `compute_muxer_pkt_fields`: a `dts` from the `pts` of the packets before, and the rule that `dts` goes up.
+  fn complete(self: &mut Self, p: &mut Packet) -> Result<void, Error> {
+    const s = &self.file.streams.asSlice()[p.stream]
+    const t = &mut self._tracks.asMutSlice()[p.stream]
+    const delay: usize = s.params.videoDelay
+    var pts = rawTime(p.pts)
+    var dts = rawTime(p.dts)
+    if (pts == NO_TIME && dts != NO_TIME && delay == 0) pts = dts
+    if ((pts == 0 || pts == NO_TIME) && dts == NO_TIME && delay == 0) {
+      pts = match &t.next { .Some(f) => f.whole, .None => t.curDts == NO_TIME ? 0i64 : t.curDts, }
+      dts = pts
+    }
+    if (pts != NO_TIME && dts == NO_TIME && delay <= MOST_DELAY) {
+      const b = &mut t.times
+      b[0] = pts
+      for (var i: usize = 1; i < delay + 1 && b[i] == NO_TIME; i++) {
+        b[i] = plus(pts, scaled(@cast<i64>(i) - @cast<i64>(delay) - 1, p.duration, 1))
+      }
+      for (var i: usize = 0; i < delay && b[i] > b[i + 1]; i++) {
+        const x = b[i]
+        b[i] = b[i + 1]
+        b[i + 1] = x
+      }
+      dts = b[0]
+    }
+    p.pts = someTime(pts)
+    p.dts = someTime(dts)
+    const last = t.curDts
+    if (last != 0 && last != NO_TIME) {
+      const mayBeEqual = (self._desc.flags & MUXER_EQUAL_TIMES) != 0 || s.params.kind == MediaKind.Subtitle || s.params.kind == MediaKind.Data
+      if (!mayBeEqual && last >= dts || last > dts) return .Err(.InvalidArgument)
+    }
+    if (dts != NO_TIME && pts != NO_TIME && pts < dts) return .Err(.InvalidArgument)
+    t.curDts = dts
+    if let .Some(f) = &mut t.next {
+      f.whole = dts
+      if (s.params.kind == MediaKind.Audio) {
+        const n = soundDuration(&s.params, p.data.len())
+        if (p.data.len() != 0 || f.num != f.den >> 1 || f.whole != 0) f.add(@cast<i64>(s.timeUnit.den) * n)
+      } else f.add(@cast<i64>(s.timeUnit.den) * s.timeUnit.num)
+    }
+    return .Ok()
+  }
+
+  /// `interleave_compare_dts`: whether `next` stays behind `p`.
+  fn isBehind(self: &Self, next: &Packet, p: &Packet) -> bool {
+    const s = &self.file.streams.asSlice()[p.stream]
+    const o = &self.file.streams.asSlice()[next.stream]
+    var c = compareTimes(rawTime(next.dts), o.timeUnit, rawTime(p.dts), s.timeUnit)
+    const early = self._settings.audioPreload
+    if (early != 0) {
+      const a = s.params.kind == MediaKind.Audio
+      const b = o.params.kind == MediaKind.Audio
+      if (a != b) {
+        const x = a ? early : 0i64
+        const y = b ? early : 0i64
+        var ts = minus(scaledTime(rawTime(p.dts), s.timeUnit, MICROSECONDS), x)
+        var ts2 = minus(scaledTime(rawTime(next.dts), o.timeUnit, MICROSECONDS), y)
+        if (ts == ts2) {
+          // The same microsecond: the exact difference, in the unit of both.
+          const a = exactTime(rawTime(p.dts), s.timeUnit, x, o.timeUnit.den)
+          ts = @cast<i64>(a - exactTime(rawTime(next.dts), o.timeUnit, y, s.timeUnit.den))
+          ts2 = 0
+        }
+        c = ts2 > ts ? 1i32 : ts2 < ts ? -1i32 : 0i32
+      }
+    }
+    return c == 0 ? p.stream < next.stream : c > 0
+  }
+
+  /// `last_in_packet_buffer`: where the last packet of a stream is.
+  fn lastOf(self: &Self, stream: u32) -> Option<usize> {
+    const q = self._queue.asSlice()
+    var i = q.len
+    while (i > 0) {
+      i--
+      if (q[i].stream == stream) return .Some(i)
+    }
+    return .None
+  }
+
+  /// `ff_interleave_add_packet`.
+  fn insert(self: &mut Self, p: Packet) -> Result<void, Error> {
+    var at: usize = match self.lastOf(p.stream) { .Some(i) => i + 1, .None => 0, }
+    const q = self._queue.asSlice()
+    if (at < q.len) {
+      if (self.isBehind(&q[q.len - 1], &p)) while (at < q.len && !self.isBehind(&q[at], &p)) at++
+      else at = q.len
+    }
+    _ = try (self._queue.insert(at, p) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+
+  /// `ff_interleave_packet_per_dts`: the first packet, when no other stream can still have an earlier one.
+  fn takeFirst(self: &mut Self, isEnd: bool) -> Option<Packet> {
+    const q = self._queue.asSlice()
+    if (q.len == 0) return .None
+    if (isEnd) return self._queue.remove(0)
+    var waiting: usize = 0
+    var absent: usize = 0
+    var most = NO_TIME
+    const first = &q[0]
+    const all = self.file.streams.asSlice()
+    const from = first.dts
+    const top = scaledTime(rawTime(from), all[first.stream].timeUnit, MICROSECONDS)
+    for (var i: usize = 0; i < all.len; i++) {
+      const c = all[i].params.codec
+      if let .Some(k) = self.lastOf(@cast<u32>(i)) {
+        waiting++
+        if (all[i].params.kind == MediaKind.Subtitle) continue
+        const d = minus(scaledTime(rawTime(q[k].dts), all[i].timeUnit, MICROSECONDS), top)
+        if (d > most) most = d
+      } else if (all[i].params.kind != MediaKind.Attachment && c != CodecId.Vp8 && c != CodecId.Vp9 && c != CodecId.Smpte2038) absent++
+    }
+    var isReady = self._together == waiting
+    const limit = self._settings.mostWaiting
+    if let .Some(_) = from {
+      if (!isReady && limit > 0 && self._together == waiting + absent && most > limit) isReady = true
+    }
+    return isReady ? self._queue.remove(0) : .None
+  }
+
+  /// `handle_avoid_negative_ts`.
+  fn move (self: &mut Self, p: &mut Packet) {
+    if (self._moving == Moving.Never) return
+    const all = self.file.streams.asSlice()
+    if (self._moving == Moving.Unknown) {
+      var ts = self._startsAtPts ? rawTime(p.pts) : rawTime(p.dts)
+      var unit = all[p.stream].timeUnit
+      if (ts == NO_TIME) return
+      ts = minus(ts, all[p.stream].lowestTime)
+      const q = self._queue.asSlice()
+      for (var i: usize = 0; i < q.len; i++) {
+        const s = &all[q[i].stream]
+        var other = self._startsAtPts ? rawTime(q[i].pts) : rawTime(q[i].dts)
+        if (other == NO_TIME) continue
+        other = minus(other, s.lowestTime)
+        if (self._settings.offset != 0) other = plus(other, scaledTime(self._settings.offset, MICROSECONDS, s.timeUnit))
+        if (compareTimes(other, s.timeUnit, ts, unit) < 0) {
+          ts = other
+          unit = s.timeUnit
+        }
+      }
+      if (ts < 0 || ts > 0 && self._settings.startTime == StartTime.Zero) {
+        for (var i: usize = 0; i < self._tracks.len(); i++) {
+          self._tracks.asMutSlice()[i].offset = rawTime(rescaleTime(minus(0, ts), unit, all[i].timeUnit, .Up))
+        }
+      }
+      self._moving = .Known
+    }
+    const by = self._tracks.asSlice()[p.stream].offset
+    if let .Some(v) = p.dts { p.dts = someTime(plus(v, by)) }
+    if let .Some(v) = p.pts { p.pts = someTime(plus(v, by)) }
+  }
+
+  /// `write_packet`.
+  fn write(self: &mut Self, env: &Env, output: &mut dyn Output, given: Packet) -> Result<void, Error> {
+    var p = given
+    if (self._settings.offset != 0) {
+      const by = scaledTime(self._settings.offset, MICROSECONDS, self.file.streams.asSlice()[p.stream].timeUnit)
+      if let .Some(v) = p.dts { p.dts = someTime(plus(v, by)) }
+      if let .Some(v) = p.pts { p.pts = someTime(plus(v, by)) }
+    }
+    self.move (&mut p)
+    var w = Writer.new(&mut self._buffer, output)
+    try self._muxer.get().packet(env, &self.file, &p, &mut w)
+    try w.check()
+    self.file.streams.asMutSlice()[p.stream].frames++
+    return .Ok()
+  }
+
+  /// `write_packet_common`.
+  fn send(self: &mut Self, env: &Env, output: &mut dyn Output, given: Packet) -> Result<void, Error> {
+    var p = given
+    const hasNoTimes = (self._desc.flags & MUXER_NO_TIMES) != 0
+    self.guessDuration(&mut p)
+    const r = self.complete(&mut p)
+    if (!hasNoTimes) {
+      try r
+      if let .None = p.dts { return .Err(.InvalidArgument) }
+    }
+    if (self._together <= 1) return self.write(env, output, p)
+    try self.insert(p)
+    while let .Some(q) = self.takeFirst(false) { try self.write(env, output, q) }
+    return .Ok()
+  }
+
+  /// `write_packets_from_bsfs`. Without a packet it is the end of the stream.
+  fn sendFiltered(self: &mut Self, env: &Env, output: &mut dyn Output, stream: u32, p: Option<Packet>) -> Result<void, Error> {
+    var held = Fifo<Packet>.new(env.alloc)
+    var unit: Rational = { 0, 1 }
+    var result: Result<void, Error> = .Ok()
+    if let .Some(c) = &mut self._tracks.asMutSlice()[stream].chain {
+      var sink: Held = { &mut held }
+      result = match p { .Some(q) => c.filter(env, q, &mut sink), .None => c.drain(env, &mut sink), }
+      unit = c.timeUnit()
+    }
+    while let .Some(q) = held.pop() {
+      var to = q
+      to.changeUnit(unit, self.file.streams.asSlice()[stream].timeUnit)
+      to.stream = stream
+      try self.send(env, output, to)
+    }
+    return result
+  }
+
+  /// `av_interleaved_write_frame`. Its times are in the unit of its stream in `file`.
+  pub fn packet(self: &mut Self, env: &Env, output: &mut dyn Output, given: Packet) -> Result<void, Error> {
+    var p = given
+    if (p.stream >= self._tracks.len()) return .Err(.InvalidArgument)
+    const s = &self.file.streams.asSlice()[p.stream]
+    if (s.params.kind == MediaKind.Attachment) return .Err(.InvalidArgument)
+    const t = &self._tracks.asSlice()[p.stream]
+    if (t.isIntra) p.flags |= PACKET_KEY
+    if (self._settings.hasAutoFilters && !t.isChecked) {
+      if let .Some(check) = self._desc.check {
+        match check(s, &p) {
+          .Again => {},
+          .Fine => { self._tracks.asMutSlice()[p.stream].isChecked = true },
+          .Filter(text) => {
+            const c = try FilterChain.parse(env.alloc, self._sets, text, &s.params, s.timeUnit)
+            self._tracks.asMutSlice()[p.stream].chain = .Some(c)
+            self._tracks.asMutSlice()[p.stream].isChecked = true
+          },
+        }
+      }
+    }
+    const hasChain = match &self._tracks.asSlice()[p.stream].chain { .Some(_) => true, .None => false, }
+    if (hasChain) return self.sendFiltered(env, output, p.stream, .Some(p))
+    return self.send(env, output, p)
+  }
+
+  /// `av_write_trailer`. All of it happens even when a part fails, so that a file is as complete as it can be.
+  pub fn end(self: &mut Self, env: &Env, output: &mut dyn Output) -> Result<void, Error> {
+    var result: Result<void, Error> = .Ok()
+    for (var i: u32 = 0; i < self._tracks.len(); i++) result = firstError(result, self.sendFiltered(env, output, i, .None))
+    var isFine = true
+    while (isFine) {
+      if let .Some(p) = self.takeFirst(true) {
+        const r = self.write(env, output, p)
+        if let .Err(_) = r { isFine = false }
+        result = firstError(result, r)
+      } else break
+    }
+    var w = Writer.new(&mut self._buffer, output)
+    result = firstError(result, self._muxer.get().end(env, &self.file, &mut w))
+    w.flush()
+    return firstError(result, w.check())
+  }
+}
+
+/// A time without `early` microseconds, times a million and both denominators.
+fn exactTime(t: i64, unit: Rational, early: i64, other: i32) -> u64 {
+  const full = @cast<u64>(t) * @cast<u64>(@cast<i64>(unit.num)) * 1000000
+  return (full - @cast<u64>(early) * @cast<u64>(@cast<i64>(unit.den))) * @cast<u64>(@cast<i64>(other))
+}
+
+fn firstError(a: Result<void, Error>, b: Result<void, Error>) -> Result<void, Error> {
+  if let .Err(_) = a { return a }
+  return b
+}
