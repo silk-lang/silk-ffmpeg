@@ -176,7 +176,7 @@ Threads inside one picture are `forEach(env.jobs, n, &job)`, in both kinds of de
 `Decoder`, `Encoder`, `Parser`, `PacketFilter`, `Demuxer`, `Muxer`, `Filter`, `FrameFilter`, their descriptors, and the drivers around them are frozen: a change needs a commit of its own that moves all callers. Each of them has
 carried real components that were compared with C, and what the comparison found was repaired in drivers and not in the interfaces. A field with a default can be added to a descriptor at any time.
 
-`StepDecoder` is **not frozen**: only a test with a toy codec uses it. It stays open until H.264 decodes with several threads.
+`StepDecoder` was left open until H.264 decoded with several threads. It does, with frame threads, slice threads and one thread, and needed no change of the interface, so it is ready to be frozen as well.
 
 Frozen but tried little: `TimeFinder` has one real user, the demuxer of FLAC, and `check` of a muxer, which asks for bitstream filters, has only tests. No muxer yet needs an index, or several streams with an order of their own;
 MP4 and Matroska will be the first.

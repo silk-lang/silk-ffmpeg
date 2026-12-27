@@ -45,3 +45,8 @@ aac_tables ps libavcodec/aacpsdata.c libavcodec/aacps_tablegen.h libavcodec/aacp
 
 python3 -I "$here/resample.py" "$1" "$here/../../packages/core/resample/src"
 silk fmt "$here"/../../packages/core/resample/src/noise_table.silk
+
+python3 -I "$here/h264.py" "$1" "$here/../../packages/codecs/h264/src"
+silk fmt "$here"/../../packages/codecs/h264/src/{cabac_init,cavlc_codes,data_tables}.silk
+python3 -I "$here/h274.py" "$1" "$here/../../packages/core/headers/src/film_grain_tables.silk"
+silk fmt "$here/../../packages/core/headers/src/film_grain_tables.silk"

@@ -1,0 +1,190 @@
+/*
+ * H.274 film grain synthesis
+ * Copyright (c) 2021 Niklas Haas <ffmpeg@haasn.xyz>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of ff_h274_apply_film_grain of libavcodec/h274.c (FFmpeg 9.1).
+//! Film grain of H.274 on top of a decoded picture. C has one table of patterns for the whole process, here the decoder owns it.
+import av_core { Error, noMemory }
+import film_grain_tables { GAUSSIAN, SEEDS, TRANSFORM }
+import sei_messages { FilmGrain }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.sync.arc { Arc }
+import std.sync.locks { Mutex }
+
+pub struct _Pattern { values: [4096]i8 }
+/// The patterns that were needed so far. Each is made once.
+pub owned struct GrainPatterns { _made: Mutex<Vec<Option<Arc<_Pattern>>>>, _alloc: SyncAllocRef }
+
+/// One plane of a picture with 8 bits: rows of `width` bytes, of which `stride` lie between two starts.
+pub struct GrainPlane { pub start: usize, pub stride: usize, pub width: usize, pub height: usize }
+
+fn shift(state: u32) -> u32 { return state << 1 | (1 ^ (state >> 2) ^ (state >> 30)) & 1 }
+
+const DEBLOCK: [13]i32 = { 64, 71, 77, 84, 90, 96, 103, 109, 116, 122, 128, 128, 128 }
+
+/// `init_slice_c`.
+fn makePattern(p: &mut _Pattern, h: usize, v: usize) {
+  const out = &mut p.values
+  const lastH = ((h + 3) << 2) - 1
+  const lastV = ((v + 3) << 2) - 1
+  var seed = SEEDS[h + v * 13]
+  for (var l: usize = 0; l <= lastV; l++) {
+    for (var k: usize = 0; k <= lastH; k += 4) {
+      const from: usize = seed % 2048
+      for (var i: usize = 0; i < 4; i++) out[64 * l + k + i] = GAUSSIAN[from + i]
+      seed = shift(seed)
+    }
+  }
+  out[0] = 0
+  var half: [4096]i16 = {}
+  for (var y: usize = 0; y < 64; y++) {
+    for (var x: usize = 0; x <= lastV; x++) {
+      var sum = 0
+      for (var i: usize = 0; i <= lastH; i++) sum += @cast<i32>(TRANSFORM[64 * y + i]) * out[64 * x + i]
+      half[64 * y + x] = @cast<i16>((sum + 128) >> 8)
+    }
+  }
+  for (var y: usize = 0; y < 64; y++) {
+    for (var x: usize = 0; x < 64; x++) {
+      var sum = 0
+      for (var i: usize = 0; i <= lastV; i++) sum += @cast<i32>(half[64 * x + i]) * TRANSFORM[64 * y + i]
+      const r = (sum + 128) >> 8
+      out[64 * y + x] = @cast<i8>(r < -127 ? -127 : r > 127 ? 127 : r)
+    }
+  }
+  for (var y: usize = 0; y < 64; y++) {
+    if ((y & 7) != 0 && (y & 7) != 7) continue
+    for (var x: usize = 0; x < 64; x++) out[64 * y + x] = @cast<i8>((out[64 * y + x] * DEBLOCK[v]) >> 7)
+  }
+}
+
+impl GrainPatterns {
+  pub fn new(a: SyncAllocRef) -> Self {
+    return {
+      ._made = Mutex<Vec<Option<Arc<_Pattern>>>>.new(Vec<Option<Arc<_Pattern>>>.new(a.asAllocRef())), ._alloc = a
+    }
+  }
+
+  fn get(self: &Self, h: usize, v: usize) -> Result<Arc<_Pattern>, Error> {
+    var g = self._made.lock()
+    const all = g.getMut()
+    while (all.len() < 169) _ = try (all.push(.None) |> Result.mapErr(noMemory))
+    if let .Some(p) = &all.asSlice()[13 * h + v] { return .Ok(p.clone()) }
+    var p: _Pattern = { {} }
+    makePattern(&mut p, h, v)
+    const made = try (Arc.new(self._alloc, p) |> Result.mapErr(noMemory))
+    all.asMutSlice()[13 * h + v] = .Some(made.clone())
+    return .Ok(made)
+  }
+}
+
+/// `ff_h274_film_grain_params_supported`, for a picture with 4:2:0 and 8 bits.
+pub fn canAddGrain(g: &FilmGrain) -> bool { return g.model == 0 }
+
+struct Interval { low: u32, high: u32, scale: i32, pattern: u32 }
+
+/// `ff_h274_apply_film_grain` for plane `c`, 0 to 2, of a picture with 4:2:0 and 8 bits. A plane without grain, and each with a model that is not
+/// known, is copied. The buffers have rows and columns up to a multiple of 8.
+pub fn addGrain(patterns: &GrainPatterns, g: &FilmGrain, seed: u32, c: usize, to: &mut [u8], from: &[u8], at: &GrainPlane) -> Result<void, Error> {
+  if (!g.hasModel[c] || !canAddGrain(g)) {
+    for (var y: usize = 0; y < at.height; y++) {
+      const o = at.start + y * at.stride
+      for (var x: usize = 0; x < at.width; x++) to[o + x] = from[o + x]
+    }
+    return .Ok()
+  }
+  const a = patterns._alloc.asAllocRef()
+  var intervals = Vec<Interval>.new(a)
+  var used = Vec<Arc<_Pattern>>.new(a)
+  var places: [169]u8 = {}
+  for (var i: usize = 0; i < g.intervals[c]; i++) {
+    const m = &g.model3[c][i]
+    // Chroma has half the size, and C counts with 16 bits.
+    const isChroma = c > 0
+    const scale: i32 = isChroma ? m[0] >> 1 : m[0]
+    const h = isChroma ? @cast<i32>(@cast<i16>(m[1] * 2)) : m[1]
+    const v = isChroma ? @cast<i32>(@cast<i16>(m[2] * 2)) : m[2]
+    const k = 13 * @cast<usize>((h < 2 ? 2 : h > 14 ? 14 : h) - 2) + @cast<usize>((v < 2 ? 2 : v > 14 ? 14 : v) - 2)
+    if (places[k] == 0) {
+      _ = try (used.push(try patterns.get(k / 13, k % 13)) |> Result.mapErr(noMemory))
+      places[k] = @cast<u8>(used.len())
+    }
+    _ = try (intervals.push({ g.lower[c][i], g.upper[c][i], scale, @cast<u32>(places[k]) - 1 }) |> Result.mapErr(noMemory))
+  }
+  const OFFSET: [3]u32 = { 0, 85, 170 }
+  const down = g.log2Scale + 6
+  var state = SEEDS[(seed & 255) + OFFSET[c] & 255]
+  for (var y: usize = 0; y < at.height; y += 16) {
+    for (var x: usize = 0; x < at.width; x += 16) {
+      const left: usize = (state >> 16) % 52 & 0xFFFC
+      const top: usize = (state & 0xFFFF) % 56 & 0xFFF8
+      const isInverted = (state & 1) != 0
+      state = shift(state)
+      for (var yy: usize = 0; yy < 16 && y + yy < at.height; yy += 8) {
+        for (var xx: usize = 0; xx < 16 && x + xx < at.width; xx += 8) {
+          const o = at.start + (y + yy) * at.stride + x + xx
+          var sum: u32 = 0
+          for (var i: usize = 0; i < 8; i++) for (var k: usize = 0; k < 8; k++) sum += from[o + i * at.stride + k]
+          sum >>= 6
+          var found: Option<&Interval> = .None
+          for (var i: usize = 0; i < intervals.len(); i++) {
+            const one = &intervals.asSlice()[i]
+            if (sum < one.low || sum > one.high) continue
+            // C counts with 8 bits and a sign.
+            if (i < 128) found = .Some(one)
+            break
+          }
+          // The grain is made in the picture itself, as signed bytes.
+          const one = match found {
+            .Some(f) => f, .None => {
+              for (var i: usize = 0; i < 8; i++) for (var k: usize = 0; k < 8; k++) to[o + i * at.stride + k] = 0
+              continue
+            },
+          }
+          const p = &used.asSlice()[one.pattern].get().values
+          const scale: i32 = isInverted ? @cast<i16>(-one.scale) : one.scale
+          for (var i: usize = 0; i < 8; i++) {
+            const row = 64 * (top + yy + i) + left + xx
+            for (var k: usize = 0; k < 8; k++) to[o + i * at.stride + k] = @cast<u8>(@cast<i8>((scale * p[row + k]) >> down))
+          }
+          if (x + xx == 0) continue
+          for (var i: usize = 0; i < 8; i++) {
+            const e = o + i * at.stride
+            const l1: i32 = @bitcast<i8>(to[e - 2])
+            const l0: i32 = @bitcast<i8>(to[e - 1])
+            const r0: i32 = @bitcast<i8>(to[e])
+            const r1: i32 = @bitcast<i8>(to[e + 1])
+            to[e] = @cast<u8>((l0 + r0 * 2 + r1) >> 2)
+            to[e - 1] = @cast<u8>((r0 + l0 * 2 + l1) >> 2)
+          }
+        }
+      }
+    }
+  }
+  for (var y: usize = 0; y < at.height; y++) {
+    const o = at.start + y * at.stride
+    for (var x: usize = 0; x < at.width; x++) {
+      const v = @cast<i32>(from[o + x]) + @bitcast<i8>(to[o + x])
+      to[o + x] = @cast<u8>(v < 0 ? 0 : v > 255 ? 255 : v)
+    }
+  }
+  return .Ok()
+}

@@ -36,6 +36,7 @@ milestone of [ROADMAP.md](ROADMAP.md) cannot do without, then speed, then comfor
 | Name | What happens | Kind | In the port |
 | - | - | - | - |
 | `wasm_stale_array` | Direct wasm at `-O3`: an array that starts as zeros has what an earlier call left on the stack | **wrong code** | `lsp.silk` of `av_dsp` does not read that element. The most urgent of these |
+| `wasm_llvm_stack` | A wasm module of LLVM has a stack of 64 KiB, Direct gives 1 MiB. What needs more writes over constants without a trap | **wrong code** | The decoder of `av_h264` keeps large values on the heap (`Boxed`) and needs 47 KiB with the whole program |
 | `u128_wasm` | 128-bit multiplication and division do not link on wasm with LLVM. Direct has them | missing | `rescale` in `av_core` has the loop of FFmpeg |
 | `unused_module` | A module of a library of which a program uses nothing is not looked at, so `silk build` and `silk test` succeed with errors in it | tools | `tools/facades.py` compiles what each facade exports |
 | `generic_import` | A generic method that uses a name without importing it compiles when its caller imports that name | wrong, silent | none |
@@ -44,6 +45,7 @@ milestone of [ROADMAP.md](ROADMAP.md) cannot do without, then speed, then comfor
 | `mut_reload` | What is behind one `&mut` is loaded again after a store through another | speed | bit readers are copied to a local in hot loops |
 | `array_element` | A generic method whose parameter is an array by value is refused: `Vec<[32]u8>.pushRepeated` | bug | `ffv1/src/header.silk` has a struct around the array |
 | `const_rows` | A `const` array of rows is refused as a slice of rows, `&[[2]u8]`, with a message that names the same type twice | bug | the codes of SBR and PS in `av_aac` are two tables |
+| `inline_instance` | An `always_inline` function without type parameters stays a call: on Direct where an instance of a generic function of another module calls it, on Direct wasm where it is large or reads a table (320 values for all of a caller, `wasm_inline.silk`), on wasm with LLVM from every other module unless `-flto` is given | speed | such functions have a type that they do not need: `CabacDecoder.read` of `av_bits`, `edges.silk`, `filter.silk` and `idct.silk` of `av_h264`. The LLVM module of `apps/web` has `-flto` |
 
 ## 8. CPU target for one function
 
