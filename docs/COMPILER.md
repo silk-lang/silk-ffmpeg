@@ -29,7 +29,7 @@ milestone of [ROADMAP.md](ROADMAP.md) cannot do without, then speed, then comfor
 | 12 | Direct does not inline across modules, nor closures | `always_inline`, `closure_inline` | speed | 2 | no |
 | 13 | Direct leaves pixel loops scalar | `pixel_loop` | speed | 4 | no, releases use LLVM |
 | 14 | Owner of a `dyn` value, `dyn A + B`, generic implementations | `dyn_field`, `dyn_sync`, `generic_impl`, `default_methods`, `array_method` | language, bug | 1 | no |
-| 15 | A generic named only in a `const fn` is not compiled | `const_fn_generic_address` | bug | 2 | no, leave out `const` |
+| 15 | A function or generic named only in a `const fn` is not compiled | `const_fn_generic_address`, `const_fn_address` | bug | 2 | no, leave out `const` |
 | 16 | Alignment and widths on fields and locals; one form is ignored silently | `aligned_ignored`, `field_attributes` | bug, language | 2 | no |
 | 17 | `sin` at compile time; the address of one `const` in a `const` | `ctfe_sin`, `const_address` | language | 2 | no |
 | 18 | Numbers as generic parameters, constants of a type | `const_generic`, `assoc_const` | language | 2 | no |

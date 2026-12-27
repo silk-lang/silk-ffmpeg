@@ -1,0 +1,320 @@
+//! Pictures that one thread writes while others read the rows that are finished: `ProgressFrame` and `ThreadFrame` of libavcodec.
+//!
+//! The decoder makes a `Picture` and takes its `PictureWriter`, which goes into the work that decodes it. References keep the
+//! `Picture`. They get rows only through `plane`, which waits until those rows are done, so what they see never changes.
+import buffer { Buffer }
+import error { Error, noMemory }
+import frame { VideoFrame }
+import pixel_format { pixelInfo }
+import plane { Plane, PlaneLayout, PlaneMut }
+import progress { ALL_ROWS, noWaiting, Progress, Waiter }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.sync.arc { Arc }
+test import pixel_table { PixelFormat }
+test import std.testing { expectEqual, expectErr, expectNone, expectOk, expectSome, expectTrue, testAlloc }
+
+pub owned struct _State {
+  pub data: Buffer,
+  pub planes: [4]PlaneLayout,
+  pub height: u32,
+  /// How far chroma rows are shifted.
+  pub shift: u32,
+  /// One for the picture, or for its top field, and one for the bottom field.
+  pub done: [2]Progress,
+}
+
+impl _State {
+  /// Rows of plane `i` that belong to `rows` rows of luma, out of `all`.
+  pub fn inPlane(self: &Self, i: u32, rows: u32, height: u32, all: usize) -> usize {
+    if (rows >= height) return all
+    const n: usize = i == 1 || i == 2 ? rows >> self.shift : rows
+    return n < all ? n : all
+  }
+}
+
+/// A picture that is being decoded or was. Every owner has the same samples, and properties of its own.
+pub owned struct Picture {
+  /// The properties. It has no planes: samples come from `plane`, or from `finish`.
+  pub info: VideoFrame,
+  _state: Arc<_State>,
+}
+
+/// The one that may write to a picture, or to one of its two fields. When it is gone, the picture counts as finished, whatever is in it:
+/// after an error, those who wait must go on, as with `ff_thread_report_progress(INT_MAX)` in C.
+pub owned struct PictureWriter { _state: Arc<_State>, _field: Option<u32> }
+/// The writers of the top and the bottom field, which are separate packets in H.264 and can be decoded at the same time.
+pub owned struct FieldWriters { pub top: PictureWriter, pub bottom: PictureWriter }
+
+fn stateOf(a: SyncAllocRef, f: &VideoFrame) -> Result<Arc<_State>, Error> {
+  const info = match pixelInfo(f.format) { .Some(i) => i, .None => { return .Err(.InvalidArgument) }, }
+  for (var i: usize = 0; i < 4; i++) if (!f.planes[i].fits(f.data.len())) return .Err(.InvalidArgument)
+  const s: _State = {
+    .data = f.data.share(), .planes = f.planes, .height = f.height, .shift = info.log2ChromaHeight, .done = {}
+  }
+  return Arc.new(a, s) |> Result.mapErr(noMemory)
+}
+
+fn begin(a: SyncAllocRef, f: VideoFrame) -> Result<Picture, Error> {
+  var g = f
+  if let .None = g.data.bytesMut() { return .Err(.InvalidArgument) }
+  const s = try stateOf(a, &g)
+  g.planes = {}
+  return .Ok({ .info = g, ._state = s })
+}
+
+/// A new picture with the one who writes it.
+pub owned struct NewPicture { pub picture: Picture, pub writer: PictureWriter }
+pub owned struct NewFieldPicture { pub picture: Picture, pub writers: FieldWriters }
+
+impl Picture {
+  /// Nobody else can have the samples of `f` yet.
+  pub fn start(a: SyncAllocRef, f: VideoFrame) -> Result<NewPicture, Error> {
+    const p = try begin(a, f)
+    const s = p._state.clone()
+    return .Ok({ .picture = p, .writer = { ._state = s, ._field = .None } })
+  }
+
+  pub fn startFields(a: SyncAllocRef, f: VideoFrame) -> Result<NewFieldPicture, Error> {
+    const p = try begin(a, f)
+    const s = p._state.clone()
+    const other = s.clone()
+    return .Ok({
+      .picture = p, .writers = {
+        .top = { ._state = s, ._field = .Some(0) }, .bottom = { ._state = other, ._field = .Some(1) }
+      }
+    })
+  }
+
+  /// A picture that is complete, such as the gray one that stands for a missing reference.
+  pub fn complete(a: SyncAllocRef, f: VideoFrame) -> Result<Self, Error> {
+    const s = try stateOf(a, &f)
+    _ = s.get().done[0].raise(ALL_ROWS)
+    _ = s.get().done[1].raise(ALL_ROWS)
+    var g = f
+    g.planes = {}
+    return .Ok({ .info = g, ._state = s })
+  }
+
+  /// `ff_thread_ref_frame`.
+  pub fn share(self: &Self) -> Self {
+    var info = self.info.share()
+    info.planes = {}
+    return { .info = info, ._state = self._state.clone() }
+  }
+
+  /// Whether both are the same picture.
+  pub fn isSame(self: &Self, other: &Self) -> bool { return Arc.ptrEq(&self._state, &other._state) }
+
+  /// Plane `i`, down to the end of row `rows` of luma, once those rows are finished: `ff_thread_await_progress(f, rows - 1, 0)`. A
+  /// plane can have more rows than were asked for, when they are ready. The rows of chroma follow from those of luma.
+  [[gnu::always_inline]]
+  pub fn plane<T>(self: &Self, i: u32, rows: u32, w: &dyn Waiter) -> Option<Plane<T>> { return _read<T>(&self._state, i, 2, rows, w) }
+
+  /// The same for one field, with rows of that field.
+  pub fn field<T>(self: &Self, parity: u32, i: u32, rows: u32, w: &dyn Waiter) -> Option<Plane<T>> {
+    return _read<T>(&self._state, i, parity & 1, rows, w)
+  }
+
+  pub fn isFinished(self: &Self) -> bool { return _isDone(&self._state) }
+
+  /// Waits for all of it.
+  pub fn await(self: &Self, w: &dyn Waiter) {
+    self._state.get().done[0].await(ALL_ROWS, w)
+    self._state.get().done[1].await(ALL_ROWS, w)
+  }
+
+  /// The picture with its samples, for the output. `None` while somebody still writes it.
+  pub fn finish(self: &Self) -> Option<VideoFrame> {
+    if (!self.isFinished()) return .None
+    var f = self.info.share()
+    f.planes = self._state.get().planes
+    return .Some(f)
+  }
+}
+
+pub fn _isDone(s: &Arc<_State>) -> bool {
+  return s.get().done[0].isReady(ALL_ROWS) && s.get().done[1].isReady(ALL_ROWS)
+}
+
+/// `parity` 2 is both fields.
+pub fn _read<'a, T>(state: &'a Arc<_State>, i: u32, parity: u32, rows: u32, w: &dyn Waiter) -> Option<Plane<'a, T>> {
+  const s = state.get()
+  var l = s.planes[i]
+  var height = s.height
+  if (parity < 2) {
+    height = (height + 1 - parity) / 2
+    l = l.field(parity)
+  }
+  const want = rows < height ? rows : ALL_ROWS
+  var ready: u32 = 0
+  if (parity < 2) {
+    // A picture that is not split counts rows of both fields.
+    const p = &s.done[parity]
+    p.await(want, w)
+    ready = p.ready()
+  } else {
+    s.done[0].await(want, w)
+    s.done[1].await(want, w)
+    const x = s.done[0].ready()
+    const y = s.done[1].ready()
+    ready = x < y ? x : y
+  }
+  l.height = s.inPlane(i, ready, height, l.height)
+  l = try l._of(Type.sizeOf<T>())
+  if (l.height == 0) return .None
+  // SAFETY: `stateOf` checked that every row lies in the buffer, which `state` keeps, and nobody writes to rows that are ready.
+  return .Some(unsafe {
+    Plane<T>._at(@cast<*const T>(@cast<*const u8>(s.data._base()) + @cast<isize>(l.first * Type.sizeOf<T>())), l)
+  })
+}
+
+impl PictureWriter {
+  /// Plane `i` to write to, or the rows of the field that this one has. Rows that were reported must not change any more: that is for
+  /// the codec to keep, as in C.
+  pub fn plane<T>(self: &mut Self, i: u32) -> Option<PlaneMut<T>> {
+    const s = self._state.get()
+    var l = s.planes[i]
+    if let .Some(p) = self._field { l = l.field(p) }
+    l = try l._of(Type.sizeOf<T>())
+    if (l.height == 0) return .None
+    // SAFETY: as in `_read`. There is one writer for each row, and it is lent exclusively.
+    return .Some(unsafe {
+      PlaneMut<T>._at(@cast<*T>(s.data._base() + @cast<isize>(l.first * Type.sizeOf<T>())), l)
+    })
+  }
+
+  /// Rows of this picture that are ready, for codecs that predict from what they have just written: intra block copy.
+  pub fn planeAsIs<T>(self: &Self, i: u32) -> Option<Plane<T>> {
+    const s = self._state.get()
+    var l = s.planes[i]
+    if let .Some(p) = self._field { l = l.field(p) }
+    l = try l._of(Type.sizeOf<T>())
+    if (l.height == 0) return .None
+    // SAFETY: as above. The writer is lent, so it does not write meanwhile.
+    return .Some(unsafe {
+      Plane<T>._at(@cast<*const T>(@cast<*const u8>(s.data._base()) + @cast<isize>(l.first * Type.sizeOf<T>())), l)
+    })
+  }
+
+  /// `ff_thread_report_progress(f, rows - 1, field)`: `rows` rows of luma from the top are complete, with the chroma that belongs to them.
+  pub fn report(self: &Self, rows: u32, w: &dyn Waiter) {
+    const s = self._state.get()
+    match self._field {
+      .Some(p) => { s.done[p].report(rows, w) },
+      .None => {
+        const x = s.done[0].raise(rows)
+        const y = s.done[1].raise(rows)
+        if (x || y) w.wake()
+      },
+    }
+  }
+}
+impl Drop for PictureWriter {
+  fn drop(self: &mut Self) {
+    // Whoever runs work wakes the others when it ends.
+    self.report(ALL_ROWS, noWaiting())
+  }
+}
+
+/// A table with rows that others read once they are finished: motion vectors, block types and reference numbers that the next picture
+/// needs, or the segments of a picture. It has a progress of its own, in its own rows.
+pub owned struct Table<T> { _state: Arc<TableState<T>> }
+pub owned struct TableState<T> { _values: Vec<T>, _width: usize, _done: Progress }
+pub owned struct TableWriter<T> { _state: Arc<TableState<T>> }
+pub owned struct NewTable<T> { pub table: Table<T>, pub writer: TableWriter<T> }
+
+impl<T> Table<T> {
+  /// `height` rows with `width` times `first`.
+  pub fn start(a: SyncAllocRef, width: usize, height: usize, first: T) -> Result<NewTable<T>, Error> {
+    if (width != 0 && height > 0x7FFFFFFF / width) return .Err(.InvalidArgument)
+    var v = Vec<T>.new(a.asAllocRef())
+    _ = try (v.pushRepeated(first, width * height) |> Result.mapErr(noMemory))
+    const s: TableState<T> = { ._values = v, ._width = width, ._done = Progress.new() }
+    const arc = try (Arc.new(a, s) |> Result.mapErr(noMemory))
+    return .Ok({ .table = { ._state = arc.clone() }, .writer = { ._state = arc } })
+  }
+  pub fn share(self: &Self) -> Self { return { ._state = self._state.clone() } }
+
+  /// Row `y`, once it is finished. No elements below the last one.
+  pub fn row(self: &Self, y: usize, w: &dyn Waiter) -> &[T] {
+    const s = self._state.get()
+    const n = s._width
+    if (n == 0 || y >= s._values.len() / n) return {}
+    s._done.await(@cast<u32>(y + 1), w)
+    return s._values.asSlice()[y * n..][..n]
+  }
+}
+impl<T> TableWriter<T> {
+  pub fn row(self: &mut Self, y: usize) -> &mut [T] {
+    const s = self._state.get()
+    const n = s._width
+    if (n == 0 || y >= s._values.len() / n) return {}
+    // SAFETY: only this writer changes the values, and readers get rows that were reported.
+    return unsafe {
+      {
+        .ptr = @cast<*T>(s._values.asSlice().ptr) + @cast<isize>(y * n), .len = n
+      }
+    }
+  }
+  /// Rows below `rows` will not change any more.
+  pub fn report(self: &Self, rows: u32, w: &dyn Waiter) { self._state.get()._done.report(rows, w) }
+}
+impl<T> Drop for TableWriter<T> {
+  fn drop(self: &mut Self) { _ = self._state.get()._done.raise(ALL_ROWS) }
+}
+
+test "rows of a picture can be read as soon as they are reported" {
+  const a = unsafe { SyncAllocRef.fromAllocRef(testAlloc()) }
+  const n = expectOk(Picture.start(a, expectOk(VideoFrame.new(a, .Yuv420p, 32, 17))))
+  const picture = n.picture
+  {
+    var w = n.writer
+    if let .Some(p) = w.plane<u8>(1) {
+      var q = p
+      q.row(7)[3] = 9
+    }
+    w.report(16, noWaiting())
+    const luma = expectSome(picture.plane<u8>(0, 10, noWaiting()))
+    expectEqual(luma.height(), 16usize)
+    const chroma = expectSome(picture.plane<u8>(1, 16, noWaiting()))
+    expectEqual(chroma.height(), 8usize)
+    expectTrue(chroma.row(7)[3] == 9)
+    expectNone(picture.finish())
+    expectTrue(expectSome(w.planeAsIs<u8>(1)).height() == 9)
+  }
+  // The writer is gone, so nobody waits for the last row any more.
+  expectEqual(expectSome(picture.plane<u8>(0, 17, noWaiting())).height(), 17usize)
+  expectTrue(expectSome(picture.finish()).row(1, 7)[3] == 9)
+}
+
+test "the fields of a picture have writers of their own" {
+  const a = unsafe { SyncAllocRef.fromAllocRef(testAlloc()) }
+  const n = expectOk(Picture.startFields(a, expectOk(VideoFrame.new(a, .Gray, 8, 6))))
+  const picture = n.picture
+  const writers = n.writers
+  {
+    var top = writers.top
+    if let .Some(p) = top.plane<u8>(0) {
+      var q = p
+      q.row(1)[0] = 5
+    }
+  }
+  expectTrue(expectSome(picture.field<u8>(0, 0, 3, noWaiting())).row(1)[0] == 5)
+  expectTrue(!picture.isFinished())
+  {
+    var bottom = writers.bottom
+    expectEqual(expectSome(bottom.plane<u8>(0)).height(), 3usize)
+  }
+  expectTrue(expectSome(picture.finish()).row(0, 2)[0] == 5)
+}
+
+test "rows of a table" {
+  const a = unsafe { SyncAllocRef.fromAllocRef(testAlloc()) }
+  const n = expectOk(Table<i16>.start(a, 3, 2, 0i16))
+  const table = n.table
+  var w = n.writer
+  w.row(0)[2] = -4
+  w.report(1, noWaiting())
+  expectTrue(table.row(0, noWaiting())[2] == -4 && table.row(5, noWaiting()).len == 0)
+}

@@ -1,7 +1,9 @@
 //! Shared bytes. This is the only place of core that turns them into slices.
 import error { Error, noMemory }
+import locked { Locked }
 import std.collections.vec { Vec }
 import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { replace }
 import std.sync.arc { Arc }
 test import std.testing { expectEqual, expectFalse, expectTrue, expectOk, expectSome, testAlloc }
 
@@ -10,16 +12,40 @@ pub const PADDING: usize = 64
 
 struct [[gnu::aligned(64)]]Chunk { v: [64]u8 }
 
-/// `AVBufferRef`: shared bytes, 64-byte aligned, with `PADDING` zero bytes behind them.
-pub owned struct Buffer { _chunks: Arc<Vec<Chunk>>, _len: usize }
+/// The memory of a buffer. It goes back to its pool when the last owner is gone.
+owned struct Storage { chunks: Vec<Chunk>, pool: Option<Arc<Free>> }
+impl Drop for Storage {
+  fn drop(self: &mut Self) {
+    if let .Some(p) = &self.pool {
+      p.get().take(replace(&mut self.chunks, Vec<Chunk>.new(p.get().alloc.asAllocRef())))
+    }
+  }
+}
+
+/// What a pool has to give. The one that came back last goes out first, as in C.
+owned struct Free { list: Locked<Vec<Vec<Chunk>>>, alloc: SyncAllocRef }
+impl Free {
+  fn take(self: &Self, chunks: Vec<Chunk>) {
+    var g = self.list.lock()
+    // Without memory for the list, the buffer is freed.
+    _ = g.get().push(chunks)
+  }
+  fn give(self: &Self) -> Option<Vec<Chunk>> {
+    var g = self.list.lock()
+    return g.get().pop()
+  }
+}
+
+/// `AVBufferRef`: shared bytes, 64-byte aligned, with `PADDING` bytes behind them, which are zero unless the buffer is from a pool.
+pub owned struct Buffer { _storage: Arc<Storage>, _len: usize }
 
 impl Buffer {
   /// Sizes of 2 GiB and more are damaged input, as in C.
-  pub fn zeroed(a: SyncAllocRef, len: usize) -> Result<Self, Error> {
-    if (len > 0x7FFFFFC0 - PADDING) return .Err(.InvalidData)
-    var chunks = Vec<Chunk>.new(a.asAllocRef())
-    _ = try (chunks.pushRepeated({}, (len + PADDING + 63) / 64) |> Result.mapErr(noMemory))
-    return .Ok({ ._chunks = try (Arc.new(a, chunks) |> Result.mapErr(noMemory)), ._len = len })
+  pub fn zeroed(a: SyncAllocRef, len: usize) -> Result<Self, Error> { return Self.make(a, try newChunks(a, len), .None, len) }
+
+  fn make(a: SyncAllocRef, chunks: Vec<Chunk>, pool: Option<Arc<Free>>, len: usize) -> Result<Self, Error> {
+    const storage: Storage = { .chunks = chunks, .pool = pool }
+    return .Ok({ ._storage = try (Arc.new(a, storage) |> Result.mapErr(noMemory)), ._len = len })
   }
 
   pub fn from(a: SyncAllocRef, bytes: &[u8]) -> Result<Self, Error> {
@@ -31,13 +57,13 @@ impl Buffer {
   pub fn len(self: &Self) -> usize { return self._len }
 
   /// `av_buffer_ref`: another owner of the same bytes.
-  pub fn share(self: &Self) -> Self { return { ._chunks = self._chunks.clone(), ._len = self._len } }
+  pub fn share(self: &Self) -> Self { return { ._storage = self._storage.clone(), ._len = self._len } }
 
   pub fn bytes(self: &Self) -> &[u8] {
     // SAFETY: a chunk is 64 initialized bytes and `_len` never exceeds them.
     return unsafe {
       {
-        .ptr = @cast<*const u8>(self._chunks.get().asSlice().ptr), .len = self._len
+        .ptr = @cast<*const u8>(self._storage.get().chunks.asSlice().ptr), .len = self._len
       }
     }
   }
@@ -45,11 +71,27 @@ impl Buffer {
   /// Nothing while the buffer has another owner: `av_buffer_is_writable`.
   pub fn bytesMut(self: &mut Self) -> Option<&mut [u8]> {
     const len = self._len
-    if let .Some(v) = self._chunks.getMut() {
+    if let .Some(v) = self._storage.getMut() {
       // SAFETY: as in `bytes`, and `getMut` proves that nobody else sees them.
-      return .Some(unsafe { { .ptr = @cast<*u8>(v.asMutSlice().ptr), .len = len } })
+      return .Some(unsafe { { .ptr = @cast<*u8>(v.chunks.asMutSlice().ptr), .len = len } })
     }
     return .None
+  }
+
+  /// `av_buffer_make_writable`: a copy when there is another owner.
+  pub fn own(self: &mut Self, a: SyncAllocRef) -> Result<&mut [u8], Error> {
+    if (self._storage.strongCount() != 1) *self = try Self.from(a, self.bytes())
+    return match self.bytesMut() {
+      .Some(b) => .Ok(b),
+      .None => .Err(.OutOfMemory),
+    }
+  }
+
+  /// Where the bytes are, for a picture that several threads write.
+  pub fn _base(self: &Self) -> *u8 {
+    return unsafe {
+      @cast<*u8>(@cast<*const u8>(self._storage.get().chunks.asSlice().ptr))
+    }
   }
 
   /// Makes the buffer shorter, with zeros behind the new end: `av_shrink_packet`.
@@ -60,6 +102,34 @@ impl Buffer {
       for (var i = len; i < old && i < len + PADDING; i++) b[i] = 0
     }
     self._len = len
+  }
+}
+
+fn newChunks(a: SyncAllocRef, len: usize) -> Result<Vec<Chunk>, Error> {
+  if (len > 0x7FFFFFC0 - PADDING) return .Err(.InvalidData)
+  var chunks = Vec<Chunk>.new(a.asAllocRef())
+  _ = try (chunks.pushRepeated({}, (len + PADDING + 63) / 64) |> Result.mapErr(noMemory))
+  return .Ok(chunks)
+}
+
+/// `AVBufferPool`: buffers of one size that are used again. A new one is zero, one that comes back keeps what was in it, as in C
+/// with `av_buffer_allocz`: a decoder that leaves rows of a damaged picture alone shows the same old rows as FFmpeg.
+pub owned struct BufferPool { _free: Arc<Free>, _len: usize }
+
+impl BufferPool {
+  pub fn new(a: SyncAllocRef, len: usize) -> Result<Self, Error> {
+    const free: Free = {
+      .list = Locked<Vec<Vec<Chunk>>>.new(Vec<Vec<Chunk>>.new(a.asAllocRef())), .alloc = a
+    }
+    return .Ok({ ._free = try (Arc.new(a, free) |> Result.mapErr(noMemory)), ._len = len })
+  }
+  pub fn len(self: &Self) -> usize { return self._len }
+
+  /// `av_buffer_pool_get`.
+  pub fn get(self: &Self) -> Result<Buffer, Error> {
+    const a = self._free.get().alloc
+    const chunks = match self._free.get().give() { .Some(c) => c, .None => try newChunks(a, self._len), }
+    return Buffer.make(a, chunks, .Some(self._free.clone()), self._len)
   }
 }
 
@@ -87,4 +157,22 @@ test "a shared buffer cannot be written" {
   expectTrue(b.bytes()[0] == 'x')
   b.shorten(4)
   expectEqual(b.bytes().len, 4usize)
+}
+
+test "a pool gives a buffer out again when its last owner is gone" {
+  const a = unsafe { SyncAllocRef.fromAllocRef(testAlloc()) }
+  const pool = expectOk(BufferPool.new(a, 100))
+  {
+    var b = expectOk(pool.get())
+    const other = b.share()
+    expectTrue(expectOk(pool.get()).bytes()[0] == 0)
+    expectOk(b.own(a))[0] = 5
+    expectTrue(other.bytes()[0] == 0)
+    var c = expectOk(pool.get())
+    expectSome(c.bytesMut())[0] = 7
+  }
+  // `c` ended first, so it is below the first buffer.
+  const x = expectOk(pool.get())
+  const y = expectOk(pool.get())
+  expectTrue(x.bytes()[0] + y.bytes()[0] == 7)
 }

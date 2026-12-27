@@ -1,12 +1,38 @@
-//! Decoded sound and pictures. The samples of a frame are one buffer, and planes are places in it.
-import buffer { Buffer, PADDING }
+/*
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of the parts of libavutil/frame.c (FFmpeg 9.1) that components need: planes, properties and cropping.
+//! Decoded sound, pictures and subtitles. The samples of a frame are one buffer, and planes are places in it.
+import buffer { Buffer, BufferPool, copyBytes, PADDING }
 import channel_layout { ChannelLayout }
+import codec_id { MediaKind }
+import color { Color }
+import dictionary { Dictionary }
 import error { Error }
-import pixel_format { planeSizes }
-import pixel_table { PixelFormat }
+import math { Rational }
+import pixel_format { PIXEL_BITSTREAM, PIXEL_HARDWARE, PIXEL_PALETTE, pixelInfo, planeSizes }
+import pixel_table { PixelFormat, PixelInfo }
+import plane { Plane, PlaneLayout, PlaneMut }
 import sample_format { bytesPerSample, isPlanar, SampleFormat }
+import side_data { FrameSides }
 import std.mem.allocator { SyncAllocRef }
-test import std.testing { expectEqual, expectErr, expectOk, expectTrue, testAlloc }
+import subtitle { Subtitle }
+test import std.testing { expectEqual, expectErr, expectOk, expectSome, expectTrue, testAlloc }
 
 const MOST_CHANNELS: u32 = 512
 
@@ -20,6 +46,16 @@ pub owned struct AudioFrame {
   pub samples: u32,
   pub planeSize: usize,
   pub pts: Option<i64>,
+  /// `best_effort_timestamp`: what the driver of the decoder makes of both times when a file has wrong ones.
+  pub guessed: Option<i64>,
+  /// `pkt_dts`, and the duration in the unit of the stream, 0 when it is not known.
+  pub dts: Option<i64>,
+  pub duration: i64,
+  /// `AV_FRAME_FLAG_CORRUPT` and `AV_FRAME_FLAG_DISCARD`.
+  pub isCorrupt: bool,
+  pub isDiscard: bool,
+  pub side: FrameSides,
+  pub metadata: Dictionary,
 }
 
 impl AudioFrame {
@@ -33,16 +69,21 @@ impl AudioFrame {
     if (total > 0x7FFFFFFF) return .Err(.InvalidArgument)
     return .Ok({
       .data = try Buffer.zeroed(a, @cast<usize>(total)), .format = format, .layout = layout, .sampleRate = rate, .samples = samples,
-      .planeSize = @cast<usize>(plane), .pts = .None,
+      .planeSize = @cast<usize>(plane), .pts = .None, .guessed = .None, .dts = .None, .duration = 0, .isCorrupt = false, .isDiscard = false, .side = FrameSides.new(),
+      .metadata = Dictionary.new(),
     })
   }
 
   pub fn share(self: &Self) -> Self {
     return {
       .data = self.data.share(), .format = self.format, .layout = self.layout, .sampleRate = self.sampleRate, .samples = self.samples,
-      .planeSize = self.planeSize, .pts = self.pts,
+      .planeSize = self.planeSize, .pts = self.pts, .guessed = self.guessed, .dts = self.dts, .duration = self.duration, .isCorrupt = self.isCorrupt, .isDiscard = self.isDiscard,
+      .side = self.side.share(), .metadata = self.metadata.share(),
     }
   }
+
+  /// The number of planes.
+  pub fn planeCount(self: &Self) -> u32 { return isPlanar(self.format) ? self.layout.channels : 1 }
 
   pub fn plane(self: &Self, i: u32) -> &[u8] { return self.data.bytes()[i * self.planeSize..][..self.planeSize] }
   /// Nothing while the samples have another owner.
@@ -55,9 +96,28 @@ impl AudioFrame {
   }
 }
 
-/// A plane of a picture: `data[i]` and `linesize[i]`. Row `y` starts at `offset + y * stride`, and a picture that is upside down
-/// has a negative stride.
-pub struct PlaneLayout { pub offset: usize, pub stride: isize, pub rowBytes: u32, pub rows: u32 }
+/// `av_samples_copy` for the use of `discard_samples`: takes `count` samples of each channel off the front.
+pub fn dropSamples(f: &mut AudioFrame, a: SyncAllocRef, count: u32) -> Result<void, Error> {
+  if (count > f.samples) return .Err(.InvalidArgument)
+  const step: usize = bytesPerSample(f.format) * (isPlanar(f.format) ? 1 : f.layout.channels)
+  const planes = f.planeCount()
+  const size = f.planeSize
+  const all = try f.data.own(a)
+  for (var i: usize = 0; i < planes; i++) {
+    const plane = all[i * size..][..size]
+    const skip = count * step
+    for (var k: usize = 0; k < (f.samples - count) * step; k++) plane[k] = plane[k + skip]
+  }
+  f.samples -= count
+  return .Ok()
+}
+
+/// `AVPictureType`.
+pub enum PictureType : u8 { None = 0, I = 1, P = 2, B = 3, S = 4, Si = 5, Sp = 6, Bi = 7 }
+
+/// `crop_left` and so on: what a picture has around what is to be shown.
+[[zeroable]]
+pub struct Crop { pub left: u32, pub top: u32, pub right: u32, pub bottom: u32 }
 
 /// A picture: `AVFrame` with `width` and `height`.
 pub owned struct VideoFrame {
@@ -65,60 +125,257 @@ pub owned struct VideoFrame {
   pub format: PixelFormat,
   pub width: u32,
   pub height: u32,
+  /// `data[i]` and `linesize[i]`, in bytes.
   pub planes: [4]PlaneLayout,
+  /// What a decoder leaves for others to cut off, with `applyCrop`.
+  pub crop: Crop,
   pub pts: Option<i64>,
-  /// `AV_FRAME_FLAG_KEY`.
+  /// `best_effort_timestamp`: what the driver of the decoder makes of both times when a file has wrong ones.
+  pub guessed: Option<i64>,
+  /// `pkt_dts`, and the duration in the unit of the stream, 0 when it is not known.
+  pub dts: Option<i64>,
+  pub duration: i64,
+  /// `AV_FRAME_FLAG_*`.
   pub isKey: bool,
+  pub isCorrupt: bool,
+  pub isDiscard: bool,
+  pub isInterlaced: bool,
+  pub isTopFieldFirst: bool,
+  pub isLossless: bool,
+  pub kind: PictureType,
+  /// `repeat_pict`: how much longer the picture is shown, in half pictures.
+  pub repeat: u32,
+  /// 0/1 when it is not known.
+  pub sampleAspect: Rational,
+  pub color: Color,
+  pub side: FrameSides,
+  pub metadata: Dictionary,
+}
+
+/// Where the planes of a picture go, and the bytes of all of them.
+struct Room { planes: [4]PlaneLayout, size: usize }
+
+/// Strides are multiples of 64, so whole vectors can be read and written up to the end of a row.
+fn roomFor(format: PixelFormat, width: u32, height: u32) -> Result<Room, Error> {
+  const sizes = try planeSizes(format, width, height)
+  var planes: [4]PlaneLayout = {}
+  var total: u64 = 0
+  for (var i: usize = 0; i < 4; i++) {
+    const stride = (@cast<u64>(sizes.rowBytes[i]) + 63) & ~63u64
+    if (sizes.rows[i] == 0) continue
+    planes[i] = {
+      @cast<usize>(total), @cast<isize>(stride), sizes.rowBytes[i], sizes.rows[i]
+    }
+    total += stride * sizes.rows[i]
+    if (total > 0x7FFFFFC0 - PADDING) return .Err(.InvalidArgument)
+  }
+  return .Ok({ planes, @cast<usize>(total) })
 }
 
 impl VideoFrame {
-  /// `av_frame_get_buffer`, with zeros. Strides are multiples of 64, so whole vectors can be read and written up to the end of a row.
+  /// `av_frame_get_buffer`, with zeros.
   pub fn new(a: SyncAllocRef, format: PixelFormat, width: u32, height: u32) -> Result<Self, Error> {
-    const sizes = try planeSizes(format, width, height)
-    var planes: [4]PlaneLayout = {}
-    var total: u64 = 0
-    for (var i: usize = 0; i < 4; i++) {
-      const stride = (@cast<u64>(sizes.rowBytes[i]) + 63) & ~63u64
-      if (sizes.rows[i] == 0) continue
-      planes[i] = {
-        @cast<usize>(total), @cast<isize>(stride), sizes.rowBytes[i], sizes.rows[i]
-      }
-      total += stride * sizes.rows[i]
-      if (total > 0x7FFFFFC0 - PADDING) return .Err(.InvalidArgument)
-    }
-    return .Ok({
-      .data = try Buffer.zeroed(a, @cast<usize>(total)), .format = format, .width = width, .height = height, .planes = planes, .pts = .None,
-      .isKey = false,
-    })
+    const room = try roomFor(format, width, height)
+    return .Ok(Self.over(try Buffer.zeroed(a, room.size), format, width, height, &room.planes))
   }
 
-  pub fn share(self: &Self) -> Self {
+  /// A picture in a buffer that exists. Whether the planes fit is checked when somebody asks for one.
+  pub fn over(data: Buffer, format: PixelFormat, width: u32, height: u32, planes: &[4]PlaneLayout) -> Self {
     return {
-      .data = self.data.share(), .format = self.format, .width = self.width, .height = self.height, .planes = self.planes, .pts = self.pts,
-      .isKey = self.isKey,
+      .data = data, .format = format, .width = width, .height = height, .planes = *planes, .crop = {}, .pts = .None, .guessed = .None, .dts = .None, .duration = 0, .isKey = false,
+      .isCorrupt = false, .isDiscard = false, .isInterlaced = false, .isTopFieldFirst = false, .isLossless = false, .kind = .None, .repeat = 0,
+      .sampleAspect = { 0, 1 }, .color = Color.unknown(), .side = FrameSides.new(), .metadata = Dictionary.new(),
     }
+  }
+
+  /// The same samples with the same properties.
+  pub fn share(self: &Self) -> Self {
+    var f = Self.over(self.data.share(), self.format, self.width, self.height, &self.planes)
+    f.takeProperties(self)
+    f.crop = self.crop
+    return f
+  }
+
+  /// `av_frame_copy_props`: everything but the samples, the size and the format.
+  pub fn takeProperties(self: &mut Self, from: &VideoFrame) {
+    self.pts = from.pts
+    self.guessed = from.guessed
+    self.dts = from.dts
+    self.duration = from.duration
+    self.isKey = from.isKey
+    self.isCorrupt = from.isCorrupt
+    self.isDiscard = from.isDiscard
+    self.isInterlaced = from.isInterlaced
+    self.isTopFieldFirst = from.isTopFieldFirst
+    self.isLossless = from.isLossless
+    self.kind = from.kind
+    self.repeat = from.repeat
+    self.sampleAspect = from.sampleAspect
+    self.color = from.color
+    self.side = from.side.share()
+    self.metadata = from.metadata.share()
   }
 
   /// Row `y` of plane `i`, without the padding.
   pub fn row(self: &Self, i: u32, y: u32) -> &[u8] {
     const p = self.planes[i]
-    if (y >= p.rows) return {}
-    return self.data.bytes()[@cast<usize>(@cast<isize>(p.offset) + @cast<isize>(y) * p.stride)..][..p.rowBytes]
+    if (y >= p.height) return {}
+    return self.data.bytes()[@cast<usize>(@cast<isize>(p.first) + @cast<isize>(y) * p.stride)..][..p.width]
+  }
+
+  /// Plane `i` in elements of `T`, such as `u16` for formats with more than 8 bits. `None` for a plane that the format does not have.
+  pub fn plane<T>(self: &Self, i: u32) -> Option<Plane<T>> {
+    const bytes = self.data.bytes()
+    const l = try self.planes[i]._of(Type.sizeOf<T>())
+    if (l.height == 0) return .None
+    // SAFETY: a buffer is 64-byte aligned, and its bytes are initialized.
+    return Plane<T>.over(unsafe { { .ptr = @cast<*const T>(bytes.ptr), .len = bytes.len / Type.sizeOf<T>() } }, l)
+  }
+
+  /// The same to write. `None` while the samples have another owner.
+  pub fn planeMut<T>(self: &mut Self, i: u32) -> Option<PlaneMut<T>> {
+    const l = try self.planes[i]._of(Type.sizeOf<T>())
+    if (l.height == 0) return .None
+    const bytes = try self.data.bytesMut()
+    return PlaneMut<T>.over(unsafe { { .ptr = @cast<*T>(bytes.ptr), .len = bytes.len / Type.sizeOf<T>() } }, l)
+  }
+
+  /// `av_frame_make_writable`: a copy of the samples when there is another owner.
+  pub fn own(self: &mut Self, a: SyncAllocRef) -> Result<void, Error> {
+    _ = try self.data.own(a)
+    return .Ok()
   }
 
   /// `vf_vflip`: no sample moves.
   pub fn flip(self: &mut Self) {
+    for (var i: usize = 0; i < 4; i++) self.planes[i] = self.planes[i].flipped()
+  }
+
+  /// Shows only `width` x `height` of a picture that has room for whole blocks. The room stays in the buffer.
+  pub fn show(self: &mut Self, width: u32, height: u32) -> Result<void, Error> {
+    if (width > self.width || height > self.height) return .Err(.InvalidArgument)
+    const sizes = try planeSizes(self.format, width, height)
     for (var i: usize = 0; i < 4; i++) {
-      const p = self.planes[i]
-      if (p.rows == 0) continue
-      self.planes[i].offset = @cast<usize>(@cast<isize>(p.offset) + @cast<isize>(p.rows - 1) * p.stride)
-      self.planes[i].stride = -p.stride
+      self.planes[i].width = sizes.rowBytes[i]
+      self.planes[i].height = sizes.rows[i]
     }
+    self.width = width
+    self.height = height
+    return .Ok()
+  }
+
+  /// `av_frame_apply_cropping`. When the left edge would not be aligned to 32 bytes, and `isExact` is not set, less is cut off there
+  /// and the picture stays wider, as with FFmpeg.
+  pub fn applyCrop(self: &mut Self, isExact: bool) -> Result<void, Error> {
+    const c = self.crop
+    if (self.width == 0 || self.height == 0) return .Err(.InvalidArgument)
+    const most: u32 = 0x7FFFFFFF
+    if (c.right > most || c.bottom > most || c.left >= most - c.right || c.top >= most - c.bottom || c.left + c.right >= self.width ||
+      c.top + c.bottom >= self.height) return .Err(.OutOfRange)
+    const info = match pixelInfo(self.format) { .Some(i) => i, .None => { return .Err(.InvalidArgument) }, }
+    self.crop = {}
+    if ((info.flags & (PIXEL_BITSTREAM | PIXEL_HARDWARE)) != 0) return self.show(self.width - c.right, self.height - c.bottom)
+    var left = c.left
+    if (!isExact && left != 0) {
+      var least: u32 = 64
+      for (var i: u32 = 0; i < 4; i++) {
+        const o = @cast<u64>(self.cropOffset(info, i, left, c.top))
+        const z = lowestBit(o)
+        if (o != 0 && z < least) least = z
+      }
+      if (least < 5) left &= ~((1u32 << (5 + lowestBit(left) - least)) - 1)
+    }
+    for (var i: u32 = 0; i < 4; i++) {
+      self.planes[i].first = @cast<usize>(@cast<i64>(self.planes[i].first) + self.cropOffset(info, i, left, c.top))
+    }
+    return self.show(self.width - left - c.right, self.height - c.top - c.bottom)
+  }
+
+  /// `calc_cropping_offsets`.
+  fn cropOffset(self: &Self, info: &PixelInfo, i: u32, left: u32, top: u32) -> i64 {
+    const isChroma = i == 1 || i == 2
+    if (self.planes[i].height == 0 || i == 1 && (info.flags & PIXEL_PALETTE) != 0) return 0
+    var step: i64 = 0
+    for (var j: usize = 0; j < info.componentCount; j++) {
+      if (info.components[j].plane != i) continue
+      step = info.components[j].step
+      break
+    }
+    return @cast<i64>(top >> (isChroma ? info.log2ChromaHeight : 0u8)) * @cast<i64>(self.planes[i].stride) +
+      @cast<i64>(left >> (isChroma ? info.log2ChromaWidth : 0u8)) * step
+  }
+}
+
+/// `ff_ctzll`, 64 for 0.
+fn lowestBit(v: u64) -> u32 {
+  var n: u32 = 0
+  while (n < 64 && (v >> n & 1) == 0) n++
+  return n
+}
+
+/// `av_frame_copy`: the samples of a picture with the same format and size.
+pub fn copyPicture(to: &mut VideoFrame, from: &VideoFrame) -> Result<void, Error> {
+  if (to.format != from.format || to.width != from.width || to.height != from.height) return .Err(.InvalidArgument)
+  for (var i: u32 = 0; i < 4; i++) {
+    if (to.planes[i].height == 0) continue
+    var p = match to.planeMut<u8>(i) { .Some(p) => p, .None => { return .Err(.InvalidArgument) }, }
+    for (var y: u32 = 0; y < p.height(); y++) copyBytes(p.row(y), from.row(i, y))
+  }
+  return .Ok()
+}
+
+/// Pictures of one size that are used again: `FramePool` of libavcodec/get_buffer.c. A decoder has one and asks it for every picture.
+/// The samples are those of an older picture, or 0 the first time.
+[[zeroable]]
+pub owned struct FramePool {
+  _pool: Option<BufferPool>, _format: PixelFormat, _width: u32, _height: u32, _planes: [4]PlaneLayout
+}
+
+impl FramePool {
+  pub fn new() -> Self { return { ._pool = .None, ._format = .None, ._width = 0, ._height = 0, ._planes = {} } }
+
+  /// A picture of `width` x `height`, which a codec with blocks rounds up. `VideoFrame.show` cuts that off again.
+  pub fn get(self: &mut Self, a: SyncAllocRef, format: PixelFormat, width: u32, height: u32) -> Result<VideoFrame, Error> {
+    if (format != self._format || width != self._width || height != self._height) {
+      self._pool = .None
+      const room = try roomFor(format, width, height)
+      self._pool = .Some(try BufferPool.new(a, room.size))
+      self._format = format
+      self._width = width
+      self._height = height
+      self._planes = room.planes
+    }
+    const data = match &self._pool { .Some(p) => try p.get(), .None => { return .Err(.OutOfMemory) }, }
+    return .Ok(VideoFrame.over(data, format, width, height, &self._planes))
   }
 }
 
 /// What a decoder gives.
-pub enum Frame { Audio(AudioFrame), Video(VideoFrame) }
+pub enum Frame { Audio(AudioFrame), Video(VideoFrame), Subtitle(Subtitle) }
+
+impl Frame {
+  pub fn share(self: &Self) -> Self {
+    return match self {
+      .Audio(a) => .Audio(a.share()),
+      .Video(v) => .Video(v.share()),
+      .Subtitle(s) => .Subtitle(s.share()),
+    }
+  }
+  pub fn kind(self: &Self) -> MediaKind {
+    return match self {
+      .Audio(_) => .Audio,
+      .Video(_) => .Video,
+      .Subtitle(_) => .Subtitle,
+    }
+  }
+  pub fn pts(self: &Self) -> Option<i64> {
+    return match self {
+      .Audio(a) => a.pts,
+      .Video(v) => v.pts,
+      .Subtitle(s) => s.pts,
+    }
+  }
+}
 
 test "planes of sound" {
   const a = unsafe { SyncAllocRef.fromAllocRef(testAlloc()) }
@@ -135,10 +392,30 @@ test "planes of a picture" {
   const a = unsafe { SyncAllocRef.fromAllocRef(testAlloc()) }
   var f = expectOk(VideoFrame.new(a, .Yuv420p, 65, 3))
   expectEqual(f.planes[0].stride, 128isize)
-  expectEqual(f.planes[2].offset, 3usize * 128 + 2 * 64)
+  expectEqual(f.planes[2].first, 3usize * 128 + 2 * 64)
   if let .Some(b) = f.data.bytesMut() { b[2 * 128 + 5] = 9 }
   expectTrue(f.row(0, 2)[5] == 9)
   f.flip()
   expectTrue(f.row(0, 0)[5] == 9)
   expectEqual(f.row(1, 1).len, 33usize)
+}
+
+test "cropping keeps the left edge aligned" {
+  const a = unsafe { SyncAllocRef.fromAllocRef(testAlloc()) }
+  var pool = FramePool.new()
+  var f = expectOk(pool.get(a, .Yuv420p10le, 208, 64))
+  if let .Some(p) = f.planeMut<u16>(1) {
+    var q = p
+    q.row(3)[17] = 1000
+  }
+  f.crop = { .left = 34, .top = 6, .right = 4, .bottom = 2 }
+  expectOk(f.applyCrop(true))
+  expectTrue(f.width == 170 && f.height == 56 && expectSome(f.plane<u16>(1)).row(0)[0] == 1000)
+  // 34 samples are 68 bytes of luma and 34 of chroma, so only 32 samples come off.
+  var g = expectOk(pool.get(a, .Yuv420p10le, 208, 64))
+  g.crop = { .left = 34, .right = 4 }
+  expectOk(g.applyCrop(false))
+  expectEqual(g.width, 172u32)
+  g.crop = { .left = 170, .right = 4 }
+  expectEqual(expectErr(g.applyCrop(false)), Error.OutOfRange)
 }
