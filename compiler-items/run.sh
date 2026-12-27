@@ -36,6 +36,8 @@ for name in ${@:-$(ls -d */)}; do
     duplicate_drops) silk --backend=direct -O3 --no-cache -o "$out/p" $name/main.silk; say $name direct "$(nm "$out/p" | grep -c drop__Pair) copies" ;;
     inline_private) for b in direct llvm; do
         silk --backend=$b -O3 --no-cache -o "$out/p" $name/main.silk; say $name $b "$(objdump -d "$out/p" | grep -c 'call.*put') calls that should be inlined"; done ;;
+    inline_instance) for b in direct llvm; do
+        silk --backend=$b -O3 --no-cache -o "$out/p" $name/main.silk; say $name $b "$(objdump -d "$out/p" | grep -c 'call.*distance') calls that should be inlined"; done ;;
     llvm_data_sections|pixel_loop)
       for b in direct llvm; do
         case $name in
