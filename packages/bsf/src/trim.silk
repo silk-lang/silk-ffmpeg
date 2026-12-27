@@ -1,0 +1,373 @@
+/*
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/bsf/trim.c (FFmpeg 9.1).
+//! Leaves packets out in front of and behind a range, and cuts those that lie across one of its ends: sound with a note for the decoder, everything
+//! else by its times.
+import av_core {
+  AnyPacketFilter, CodecParams, Env, Error, Fifo, FilterOpening, MediaKind, NO_TIME, OptionDesc, Packet, PACKET_DISCARD, PACKET_KEY, PacketFilter,
+  PacketFilterDesc, PacketSink, Rational, rawTime, saturatingAdd, scaledTime, setOptions, SkipSamples, someTime, soundDuration
+}
+
+const LAST: i64 = 0x7FFFFFFFFFFFFFFF
+const UNITS: Rational = { 1, 1000 }
+
+/// What of a packet is compared with a bound. `Index` counts packets that came, `OutIndex` those that went out.
+enum Axis { Pts, Dts, Index, OutIndex }
+/// `trim_types`.
+struct Meaning { axis: Axis, isMs: bool, isRelative: bool }
+const MEANINGS: [7]Meaning = {
+  { .Pts, false, false }, { .Dts, false, false }, { .Index, false, false }, { .Pts, true, false }, { .Dts, true, false }, { .Pts, false, true },
+  { .Pts, true, true },
+}
+
+/// `TrimBound`. `value` counts once nothing is `isPending`: a relative bound waits for the packet that it is measured from.
+struct Bound { isActive: bool, axis: Axis, isRelative: bool, offset: i64, value: i64, isPending: bool }
+
+struct Options {
+  start: i64, end: i64, startType: i32, endType: i32, startRel: bool, endRel: bool, trimPackets: bool, preroll: bool, prerollSize: i32
+}
+const fn meaning(unit: &'static [u8], name: &'static [u8], value: i64, help: &'static [u8]) -> OptionDesc {
+  return {
+    .name = name, .kind = .Constant, .usual = .Number(value), .unit = unit, .help = help
+  }
+}
+const OPTIONS: [21]OptionDesc = {
+  {
+    .name = "start", .kind = .Int64, .usual = .Number(NO_TIME), .min = -0x1p63, .max = 0x1p63, .help = "time or index marking the start of the accepted range"
+  },
+  {
+    .name = "start_type", .kind = .Int, .min = 0.0, .max = 4.0, .unit = "start_type", .help = "how to interpret start"
+  },
+  meaning("start_type", "pts", 0, "stream time base pts"),
+  meaning("start_type", "dts", 1, "stream time base dts"),
+  meaning("start_type", "pkt_index", 2, "packet index"),
+  meaning("start_type", "msec_pt", 3, "milliseconds, matched against pts"),
+  meaning("start_type", "msec_dt", 4, "milliseconds, matched against dts"),
+  {
+    .name = "start_rel", .kind = .Bool, .min = 0.0, .max = 1.0, .help = "interpret start relative to the first packet of the stream"
+  },
+  {
+    .name = "end", .kind = .Int64, .usual = .Number(LAST), .min = -0x1p63, .max = 0x1p63, .help = "time or index marking the end of the accepted range"
+  },
+  {
+    .name = "end_type", .kind = .Int, .min = 0.0, .max = 6.0, .unit = "end_type", .help = "how to interpret end"
+  },
+  meaning("end_type", "pts", 0, "stream time base pts"),
+  meaning("end_type", "dts", 1, "stream time base dts"),
+  meaning("end_type", "pkt_index", 2, "packet index"),
+  meaning("end_type", "msec_pt", 3, "milliseconds, matched against pts"),
+  meaning("end_type", "msec_dt", 4, "milliseconds, matched against dts"),
+  meaning("end_type", "dur_ts", 5, "duration in stream time base"),
+  meaning("end_type", "dur_t_msec", 6, "duration in milliseconds"),
+  {
+    .name = "end_rel", .kind = .Bool, .min = 0.0, .max = 1.0, .help = "interpret end relative to the first exported packet"
+  },
+  {
+    .name = "trim_packets", .kind = .Bool, .usual = .Number(1), .min = 0.0, .max = 1.0, .help = "trim packets straddling a boundary instead of exporting them untouched or dropping them"
+  },
+  {
+    .name = "preroll", .kind = .Bool, .min = 0.0, .max = 1.0, .help = "export the packets the first packet in range needs to be decodable, flagged for the decoder to drop them after decoding"
+  },
+  {
+    .name = "preroll_size", .kind = .Int, .usual = .Number(300), .min = 1.0, .max = 2147483647.0, .help = "maximum number of packets held for preroll"
+  },
+}
+
+/// What happens to a packet that no error stops: it goes out, or it does not (`EAGAIN`). The end of the range is the error `EndOfFile`.
+enum Verdict { Keep, Drop }
+
+/// `TrimContext`.
+owned struct Trim {
+  params: CodecParams, unit: Rational,
+  start: Bound, end: Bound,
+  cutsPackets: bool,
+  /// Sound is cut with `SkipSamples`.
+  isSound: bool,
+  taken: i64,
+  given: i64,
+  /// What dropped packets leave over of the samples to skip, and the reason that came with it.
+  carry: i64,
+  carryReason: u8,
+  /// The packets since the last key frame, for a start inside a group of pictures.
+  holds: bool,
+  held: Fifo<Packet>,
+  most: usize,
+  /// The group was too long: nothing is held until the next one.
+  isFull: bool,
+}
+
+/// `add_checked`: `ERANGE` for a sum that does not fit.
+fn plusChecked(a: i64, b: i64) -> Result<i64, Error> {
+  const sum = @cast<i64>(@cast<u64>(a) + @cast<u64>(b))
+  return b > 0 && a > LAST - b || b < 0 && a < NO_TIME - b ? .Err(.OutOfRange) : .Ok(sum)
+}
+/// `convert_checked`: nothing that is converted is below 0.
+fn convert(v: i64, from: Rational, to: Rational) -> Result<i64, Error> {
+  const c = scaledTime(v, from, to)
+  return c < 0 ? .Err(.OutOfRange) : .Ok(c)
+}
+fn isTime(a: Axis) -> bool { return a == Axis.Pts || a == Axis.Dts }
+
+/// `bound_init`.
+fn boundOf(isActive: bool, value: i64, kind: i32, isRelative: bool, unit: Rational) -> Result<Bound, Error> {
+  var b: Bound = { isActive, .Pts, false, 0, 0, false }
+  if (!isActive) return .Ok(b)
+  const m = MEANINGS[@cast<usize>(kind)]
+  b.axis = m.axis
+  b.isRelative = isRelative || m.isRelative
+  if (m.isRelative && value < 0) return .Err(.InvalidArgument)
+  b.offset = value
+  if (m.isMs) {
+    b.offset = scaledTime(value, UNITS, unit)
+    if (b.offset == NO_TIME) return .Err(.OutOfRange)
+  }
+  return .Ok(b)
+}
+impl Bound {
+  fn reset(self: &mut Self) {
+    self.value = self.offset
+    self.isPending = self.isRelative
+  }
+  /// `bound_resolve`.
+  fn resolve(self: &mut Self, from: i64) -> Result<void, Error> {
+    self.value = try plusChecked(self.value, from)
+    self.isPending = false
+    return .Ok()
+  }
+}
+
+/// `trim_init`.
+fn open(o: &mut FilterOpening) -> Result<AnyPacketFilter, Error> {
+  var own: Options = {}
+  try setOptions<Options>(o.alloc, &mut own, OPTIONS[..], o.options)
+  if (own.start == NO_TIME && own.end == LAST) return .Err(.InvalidArgument)
+  const start = try boundOf(own.start != NO_TIME, own.start, own.startType, own.startRel, o.timeUnit)
+  var end = try boundOf(own.end != LAST, own.end, own.endType, own.endRel, o.timeUnit)
+  // A number of packets from the first one that goes out is a promise about what goes out.
+  if (end.axis == Axis.Index && end.isRelative) end.axis = .OutIndex
+  const isSound = own.trimPackets && o.params.kind == MediaKind.Audio
+  if (isSound && (o.params.sampleRate == 0 || o.params.sampleRate > 0x7FFFFFFF || o.timeUnit.num <= 0 || o.timeUnit.den <= 0)) return .Err(.InvalidArgument)
+  var t: Trim = {
+    .params = o.params.share(), .unit = o.timeUnit, .start = start, .end = end, .cutsPackets = own.trimPackets, .isSound = isSound, .taken = 0,
+    .given = 0, .carry = 0, .carryReason = 0, .holds = own.preroll && start.isActive && o.params.kind == MediaKind.Video,
+    .held = Fifo<Packet>.new(o.alloc), .most = @cast<usize>(own.prerollSize), .isFull = false,
+  }
+  t.reset()
+  return AnyPacketFilter.new<Trim>(o.alloc, t)
+}
+
+impl Trim {
+  fn rate(self: &Self) -> Rational { return { 1, @cast<i32>(self.params.sampleRate) } }
+  /// `packet_axis`.
+  fn place(self: &Self, p: &Packet, a: Axis) -> i64 {
+    return match a {
+      .Pts => rawTime(p.pts), .Dts => rawTime(p.dts), .OutIndex => self.given, .Index => self.taken,
+    }
+  }
+  /// `packet_samples`: 0 when the codec does not say it.
+  fn samples(self: &Self, p: &Packet) -> i64 {
+    const n = soundDuration(&self.params, p.data.len())
+    return n > 0 ? n : 0
+  }
+  /// `packet_span`: how far a packet reaches behind its time.
+  fn span(self: &Self, p: &Packet, a: Axis) -> Result<i64, Error> {
+    if (!isTime(a)) return .Ok(0)
+    if (self.isSound) return convert(self.samples(p), self.rate(), self.unit)
+    return .Ok(p.duration > 0 ? p.duration : 0)
+  }
+
+  /// `trim_head`: how much of the packet lies in front of the start. `None` for all of it.
+  fn head(self: &mut Self, p: &Packet) -> Result<Option<i64>, Error> {
+    if (!self.start.isActive) return .Ok(.Some(0))
+    const v = self.place(p, self.start.axis)
+    if (v == NO_TIME) return .Ok(.None)
+    if (self.start.isPending) try self.start.resolve(v)
+    if (v >= self.start.value) return .Ok(.Some(0))
+    const span = try self.span(p, self.start.axis)
+    if (!self.cutsPackets || saturatingAdd(v, span) <= self.start.value) return .Ok(.None)
+    return .Ok(.Some(self.start.value - v))
+  }
+
+  /// `trim_tail`: how much lies behind the end, `None` when nothing is inside. `head` is where the packet starts to count.
+  fn tail(self: &mut Self, p: &Packet, head: i64) -> Result<Option<i64>, Error> {
+    if (!self.end.isActive) return .Ok(.Some(0))
+    if (self.end.isPending) {
+      var from = self.place(p, self.end.axis)
+      if (from == NO_TIME) return .Ok(.None)
+      if (isTime(self.end.axis)) from = try plusChecked(from, head)
+      try self.end.resolve(from)
+    }
+    // Only what cannot come back into the range ends the stream, so `dts` stands for `pts`.
+    const rising = self.place(p, self.end.axis == Axis.Pts ? .Dts : self.end.axis)
+    if (rising != NO_TIME && rising >= self.end.value) return .Err(.EndOfFile)
+    const v = self.place(p, self.end.axis)
+    if (v == NO_TIME || v >= self.end.value) return .Ok(.None)
+    if (!self.cutsPackets) return .Ok(.Some(0))
+    const past = saturatingAdd(v, try self.span(p, self.end.axis))
+    return .Ok(.Some(past > self.end.value ? past - self.end.value : 0))
+  }
+
+  /// `trim_audio`. The times stay, and the decoder leaves samples out. `isIn` is false for a packet in front of the start.
+  fn cutSound(self: &mut Self, env: &Env, p: &mut Packet, start: i64, isIn: bool) -> Result<Verdict, Error> {
+    const samples = self.samples(p)
+    var cuts = start != 0
+    var head = try convert(start, self.unit, self.rate())
+    var headReason: u8 = 0
+    var tail: i64 = 0
+    var tailReason: u8 = 0
+
+    // The packet can bring samples to skip itself. Both count from the same place, so the larger number wins with its reason.
+    var skip: Option<SkipSamples> = .None
+    if let .Some(b) = p.side.get(.SkipSamples) { skip = readSkip(b) }
+    var broughtHead = self.carry
+    var broughtReason = self.carryReason
+    if let .Some(k) = skip {
+      if (k.start != 0) {
+        broughtHead = k.start
+        broughtReason = k.startReason
+      }
+    }
+    if (broughtHead >= head) {
+      head = broughtHead
+      headReason = broughtReason
+    }
+    if (!isIn || cuts && samples > 0 && head >= samples) return self.drop(p, head, headReason)
+
+    // An end that is measured from this packet starts behind what it skips.
+    const cut = match try self.tail(p, try convert(head, self.rate(), self.unit)) { .Some(v) => v, .None => { return self.drop(p, head, headReason) }, }
+    cuts = cuts || cut != 0
+    tail = try convert(cut, self.unit, self.rate())
+    if let .Some(k) = skip {
+      if (k.end >= tail) {
+        tail = k.end
+        tailReason = k.endReason
+      }
+    }
+    if (cuts && samples > 0 && head >= samples - tail) return self.drop(p, head, headReason)
+
+    self.carry = 0
+    self.carryReason = 0
+    if (head == 0 && tail == 0) return .Ok(.Keep)
+    if (head > 0xFFFFFFFFi64 || tail > 0xFFFFFFFFi64) return .Err(.OutOfRange)
+    const out: SkipSamples = { @cast<u32>(head), @cast<u32>(tail), headReason, tailReason }
+    try p.side.setBytes(env.alloc, .SkipSamples, out.toBytes().asBytes())
+    return .Ok(.Keep)
+  }
+  /// The end of `trim_audio`: a decoder takes the samples of each frame that it leaves out from what it has to skip, and so does this.
+  fn drop(self: &mut Self, p: &Packet, head: i64, reason: u8) -> Result<Verdict, Error> {
+    if (head <= 0) return .Ok(.Drop)
+    var used = self.samples(p)
+    if (used == 0) used = scaledTime(p.duration, self.unit, self.rate())
+    if (used <= 0) return .Err(.InvalidArgument)
+    self.carry = head > used ? head - used : 0
+    self.carryReason = self.carry != 0 ? reason : 0
+    return .Ok(.Drop)
+  }
+
+  /// `trim_shift`: everything but sound is cut by its times.
+  fn shift(self: &mut Self, p: &mut Packet, head: i64) -> Result<Verdict, Error> {
+    const tail = match try self.tail(p, head) { .Some(v) => v, .None => { return .Ok(.Drop) }, }
+    if (head == 0 && tail == 0) return .Ok(.Keep)
+    // Bounds of different kinds can want parts that do not touch.
+    if (head >= p.duration - tail) return .Ok(.Drop)
+    if let .Some(t) = p.pts { p.pts = someTime(try plusChecked(t, head)) }
+    if let .Some(t) = p.dts { p.dts = someTime(try plusChecked(t, head)) }
+    p.duration -= head + tail
+    return .Ok(.Keep)
+  }
+
+  /// `preroll_hold`.
+  fn hold(self: &mut Self, env: &Env, p: Packet) -> Result<void, Error> {
+    if (self.isFull) return .Ok()
+    if (self.held.len() < self.most) return self.held.push(p)
+    // No decoder can start inside a group, so one that is too long goes away as a whole.
+    env.say("trim: the preroll is too long, the first packets in range will not be decodable")
+    self.held.clear()
+    self.isFull = true
+    return .Ok()
+  }
+
+  /// `trim_reset`.
+  fn reset(self: &mut Self) {
+    self.start.reset()
+    self.end.reset()
+    self.taken = 0
+    self.given = 0
+    self.carry = 0
+    self.carryReason = 0
+    self.held.clear()
+    self.isFull = false
+  }
+}
+/// Without the reasons it has 8 bytes.
+fn readSkip(b: &[u8]) -> Option<SkipSamples> {
+  if (b.len < 8) return .None
+  var whole: [10]u8 = {}
+  for (var i: usize = 0; i < (b.len < 10 ? 8usize : 10usize); i++) whole[i] = b[i]
+  return SkipSamples.fromBytes(whole[..])
+}
+
+impl PacketFilter for Trim {
+  fn params(self: &Self) -> &CodecParams { return &self.params }
+  fn timeUnit(self: &Self) -> Rational { return self.unit }
+
+  /// `trim_filter`.
+  fn filter(self: &mut Self, env: &Env, given: Packet, out: &mut dyn PacketSink) -> Result<void, Error> {
+    var p = given
+    if (self.holds && (p.flags & PACKET_KEY) != 0) {
+      self.held.clear()
+      self.isFull = false
+    }
+    const head = self.head(&p)
+    var verdict: Result<Verdict, Error> = .Ok(.Drop)
+    match head {
+      .Err(e) => { verdict = .Err(e) },
+      .Ok(h) => {
+        // A packet in front of the start still takes its part of the samples to skip.
+        if (self.isSound) verdict = self.cutSound(env, &mut p, h |> Option.unwrapOr(0i64), isKnown(h))
+        else if let .Some(v) = h { verdict = self.shift(&mut p, v) }
+        else if (self.holds) {
+          self.taken++
+          return self.hold(env, p)
+        }
+      },
+    }
+    self.taken++
+    match try verdict { .Drop => { return .Ok() }, .Keep => {}, }
+    self.given++
+    // What the packet needs goes first, for the decoder alone.
+    while let .Some(x) = self.held.pop() {
+      var before: Packet = x
+      before.flags |= PACKET_DISCARD
+      try out.packet(before)
+    }
+    return out.packet(p)
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> {
+    if (self.given == 0 && self.taken != 0) env.say("trim: no packet was in range, the output is empty")
+    return .Ok()
+  }
+  fn flush(self: &mut Self) { self.reset() }
+}
+fn isKnown(h: Option<i64>) -> bool {
+  return match h { .Some(_) => true, .None => false, }
+}
+
+/// Leaves out what lies outside of a range.
+pub const TRIM_FILTER: PacketFilterDesc = { .name = "trim", .license = 0, .options = OPTIONS[..], .open = open }
