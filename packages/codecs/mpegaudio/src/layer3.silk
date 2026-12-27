@@ -1,0 +1,614 @@
+/*
+ * MPEG Audio decoder
+ * Copyright (c) 2001, 2002 Fabrice Bellard
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of layer III of libavcodec/mpegaudiodec_template.c (FFmpeg 9.1).
+//
+// The bits of a frame begin in the frames before it, whose rest is in `Reservoir`. As in C, the start of this frame gets behind that rest, and once
+// a value begins in it, reading goes on in the packet. What C reads behind the end of such a short piece is what earlier frames left there, so
+// those bytes stay.
+import arithmetic { bitsOf, fixr, flip, mulh, mull }
+import av_bits { BigEndian, BitReader }
+import av_core {
+  DETECT_AGGRESSIVE, DETECT_BITSTREAM, DETECT_BUFFER, DETECT_COMPLIANT, Error, noMemory, Padded
+}
+import av_headers { MPEG_AUDIO_JOINT_STEREO, MpegAudioHeader }
+import checksum { FrameCheck }
+import decoder_tables {
+  ANTIALIAS, ANTIALIAS_FIXED, BIG_TABLES, FACTOR_BITS, INTENSITY, INTENSITY_FIXED, INTENSITY_LOW_RATE, INTENSITY_LOW_RATE_FIXED, LONG_BANDS,
+  LOW_RATE_FACTORS, PRETAB, SHORT_BANDS
+}
+import std.collections.slice { splitAt }
+import spectrum_tables { QUAD_FIRST_BITS, SpectrumTables, VALUE_BITS }
+import synthesis { imdct36Blocks, imdctShort, mdctWindow, overlapAt, SUBBANDS }
+
+/// `BACKSTEP_SIZE`, and `LAST_BUF_SIZE` with the padding.
+pub const BACKSTEP: usize = 512
+pub const RESERVOIR: usize = 2 * BACKSTEP + 24
+/// The samples of a granule.
+pub const LINES: usize = 576
+/// `MODE_EXT_MS_STEREO` and `MODE_EXT_I_STEREO`
+pub const MS_STEREO: u32 = 2
+pub const INTENSITY_STEREO: u32 = 1
+
+/// `last_buf`
+pub struct Reservoir {
+  pub bytes: [RESERVOIR + 64]u8,
+  pub size: usize,
+}
+
+/// `GranuleDef`, without the spectrum.
+pub struct Granule {
+  /// `scfsi`: which scale factors are those of the first granule.
+  pub sharedFactors: u32,
+  /// `part2_3_length`
+  pub bits: u32,
+  /// `big_values` and `region_size`, in pairs of values.
+  pub pairs: u32,
+  pub regions: [3]u32,
+  pub gain: i32,
+  pub factorCode: u32,
+  pub blockType: u32,
+  pub isSwitched: bool,
+  pub codes: [3]u32,
+  pub blockGains: [3]u32,
+  pub factorShift: u32,
+  pub quadCode: u32,
+  pub hasPretab: bool,
+  /// `short_start` and `long_end`
+  pub shortStart: usize,
+  pub longEnd: usize,
+  pub factors: [40]u8,
+}
+
+/// `ff_band_index_long`: the pairs of values below a band.
+const fn longPlaces() -> [9][23]u16 {
+  var out: [9][23]u16 = {}
+  for (var i: usize = 0; i < 9; i++) {
+    var k: u16 = 0
+    for (var j: usize = 0; j < 22; j++) {
+      out[i][j] = k
+      k += LONG_BANDS[i][j] >> 1
+    }
+    out[i][22] = k
+  }
+  return out
+}
+pub const LONG_PLACES: [9][23]u16 = longPlaces()
+
+/// Reads the bits of a granule: `gb` and `in_gb` with what belongs to them.
+pub struct Bits<'a> {
+  gb: BitReader<'a, BigEndian>,
+  /// The packet, while `gb` is the reservoir.
+  packet: Option<BitReader<'a, BigEndian>>,
+  /// The end of the reservoir in `gb`, without `extrasize`.
+  border: i32,
+  end: i32,
+  /// `end_pos2`
+  fullEnd: i32,
+}
+
+impl<'a> Bits<'a> {
+  /// `switch_buffer` at the bit `at`. Gives the bit in the new place.
+  pub fn follow(self: &mut Self, at: i32) -> i32 {
+    if let .Some(packet) = self.packet {
+      if (at < self.border) return at
+      self.gb = packet
+      self.packet = .None
+      self.border = @cast<i32>(packet.size())
+
+      self.gb.move (at - self.end)
+      const now = @cast<i32>(self.gb.position())
+      self.fullEnd += now - at
+      self.end = self.fullEnd
+      return now
+    }
+    return at
+  }
+}
+
+/// The side information up to the ends of the regions: `region_offset2size`, `init_short_region`, `init_long_region` and `compute_band_indexes`.
+fn setRegions(g: &mut Granule, first: u32, second: u32, rateIndex: usize) {
+  const ends: [3]u32 = { first, second, 288 }
+  var from: u32 = 0
+  for (var i: usize = 0; i < 3; i++) {
+    const k = ends[i] < g.pairs ? ends[i] : g.pairs
+    g.regions[i] = k - from
+    from = k
+  }
+  if (g.blockType == 2) {
+    g.longEnd = !g.isSwitched ? 0 : rateIndex <= 2 ? 8 : 6
+    g.shortStart = g.isSwitched ? 3 : 0
+  } else {
+    g.shortStart = 13
+    g.longEnd = 22
+  }
+}
+
+/// The side information of one channel of a granule.
+pub fn readSide(r: &mut BitReader<BigEndian>, h: &MpegAudioHeader, g: &mut Granule) -> Result<void, Error> {
+  g.bits = r.read(12)
+  g.pairs = r.read(9)
+  if (g.pairs > 288) return .Err(.InvalidData)
+  g.gain = @cast<i32>(r.read(8))
+  // If MS stereo only is selected, the 1/sqrt(2) renormalization factor is in the gain.
+  if ((h.modeExtension & (MS_STEREO | INTENSITY_STEREO)) == MS_STEREO) g.gain -= 2
+  g.factorCode = r.read(h.isLowRate ? 9u32 : 4)
+  const rate: usize = h.rateIndex
+  if (r.readBit() != 0) {
+    g.blockType = r.read(2)
+    if (g.blockType == 0) return .Err(.InvalidData)
+    g.isSwitched = r.readBit() != 0
+    for (var i: usize = 0; i < 2; i++) g.codes[i] = r.read(5)
+    for (var i: usize = 0; i < 3; i++) g.blockGains[i] = r.read(3)
+    setRegions(g, g.blockType == 2 ? rate == 8 ? 36 : 18 : rate <= 2 ? 18 : rate == 8 ? 54 : 27, 288, rate)
+  } else {
+    g.blockType = 0
+    g.isSwitched = false
+    for (var i: usize = 0; i < 3; i++) g.codes[i] = r.read(5)
+    const first = r.read(4)
+    const second = r.read(3)
+    const last = first + second + 2
+    setRegions(g, LONG_PLACES[rate][first + 1], LONG_PLACES[rate][last < 22 ? last : 22], rate)
+  }
+  g.hasPretab = !h.isLowRate && r.readBit() != 0
+  g.factorShift = r.readBit() + 1
+  g.quadCode = r.readBit()
+  return .Ok()
+}
+
+fn readFactors(r: &mut BitReader<BigEndian>, factors: &mut [40]u8, at: usize, count: usize, bits: u32) -> usize {
+  for (var i = at; i < at + count; i++) factors[i] = @cast<u8>(r.readOrZero(bits))
+  return at + count
+}
+
+/// The scale factors of MPEG 1. `shared` are those of the first granule.
+pub fn readFactors1(r: &mut BitReader<BigEndian>, g: &mut Granule, shared: &[40]u8) {
+  const low: u32 = FACTOR_BITS[0][g.factorCode]
+  const high: u32 = FACTOR_BITS[1][g.factorCode]
+  if (g.blockType == 2) {
+    var at = readFactors(r, &mut g.factors, 0, g.isSwitched ? 17 : 18, low)
+    at = readFactors(r, &mut g.factors, at, 18, high)
+    _ = readFactors(r, &mut g.factors, at, 3, 0)
+    return
+  }
+  var at: usize = 0
+  for (var k: u32 = 0; k < 4; k++) {
+    const n: usize = k == 0 ? 6 : 5
+    if ((g.sharedFactors & (8u32 >> k)) == 0) _ = readFactors(r, &mut g.factors, at, n, k < 2 ? low : high)
+    else for (var i = at; i < at + n; i++) g.factors[i] = shared[i]
+    at += n
+  }
+  g.factors[at] = 0
+}
+
+/// The scale factors of the low rates. `isSide` is the second channel with intensity stereo.
+pub fn readFactors2(r: &mut BitReader<BigEndian>, g: &mut Granule, isSide: bool) {
+  const kind: usize = g.blockType != 2 ? 0 : g.isSwitched ? 2 : 1
+  var code = g.factorCode
+  var bases: [3]u32 = { 1, 1, 1 }
+  var table: usize = 0
+  if (isSide) {
+    code >>= 1
+    if (code < 180) {
+      bases = { 6, 6, 1 }
+      table = 3
+    } else if (code < 244) {
+      code -= 180
+      bases = { 4, 4, 1 }
+      table = 4
+    } else {
+      code -= 244
+      bases = { 3, 1, 1 }
+      table = 5
+    }
+  } else if (code < 400) bases = { 5, 4, 4 }
+  else if (code < 500) {
+    code -= 400
+    bases = { 5, 4, 1 }
+    table = 1
+  } else {
+    code -= 500
+    bases = { 3, 1, 1 }
+    table = 2
+    g.hasPretab = true
+  }
+  // `lsf_sf_expand`
+  var bits: [4]u32 = {}
+  for (var i: usize = 3; i > 0; i--) {
+    bits[i] = code % bases[i - 1]
+    code /= bases[i - 1]
+  }
+  bits[0] = code
+  var at: usize = 0
+  for (var k: usize = 0; k < 4; k++) at = readFactors(r, &mut g.factors, at, LOW_RATE_FACTORS[3 * table + kind][k], bits[k])
+  _ = readFactors(r, &mut g.factors, at, 40 - at, 0)
+}
+
+/// `exponents_from_scale_factors`
+pub fn findExponents(g: &Granule, rateIndex: usize, out: &mut [LINES]i16) {
+  const gain = g.gain - 210
+  const shift = g.factorShift
+  var at: usize = 0
+  for (var i: usize = 0; i < g.longEnd; i++) {
+    const factor: i32 = @cast<i32>(g.factors[i]) + (g.hasPretab ? @cast<i32>(PRETAB[i]) : 0)
+    const v = @cast<i16>(gain - (factor << shift) + 400)
+    const end = at + LONG_BANDS[rateIndex][i]
+    while (at < end) {
+      out[at] = v
+      at++
+    }
+  }
+  var k = g.longEnd
+  for (var i = g.shortStart; i < 13; i++) {
+    for (var l: usize = 0; l < 3; l++) {
+      const v = @cast<i16>(gain - @cast<i32>(g.blockGains[l] << 3) - (@cast<i32>(g.factors[k]) << shift) + 400)
+      k++
+      const end = at + SHORT_BANDS[rateIndex][i]
+      while (at < end) {
+        out[at] = v
+        at++
+      }
+    }
+  }
+}
+
+/// A value of 15 and more: `bits` more bits, and the sign.
+pub fn readLarge<S>(r: &mut BitReader<BigEndian>, t: &SpectrumTables<S>, value: u32, bits: u32, exponent: i32) -> S {
+  const v = t.large(value + r.readOrZero(bits), exponent)
+  return @cast<S>(r.readBit() != 0 ? -v : v)
+}
+
+/// `huffman_decode`. `b.gb` stands at the values.
+pub fn readSpectrum<S>(b: &mut Bits, t: &SpectrumTables<S>, g: &Granule, exponents: &[LINES]i16, out: &mut [S], detect: u32) {
+  const values = t.values.asSlice()
+  const lines = out[..LINES]
+  const none = @cast<S>(0)
+  b.end = b.fullEnd < b.border ? b.fullEnd : b.border
+  var at: usize = 0
+  // Low frequencies, called big values.
+  for (var i: usize = 0; i < 3; i++) {
+    const stop = at + 2 * g.regions[i]
+    if (stop == at) continue
+    const table: usize = BIG_TABLES[g.codes[i]][0]
+    const large: u32 = BIG_TABLES[g.codes[i]][1]
+    if (table == 0) {
+      while (at < stop) {
+        lines[at] = none
+        at++
+      }
+      continue
+    }
+    const codes = t.codes(table)
+    var r = b.gb
+    while (at < stop) {
+      if (@cast<i32>(r.position()) >= b.end) {
+        b.gb = r
+        const now = b.follow(@cast<i32>(r.position()))
+        r = b.gb
+        if (now >= b.end) break
+      }
+      const code = @cast<u32>(r.readVlc(codes, VALUE_BITS, 3))
+      if (code == 0) {
+        lines[at] = none
+        lines[at + 1] = none
+        at += 2
+        continue
+      }
+      const exponent: i32 = exponents[at]
+      const row = values[16 * @cast<usize>(exponent)..][..16]
+      const x = code >> 5
+      const y = code & 15
+      if ((code & 16) != 0) {
+        lines[at] = x < 15 ? flip<S>(row[x], r.readBit()) : readLarge<S>(&mut r, t, x, large, exponent)
+        lines[at + 1] = y < 15 ? flip<S>(row[y], r.readBit()) : readLarge<S>(&mut r, t, y, large, exponent)
+      } else {
+        const v = x + y
+        const place: usize = y != 0 ? 1 : 0
+        lines[at + place] = v < 15 ? flip<S>(row[v], r.readBit()) : readLarge<S>(&mut r, t, v, large, exponent)
+        lines[at + 1 - place] = none
+      }
+      at += 2
+    }
+    b.gb = r
+  }
+  // High frequencies: groups of four with 0 or 1.
+  const quads = t.quads(g.quadCode)
+  const bits = QUAD_FIRST_BITS[g.quadCode]
+  var last: i32 = 0
+  while (at <= 572) {
+    var now = @cast<i32>(b.gb.position())
+    if (now >= b.end) {
+      if (now > b.fullEnd && last != 0) {
+        // Some encoders generate an incorrect size for this part. We must go back into the data.
+        at -= 4
+        b.gb.move (last - now)
+        if ((detect & (DETECT_BITSTREAM | DETECT_COMPLIANT)) != 0) at = 0
+        break
+      }
+      now = b.follow(now)
+      if (now >= b.end) break
+    }
+    last = now
+    const code = @cast<u32>(b.gb.readVlc(quads, bits, 1))
+    for (var i: usize = 0; i < 4; i++) {
+      lines[at + i] = (code & (8u32 >> i)) == 0 ? none : flip<S>(values[16 * @cast<usize>(@cast<i32>(exponents[at + i])) + 1], b.gb.readBit())
+    }
+    at += 4
+  }
+  // Extension bits.
+  const left = b.fullEnd - @cast<i32>(b.gb.position())
+  if (left < 0 && (detect & (DETECT_BUFFER | DETECT_COMPLIANT)) != 0 || left > 0 && (detect & (DETECT_BUFFER | DETECT_AGGRESSIVE)) != 0) at = 0
+  for (var i = at; i < LINES; i++) lines[i] = none
+  b.gb.move (left)
+  _ = b.follow(@cast<i32>(b.gb.position()))
+}
+
+/// `reorder_block`: from the order of short blocks in the bitstream to interleaved order.
+pub fn reorder<S>(g: &Granule, rateIndex: usize, lines: &mut [S]) {
+  if (g.blockType != 2) return
+  var tmp: [LINES]S = {}
+  var at: usize = !g.isSwitched ? 0 : rateIndex == 8 ? 72 : 36
+  for (var i = g.shortStart; i < 13; i++) {
+    const len: usize = SHORT_BANDS[rateIndex][i]
+    const band = lines[at..][..3 * len]
+    for (var j: usize = 0; j < len; j++) {
+      tmp[3 * j] = band[j]
+      tmp[3 * j + 1] = band[len + j]
+      tmp[3 * j + 2] = band[2 * len + j]
+    }
+    for (var j: usize = 0; j < 3 * len; j++) band[j] = tmp[j]
+    at += 3 * len
+  }
+}
+
+/// `is_table` or half of `is_table_lsf`, for one channel.
+pub fn intensity<S>(isLowRate: bool, half: usize, channel: usize) -> &'static [S] {
+  static if (Type.same<S, i32>()) {
+    return isLowRate ? INTENSITY_LOW_RATE_FIXED[2 * half + channel][..] : INTENSITY_FIXED[channel][..]
+  }
+  else {
+    return isLowRate ? INTENSITY_LOW_RATE[2 * half + channel][..] : INTENSITY[channel][..]
+  }
+}
+
+/// The part of `compute_stereo` for one band. `factor` is the place between both channels. Gives whether the second channel has something, and then
+/// nothing below is intensity stereo.
+pub fn joinBand<S>(a: &mut [S], b: &mut [S], hasSide: bool, factor: usize, most: usize, left: &[S], right: &[S], isMs: bool) -> bool {
+  const n = a.len
+  const side = b[..n]
+  var found = hasSide
+  for (var j: usize = 0; j < n && !found; j++) if (side[j] != @cast<S>(0)) found = true
+  if (!found && factor < most) {
+    const v1 = left[factor]
+    const v2 = right[factor]
+    for (var j: usize = 0; j < n; j++) {
+      const t = a[j]
+      a[j] = mull<S>(t, v1)
+      side[j] = mull<S>(t, v2)
+    }
+  } else if (isMs) {
+    const root = fixr<S>(0.70710678118654752440)
+    for (var j: usize = 0; j < n; j++) {
+      const t0 = a[j]
+      const t1 = side[j]
+      a[j] = mull<S>(t0 + t1, root)
+      side[j] = mull<S>(t0 - t1, root)
+    }
+  }
+  return found
+}
+
+/// `compute_stereo`
+pub fn joinChannels<S>(h: &MpegAudioHeader, g: &Granule, a: &mut [S], b: &mut [S]) {
+  const isMs = (h.modeExtension & MS_STEREO) != 0
+  if ((h.modeExtension & INTENSITY_STEREO) == 0) {
+    if (!isMs) return
+    // The 1/sqrt(2) normalization factor is included in the global gain.
+    const x = a[..LINES]
+    const y = b[..LINES]
+    for (var i: usize = 0; i < LINES; i++) {
+      const t = x[i] - y[i]
+      x[i] += y[i]
+      y[i] = t
+    }
+    return
+  }
+  const rate: usize = h.rateIndex
+  const left = intensity<S>(h.isLowRate, g.factorCode & 1, 0)
+  const right = intensity<S>(h.isLowRate, g.factorCode & 1, 1)
+  const most: usize = h.isLowRate ? 16 : 7
+  var at = LINES
+  var found: [3]bool = {}
+  var k = (13 - g.shortStart) * 3 + g.longEnd - 3
+  for (var i: usize = 12; i + 1 > g.shortStart; i--) {
+    // For the last band, use the previous scale factor.
+    if (i != 11) k -= 3
+    const len: usize = SHORT_BANDS[rate][i]
+    for (var l: usize = 3; l > 0; l--) {
+      at -= len
+      found[l - 1] = joinBand<S>(a[at..][..len], b[at..], found[l - 1], g.factors[k + l - 1], most, left, right, isMs)
+    }
+  }
+  var any = found[0] || found[1] || found[2]
+  for (var i = g.longEnd; i > 0; i--) {
+    const len: usize = LONG_BANDS[rate][i - 1]
+    at -= len
+    any = joinBand<S>(a[at..][..len], b[at..], any, g.factors[i == 22 ? 20 : i - 1], most, left, right, isMs)
+  }
+}
+
+/// `compute_antialias`
+pub fn antialias<S>(g: &Granule, lines: &mut [S]) {
+  // Only the "long" bands.
+  if (g.blockType == 2 && !g.isSwitched) return
+  const n: usize = g.blockType == 2 ? 1 : SUBBANDS - 1
+  for (var i: usize = 1; i <= n; i++) {
+    const p = lines[18 * i - 8..][..16]
+    for (var j: usize = 0; j < 8; j++) {
+      const a = p[7 - j]
+      const b = p[8 + j]
+      static if (Type.same<S, i32>()) {
+        const c = &ANTIALIAS_FIXED[j]
+        const t = mulh(a + b, c[0])
+        p[7 - j] = 4 * (t - mulh(b, c[2]))
+        p[8 + j] = 4 * (t + mulh(a, c[3]))
+      } else {
+        const c = &ANTIALIAS[j]
+        p[7 - j] = a * c[0] - b * c[1]
+        p[8 + j] = a * c[1] + b * c[0]
+      }
+    }
+  }
+}
+
+/// `compute_imdct`. `out` has 18 rows of samples.
+pub fn transform<S>(g: &Granule, lines: &mut [S], out: &mut [S], overlap: &mut [S]) {
+  // The last block with something in it.
+  var last = LINES
+  while (last >= 36) {
+    last -= 6
+    const p = lines[last..][..6]
+    if ((bitsOf<S>(p[0]) | bitsOf<S>(p[1]) | bitsOf<S>(p[2]) | bitsOf<S>(p[3]) | bitsOf<S>(p[4]) | bitsOf<S>(p[5])) != 0) break
+  }
+  const limit = last / 18 + 1
+  const longs: usize = g.blockType != 2 ? limit : g.isSwitched ? 2 : 0
+  imdct36Blocks<S>(out, overlap, lines, longs, g.isSwitched, g.blockType)
+  for (var j = longs; j < limit; j++) imdctShort<S>(out[j..], overlap[overlapAt(j)..], lines[18 * j..], mdctWindow<S>(2 + 4 * (j & 1)))
+  for (var j = limit; j < SUBBANDS; j++) {
+    const old = overlap[overlapAt(j)..][..69]
+    for (var i: usize = 0; i < 18; i++) {
+      out[i * SUBBANDS + j] = old[4 * i]
+      old[4 * i] = @cast<S>(0)
+    }
+  }
+}
+
+/// What layer III keeps from frame to frame.
+pub struct Layer3 {
+  /// By channel and then granule.
+  pub granules: [2][2]Granule,
+  pub reservoir: Reservoir,
+}
+
+impl Layer3 {
+  /// `mp_decode_layer3`. `samples` has 36 rows for each channel, `lines` the spectrum of two channels, and `overlap` what the last block of
+  /// each channel left. Afterwards `packet` stands behind the bits of this frame, unless an error comes first. Gives the rows.
+  pub fn read<S>(
+    self: &mut Self, packet: &mut BitReader<BigEndian>, h: &MpegAudioHeader, check: &FrameCheck, isAdu: bool, t: &SpectrumTables<S>,
+    samples: &mut [S], lines: &mut [S], overlap: &mut [S], data: &[u8],
+  ) -> Result<usize, Error> {
+    const channels: usize = h.channels
+    const r = packet
+    const checked = check.test(h, h.isLowRate ? channels == 1 ? 8 * 9 : 8 * 17 : channels == 1 ? 8 * 17 : 8 * 32)
+    const back: i32 = 8 * @cast<i32>(r.read(h.isLowRate ? 8u32 : 9))
+    r.skip(h.isLowRate ? h.channels : channels == 2 ? 3u32 : 5)
+    const count: usize = h.isLowRate ? 1 : 2
+    if (!h.isLowRate) for (var c: usize = 0; c < channels; c++) {
+      self.granules[c][0].sharedFactors = 0
+      self.granules[c][1].sharedFactors = r.read(4)
+    }
+    try checked
+    for (var i: usize = 0; i < count; i++) for (var c: usize = 0; c < channels; c++) try readSide(r, h, &mut self.granules[c][i])
+
+    var first: usize = 0
+    var old: usize = self.reservoir.size
+    var extra: usize = 0
+    if (!isAdu) {
+      // The start of the frame goes behind the rest of the frames before.
+      const from = @cast<usize>(r.position() >> 3)
+      const left = r.left() >> 3
+      extra = left < 0 ? 0 : @cast<usize>(@cast<u32>(left))
+      if (extra > RESERVOIR - old) extra = RESERVOIR - old
+      for (var i: usize = 0; i < extra; i++) self.reservoir.bytes[old + i] = data[from + i]
+      // Granules whose bits are lost.
+      var known = @cast<i32>(@cast<u32>(old)) << 3
+      while (first < count && known >> 3 < back >> 3) {
+        for (var c: usize = 0; c < channels; c++) {
+          const g = &self.granules[c][first]
+          known += @cast<i32>(g.bits)
+          const own = lines[c * LINES..][..LINES]
+          for (var i: usize = 0; i < LINES; i++) own[i] = @cast<S>(0)
+          transform<S>(g, own, samples[(36 * c + 18 * first) * SUBBANDS..], overlap[c * LINES..])
+        }
+        first++
+      }
+      old = @cast<usize>(@cast<u32>(known))
+    }
+    var last: u32 = 0
+    var kept: usize = 0
+    var from: usize = 0
+    {
+      var b: Bits = {
+        .gb = *r, .packet = .None, .border = @cast<i32>(r.size()), .end = 0, .fullEnd = 0
+      }
+      if (!isAdu) {
+        const size = self.reservoir.size
+        const all = @cast<u32>(size + extra)
+        const whole = match Padded.from(self.reservoir.bytes[..], size + extra) { .Some(p) => p, .None => { return .Err(.InvalidData) }, }
+        const skip = @cast<i32>(@cast<u32>(old)) - back
+        const border = @cast<i32>(@cast<u32>(size)) << 3
+        if (skip >= border) b.gb.move (skip - border)
+        else b = {
+          .gb = try BitReader<BigEndian>.ofBits(whole, all * 8), .packet = .Some(*r), .border = border, .end = 0, .fullEnd = 0
+        }
+        if (skip < border) b.gb.move (skip)
+      }
+      for (var i = first; i < count; i++) {
+        for (var c: usize = 0; c < channels; c++) {
+          const start = @cast<i32>(b.gb.position())
+          const shared = self.granules[c][0].factors
+          const g = &mut self.granules[c][i]
+          if (h.isLowRate) readFactors2(&mut b.gb, g, (h.modeExtension & INTENSITY_STEREO) != 0 && c == 1)
+          else readFactors1(&mut b.gb, g, &shared)
+          var exponents: [LINES]i16 = {}
+          findExponents(g, h.rateIndex, &mut exponents)
+          b.fullEnd = start + @cast<i32>(g.bits)
+          readSpectrum<S>(&mut b, t, g, &exponents, lines[c * LINES..], check.detect)
+        }
+        if (h.mode == MPEG_AUDIO_JOINT_STEREO) {
+          const both = splitAt(lines[..2 * LINES], LINES)
+          joinChannels<S>(h, &self.granules[1][i], both.head, both.tail)
+        }
+        for (var c: usize = 0; c < channels; c++) {
+          const g = &self.granules[c][i]
+          const own = lines[c * LINES..][..LINES]
+          reorder<S>(g, h.rateIndex, own)
+          antialias<S>(g, own)
+          transform<S>(g, own, samples[(36 * c + 18 * i) * SUBBANDS..], overlap[c * LINES..])
+        }
+      }
+      if let .Some(p) = b.packet {
+        _ = b.gb.align()
+        const left = (b.gb.left() >> 3) - @cast<i32>(@cast<u32>(extra))
+        if (left >= 0 && left <= 512) {
+          kept = @cast<usize>(@cast<u32>(left))
+          from = b.gb.position() >> 3
+        }
+        last = p.position()
+      } else last = b.gb.position()
+    }
+    packet.move (@cast<i32>(last - packet.position()))
+    // What this frame left of the ones before stays in front of its own rest.
+    for (var i: usize = 0; i < kept; i++) self.reservoir.bytes[i] = self.reservoir.bytes[from + i]
+    self.reservoir.size = kept
+    return .Ok(count * 18)
+  }
+}
