@@ -12,7 +12,7 @@ silk fmt "$here"/../../packages/core/base/src/{codec_id,channel_table,pixel_tabl
 cc -I"$1" -I"$2" "$here/container_tags.c" -o "$work/tags" "$2"/libavformat/libavformat.a "${libraries[@]}"
 "$work/tags" > "$work/taglist"
 python3 "$here/container_tags.py" "$work/taglist" "$1" "$here/../../packages/core/tags/src"
-silk fmt "$here"/../../packages/core/tags/src/{riff_tags,iso_tags,language_table,genre_table}.silk
+silk fmt "$here"/../../packages/core/tags/src/{riff_tags,iso_tags,isom_table,language_table,genre_table}.silk
 
 # The C file prints Silk.
 cc -I"$1" -I"$2" "$here/names.c" -o "$work/names" "$2"/libavformat/libavformat.a "${libraries[@]}"

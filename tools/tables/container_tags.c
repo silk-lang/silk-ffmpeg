@@ -13,4 +13,7 @@ int main(void)
   list("RIFF_VIDEO", avformat_get_riff_video_tags());
   list("MOV_VIDEO", avformat_get_mov_video_tags());
   list("MOV_AUDIO", avformat_get_mov_audio_tags());
+  list("MOV_SUBTITLE", ff_codec_movsubtitle_tags);
+  list("MOV_DATA", ff_codec_movdata_tags);
+  list("MP4_OBJECT", ff_mp4_obj_type);
 }

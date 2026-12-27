@@ -1,4 +1,4 @@
-"""Writes packages/core/tags/src/{riff,iso}_tags.silk from what container_tags.c prints, and {language,genre}_table.silk from the C sources."""
+"""Writes packages/core/tags/src/{riff,iso}_tags.silk and isom_table.silk from what container_tags.c prints, and {language,genre}_table.silk from the C sources."""
 import re
 import sys
 from pathlib import Path
@@ -28,6 +28,7 @@ def write(file, original, what, tables):
     body = ""
     for name, constant, comment in tables:
         rows = [l.split(" ") for l in listing if l.startswith(name + " ")]
+        rows = [r for r in rows if r[2] != "unknown_codec"]
         body += "\n/// `%s`.\npub const %s: [%d]CodecTag = {\n" % (comment, constant, len(rows))
         body += "".join("  { .%s, %s },\n" % (variant(c), text(int(t))) for _, t, c in rows) + "}\n"
     s += "import av_core { CodecTag%s }\n" % (", tag" if "tag(" in body else "")
@@ -38,6 +39,9 @@ write("riff_tags.silk", "libavformat/riff.c", "ff_codec_bmp_tags of libavformat/
       [("RIFF_VIDEO", "RIFF_VIDEO_TAGS", "ff_codec_bmp_tags")])
 write("iso_tags.silk", "libavformat/isom_tags.c", "libavformat/isom_tags.c",
       [("MOV_VIDEO", "MOV_VIDEO_TAGS", "ff_codec_movvideo_tags"), ("MOV_AUDIO", "MOV_AUDIO_TAGS", "ff_codec_movaudio_tags")])
+write("isom_table.silk", "libavformat/isom.c", "tables of libavformat/isom.c",
+      [("MOV_SUBTITLE", "MOV_SUBTITLE_TAGS", "ff_codec_movsubtitle_tags"), ("MOV_DATA", "MOV_DATA_TAGS", "ff_codec_movdata_tags"),
+       ("MP4_OBJECT", "MP4_OBJECT_TYPES", "ff_mp4_obj_type` without 1 and 2 for `AV_CODEC_ID_MPEG4SYSTEMS")])
 
 
 def literal(file, original, body):
@@ -65,3 +69,8 @@ literal("genre_table.silk", "libavformat/id3v1.c", """
 pub const GENRES: [%d]&'static [u8] = {
 %s}
 """ % (len(genres), "".join('  "%s",\n' % g for _, g in genres)))
+names = re.search(r"mov_mdhd_language_map\[\]\[4\] = \{(.*?)\};", (source / "libavformat/isom.c").read_text(), re.S).group(1)
+names = re.findall(r'"(.*?)"', re.sub(r"/\*.*?\*/", "", names, flags=re.S))
+with (out / "isom_table.silk").open("a") as f:
+    f.write("\n/// `mov_mdhd_language_map`: the numbers of languages in QuickTime, `ISO 639-2` for most.\n")
+    f.write("pub const MOV_LANGUAGES: [%d]&'static [u8] = {\n%s}\n" % (len(names), "".join('  "%s",\n' % n for n in names)))
