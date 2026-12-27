@@ -189,6 +189,7 @@ static uint64_t functions(void)
     sum = sum * 31 + bits_of(cosf(x));
     sum = sum * 31 + bits_of(cbrtf(x));
     sum = sum * 31 + bits_of(cbrt(y));
+    sum = sum * 31 + bits_of(atan2f(x, 3 - fabsf(x)));
     if (x <= 0) continue;
     sum = sum * 31 + bits_of(log10f(x));
     sum = sum * 31 + bits_of(log10(y));
