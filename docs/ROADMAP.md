@@ -45,7 +45,7 @@ WAV read, written and sought, 33 PCM decoders and 29 encoders, `framecrc`, `crc`
 Done when FFV1 in Matroska is equal to FFmpeg on native and wasm, and a new package merges without touching another file.
 
 **State:** the first half is reached, see [TESTING.md](TESTING.md#results-of-milestone-1). The second holds for components: the packages of Matroska, FFV1, FLAC and the filters came from three branches, and none of their files was in conflict.
-The branches did change the same shared drivers and documents. The interfaces are frozen, except for `StepDecoder`, which no real decoder uses yet: see [section 5 of ARCHITECTURE.md](ARCHITECTURE.md#what-is-frozen).
+The branches did change the same shared drivers and documents. The interfaces are frozen, `StepDecoder` is ready to be since H.264 uses it: see [section 5 of ARCHITECTURE.md](ARCHITECTURE.md#what-is-frozen).
 Not done of the list above: compiler items 25, 1, 3, 10, 11, 14, 20, 21 and 23 are all open, and the port goes around them.
 
 ### 2. Files of today in a browser and on a server

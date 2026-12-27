@@ -215,6 +215,24 @@ The packages were compared with the C functions again after names and types had 
 
 On wasm, both backends: the checksums of the tests of `av_hash` and `av_tx` (with `sin` and `cos` from JavaScript), ten groups of readers and writers of `av_bits`, and calls of `av_dsp` that were recorded natively gave the same.
 
+## Results of H.264
+
+Compiler and machine as above. All 187 FATE cases with raw H.264 pass, native, on wasm from Direct and on wasm from LLVM. Beside them both sides decoded files in programs outside of this repository, and the samples, times and properties of each
+picture were compared:
+
+| Compared | Different |
+| --- | --- |
+| The 188 raw files of the FATE suite with one thread, with 4 frame threads and with 4 slice threads | 0 |
+| 80 of them with each value of `-skip_loop_filter` and `-skip_frame` | 0 |
+| 1,370 damaged copies with one thread, checked for bounds | 0 |
+| 216 damaged copies with each of 13 other settings of `-flags`, `-err_detect`, `-ec` and `-skip_frame` | 7, all without concealment, see below |
+| Film grain put into 8 files, 6 seeds each, and 3 damaged copies of each | 0 |
+| The packets of the demuxer and the parser, 752 runs | 0 |
+| 25 kinds of kernels, 3,000 random calls each | 0 |
+
+- The 7: with `-ec 0` a macroblock that begins behind the end of a damaged slice shows what the bytes behind it say. C reads on in its buffer, the port stops.
+- A damaged file with frame threads is not compared: C itself gives other pictures from run to run.
+
 ## Results of the first filters, the seek program and ffprobe
 
 Compiler and machine as above. `silk test`: 36 in `av_all_gpl`, 38 in `av_native`, 69 in `conformance`, with the same options. FATE: `{'pass': 38}`, native and wasm. The 75 cases of tier `0f` and the ten that came with them
@@ -274,6 +292,15 @@ Wasm in node 22, milliseconds for each picture:
 | RGB, Rice | 62.08 | 64.79 | 78.59 | 1.39 |
 | small, 8 bits, Rice | 11.49 | 11.80 | 12.88 | 1.37 |
 
+H.264 with 1920x1080 pixels, 60 pictures of x264 with about 350 kbit each, one thread. The rows of wasm go through the command line to `framecrc`, and so does C beside them. Other programs used the machine heavily, so take them as rough:
+
+| File | C, gcc | LLVM | Direct | C with `framecrc` | wasm LLVM | wasm Direct | the same, no SIMD |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| CABAC | 18.9 | 17.8 | 19.0 | 18.8 | 26.5 | 30.0 | 32.6 |
+| CAVLC | 14.3 | 13.8 | 17.8 | 13.3 | 20.7 | 26.1 | 25.4 |
+
+The numbers of instructions do not depend on the others: LLVM needs 0.93 and 0.98 of those of gcc, Direct 1.33 and 1.44.
+
 Slice threads, milliseconds of real time for each picture on LLVM. Other programs used the cores as well, so 4 threads can be faster than this:
 
 | File | 1 thread | 2 | 4 |
@@ -314,7 +341,7 @@ Those that belong to one package stand in its `src/lib.silk`. These are of the d
 | `-c copy` of a codec that is not PCM to WAV | written | refused | The header of such a file is not ported. To `framecrc` it is copied, with other packets where C has a parser |
 | Metadata of WAV: a chunk with ID3 | read | ignored | ID3 is not ported |
 | An ID3 tag in front of a FLAC file | its metadata is read | skipped | ID3 is not ported |
-| `ffprobe` of a stream with the private data of H.264, HEVC, VP9, AV1, AC-3 or MPEG-4 | shows it | an error | Their headers are not ported |
+| `ffprobe` of a stream with the private data of HEVC, VP9, AV1, AC-3 or MPEG-4 | shows it | an error | Their headers are not ported |
 | `pad`, `overlay` and `nullsrc` | depends on memory and threads | does not | `packages/filters/video/src/lib.silk` |
 | `aformat` with a sample rate that nothing converts to | 234 | 218 | There is no `aresample`. Both refuse |
 | Graph with several inputs, one of which has no frame behind `-ss` | mostly an empty stream, sometimes 234, from run to run | mostly 234 | Threads: it depends on which input ends first |
