@@ -1,0 +1,815 @@
+/*
+ * Error resilience / concealment
+ * Copyright (c) 2002-2004 Michael Niedermayer <michaelni@gmx.at>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/error_resilience.c and error_resilience.h (FFmpeg 9.1).
+//
+// What differs from C: slices report one after the other, so the count of errors is not atomic, and the pictures that the
+// current one refers to are complete, so nothing waits for them. `mb_index2xy` is computed. The caller sees to `hwaccel`.
+import av_core { Error, noMemory }
+import me_cmp { compareDsp }
+import pixels { row }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+
+/// The macroblock is the first behind a marker for resynchronization.
+pub const VP_START: u8 = 1
+pub const ER_AC_ERROR: u8 = 2
+pub const ER_DC_ERROR: u8 = 4
+pub const ER_MV_ERROR: u8 = 8
+pub const ER_AC_END: u8 = 16
+pub const ER_DC_END: u8 = 32
+pub const ER_MV_END: u8 = 64
+pub const ER_MB_ERROR: u8 = 14
+pub const ER_MB_END: u8 = 112
+
+const INTRA: u32 = 7
+const INTRA_4X4: u32 = 1
+const INTER: u32 = 0x78
+const INTER_16X16: u32 = 8
+const INTER_8X8: u32 = 64
+const FORWARD: u32 = 1 << 12
+const LIST_0: u32 = 3 << 12
+
+const I32_MAX: i32 = 0x7FFFFFFF
+
+const FROZEN: u8 = 8
+const CHANGED: u8 = 4
+const UNCHANGED: u8 = 2
+const LISTED: u8 = 1
+
+/// `MV_DIR_*`: which pictures predict a macroblock.
+pub struct Directions { pub forward: bool, pub backward: bool }
+
+/// One plane of the current picture. C counts bytes here at every bit depth.
+pub struct ErrorPlane<'a> { pub data: &'a mut [u8], pub stride: usize }
+
+/// What the concealment asks a decoder for.
+pub interface Concealable {
+  /// Plane 0, 1 or 2 of the current picture, from its first pixel on. Without elements when the picture has no such plane.
+  fn plane(self: &mut Self, index: usize) -> ErrorPlane
+  /// `decode_mb`: predicts a macroblock without a residual. `fours` says that there is a vector for each block of 8x8, and
+  /// else only the first of each direction counts.
+  fn predict(self: &mut Self, reference: i32, from: Directions, fours: bool, mv: &[2][4][2]i32, mbX: usize, mbY: usize)
+}
+
+/// The sizes and options that stay the same between pictures.
+pub struct ErrorSettings {
+  pub mbWidth: usize,
+  pub mbHeight: usize,
+  pub mbStride: usize,
+  pub b8Stride: usize,
+  /// Motion vectors belong to blocks of 4x4, as in H.264, and not of 8x8.
+  pub h264: bool,
+  /// The codec is MPEG-2, and the height rounded up to 16 is an odd number of macroblocks.
+  pub oddMpeg2: bool,
+  /// `error_concealment` is not 0. C has it, `guessMotion` and `deblock` on by default.
+  pub enabled: bool,
+  /// `FF_EC_GUESS_MVS`.
+  pub guessMotion: bool,
+  /// `FF_EC_DEBLOCK`.
+  pub deblock: bool,
+  /// `FF_EC_FAVOR_INTER`.
+  pub favorInter: bool,
+  /// `AV_EF_EXPLODE`.
+  pub explode: bool,
+  /// The decoder reduces pictures.
+  pub lowres: bool,
+  /// Slices are decoded in threads.
+  pub sliceThreads: bool,
+  pub skipTop: i32,
+  pub skipBottom: i32,
+}
+
+impl ErrorSettings {
+  /// `mb_num`.
+  pub fn total(self: &Self) -> usize { return self.mbWidth * self.mbHeight }
+
+  /// `mb_index2xy`.
+  pub fn position(self: &Self, i: usize) -> usize {
+    if (i == self.total()) return (self.mbHeight - 1) * self.mbStride + self.mbWidth
+    return i % self.mbWidth + i / self.mbWidth * self.mbStride
+  }
+}
+
+pub enum ErrorPictureType { I, P, B, Other }
+
+/// A picture that the current one refers to, with the same size and format. Slices without elements stand for what C has no
+/// pointer to, and without `luma` there is no such picture.
+pub struct ErrorReference<'a> {
+  /// `data[0]`, which has the stride of the current picture.
+  pub luma: &'a [u8],
+  pub height: usize,
+  /// `motion_val[0]` and `ref_index[0]`.
+  pub motion: &'a [[2]i16],
+  pub references: &'a [i8],
+}
+
+impl<'a> ErrorReference<'a> {
+  fn exists(self: &Self) -> bool { return self.luma.len > 0 }
+}
+
+/// `motion_val` and `ref_index[0]` of the current picture. Without elements, the concealment makes its own.
+pub struct ErrorMotion<'a> { pub vectors: [2]&'a mut [[2]i16], pub references: &'a mut [i8]}
+
+/// `cur_pic` and the tables of the decoder.
+pub struct ErrorPicture<'a> {
+  pub kind: ErrorPictureType,
+  /// `mb_type`.
+  pub types: &'a mut [u32],
+  /// `dc_val`.
+  pub dc: [3]&'a mut [i16],
+  /// `mbskip_table` and `mbintra_table`, which may have no elements.
+  pub skipped: &'a mut [u8],
+  pub intra: &'a mut [u8],
+  /// `pp_time` and `pb_time`.
+  pub ppTime: u16,
+  pub pbTime: u16,
+  /// The picture has data slices in partitions.
+  pub partitioned: bool,
+}
+
+/// How many macroblocks had each error. C logs it as "concealing %d DC, %d AC, %d MV errors in %c frame".
+pub struct Concealed { pub dc: i32, pub ac: i32, pub mv: i32 }
+
+fn abs(v: i32) -> i32 { return v < 0 ? -v : v }
+
+fn has(status: u8, flags: u8) -> bool { return (status & flags) != 0 }
+
+/// `filter181` along lines: each number that is not at a border against its two neighbours, of which the one before is as it was.
+fn sharpen(data: &mut [i16], count: usize, along: usize, lines: usize, across: usize) {
+  for (var y: usize = 1; y + 1 < lines; y++) {
+    var before: i32 = data[y * across]
+    for (var x: usize = 1; x + 1 < count; x++) {
+      const at = y * across + x * along
+      const here: i32 = data[at]
+      const sum = here * 8 - before - data[at + along]
+      const most = I32_MAX / 10923 - 32768
+      const least = -(I32_MAX / 10923)
+      const dc = sum < least ? least : sum > most ? most : sum
+      before = here
+      data[at] = @cast<i16>((dc * 10923 + 32768) >> 16)
+    }
+  }
+}
+
+/// `put_dc` for one block of 8x8.
+fn fillDc(p: &mut ErrorPlane, at: usize, dc: i32) {
+  const v = @cast<u8>((dc < 0 ? 0 : dc > 2040 ? 2040 : dc) / 8)
+  for (var y: usize = 0; y < 8; y++) {
+    const line = p.data[at + y * p.stride..][..8]
+    for (var x: usize = 0; x < 8; x++) line[x] = v
+  }
+}
+
+fn blockSum(p: &ErrorPlane, at: usize) -> i16 {
+  var sum = 0
+  for (var y: usize = 0; y < 8; y++) {
+    const line = row(p.data, at + y * p.stride, 8)
+    for (var x: usize = 0; x < 8; x++) sum += line[x]
+  }
+  return @cast<i16>((sum + 4) >> 3)
+}
+
+fn clip(v: i32) -> u8 { return @cast<u8>(v < 0 ? 0 : v > 255 ? 255 : v) }
+
+/// The edges between macroblocks or blocks in `h_block_filter` and `v_block_filter`. `step` goes across the edge.
+fn smoothEdge(data: &mut [u8], at: usize, step: usize, along: usize, before: bool, behind: bool) {
+  for (var i: usize = 0; i < 8; i++) {
+    const o = at + i * along
+    const middle = data[o + 8 * step] - data[o + 7 * step]
+    var d = abs(middle) - ((abs(data[o + 7 * step] - data[o + 6 * step]) + abs(data[o + 9 * step] - data[o + 8 * step]) + 1) >> 1)
+    if (d <= 0) continue
+    if (middle < 0) d = -d
+    if (!(before && behind)) d = d * 16 / 9
+    for (var k: usize = 0; k < 4; k++) {
+      const change = (d * (7 - 2 * @cast<i32>(k))) >> 4
+      if (before) data[o + (7 - k) * step] = clip(data[o + (7 - k) * step] + change)
+      if (behind) data[o + (8 + k) * step] = clip(data[o + (8 + k) * step] - change)
+    }
+  }
+}
+
+/// What a guess of motion vectors works on: two lists of macroblocks, of which the one from `start` on grows, and the states.
+struct Front<'a> {
+  list: &'a mut [usize], start: usize, length: usize, fixed: &'a mut [u8], width: usize, height: usize, stride: usize
+}
+
+impl<'a> Front<'a> {
+  fn put(self: &mut Self, xy: usize) {
+    if (self.fixed[xy] != 0) return
+    self.fixed[xy] = LISTED
+    self.list[self.start + self.length] = xy
+    self.length++
+  }
+
+  /// `add_blocklist` for the four neighbours.
+  fn putAround(self: &mut Self, xy: usize) {
+    const x = xy % self.stride
+    const y = xy / self.stride
+    if (x > 0) self.put(xy - 1)
+    if (y > 0) self.put(xy - self.stride)
+    if (x + 1 < self.width) self.put(xy + 1)
+    if (y + 1 < self.height) self.put(xy + self.stride)
+  }
+}
+
+/// One macroblock of `guess_mv`. Gives its new state, 0 when nothing around it changed, or `LISTED` when nothing is known.
+fn guessOne(
+  s: &ErrorSettings, mv: &mut [2][4][2]i32, target: &mut dyn Concealable, motion: &mut ErrorMotion, fixed: &[u8], xy: usize, height: usize,
+  pass: usize, step: usize, stride: usize
+) -> u8 {
+  const own = motion.vectors[0]
+  const x = xy % s.mbStride
+  const y = xy / s.mbStride
+  const at = (x + y * stride) * step
+  const inside: [4]bool = { x > 0, x + 1 < s.mbWidth, y > 0, y + 1 < height }
+  const around: [4]usize = { xy - 1, xy + 1, xy - s.mbStride, xy + s.mbStride }
+  const theirs: [4]usize = { at - step, at + step, at - stride * step, at + stride * step }
+  var states: u8 = 0
+  for (var j: usize = 0; j < 4; j++) {
+    if (inside[j]) states |= fixed[around[j]]
+  }
+  if (!has(states, CHANGED) && pass > 1) return 0
+
+  var guesses: [8][2]i32 = {}
+  var refs: [8]i32 = {}
+  var isKnown: [4]bool = {}
+  var count: usize = 0
+  for (var j: usize = 0; j < 4; j++) {
+    isKnown[j] = inside[j] && fixed[around[j]] > 1
+    if (!isKnown[j]) continue
+    const v = own[theirs[j]]
+    guesses[count] = { v[0], v[1] }
+    refs[count] = motion.references[4 * around[j]]
+    count++
+  }
+  if (count == 0) return LISTED
+  var isSame = count > 1
+  for (var j: usize = 1; j < count; j++) isSame = isSame && refs[j] == refs[j - 1]
+  if (isSame) {
+    const n = @cast<i32>(count)
+    for (var c: usize = 0; c < 3; c++) {
+      var sum = 0
+      var most = count > 2 ? -99999 : 0
+      var least = count > 2 ? 99999 : 0
+      for (var j: usize = 0; j < count; j++) {
+        const v = c < 2 ? guesses[j][c] : refs[j]
+        sum += v
+        if (v > most) most = v
+        if (v < least) least = v
+      }
+      const middle = count == 4 ? (sum - most - least) / 2 : sum - most - least
+      if (c < 2) {
+        guesses[count][c] = sum / n
+        guesses[count + 1][c] = middle
+      } else {
+        refs[count] = sum / n
+        refs[count + 1] = middle
+      }
+    }
+    count += 2
+  }
+  // Zero, and what the macroblock has.
+  guesses[count] = { 0, 0 }
+  refs[count] = 0
+  count++
+  const old = own[at]
+  guesses[count] = { old[0], old[1] }
+  refs[count] = motion.references[4 * xy]
+  count++
+
+  var best: usize = 0
+  var least = 1 << 30
+  for (var j: usize = 0; j < count; j++) {
+    mv[0][0] = guesses[j]
+    own[at] = { @cast<i16>(guesses[j][0]), @cast<i16>(guesses[j][1]) }
+    if (refs[j] < 0) continue
+    target.predict(refs[j], { true, false }, false, mv, x, y)
+    const p = target.plane(0)
+    const o = x * 16 + y * 16 * p.stride
+    var score = 0
+    for (var k: usize = 0; k < 16; k++) {
+      if (isKnown[0]) score += abs(p.data[o + k * p.stride - 1] - p.data[o + k * p.stride])
+      if (isKnown[1]) score += abs(p.data[o + k * p.stride + 15] - p.data[o + k * p.stride + 16])
+      if (isKnown[2]) score += abs(p.data[o + k - p.stride] - p.data[o + k])
+      if (isKnown[3]) score += abs(p.data[o + k + p.stride * 15] - p.data[o + k + p.stride * 16])
+    }
+    if (score <= least) {
+      least = score
+      best = j
+    }
+  }
+  const v = guesses[best]
+  mv[0][0] = v
+  for (var i: usize = 0; i < step; i++) {
+    for (var j: usize = 0; j < step; j++) own[at + i + j * stride] = { @cast<i16>(v[0]), @cast<i16>(v[1]) }
+  }
+  target.predict(refs[best], { true, false }, false, mv, x, y)
+  return v[0] != old[0] || v[1] != old[1] ? CHANGED : UNCHANGED
+}
+
+/// `ERContext`.
+pub owned struct ErrorConcealment {
+  pub settings: ErrorSettings,
+  /// `error_status_table`.
+  pub status: Vec<u8>,
+  /// `error_occurred`, which C sets from outside as well.
+  pub occurred: bool,
+  /// `error_count`: 0 when every macroblock is complete.
+  pub count: i32,
+  _checksEnds: bool,
+  _mv: [2][4][2]i32,
+  _lists: Vec<usize>,
+  _fixed: Vec<u8>,
+  _colors: Vec<[4]i16>,
+  _distances: Vec<[4]u32>,
+}
+
+impl ErrorConcealment {
+  /// `ff_er_init`.
+  pub fn init(a: AllocRef, settings: ErrorSettings) -> Result<Self, Error> {
+    const all = settings.mbStride * settings.mbHeight
+    var e: Self = {
+      settings, Vec<u8>.new(a), false, 0, false, {}, Vec<usize>.new(a), Vec<u8>.new(a), Vec<[4]i16>.new(a),
+      Vec<[4]u32>.new(a)
+    }
+    _ = try (e.status.pushRepeated(0, all) |> Result.mapErr(noMemory))
+    _ = try (e._fixed.pushRepeated(0, all) |> Result.mapErr(noMemory))
+    _ = try (e._lists.pushRepeated(0, 2 * all) |> Result.mapErr(noMemory))
+    return .Ok(move e)
+  }
+
+  /// `ff_er_frame_start`. `known` says that the picture is set already and is not a field, which `addSlice` needs to look at the
+  /// slice before.
+  pub fn start(self: &mut Self, known: bool) {
+    self._checksEnds = known
+    if (!self.settings.enabled) return
+    const status = self.status.asMutSlice()
+    for (var i: usize = 0; i < status.len; i++) status[i] = ER_MB_ERROR | VP_START | ER_MB_END
+    self.count = 3 * @cast<i32>(self.settings.total())
+    self.occurred = false
+  }
+
+  /// `ff_er_add_slice`: the macroblocks from the first to in front of the last have what `flags` says. The coordinates may be
+  /// outside of the picture.
+  pub fn addSlice(self: &mut Self, startX: i32, startY: i32, endX: i32, endY: i32, flags: u8) {
+    const s = self.settings
+    const total: i32 = @cast<i32>(s.total())
+    const width: i32 = @cast<i32>(s.mbWidth)
+    const start = startX + startY * width
+    const end = endX + endY * width
+    const first = start < 0 ? 0 : start > total - 1 ? total - 1 : start
+    const last = end < 0 ? 0 : end > total ? total : end
+    const from = s.position(@cast<usize>(first))
+    const to = s.position(@cast<usize>(last))
+    if (first > last || from > to || !s.enabled) return
+    const status = self.status.asMutSlice()
+    var mask = ~VP_START
+    const groups: [3]u8 = { ER_AC_ERROR | ER_AC_END, ER_DC_ERROR | ER_DC_END, ER_MV_ERROR | ER_MV_END }
+    for (var i: usize = 0; i < 3; i++) {
+      if (!has(flags, groups[i])) continue
+      mask &= ~groups[i]
+      self.count += first - last - 1
+    }
+    if (has(flags, ER_MB_ERROR)) {
+      self.occurred = true
+      self.count = I32_MAX
+    }
+    for (var i = from; i < to; i++) status[i] &= mask
+    if (last == total) self.count = I32_MAX
+    else status[to] = status[to] & mask | flags
+    status[from] |= VP_START
+    if (from > 0 && !s.sliceThreads && self._checksEnds && s.skipTop * width < first) {
+      if ((status[s.position(@cast<usize>(first - 1))] & ~VP_START) != ER_MB_END) {
+        self.occurred = true
+        self.count = I32_MAX
+      }
+    }
+  }
+
+  /// `ff_er_frame_end`: conceals what is missing. `.None` when nothing is, or when it cannot be concealed; else C adds
+  /// `FF_DECODE_ERROR_CONCEALMENT_ACTIVE` to the frame. A reference with another size or format counts as none, and so does
+  /// one without pixels. Do not call this for a field.
+  pub fn finish(
+    self: &mut Self, target: &mut dyn Concealable, picture: &mut ErrorPicture, motion: &mut ErrorMotion, last: ErrorReference,
+    next: ErrorReference
+  ) -> Result<Option<Concealed>, Error> {
+    const s = self.settings
+    const width: i32 = @cast<i32>(s.mbWidth)
+    if (!s.enabled || self.count == 0 || s.lowres || self.count == 3 * width * (s.skipTop + s.skipBottom)) return .Ok(.None)
+    if (s.oddMpeg2 && self.count == 3 * width * (s.skipTop + s.skipBottom + 1)) {
+      const line = row(self.status.asSlice(), (s.mbHeight - 1) * s.mbStride, s.mbWidth)
+      var missing = true
+      for (var x: usize = 0; x < line.len; x++) missing = missing && line[x] == 0x7F
+      if (missing) return .Ok(.None)
+    }
+    if (motion.vectors[0].len > 0 && motion.references.len > 0) return self.conceal(target, picture, motion, &last, &next)
+    const a = self.status.allocator()
+    const size = s.h264 ? 16 * s.total() : s.b8Stride * 2 * s.mbHeight
+    // TODO(silk const_array_argument): this need not be a variable.
+    var none: [2]i16 = {}
+    var forward = Vec<[2]i16>.new(a)
+    var backward = Vec<[2]i16>.new(a)
+    var references = Vec<i8>.new(a)
+    _ = try (forward.pushRepeated(none, size) |> Result.mapErr(noMemory))
+    _ = try (backward.pushRepeated(none, size) |> Result.mapErr(noMemory))
+    _ = try (references.pushRepeated(0, 4 * s.mbStride * s.mbHeight) |> Result.mapErr(noMemory))
+    var own: ErrorMotion = { { forward.asMutSlice(), backward.asMutSlice() }, references.asMutSlice() }
+    return self.conceal(target, picture, &mut own, &last, &next)
+  }
+
+  /// `finish` when something is missing and the picture has motion vectors.
+  fn conceal(
+    self: &mut Self, target: &mut dyn Concealable, picture: &mut ErrorPicture, motion: &mut ErrorMotion, last: &ErrorReference, next: &ErrorReference
+  ) -> Result<Option<Concealed>, Error> {
+    const s = self.settings
+    self.spread(picture)
+    var found: Concealed = { 0, 0, 0 }
+    const status = self.status.asSlice()
+    for (var i: usize = 0; i < s.total(); i++) {
+      const error = status[s.position(i)]
+      if (has(error, ER_DC_ERROR)) found.dc++
+      if (has(error, ER_AC_ERROR)) found.ac++
+      if (has(error, ER_MV_ERROR)) found.mv++
+    }
+    const guess: u32 = self.isIntraLikely(target, picture, last) ? INTRA_4X4 : INTER_16X16 | (s.h264 ? LIST_0 : FORWARD)
+    const alone = !last.exists() && !next.exists()
+    for (var i: usize = 0; i < s.total(); i++) {
+      const xy = s.position(i)
+      if (has(status[xy], ER_DC_ERROR) && has(status[xy], ER_MV_ERROR)) picture.types[xy] = guess
+      if (alone && (picture.types[xy] & INTRA) == 0) picture.types[xy] = INTRA_4X4
+    }
+    const isB = match (picture.kind){
+      .B => true,
+      _ => false,
+    }
+    self.predictKnown(target, picture, motion, last.exists())
+    if (isB) self.predictDirect(target, picture, last.exists(), next)
+    else self.guessMotion(target, picture, motion, last, next)
+    try self.concealPixels(target, picture, motion)
+    for (var i: usize = 0; i < s.total(); i++) {
+      const xy = s.position(i)
+      if (picture.skipped.len > 0 && !isB && has(self.status.asSlice()[xy], ER_MB_ERROR)) picture.skipped[xy] = 0
+      if (picture.intra.len > 0) picture.intra[xy] = 1
+    }
+    self._checksEnds = false
+    return .Ok(.Some(found))
+  }
+
+  /// Spreads errors to the macroblocks around them that may be damaged too.
+  fn spread(self: &mut Self, picture: &ErrorPicture) {
+    const s = self.settings
+    const total = s.total()
+    const status = self.status.asMutSlice()
+    // Slices that end without a marker.
+    for (var kind: u32 = 1; kind <= 3; kind++) {
+      var ends = false
+      for (var i = total; i > 0; i--) {
+        const xy = s.position(i - 1)
+        const error = status[xy]
+        if (has(error, @cast<u8>(9 << kind))) ends = true
+        if (!ends) status[xy] |= @cast<u8>(1 << kind)
+        if (has(error, VP_START)) ends = false
+      }
+    }
+    if (picture.partitioned) {
+      var ends = false
+      for (var i = total; i > 0; i--) {
+        const xy = s.position(i - 1)
+        const error = status[xy]
+        if (has(error, ER_AC_END)) ends = false
+        if (has(error, ER_MV_END | ER_DC_END | ER_AC_ERROR)) ends = true
+        if (!ends) status[xy] |= ER_AC_ERROR
+        if (has(error, VP_START)) ends = false
+      }
+    }
+    if (s.explode) {
+      const nothing = VP_START | ER_MB_ERROR | ER_MB_END
+      var ends = true
+      for (var i = total; i >= s.mbWidth + 102; i--) {
+        const xy = s.position(i - 2)
+        const error = status[xy]
+        if (has(error, VP_START)) ends = true
+        if (status[s.position(i - 1)] == nothing && error != nothing && has(error, ER_MB_END)) ends = false
+        if (!ends) status[xy] |= ER_MB_ERROR
+      }
+    }
+    // The macroblocks in front of an error.
+    var distance = 9999999
+    for (var kind: u32 = 1; kind <= 3; kind++) {
+      const reach = !picture.partitioned ? 50 : 100
+      for (var i = total; i > 0; i--) {
+        const xy = s.position(i - 1)
+        const error = status[xy]
+        if (picture.skipped.len == 0 || picture.skipped[xy] == 0) distance++
+        if (has(error, @cast<u8>(1 << kind))) distance = 0
+        if (distance < reach) status[xy] |= @cast<u8>(1 << kind)
+        if (has(error, VP_START)) distance = 9999999
+      }
+    }
+    // Those behind it.
+    var error: u8 = 0
+    for (var i: usize = 0; i < total; i++) {
+      const xy = s.position(i)
+      if (has(status[xy], VP_START)) error = status[xy] & ER_MB_ERROR
+      else {
+        error |= status[xy] & ER_MB_ERROR
+        status[xy] |= error
+      }
+      if (!picture.partitioned && has(status[xy], ER_MB_ERROR)) status[xy] |= ER_MB_ERROR
+    }
+  }
+
+  /// `is_intra_more_likely`.
+  fn isIntraLikely(self: &Self, target: &mut dyn Concealable, picture: &ErrorPicture, last: &ErrorReference) -> bool {
+    const s = &self.settings
+    const status = self.status.asSlice()
+    if (!last.exists()) return true
+    if (s.favorInter) return false
+    var whole = 0
+    for (var i: usize = 0; i < s.total(); i++) {
+      const error = status[s.position(i)]
+      if (!(has(error, ER_DC_ERROR) && has(error, ER_MV_ERROR))) whole++
+    }
+    if (whole < 5) return false
+    const every = whole / 50 > 1 ? whole / 50 : 1
+    const isI = match (picture.kind){
+      .I => true,
+      _ => false,
+    }
+    const sad = compareDsp().sad[0]
+    const now = target.plane(0)
+    var likely = 0
+    var n = 0
+    for (var y: usize = 0; y + 1 < s.mbHeight; y++) {
+      for (var x: usize = 0; x < s.mbWidth; x++) {
+        const xy = x + y * s.mbStride
+        if (has(status[xy], ER_DC_ERROR) && has(status[xy], ER_MV_ERROR)) continue
+        n++
+        if (n % every != 0) continue
+        if (isI) {
+          const at = x * 16 + y * 16 * now.stride
+          likely += sad(last.luma, at, now.data, at, @cast<isize>(now.stride), 16)
+          likely -= sad(last.luma, at, last.luma, at + now.stride * 16, @cast<isize>(now.stride), 16)
+        } else likely += (picture.types[xy] & INTRA) != 0 ? 1 : -1
+      }
+    }
+    return likely > 0
+  }
+
+  /// Macroblocks with a motion vector but without coefficients.
+  fn predictKnown(self: &mut Self, target: &mut dyn Concealable, picture: &ErrorPicture, motion: &ErrorMotion, forward: bool) {
+    const s = self.settings
+    const vectors: &[[2]i16] = motion.vectors[forward ? 0 : 1]
+    for (var y: usize = 0; y < s.mbHeight; y++) {
+      for (var x: usize = 0; x < s.mbWidth; x++) {
+        const xy = x + y * s.mbStride
+        const error = self.status.asSlice()[xy]
+        if ((picture.types[xy] & INTRA) != 0 || has(error, ER_MV_ERROR) || !has(error, ER_AC_ERROR)) continue
+        const fours = (picture.types[xy] & INTER_8X8) != 0
+        const at = x * 2 + y * 2 * s.b8Stride
+        for (var j: usize = 0; j < (fours ? 4 : 1); j++) {
+          const v = vectors[at + (j & 1) + (j >> 1) * s.b8Stride]
+          self._mv[0][j] = { v[0], v[1] }
+        }
+        target.predict(0, { forward, !forward }, fours, &self._mv, x, y)
+      }
+    }
+  }
+
+  /// The other macroblocks of a B picture: between the references, or in proportion to the motion of the next one.
+  fn predictDirect(
+    self: &mut Self, target: &mut dyn Concealable, picture: &ErrorPicture, forward: bool, next: &ErrorReference
+  ) {
+    const s = self.settings
+    for (var y: usize = 0; y < s.mbHeight; y++) {
+      for (var x: usize = 0; x < s.mbWidth; x++) {
+        const xy = x + y * s.mbStride
+        const error = self.status.asSlice()[xy]
+        if ((picture.types[xy] & INTRA) != 0 || !has(error, ER_MV_ERROR) || !has(error, ER_AC_ERROR)) continue
+        self._mv[0][0] = { 0, 0 }
+        self._mv[1][0] = { 0, 0 }
+        if (picture.ppTime != 0 && next.motion.len > 0) {
+          const pp: i32 = picture.ppTime
+          const pb: i32 = picture.pbTime
+          const v = next.motion[x * 2 + y * 2 * s.b8Stride]
+          self._mv[0][0] = { v[0] * pb / pp, v[1] * pb / pp }
+          self._mv[1][0] = { v[0] * (pb - pp) / pp, v[1] * (pb - pp) / pp }
+        }
+        target.predict(0, { forward, next.exists() }, false, &self._mv, x, y)
+      }
+    }
+  }
+
+  /// `guess_mv`: from the macroblocks that are there outwards, the vector among those of the neighbours, their mean, their
+  /// median, zero and the old one that fits best to the pixels around.
+  fn guessMotion(
+    self: &mut Self, target: &mut dyn Concealable, picture: &mut ErrorPicture, motion: &mut ErrorMotion, last: &ErrorReference,
+    next: &ErrorReference
+  ) {
+    const s = self.settings
+    const step: usize = s.h264 ? 4 : 2
+    const stride = s.h264 ? s.mbWidth * 4 : s.b8Stride
+    var height = s.mbHeight
+    if (last.exists() && (last.height + 15) >> 4 < height) height = (last.height + 15) >> 4
+    if (next.exists() && (next.height + 15) >> 4 < height) height = (next.height + 15) >> 4
+    const status = self.status.asSlice()
+    const fixed = self._fixed.asMutSlice()
+    const own = motion.vectors[0]
+    var known: usize = 0
+    for (var i: usize = 0; i < s.mbWidth * height; i++) {
+      const xy = s.position(i)
+      const whole = (picture.types[xy] & INTRA) != 0 || !has(status[xy], ER_MV_ERROR)
+      fixed[xy] = whole ? FROZEN : 0
+      if (whole) known++
+      else if (last.exists() && last.motion.len > 0) {
+        const at = (xy % s.mbStride + xy / s.mbStride * stride) * step
+        own[at] = last.motion[at]
+        motion.references[4 * xy] = last.references[4 * xy]
+      }
+    }
+    if (!s.guessMotion || known <= (s.mbWidth > height ? s.mbWidth : height) / 2) {
+      for (var y: usize = 0; y < height; y++) {
+        for (var x: usize = 0; x < s.mbWidth; x++) {
+          const xy = x + y * s.mbStride
+          if ((picture.types[xy] & INTRA) != 0 || !has(status[xy], ER_MV_ERROR)) continue
+          self._mv[0][0] = { 0, 0 }
+          target.predict(0, { last.exists(), !last.exists() }, false, &self._mv, x, y)
+        }
+      }
+      return
+    }
+    var front: Front = { self._lists.asMutSlice(), 0, 0, fixed, s.mbWidth, height, s.mbStride }
+    for (var y: usize = 0; y < height; y++) {
+      for (var x: usize = 0; x < s.mbWidth; x++) {
+        if (front.fixed[x + y * s.mbStride] == FROZEN) front.putAround(x + y * s.mbStride)
+      }
+    }
+    while (true) {
+      const start = front.start
+      const length = front.length
+      var isDone = true
+      var changes = true
+      for (var pass: usize = 0; (changes || pass < 2) && pass < 10; pass++) {
+        changes = false
+        for (var i: usize = 0; i < length; i++) {
+          const xy = front.list[start + i]
+          if (((xy % s.mbStride ^ xy / s.mbStride ^ pass) & 1) != 0) continue
+          const state = guessOne(&s, &mut self._mv, target, motion, front.fixed, xy, height, pass, step, stride)
+          if (state == 0) continue
+          isDone = false
+          if (state == LISTED) continue
+          front.fixed[xy] = state
+          if (state == CHANGED) changes = true
+        }
+      }
+      if (isDone) return
+      front.start = start == 0 ? s.mbStride * s.mbHeight : 0
+      front.length = 0
+      for (var i: usize = 0; i < length; i++) {
+        const xy = front.list[start + i]
+        if (!has(front.fixed[xy], CHANGED | UNCHANGED | FROZEN)) continue
+        front.fixed[xy] = FROZEN
+        front.putAround(xy)
+      }
+    }
+  }
+
+  /// Intra macroblocks get the mean values of what is around them, and then the edges are smoothed.
+  fn concealPixels(self: &mut Self, target: &mut dyn Concealable, picture: &mut ErrorPicture, motion: &ErrorMotion) -> Result<void, Error> {
+    const s = self.settings
+    const hasChroma = target.plane(2).data.len > 0
+    for (var i: usize = 0; i < (hasChroma ? 3 : 1); i++) {
+      const p = target.plane(i)
+      const blocks: usize = i == 0 ? 2 : 1
+      const stride = i == 0 ? s.b8Stride : s.mbStride
+      for (var y: usize = 0; y < s.mbHeight * blocks; y++) {
+        for (var x: usize = 0; x < s.mbWidth * blocks; x++) {
+          const isIntra = (picture.types[x / blocks + y / blocks * s.mbStride] & INTRA) != 0
+          if (!(isIntra && picture.partitioned)) picture.dc[i][x + y * stride] = blockSum(&p, x * 8 + y * 8 * p.stride)
+        }
+      }
+    }
+    try self.guessDc(picture, 0, s.mbWidth * 2, s.mbHeight * 2, s.b8Stride)
+    try self.guessDc(picture, 1, s.mbWidth, s.mbHeight, s.mbStride)
+    try self.guessDc(picture, 2, s.mbWidth, s.mbHeight, s.mbStride)
+    sharpen(picture.dc[0], s.mbWidth * 2, 1, s.mbHeight * 2, s.b8Stride)
+    sharpen(picture.dc[0], s.mbHeight * 2, s.b8Stride, s.mbWidth * 2, 1)
+    for (var i: usize = 0; i < (hasChroma ? 3 : 1); i++) {
+      var p = target.plane(i)
+      const blocks: usize = i == 0 ? 2 : 1
+      const stride = i == 0 ? s.b8Stride : s.mbStride
+      for (var y: usize = 0; y < s.mbHeight * blocks; y++) {
+        for (var x: usize = 0; x < s.mbWidth * blocks; x++) {
+          const xy = x / blocks + y / blocks * s.mbStride
+          if ((picture.types[xy] & INTER) != 0 || !has(self.status.asSlice()[xy], ER_AC_ERROR)) continue
+          fillDc(&mut p, x * 8 + y * 8 * p.stride, picture.dc[i][x + y * stride])
+        }
+      }
+      if (!s.deblock) continue
+      self.smooth(&mut p, picture, motion, blocks, false)
+      self.smooth(&mut p, picture, motion, blocks, true)
+    }
+    return .Ok()
+  }
+
+  /// `guess_dc`: for each block of a macroblock without coefficients the mean of the nearest ones to four sides.
+  fn guessDc(self: &mut Self, picture: &mut ErrorPicture, plane: usize, w: usize, h: usize, stride: usize) -> Result<void, Error> {
+    const s = self.settings
+    const dc = picture.dc[plane]
+    const shift = plane == 0 ? 1 : 0
+    if (self._colors.len() < w * h) {
+      // TODO(silk const_array_argument): these need not be variables.
+      var noColors: [4]i16 = {}
+      var noDistances: [4]u32 = {}
+      _ = try (self._colors.pushRepeated(noColors, w * h - self._colors.len()) |> Result.mapErr(noMemory))
+      _ = try (self._distances.pushRepeated(noDistances, w * h - self._distances.len()) |> Result.mapErr(noMemory))
+    }
+    const colors = self._colors.asMutSlice()
+    const distances = self._distances.asMutSlice()
+    const status = self.status.asSlice()
+    // To the right, to the left, down and up.
+    for (var side: usize = 0; side < 4; side++) {
+      const isRow = side < 2
+      const count = isRow ? w : h
+      for (var line: usize = 0; line < (isRow ? h : w); line++) {
+        var color: i16 = 1024
+        var distance: u32 = 9999
+        for (var i: usize = 0; i < count; i++) {
+          const k = side % 2 == 0 ? i : count - 1 - i
+          const x = isRow ? k : line
+          const y = isRow ? line : k
+          const xy = (x >> shift) + (y >> shift) * s.mbStride
+          if ((picture.types[xy] & INTRA) == 0 || !has(status[xy], ER_DC_ERROR)) {
+            color = dc[x + y * stride]
+            distance = 0
+          } else if (distance != 9999) distance++
+          colors[x + y * w][side] = color
+          distances[x + y * w][side] = distance
+        }
+      }
+    }
+    for (var y: usize = 0; y < h; y++) {
+      for (var x: usize = 0; x < w; x++) {
+        const xy = (x >> shift) + (y >> shift) * s.mbStride
+        if ((picture.types[xy] & INTER) != 0 || !has(status[xy], ER_DC_ERROR)) continue
+        var guess: i64 = 0
+        var weights: i64 = 0
+        for (var j: usize = 0; j < 4; j++) {
+          const d = distances[x + y * w][j]
+          const weight: i64 = (1u32 << 28) / (d > 1 ? d : 1)
+          guess += weight * colors[x + y * w][j]
+          weights += weight
+        }
+        dc[x + y * stride] = @cast<i16>((guess + weights / 2) / weights)
+      }
+    }
+    return .Ok()
+  }
+
+  /// `h_block_filter` for the edges that go down, and `v_block_filter` for the others.
+  fn smooth(self: &Self, p: &mut ErrorPlane, picture: &ErrorPicture, motion: &ErrorMotion, blocks: usize, isVertical: bool) {
+    const s = &self.settings
+    const status = self.status.asSlice()
+    const shift: usize = blocks - 1
+    const step: usize = s.h264 ? 4 >> shift : 2 >> shift
+    const stride = (s.h264 ? s.mbWidth * 4 : s.b8Stride) * step
+    const vectors: &[[2]i16] = motion.vectors[0]
+    const right: usize = isVertical ? 0 : 1
+    const down = 1 - right
+    for (var y: usize = 0; y + down < s.mbHeight * blocks; y++) {
+      for (var x: usize = 0; x + right < s.mbWidth * blocks; x++) {
+        const here = (x >> shift) + (y >> shift) * s.mbStride
+        const there = ((x + right) >> shift) + ((y + down) >> shift) * s.mbStride
+        const before = has(status[here], ER_MB_ERROR)
+        const behind = has(status[there], ER_MB_ERROR)
+        if (!before && !behind) continue
+        const v = vectors[y * stride + x * step]
+        const w = vectors[(y + down) * stride + (x + right) * step]
+        // C adds the second pair.
+        if (((picture.types[here] | picture.types[there]) & INTRA) == 0 && abs(v[0] - w[0]) + abs(v[1] + w[1]) < 2) continue
+        const at = x * 8 + y * 8 * p.stride
+        if (isVertical) smoothEdge(p.data, at, p.stride, 1, before, behind)
+        else smoothEdge(p.data, at, 1, p.stride, before, behind)
+      }
+    }
+  }
+}
