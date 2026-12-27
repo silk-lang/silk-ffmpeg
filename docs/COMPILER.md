@@ -36,6 +36,7 @@ milestone of [ROADMAP.md](ROADMAP.md) cannot do without, then speed, then comfor
 | Name | What happens | Kind | In the port |
 | - | - | - | - |
 | `wasm_stale_array` | Direct wasm at `-O3`: an array that starts as zeros has what an earlier call left on the stack | **wrong code** | `lsp.silk` of `av_dsp` does not read that element. The most urgent of these |
+| `wasm_llvm_stack` | A wasm module of LLVM has a stack of 64 KiB, Direct gives 1 MiB. What needs more writes over constants without a trap | **wrong code** | The decoder of `av_h264` keeps large values on the heap (`Boxed`) and needs 47 KiB with the whole program |
 | `u128_wasm` | 128-bit multiplication and division do not link on wasm with LLVM. Direct has them | missing | `rescale` in `av_core` has the loop of FFmpeg |
 | `unused_module` | A module of a library of which a program uses nothing is not looked at, so `silk build` and `silk test` succeed with errors in it | tools | `tools/facades.py` compiles what each facade exports |
 | `generic_import` | A generic method that uses a name without importing it compiles when its caller imports that name | wrong, silent | none |
