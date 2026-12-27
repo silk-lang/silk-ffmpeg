@@ -1,0 +1,426 @@
+/*
+ * Matroska file demuxer
+ * Copyright (c) 2003-2008 The FFmpeg Project
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of the reader of EBML of libavformat/matroskadec.c (FFmpeg 9.1).
+//! An element is an id, a size and its content. A table says which elements are allowed inside of one, what their content is and where it
+//! goes. After an error the next element on the level of clusters is looked for from the last place that was fine.
+import av_core { Buffer, Error, log2, Reader, signExtend }
+import data { Binary, Data, Text }
+import ids {
+  ID_ATTACHMENTS, ID_CHAPTERS, ID_CLUSTER, ID_CRC32, ID_CUES, ID_INFO, ID_SEEKHEAD, ID_SEGMENT, ID_TAGS, ID_TRACKENTRY, ID_TRACKS, ID_VOID
+}
+import syntax { elementsOf, Kind, Level, parentOf, Syntax }
+import std.mem.allocator { SyncAllocRef }
+import std.num { f32FromBits, f64FromBits }
+
+/// `EBML_UNKNOWN_LENGTH`.
+pub const UNKNOWN: u64 = ~0u64
+/// `EBML_MAX_DEPTH`.
+const MOST_LEVELS: u32 = 16
+/// `SKIP_THRESHOLD` and `UNKNOWN_EQUIV`.
+const MOST_SKIPPED: i64 = 1024 * 1024
+const UNKNOWN_COST: i64 = 50 * 1024
+/// `AVERROR(EIO)`: the file ends inside of an element.
+pub const CUT: Error = .Io(5)
+
+/// What `ebml_parse` returns when nothing is wrong: 0, 1 and `LEVEL_ENDED`.
+pub enum Step { More, Stop, LevelEnd }
+
+/// `MatroskaLevel`.
+[[zeroable]]
+pub struct Range { pub start: u64, pub length: u64 }
+
+/// `MatroskaLevel1Element`.
+[[zeroable]]
+pub struct Section { pub position: i64, pub id: u32, pub isParsed: bool }
+
+/// The part of `MatroskaDemuxContext` that reads elements.
+pub owned struct Elements {
+  pub data: Data,
+  pub levels: [16]Range,
+  pub levelCount: u32,
+  /// The id of an element that was read already, or 0.
+  pub id: u32,
+  pub resync: i64,
+  pub unknownCount: u32,
+  pub segmentStart: i64,
+  pub sections: [64]Section,
+  pub sectionCount: u32,
+  /// 1 when the index was not looked for yet, 0 when it was read, and -1 when it is broken: `cues_parsing_deferred`.
+  pub cues: i32,
+  pub isDone: bool,
+  pub isLive: bool,
+  pub mostTracks: u32,
+}
+
+/// `ebml_read_num`: a number whose first bits say how many bytes it has.
+[[zeroable]]
+pub struct Number { pub value: u64, pub size: u32 }
+
+/// The reason why a read got less than it wanted.
+fn ending(io: &Reader, usual: Error) -> Error {
+  return match io.check() { .Err(e) => e, .Ok(_) => usual, }
+}
+
+pub fn readNumber(io: &mut Reader, most: u32, isEndFine: bool) -> Result<Number, Error> {
+  const first: u64 = io.byte()
+  if (io.isEnd()) return .Err(ending(io, isEndFine ? .EndOfFile : CUT))
+  if (first == 0) return .Err(.InvalidData)
+  const top = log2(@cast<u32>(first))
+  const size = 8 - top
+  if (size > most) return .Err(.InvalidData)
+  var v = first ^ (1u64 << top)
+  for (var n: u32 = 1; n < size; n++) v = v << 8 | io.byte()
+  if (io.isEnd()) return .Err(ending(io, CUT))
+  return .Ok({ v, size })
+}
+
+/// `ebml_read_length`.
+fn readLength(io: &mut Reader) -> Result<Number, Error> {
+  var n = try readNumber(io, 8, false)
+  if (n.value + 1 == 1u64 << (7 * n.size)) n.value = UNKNOWN
+  return .Ok(n)
+}
+
+fn find(l: Level, id: u32) -> Option<&'static Syntax> {
+  const all = elementsOf(l)
+  for (var i: usize = 0; i < all.len; i++) if (all[i].id == id) return .Some(&all[i])
+  return .None
+}
+
+/// The number of bytes of an id.
+fn idSize(id: u32) -> i64 { return (log2(id) + 7) / 8 }
+
+/// `is_ebml_id_valid`: the highest bit of an id says how many bytes it has.
+fn isId(id: u32) -> bool {
+  const bits = log2(id)
+  return id != 0 && (bits + 7) / 8 == 8 - bits % 8
+}
+
+/// The largest size of an element of this kind: `max_lengths`.
+fn mostBytes(k: Kind) -> u64 {
+  return match k {
+    .Nothing => UNKNOWN - 1, .Uint | .Sint | .Float => 8u64, .Text => 0x1000000u64, .Binary => 0x10000000u64, _ => UNKNOWN,
+  }
+}
+
+/// `avio_skip` behind `ffio_limit`: false when the file ends before. As in C no element with 2 GB or more can be skipped.
+fn skipAll(io: &mut Reader, length: u64) -> bool {
+  if (length > 0x7FFFFFFF) return false
+  if let .Some(size) = io.size() {
+    const at = io.position()
+    if (length > 1 && at <= size && size - at < length) return false
+  }
+  io.skip(length - 1)
+  _ = io.byte()
+  return true
+}
+
+impl Elements {
+  pub fn new(a: SyncAllocRef, mostTracks: u32) -> Self {
+    return {
+      .data = Data.new(a), .levels = {}, .levelCount = 0, .id = 0, .resync = 0, .unknownCount = 0, .segmentStart = 0, .sections = {},
+      .sectionCount = 0, .cues = 1, .isDone = false, .isLive = false, .mostTracks = mostTracks,
+    }
+  }
+
+  /// `matroska_reset_status`: the next element is one on the level of clusters. `position` is where it is, or -1 for here, and `id` its id
+  /// when that was read already.
+  pub fn reset(self: &mut Self, io: &mut Reader, id: u32, position: i64) {
+    var at = position
+    if (position >= 0) io.seek(@cast<u64>(position))
+    else at = @cast<i64>(io.position())
+    self.id = id
+    self.levelCount = 1
+    self.unknownCount = 0
+    self.resync = at
+    if (id != 0) self.resync -= idSize(id)
+  }
+
+  /// `matroska_resync`: goes to the next element on the level of clusters behind `last`.
+  pub fn synchronize(self: &mut Self, io: &mut Reader, last: i64) -> Result<void, Error> {
+    if (last < @cast<i64>(io.position())) {
+      // An input that cannot go back starts at the earliest place that is still there.
+      const oldest = io.isSeekable() ? 0u64 : io.oldest()
+      const wanted = @cast<u64>(last + 1)
+      io.seek(wanted < oldest ? oldest : wanted)
+    }
+    var id = io.be32()
+    while (!io.isEnd()) {
+      if (id == ID_INFO || id == ID_TRACKS || id == ID_CUES || id == ID_TAGS || id == ID_SEEKHEAD || id == ID_ATTACHMENTS || id == ID_CLUSTER
+        || id == ID_CHAPTERS) {
+        self.reset(io, id, -1)
+        // Something is wrong with the file, so its size may be, too.
+        self.levels[0].length = UNKNOWN
+        return .Ok()
+      }
+      id = id << 8 | io.byte()
+    }
+    self.isDone = true
+    return .Err(ending(io, .EndOfFile))
+  }
+
+  /// `matroska_find_level1_elem`: the place where it is written down that an element was read.
+  pub fn section(self: &mut Self, id: u32, position: i64) -> Option<&mut Section> {
+    if (!isId(id) || id == ID_CLUSTER) return .None
+    for (var i: usize = 0; i < self.sectionCount; i++) {
+      const s = &mut self.sections[i]
+      if (s.id == id && (s.position == position || id != ID_SEEKHEAD && id != ID_TAGS)) return .Some(s)
+    }
+    if (self.sectionCount >= self.sections[..].len) return .None
+    const s = &mut self.sections[self.sectionCount]
+    self.sectionCount++
+    *s = { .position = 0, .id = id, .isParsed = false }
+    return .Some(s)
+  }
+
+  /// `ebml_read_master`.
+  fn enter(self: &mut Self, length: u64, start: i64) -> Result<void, Error> {
+    // `ENOSYS`.
+    if (self.levelCount >= MOST_LEVELS) return .Err(.Io(38))
+    self.levels[self.levelCount] = { @cast<u64>(start), length }
+    self.levelCount++
+    return .Ok()
+  }
+
+  /// `ebml_parse_nest`: reads until the level ends. Without `isKept` nobody wants the values.
+  pub fn parseAll(self: &mut Self, a: SyncAllocRef, io: &mut Reader, level: Level, isKept: bool) -> Result<Step, Error> {
+    if (isKept) {
+      const all = elementsOf(level)
+      for (var i: usize = 0; i < all.len; i++) {
+        const s = &all[i]
+        match s.kind {
+          .Uint | .Sint => { self.data.setNumber(s.field, s.number) },
+          .Float => { self.data.setReal(s.field, s.real) },
+          .Text => {
+            if let .Some(t) = s.text { self.data.setText(s.field, { .Some(try Buffer.from(a, t)) }) }
+          },
+          _ => {},
+        }
+      }
+      if (self.levels[self.levelCount - 1].length == 0) {
+        self.levelCount--
+        return .Ok(.More)
+      }
+    }
+    while (true) {
+      const step = try self.parse(a, io, level, isKept)
+      if (step == Step.LevelEnd) return .Ok(.More)
+      if (step == Step.Stop) return .Ok(.Stop)
+    }
+  }
+
+  /// `ebml_read_uint`, `ebml_read_sint` and `ebml_read_float`.
+  fn readValue(self: &mut Self, io: &mut Reader, s: &Syntax, size: u32) -> Result<void, Error> {
+    if (s.kind == Kind.Float) {
+      if (size == 0) self.data.setReal(s.field, s.real)
+      else if (size == 4) self.data.setReal(s.field, @cast<f64>(f32FromBits(io.be32())))
+      else if (size == 8) self.data.setReal(s.field, f64FromBits(io.be64()))
+      else return .Err(.InvalidData)
+      return .Ok()
+    }
+    var v = s.number
+    if (size != 0) {
+      v = io.byte()
+      if (s.kind == Kind.Sint) v = @cast<u64>(@cast<i64>(signExtend(@cast<u32>(v), 8)))
+      for (var i: u32 = 1; i < size; i++) v = v << 8 | io.byte()
+    }
+    self.data.setNumber(s.field, v)
+    return .Ok()
+  }
+
+  /// `ebml_read_ascii` and `ebml_read_binary`.
+  fn readBytes(self: &mut Self, a: SyncAllocRef, io: &mut Reader, s: &Syntax, size: usize, position: i64) -> Result<void, Error> {
+    if (size == 0) {
+      if let .Some(t) = s.text {
+        self.data.setText(s.field, { .Some(try Buffer.from(a, t)) })
+        return .Ok()
+      }
+    }
+    // A size that the file does not have must not cost memory.
+    if let .Some(total) = io.size() { if (io.position() + size > total) return .Err(CUT) }
+    var b = try Buffer.zeroed(a, size)
+    var have: usize = 0
+    if let .Some(out) = b.bytesMut() { have = io.read(out) }
+    if (have != size) return .Err(ending(io, CUT))
+    if (s.kind == Kind.Binary) {
+      self.data.setBinary(s.field, { .data = .Some(b), .position = position })
+      return .Ok()
+    }
+    // A text ends at the first zero.
+    const all = b.bytes()
+    var n: usize = 0
+    while (n < all.len && all[n] != 0) n++
+    if (n < size) b.shorten(n)
+    self.data.setText(s.field, { .Some(b) })
+    return .Ok()
+  }
+
+  /// `ebml_parse`: the next element of a level.
+  pub fn parse(self: &mut Self, a: SyncAllocRef, io: &mut Reader, level: Level, wantsValues: bool) -> Result<Step, Error> {
+    var position = @cast<i64>(io.position())
+    var content = position
+    const isInside = self.levelCount > 0
+    const around: Range = isInside ? self.levels[self.levelCount - 1] : {}
+    if (self.id == 0) {
+      match readNumber(io, 4, true) {
+        .Ok(n) => {
+          self.id = @cast<u32>(n.value | 1u64 << (7 * n.size))
+          content = position + n.size
+        },
+        .Err(e) => {
+          if (io.isEnd() && e.isKind(.EndOfFile)) {
+            if (self.isLive) return .Ok(.Stop)
+            // A level of unknown length ends with the file.
+            if (isInside && position == @cast<i64>(io.position()) && around.length == UNKNOWN) {
+              self.levelCount--
+              return .Ok(.LevelEnd)
+            }
+          }
+          return .Err(e)
+        },
+      }
+    } else position -= idSize(self.id)
+    const id = self.id
+    // Whether this place is a good one to look for more from, after an error: 1 when it is, 0 for what nobody knows and -1 for a strange one.
+    var isGood: i32 = 1
+    const found = find(level, id)
+    if let .None = found {
+      if (id != ID_VOID && id != ID_CRC32) {
+        if (isInside && around.length == UNKNOWN) {
+          // A level of unknown length ends where an element of a level above comes.
+          var at = level
+          while let .Some(up) = parentOf(at) {
+            if let .Some(_) = find(up, id) {
+              self.levelCount--
+              return .Ok(.LevelEnd)
+            }
+            at = up
+          }
+        }
+        isGood = 0
+      }
+    }
+    const nobody: Syntax = {
+      .id = 0, .kind = .Nothing, .field = .None, .isList = false, .isCounted = false, .number = 0, .real = 0.0, .text = .None, .child = .Ebml
+    }
+    const s: Syntax = match found { .Some(x) => *x, .None => nobody, }
+    const outerTag = self.data.tag
+    if (wantsValues && s.isList) {
+      if (id == ID_TRACKENTRY && self.data.tracks.len() >= self.mostTracks) return .Err(.InvalidArgument)
+      try self.data.begin(a, s.field)
+    }
+    if (s.kind == Kind.Stop) return .Ok(.Stop)
+    self.id = 0
+    const n = try readLength(io)
+    const length = n.value
+    content += n.size
+    var isLast = false
+    if (isInside) {
+      if (length != UNKNOWN && around.length != UNKNOWN) {
+        const end = @cast<u64>(content) + length
+        const limit = around.start + around.length
+        if (end > limit) return .Err(.InvalidData)
+        isLast = end == limit
+      } else if (length == UNKNOWN) {
+        if (around.length != UNKNOWN) return .Err(.InvalidData)
+        if (id != ID_CLUSTER && (s.kind == Kind.Section || s.kind == Kind.Nest)) isGood = -1
+      }
+    }
+    if (length > mostBytes(s.kind)) return .Err(.InvalidData)
+    if (!io.isSeekable()) {
+      if (isGood != 0) self.unknownCount = 0
+      else {
+        var distance = @cast<i64>(length) + UNKNOWN_COST * self.unknownCount
+        self.unknownCount++
+        if (self.unknownCount > 3) distance += content - self.resync
+        if (distance > MOST_SKIPPED) return .Err(.InvalidData)
+      }
+    }
+    if (isGood > 0) self.resync = position
+    // An element of unknown length is entered even then, to find what is in it.
+    const isSkipped = !wantsValues && length != UNKNOWN || s.kind == Kind.Nothing
+    if (isSkipped) {
+      if (length != 0) {
+        if (!skipAll(io, length)) return .Err(ending(io, CUT))
+        if (io.isEnd()) return .Err(ending(io, CUT))
+      }
+    } else {
+      match s.kind {
+        .Uint | .Sint | .Float => {
+          try self.readValue(io, &s, @cast<u32>(length))
+          if (length != 0 && io.isEnd()) return .Err(ending(io, CUT))
+        },
+        .Text | .Binary => { try self.readBytes(a, io, &s, @cast<usize>(length), content) },
+        _ => {
+          try self.enter(length, content)
+          if (id == ID_SEGMENT) self.segmentStart = content
+          if (id == ID_CUES) self.cues = 0
+          if (s.kind == Kind.Section) {
+            if let .Some(e) = self.section(id, position) {
+              if (e.position == 0) e.position = position
+              e.isParsed = true
+            }
+          }
+          if (try self.parseAll(a, io, s.child, wantsValues) == Step.Stop) return .Ok(.Stop)
+          self.data.tag = outerTag
+        },
+      }
+    }
+    if (s.isCounted && wantsValues) self.data.count(s.field)
+    if (isLast && self.levelCount != 0) {
+      const at = io.position()
+      while (self.levelCount != 0 && at == self.levels[self.levelCount - 1].start + self.levels[self.levelCount - 1].length) self.levelCount--
+      return .Ok(.LevelEnd)
+    }
+    return .Ok(isLast ? .LevelEnd : .More)
+  }
+
+  /// `matroska_parse_seekhead_entry`: reads the element at `position`, and goes back.
+  pub fn readAt(self: &mut Self, a: SyncAllocRef, io: &mut Reader, position: i64) -> Result<void, Error> {
+    const id = self.id
+    const before = @cast<i64>(io.position())
+    io.seek(@cast<u64>(position))
+    var r: Result<void, Error> = .Ok()
+    // As in C it is no error when the file ends in front of it.
+    if (@cast<i64>(io.position()) != position) r = .Ok()
+    else if (self.levelCount == MOST_LEVELS) r = .Err(.InvalidData)
+    else {
+      self.levels[self.levelCount] = { 0, UNKNOWN }
+      self.levelCount++
+      self.id = 0
+      match self.parse(a, io, .Segment, true) {
+        // A level only ends here when the place is behind the end of the file.
+        .Ok(step) => { if (step == Step.LevelEnd) r = .Err(.EndOfFile) },
+        .Err(e) => { r = .Err(e) },
+      }
+    }
+    self.reset(io, id, before)
+    return r
+  }
+
+  /// `matroska_find_track_by_num`.
+  pub fn track(self: &Self, number: u64) -> Option<usize> {
+    const all = self.data.tracks.asSlice()
+    for (var i: usize = 0; i < all.len; i++) if (all[i].info.number == number) return .Some(i)
+    return .None
+  }
+}

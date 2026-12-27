@@ -1,0 +1,392 @@
+/*
+ * Matroska file demuxer
+ * Copyright (c) 2003-2008 The FFmpeg Project
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of matroska_parse_block of libavformat/matroskadec.c (FFmpeg 9.1), with the functions for the content of a block.
+//! A block has the number of its track, its time in the cluster, and one or more frames in it, whose sizes are written in one of three ways.
+import av_bits { ByteReader }
+import av_core {
+  Buffer, CodecId, Container, copyBytes, Discard, Error, Fifo, MemoryInput, NO_TIME, noMemory, Packet, PACKET_KEY, ReadBuffer, Reader,
+  rescale, rescaleTime, sameText, SkipSamples, someTime, Stream
+}
+import av_headers {
+  readHdrPlus, readSmpte2094App5, T35_SAMSUNG, T35_SMPTE, T35_UNITED_KINGDOM, T35_UNITED_STATES, T35_VNOVA
+}
+import av_tags { reorderSipr }
+import convert { toU64 }
+import data { Addition, Track }
+import ebml { readNumber }
+import encoding { decode }
+import std.collections.vec { Vec }
+import std.encoding.endian_be { writeU32Be, writeU64Be }
+import std.encoding.endian_le { readU16Le, readU32Le, writeU16Le, writeU32Le }
+import std.mem.allocator { SyncAllocRef }
+import tracks { NANOSECOND, SUBTITLE }
+
+const NONE: u64 = 0x8000000000000000
+const I32_MAX: u64 = 0x7FFFFFFF
+
+/// What is the same for all blocks.
+pub struct Reading {
+  pub isWebm: bool,
+  pub isStrict: bool,
+  /// `skip_to_keyframe` and `skip_to_timecode`: after a seek packets are left out up to a time, and then up to a key frame.
+  pub skips: bool,
+  pub skipTo: i64,
+}
+
+/// A block, and what its group and its cluster say.
+pub struct Block<'a> {
+  pub data: &'a [u8],
+  pub position: i64,
+  pub clusterTime: u64,
+  pub clusterPosition: i64,
+  pub duration: u64,
+  /// `None` when the block itself says it.
+  pub isKey: Option<bool>,
+  pub discardPadding: i64,
+  pub additions: &'a [Addition],
+}
+
+/// A frame of a block.
+[[zeroable]]
+struct Frame { time: u64, duration: i64, position: i64, isKey: bool, discardPadding: i64 }
+
+/// The sizes of the frames, and where the first one starts.
+struct Laces { sizes: [256]u32, count: usize, start: usize }
+
+/// `matroska_parse_laces`. `b` is the block, and its frames start at `at`.
+fn readLaces(a: SyncAllocRef, b: &[u8], at: usize, kind: u32) -> Result<Laces, Error> {
+  var l: Laces = { .sizes = {}, .count = 1, .start = at }
+  if (kind == 0) {
+    l.sizes[0] = @cast<u32>(b.len - at)
+    return .Ok(l)
+  }
+  if (at >= b.len) return .Err(.InvalidData)
+  l.count = @cast<usize>(b[at]) + 1
+  l.start = at + 1
+  const last = l.count - 1
+  if (kind == 1) {
+    // Xiph: the sum of bytes up to one that is not 255.
+    var total: usize = 0
+    for (var n: usize = 0; n < last; n++) {
+      while (true) {
+        if (b.len - l.start <= total) return .Err(.InvalidData)
+        const v = b[l.start]
+        l.start++
+        total += v
+        l.sizes[n] += v
+        if (v != 0xFF) break
+      }
+    }
+    if (b.len - l.start < total) return .Err(.InvalidData)
+    l.sizes[last] = @cast<u32>(b.len - l.start - total)
+  } else if (kind == 2) {
+    const size = b.len - l.start
+    if (size % l.count != 0) return .Err(.InvalidData)
+    for (var n: usize = 0; n < l.count; n++) l.sizes[n] = @cast<u32>(size / l.count)
+  } else {
+    // EBML: the first size, and then how much larger each one is than the one before.
+    var buffer = try ReadBuffer.new(a.asAllocRef())
+    var input: MemoryInput = { b[l.start..] }
+    var io = Reader.new(&mut buffer, &mut input)
+    const first = try readNumber(&mut io, 8, false)
+    if (first.value > I32_MAX) return .Err(.InvalidData)
+    var total = first.value
+    l.sizes[0] = @cast<u32>(total)
+    l.start += first.size
+    for (var n: usize = 1; n < last; n++) {
+      const r = try readNumber(&mut io, 8, false)
+      const size = @cast<u64>(l.sizes[n - 1]) + r.value - ((1u64 << (7 * r.size - 1)) - 1)
+      if (size > I32_MAX) return .Err(.InvalidData)
+      l.sizes[n] = @cast<u32>(size)
+      total += size
+      l.start += r.size
+    }
+    if (b.len - l.start < total) return .Err(.InvalidData)
+    l.sizes[last] = @cast<u32>(b.len - l.start - total)
+  }
+  return .Ok(l)
+}
+
+/// `matroska_parse_rm_audio`: RealAudio mixes the parts of several packets, which are put back in order when all of them are there.
+fn readReal(a: SyncAllocRef, queue: &mut Fifo<Packet>, t: &mut Track, stream: u32, s: &Stream, data: &[u8], f: &Frame) -> Result<void, Error> {
+  const align = @cast<usize>(s.params.blockAlign)
+  const part = @cast<usize>(t.audio.subPacketSize)
+  const coded = @cast<usize>(t.audio.codedFrameSize)
+  const h = @cast<usize>(t.audio.rows)
+  const w = @cast<usize>(t.audio.frameSize)
+  const y = @cast<usize>(t.audio.subPacketCount)
+  if (align == 0 || align > h * w) return .Err(.InvalidData)
+  if (t.audioBuffer.len() == 0) t.audioBuffer = try (Vec<u8>.zeroed(a.asAllocRef(), h * w) |> Result.mapErr(noMemory))
+  const out = t.audioBuffer.asMutSlice()
+  if (t.audio.packetCount == 0) {
+    if (y == 0) t.audio.bufferTime = f.time
+    if (s.params.codec == CodecId.Ra288) {
+      if (data.len < coded * h / 2) return .Err(.InvalidData)
+      for (var x: usize = 0; x < h / 2; x++) copyBytes(out[x * 2 * w + y * coded..], data[x * coded..(x + 1) * coded])
+    } else {
+      if (data.len < w) return .Err(.InvalidData)
+      if (s.params.codec == CodecId.Sipr) copyBytes(out[y * w..], data[..w])
+      else {
+        for (var x: usize = 0; x < w / part; x++) {
+          copyBytes(out[part * (h * x + (h + 1) / 2 * (y & 1) + (y >> 1))..], data[x * part..(x + 1) * part])
+        }
+      }
+    }
+    t.audio.subPacketCount++
+    if (t.audio.subPacketCount >= t.audio.rows) {
+      if (s.params.codec == CodecId.Sipr) reorderSipr(out, h, w)
+      t.audio.subPacketCount = 0
+      t.audio.packetCount = @cast<i32>(h * w / align)
+    }
+  }
+  while (t.audio.packetCount != 0) {
+    const at = align * (h * w / align - @cast<usize>(t.audio.packetCount))
+    t.audio.packetCount--
+    var p = Packet.over(try Buffer.from(a, t.audioBuffer.asSlice()[at..at + align]))
+    p.pts = someTime(@cast<i64>(t.audio.bufferTime))
+    t.audio.bufferTime = NONE
+    p.position = .Some(@cast<u64>(f.position))
+    p.stream = stream
+    try queue.push(p)
+  }
+  return .Ok()
+}
+
+/// `matroska_parse_wavpack`: the parts of the headers that the container leaves out are put back.
+fn restoreWavpack(a: SyncAllocRef, s: &Stream, data: &[u8]) -> Result<Buffer, Error> {
+  if (data.len < 12) return .Err(.InvalidData)
+  const known = match &s.params.extradata { .Some(b) => b.bytes(), .None => "", }
+  if (known.len < 2) return .Err(.InvalidData)
+  const samples = readU32Le(data, 0)
+  // Each part of the frame gets larger by 32 bytes, less the 8 or 12 that it has.
+  var size: usize = 0
+  for (var round: u32 = 0; round < 2; round++) {
+    var out = try Buffer.zeroed(a, round == 0 ? 0usize : size)
+    var at: usize = 4
+    var n: usize = 0
+    while (data.len - at >= 8) {
+      const flags = readU32Le(data, at)
+      const crc = readU32Le(data, at + 4)
+      at += 8
+      var count = data.len - at
+      if ((flags & 0x1800) != 0x1800) {
+        if (count < 4) return .Err(.InvalidData)
+        const said = readU32Le(data, at)
+        at += 4
+        if (said > data.len - at) return .Err(.InvalidData)
+        count = said
+      }
+      if (round == 1) {
+        if let .Some(all) = out.bytesMut() {
+          const b = all[n..]
+          copyBytes(b, "wvpk")
+          writeU32Le(b, 4, @cast<u32>(count + 24))
+          writeU16Le(b, 8, readU16Le(known, 0))
+          writeU32Le(b, 20, samples)
+          writeU32Le(b, 24, flags)
+          writeU32Le(b, 28, crc)
+          copyBytes(b[32..], data[at..at + count])
+        }
+      }
+      at += count
+      n += count + 32
+    }
+    if (round == 1) return .Ok(out)
+    size = n
+  }
+  return .Err(.InvalidData)
+}
+
+/// The number of bytes up to the end of the line, and where the next one starts.
+struct Row { len: usize, next: usize }
+fn readRow(b: &[u8], from: usize) -> Result<Row, Error> {
+  var i = from
+  while (i < b.len && b[i] != '\r' && b[i] != '\n') i++
+  const len = i - from
+  if (i < b.len && b[i] == '\r') i++
+  if (i >= b.len || b[i] != '\n') return .Err(.InvalidData)
+  return .Ok({ len, i + 1 })
+}
+
+/// `matroska_parse_webvtt`: a line with the name of the cue, one with its settings, and its text.
+fn readWebvtt(a: SyncAllocRef, queue: &mut Fifo<Packet>, stream: u32, b: &[u8], f: &Frame) -> Result<void, Error> {
+  if (b.len == 0) return .Err(.InvalidData)
+  const id = try readRow(b, 0)
+  const settings = try readRow(b, id.next)
+  var end = b.len
+  while (end > settings.next && (b[end - 1] == '\r' || b[end - 1] == '\n')) end--
+  var p = Packet.over(try Buffer.from(a, b[settings.next..end]))
+  if (id.len != 0) try p.side.setBytes(a, .WebvttIdentifier, b[..id.len])
+  if (settings.len != 0) try p.side.setBytes(a, .WebvttSettings, b[id.next..id.next + settings.len])
+  p.stream = stream
+  p.pts = someTime(@cast<i64>(f.time))
+  p.duration = f.duration
+  p.position = .Some(@cast<u64>(f.position))
+  return queue.push(p)
+}
+
+/// The message of ITU-T T.35 in a block addition: HDR10+, HDR of SMPTE ST 2094-50, or a layer of LCEVC.
+fn readMessage(a: SyncAllocRef, p: &mut Packet, data: &[u8]) -> Result<void, Error> {
+  if (data.len < 6) return .Ok()
+  var r = ByteReader.new(data)
+  const country = r.byte()
+  if (country == T35_UNITED_STATES) {
+    const provider = r.be16()
+    if (provider == T35_SAMSUNG) {
+      const code = r.be16()
+      if (code == 1 && r.byte() == 4) try p.side.set(a, .DynamicHdr10Plus, try readHdrPlus(a, r.rest()))
+    } else if (provider == T35_SMPTE) {
+      if (r.be16() == 1) try p.side.set(a, .DynamicHdrSmpte2094App5, try readSmpte2094App5(a, r.rest()))
+    }
+  } else if (country == T35_UNITED_KINGDOM) {
+    r.skip(1)
+    if (r.be16() == T35_VNOVA) {
+      if (r.left() < 2) return .Err(.InvalidData)
+      try p.side.setBytes(a, .Lcevc, r.rest())
+    }
+  }
+  return .Ok()
+}
+
+/// `matroska_parse_block_additional`.
+fn addAddition(a: SyncAllocRef, r: &Reading, t: &Track, p: &mut Packet, m: &Addition) -> Result<void, Error> {
+  var id = m.id
+  if (r.isStrict && !r.isWebm && t.info.mostAdditionId != 0 && id > t.info.mostAdditionId) return .Err(.InvalidData)
+  const all = t.mappings.asSlice()
+  var hasMapping = false
+  for (var i: usize = 0; i < all.len && !hasMapping; i++) {
+    if (all[i].value != m.id) continue
+    hasMapping = true
+    if (all[i].kind != 0) id = all[i].kind
+  }
+  if (m.id != 1 && !r.isWebm && !hasMapping) return .Ok()
+  if (id == 4) return readMessage(a, p, m.data.bytes())
+  var b = try Buffer.zeroed(a, m.data.len() + 8)
+  if let .Some(out) = b.bytesMut() {
+    writeU64Be(out, 0, id)
+    copyBytes(out[8..], m.data.bytes())
+  }
+  return p.side.set(a, .MatroskaBlockadditional, b)
+}
+
+/// `matroska_parse_frame`. `data` goes on behind the `size` bytes of the frame when the block does.
+fn readFrame(a: SyncAllocRef, queue: &mut Fifo<Packet>, r: &Reading, t: &Track, stream: u32, s: &Stream, data: &[u8], size: usize, f: &Frame,
+  additions: &[Addition]) -> Result<void, Error> {
+  var own: Option<Buffer> = .None
+  if (s.params.codec == CodecId.Wavpack) own = .Some(try restoreWavpack(a, s, data[..size]))
+  else if (s.params.codec == CodecId.Prores && !(data.len >= 8 && sameText(data[4..8], "icpf"))) {
+    var b = try Buffer.zeroed(a, size + 8)
+    if let .Some(out) = b.bytesMut() {
+      writeU32Be(out, 0, @cast<u32>(size + 8))
+      copyBytes(out[4..], "icpf")
+      copyBytes(out[8..], data[..size])
+    }
+    own = .Some(b)
+  }
+  const buffer = match own { .Some(b) => b, .None => try Buffer.from(a, data[..size]), }
+  if (buffer.len() == 0 && additions.len == 0) return .Ok()
+  if (r.isStrict && !r.isWebm && additions.len != 0 && t.info.mostAdditionId == 0) return .Err(.InvalidData)
+  var p = Packet.over(buffer)
+  if (f.isKey) p.flags = PACKET_KEY
+  p.stream = stream
+  for (var i: usize = 0; i < additions.len; i++) if (additions[i].data.len() != 0) try addAddition(a, r, t, &mut p, &additions[i])
+  if (f.discardPadding != 0) {
+    const n = rescale(f.discardPadding, s.params.sampleRate, NANOSECOND.den, .NearInf) |> Option.unwrapOr(NO_TIME)
+    var skip: SkipSamples = { 0, 0, 0, 0 }
+    if (n > 0) skip.end = @cast<u32>(n)
+    else skip.start = @cast<u32>(0u64 - @cast<u64>(n))
+    try p.side.setBytes(a, .SkipSamples, skip.toBytes().asBytes())
+  }
+  if (t.isMsCompatible) p.dts = someTime(@cast<i64>(f.time))
+  else p.pts = someTime(@cast<i64>(f.time))
+  p.position = .Some(@cast<u64>(f.position))
+  p.duration = f.duration
+  return queue.push(p)
+}
+
+/// `matroska_parse_block`: puts the packets of a block into `queue`.
+pub fn readBlock(a: SyncAllocRef, file: &mut Container, queue: &mut Fifo<Packet>, r: &mut Reading, tracks: &mut [Track], b: &Block)
+-> Result<void, Error> {
+  var buffer = try ReadBuffer.new(a.asAllocRef())
+  var input: MemoryInput = { b.data[..b.data.len < 8 ? b.data.len : 8usize] }
+  var io = Reader.new(&mut buffer, &mut input)
+  const number = try readNumber(&mut io, 8, false)
+  var at: usize = number.size
+  var k: usize = 0
+  while (k < tracks.len && tracks[k].info.number != number.value) k++
+  if (k >= tracks.len || b.data.len - at < 3) return .Err(.InvalidData)
+  const t = &mut tracks[k]
+  const stream = match t.stream { .Some(s) => s, .None => { return .Ok() }, }
+  if (file.stream(stream).discard == Discard.All) return .Ok()
+  const most: u64 = 0x7FFFFFFFFFFFFFFF
+  var duration = b.duration > most ? most : b.duration
+  const offset = @cast<i64>(@cast<i16>(@cast<u16>(@cast<u32>(b.data[at]) << 8 | b.data[at + 1])))
+  const flags = @cast<u32>(b.data[at + 2])
+  at += 3
+  var isKey = match b.isKey { .Some(k) => k, .None => (flags & 0x80) != 0, }
+  var time = NONE
+  const hasTime = b.clusterTime != ~0u64 && (offset >= 0 || b.clusterTime >= @cast<u64>(-offset))
+  if (hasTime) {
+    time = toU64(@cast<f64>(b.clusterTime) / t.info.timeScale) + @cast<u64>(offset) - t.codecDelayInUnits
+    // A subtitle that starts before the end of another one is no place to start from.
+    if (t.info.kind == SUBTITLE && time < t.end) isKey = false
+    if (isKey) {
+      const index = &mut file.stream(stream).index
+      try index.reduce(a)
+      try index.add(a, {
+        .position = b.clusterPosition, .time = @cast<i64>(time), .size = 0, .distance = 0, .isKey = true, .isDiscard = false
+      })
+    }
+  }
+  if (r.skips && t.info.kind != SUBTITLE) {
+    if (@cast<i64>(time) < r.skipTo) return .Ok()
+    // Without the second condition the file marks no key frames where they are.
+    if (isKey || !file.stream(stream).waitsForKey) r.skips = false
+  }
+  const laces = try readLaces(a, b.data, at, (flags & 6) >> 1)
+  const s = &*file.stream(stream)
+  var isExact = t.info.defaultDuration != 0
+  if (t.audio.sampleRate == 8000.0 && s.params.codec == CodecId.Ac3 && (s.params.sampleRate != 8000 || s.params.frameSize == 0)) isExact = false
+  if (duration == 0 && isExact) {
+    const all = @cast<i64>(t.info.defaultDuration * laces.count)
+    duration = @cast<u64>(rescaleTime(all, NANOSECOND, s.timeUnit, .NearInf) |> Option.unwrapOr(NO_TIME))
+  }
+  if (hasTime && !(t.end > time + duration)) t.end = time + duration
+  at = laces.start
+  for (var n: usize = 0; n < laces.count; n++) {
+    const size = @cast<usize>(laces.sizes[n])
+    const f: Frame = {
+      .time = time, .duration = @cast<i64>(duration * (n + 1) / laces.count - duration * n / laces.count), .position = b.position, .isKey = isKey,
+      .discardPadding = b.discardPadding
+    }
+    var unpacked: Option<Buffer> = .None
+    if (t.needsDecoding) unpacked = try decode(a, &t.encodings.asSlice()[0], b.data[at..], size)
+    const data = match &unpacked { .Some(d) => d.bytes(), .None => b.data[at..], }
+    const len = match &unpacked { .Some(d) => d.len(), .None => size, }
+    if (t.audio.rows != 0) try readReal(a, queue, t, stream, s, data[..len], &f)
+    else if (s.params.codec == CodecId.Webvtt) try readWebvtt(a, queue, stream, data[..len], &f)
+    else try readFrame(a, queue, r, t, stream, s, data, len, &f, b.additions)
+    if (time != NONE) time = f.duration != 0 ? time + @cast<u64>(f.duration) : NONE
+    at += size
+  }
+  return .Ok()
+}

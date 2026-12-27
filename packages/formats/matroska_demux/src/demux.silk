@@ -1,0 +1,435 @@
+/*
+ * Matroska file demuxer
+ * Copyright (c) 2003-2008 The FFmpeg Project
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/matroskadec.c (FFmpeg 9.1): the header, the packets and the seek.
+import av_core {
+  AnyDemuxer, CodecId, CodecParams, Container, Demuxer, DemuxerDesc, DETECT_EXPLODE, Dictionary, DISPOSITION_ATTACHED_PICTURE, Env, Error,
+  Fifo, FileOpening, isEndOfFile, isSome, Line, Packet, PACKET_KEY, Probing, Reader, sameText, SeekMode, startsWith, Stream
+}
+import blocks { Block, readBlock, Reading }
+import convert { hasText, toI64 }
+import data { Data }
+import ebml { CUT, Elements, Step }
+import ids { ID_CLUSTER, ID_CUES, ID_HEADER }
+import std.encoding.endian_be { readU32Be, readU64Be }
+import std.mem.allocator { SyncAllocRef }
+import tags { readTags }
+import tracks { NANOSECOND, readTracks }
+
+const DOCTYPES: [2]&'static [u8] = { "matroska", "webm" }
+const NO_NUMBER: u64 = 0x8000000000000000
+
+/// The start of a MIME type and the codec of a file of that type: `mkv_image_mime_tags` and `mkv_mime_tags`.
+struct Mime { name: &'static [u8], codec: CodecId }
+const IMAGES: [4]Mime = {
+  { "image/gif", .Gif }, { "image/jpeg", .Mjpeg }, { "image/png", .Png }, { "image/tiff", .Tiff }
+}
+const FILES: [4]Mime = {
+  { "application/x-truetype-font", .Ttf }, { "application/x-font", .Ttf }, { "application/vnd.ms-opentype", .Otf }, { "binary", .BinData }
+}
+
+fn codecOf(all: &[Mime], name: &[u8]) -> CodecId {
+  for (var i: usize = 0; i < all.len; i++) if (startsWith(name, all[i].name)) return all[i].codec
+  return .None
+}
+
+/// `matroska_probe`.
+pub fn probe(p: &Probing) -> u32 {
+  const b = p.head
+  if (b.len < 5 || readU32Be(b, 0) != ID_HEADER || b[4] == 0) return 0
+  var size: usize = 1
+  while ((b[4] & 0x80 >> (size - 1)) == 0) size++
+  var total = @cast<u64>(b[4]) & ((0x80u64 >> (size - 1)) - 1)
+  for (var i: usize = 1; i < size; i++) total = total << 8 | (4 + i < b.len ? b[4 + i] : 0)
+  const start = 4 + size
+  if (b.len < start) return 0
+  // A header of unknown length: all that is there.
+  if (total + 1 == 1u64 << (7 * size)) total = b.len - start
+  else if (total > b.len - start) return 0
+  const head = b[start..start + @cast<usize>(total)]
+  for (var i: usize = 0; i < DOCTYPES[..].len; i++) if (hasText(head, DOCTYPES[i])) return 100
+  return 50
+}
+
+/// `matroska_metadata_creation_time`: nanoseconds since 2001 as a date.
+fn addDate(a: SyncAllocRef, m: &mut Dictionary, date: i64) -> Result<void, Error> {
+  const time = date / 1000 + 978307200000000
+  var micro = time % 1000000
+  var seconds = time / 1000000
+  if (micro < 0) {
+    micro += 1000000
+    seconds--
+  }
+  var days = seconds / 86400
+  var rest = seconds % 86400
+  if (rest < 0) {
+    rest += 86400
+    days--
+  }
+  // Days since March 1 of the year 0, in years that start in March: then the odd day is the last one.
+  const day = days + 719468
+  const era = (day >= 0 ? day : day - 146096) / 146097
+  const inEra = day - era * 146097
+  const yearOfEra = (inEra - inEra / 1460 + inEra / 36524 - inEra / 146096) / 365
+  const inYear = inEra - (365 * yearOfEra + yearOfEra / 4 - yearOfEra / 100)
+  const month = (5 * inYear + 2) / 153
+  const isLate = month >= 10
+  var l = Line.new()
+  l.number(yearOfEra + era * 400 + (isLate ? 1i64 : 0i64), 0)
+  l.text("-")
+  addTwo(&mut l, isLate ? month - 9 : month + 3)
+  l.text("-")
+  addTwo(&mut l, inYear - (153 * month + 2) / 5 + 1)
+  l.text("T")
+  addTwo(&mut l, rest / 3600)
+  l.text(":")
+  addTwo(&mut l, rest / 60 % 60)
+  l.text(":")
+  addTwo(&mut l, rest % 60)
+  l.text(".")
+  addTwo(&mut l, micro / 10000)
+  addTwo(&mut l, micro / 100 % 100)
+  addTwo(&mut l, micro % 100)
+  l.text("Z")
+  return m.set(a, "creation_time", l.asBytes(), 0)
+}
+fn addTwo(l: &mut Line, v: i64) {
+  l.number(v / 10, 0)
+  l.number(v % 10, 0)
+}
+
+/// `MatroskaDemuxContext`.
+owned struct Matroska {
+  e: Elements,
+  queue: Fifo<Packet>,
+  reading: Reading,
+  ignoresIndex: bool,
+}
+
+impl Matroska {
+  /// `matroska_execute_seekhead`: reads the elements that are behind the clusters.
+  fn readSeekHead(self: &mut Self, a: SyncAllocRef, io: &mut Reader) {
+    if (!io.isSeekable()) return
+    for (var i: usize = 0; i < self.e.data.seekHead.len(); i++) {
+      const p = self.e.data.seekHead.asSlice()[i]
+      const id = @cast<u32>(p.id)
+      const at = @cast<i64>(p.position + @cast<u64>(self.e.segmentStart))
+      if (id != p.id || at < self.e.segmentStart) continue
+      if let .Some(s) = self.e.section(id, at) {
+        if (s.isParsed) continue
+        s.position = at
+      } else continue
+      // The index is only read when someone needs it.
+      if (id == ID_CUES) continue
+      if let .Err(_) = self.e.readAt(a, io, at) {
+        self.e.cues = -1
+        break
+      }
+      if let .Some(s) = self.e.section(id, at) { s.isParsed = true }
+    }
+  }
+
+  /// `matroska_add_index_entries`.
+  fn addIndex(self: &mut Self, a: SyncAllocRef, file: &mut Container) -> Result<void, Error> {
+    if (self.ignoresIndex) return .Ok()
+    const d = &self.e.data
+    const cues = d.cues.asSlice()
+    if (cues.len < 2 || @cast<f64>(cues[1].time) > 1e14 / @cast<f64>(d.timeScale)) return .Ok()
+    const all = d.cuePositions.asSlice()
+    for (var i: usize = 0; i < cues.len; i++) {
+      const end: usize = i + 1 < cues.len ? cues[i + 1].first : all.len
+      for (var k: usize = cues[i].first; k < end; k++) {
+        const track = match self.e.track(all[k].track) { .Some(t) => t, .None => { continue }, }
+        if let .Some(s) = d.tracks.asSlice()[track].stream {
+          try file.stream(s).index.add(a, {
+            .position = @cast<i64>(all[k].position + @cast<u64>(self.e.segmentStart)), .time = @cast<i64>(cues[i].time), .size = 0, .distance = 0,
+            .isKey = true, .isDiscard = false
+          })
+        }
+      }
+    }
+    return .Ok()
+  }
+
+  /// `matroska_parse_cues`.
+  fn readCues(self: &mut Self, a: SyncAllocRef, io: &mut Reader, file: &mut Container) -> Result<void, Error> {
+    if (self.ignoresIndex) return .Ok()
+    for (var i: usize = 0; i < self.e.sectionCount; i++) {
+      const s = self.e.sections[i]
+      if (s.id != ID_CUES || s.isParsed) continue
+      if let .Err(_) = self.e.readAt(a, io, s.position) { self.e.cues = -1 }
+      self.e.sections[i].isParsed = true
+      break
+    }
+    return self.addIndex(a, file)
+  }
+
+  fn addAttachments(self: &mut Self, a: SyncAllocRef, file: &mut Container) -> Result<void, Error> {
+    for (var i: usize = 0; i < self.e.data.attachments.len(); i++) {
+      const t = &mut self.e.data.attachments.asMutSlice()[i]
+      if (!t.filename.isThere() || !t.mime.isThere() || t.bin.len() == 0) continue
+      const data = match &t.bin.data { .Some(b) => b.share(), .None => { continue }, }
+      const image = codecOf(IMAGES[..], t.mime.bytes())
+      var s = Stream.new(CodecParams.new(image), { 1, 90000 })
+      s.wrapBits = 33
+      try s.metadata.set(a, "filename", t.filename.bytes(), 0)
+      try s.metadata.set(a, "mimetype", t.mime.bytes(), 0)
+      if (t.description.isThere()) try s.metadata.set(a, "title", t.description.bytes(), 0)
+      const at = @cast<u32>(file.streams.len())
+      if (image != CodecId.None) {
+        var p = Packet.over(data)
+        p.stream = at
+        p.flags = PACKET_KEY
+        s.picture = .Some(p)
+        s.disposition |= DISPOSITION_ATTACHED_PICTURE
+        s.params.kind = .Video
+      } else {
+        s.params.codec = codecOf(FILES[..], t.mime.bytes())
+        s.params.kind = .Attachment
+        s.params.extradata = .Some(data)
+      }
+      t.stream = .Some(at)
+      _ = try file.add(s)
+    }
+    return .Ok()
+  }
+
+  fn addChapters(self: &mut Self, a: SyncAllocRef, file: &mut Container) -> Result<void, Error> {
+    var last: u64 = 0
+    for (var i: usize = 0; i < self.e.data.chapters.len(); i++) {
+      const c = &mut self.e.data.chapters.asMutSlice()[i]
+      if (c.start == NO_NUMBER || c.uid == 0 || last != 0 && c.start <= last) continue
+      last = c.start
+      const end: Option<i64> = c.end == NO_NUMBER ? .None : .Some(@cast<i64>(c.end))
+      const id = @cast<i64>(c.uid)
+      if let .Err(e) = file.addChapter(a, id, NANOSECOND, @cast<i64>(c.start), end, c.title.bytes()) {
+        if (e.isKind(.OutOfMemory)) return .Err(e)
+        continue
+      }
+      const all = file.chapters.asMutSlice()
+      for (var k = all.len; k > 0; k--) {
+        if (all[k - 1].id != id) continue
+        c.at = .Some(k - 1)
+        // A title that is there and empty is kept.
+        if (c.title.isThere() && c.title.bytes().len == 0) try all[k - 1].metadata.set(a, "title", "", 0)
+        break
+      }
+    }
+    return .Ok()
+  }
+
+  /// `matroska_read_header`.
+  fn readHeader(self: &mut Self, a: SyncAllocRef, io: &mut Reader, o: &mut FileOpening) -> Result<void, Error> {
+    const e = &mut self.e
+    const isHeader = match e.parse(a, io, .Ebml, true) { .Ok(step) => step == Step.More, .Err(_) => false, }
+    if (!isHeader || !e.data.doctype.isThere()) return .Err(.InvalidData)
+    const h = e.data.ebml
+    if (h.version > 1 || h.maxSize > 8 || h.idLength > 4 || h.doctypeVersion > 3) return .Err(.PatchWelcome)
+    const kind = e.data.doctype.bytes()
+    self.reading.isWebm = sameText(kind, "webm")
+    if (!self.reading.isWebm && !sameText(kind, "matroska") && (o.detect & DETECT_EXPLODE) != 0) return .Err(.InvalidData)
+
+    var position = @cast<i64>(io.position())
+    var r = e.parse(a, io, .Segments, true)
+    // Until a cluster is there.
+    while (true) {
+      if let .Ok(s) = r { if (s == Step.Stop) break }
+      if let .Err(x) = r { if (x.isKind(.OutOfMemory)) return .Err(x) }
+      try e.synchronize(io, position)
+      position = @cast<i64>(io.position())
+      r = e.parse(a, io, .Segment, true)
+      if let .Err(x) = r { if (x.isKind(CUT)) return .Err(x) }
+    }
+    if (e.id == ID_CLUSTER) o.file.dataStart = .Some(io.position() - 4)
+    self.readSeekHead(a, io)
+
+    const d = &mut self.e.data
+    if (d.timeScale == 0) d.timeScale = 1000000
+    const scale = @cast<f64>(d.timeScale)
+    if (!(d.duration >= 0.0 && d.duration < 9223372036854775808.0 / scale)) d.duration = 0.0
+    if (d.duration != 0.0) o.file.duration = .Some(toI64(d.duration * scale * 1000.0 / 1000000.0))
+    if (d.title.isThere()) try o.file.metadata.set(a, "title", d.title.bytes(), 0)
+    if (d.muxingApp.isThere()) try o.file.metadata.set(a, "encoder", d.muxingApp.bytes(), 0)
+    if (d.date.len() == 8) try addDate(a, &mut o.file.metadata, @cast<i64>(readU64Be(d.date.bytes(), 0)))
+    try readTracks(a, d, o)
+    try self.addAttachments(a, o.file)
+    try self.addChapters(a, o.file)
+    try self.addIndex(a, o.file)
+    // TODO(port): the group of the two layers of Dolby Vision, when a file has one track for each.
+    return readTags(a, &self.e.data, o.file)
+  }
+
+  /// `matroska_parse_cluster`: the next element of a cluster.
+  fn readCluster(self: &mut Self, a: SyncAllocRef, file: &mut Container, io: &mut Reader) -> Result<void, Error> {
+    const e = &mut self.e
+    if (e.levelCount == 1) {
+      if (try e.parse(a, io, .Segment, false) == Step.Stop) {
+        e.data.clusterPosition = @cast<i64>(io.position()) - 4
+        _ = try e.parse(a, io, .ClusterEnter, true)
+      }
+    }
+    if (e.levelCount == 2) {
+      const r = e.parse(a, io, .ClusterParsing, true)
+      var done: Result<void, Error> = .Ok()
+      if let .Err(x) = r { done = .Err(x) }
+      else if (e.data.blockData.len() != 0) {
+        const d = &mut e.data
+        const isKey: Option<bool> = d.block.isGroup != 0 ? .Some(d.block.references == 0) : .None
+        const b: Block = {
+          .data = d.blockData.bytes(), .position = d.blockData.position, .clusterTime = d.clusterTime, .clusterPosition = d.clusterPosition,
+          .duration = d.block.duration, .isKey = isKey, .discardPadding = d.block.discardPadding, .additions = d.additions.asSlice()
+        }
+        done = readBlock(a, file, &mut self.queue, &mut self.reading, d.tracks.asMutSlice(), &b)
+      }
+      e.data.clearBlock()
+      return done
+    }
+    if (e.levelCount == 0) {
+      if (!io.isEnd()) {
+        _ = io.byte()
+        // There is more behind the segment.
+        if (!io.isEnd()) return .Err(.InvalidData)
+      }
+      e.isDone = true
+      return .Err(.EndOfFile)
+    }
+    return .Ok()
+  }
+
+  /// `matroska_deliver_packet`.
+  fn deliver(self: &mut Self, a: SyncAllocRef) -> Result<Option<Packet>, Error> {
+    if let .Some(p) = self.queue.pop() {
+      var out = p
+      // As in C, this is the track with the number of the stream.
+      if (out.stream < self.e.data.tracks.len()) {
+        const t = &mut self.e.data.tracks.asMutSlice()[out.stream]
+        if let .Some(colors) = &t.palette { try out.side.set(a, .Palette, colors.share()) }
+        t.palette = .None
+      }
+      return .Ok(.Some(out))
+    }
+    return .Ok(.None)
+  }
+}
+
+impl Demuxer for Matroska {
+  /// `matroska_read_packet`.
+  fn next(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader) -> Result<Option<Packet>, Error> {
+    // Only after the driver moved to a place by itself.
+    if (self.e.resync == -1) self.e.resync = @cast<i64>(io.position())
+    var last: Result<void, Error> = .Ok()
+    while (true) {
+      const p = try self.deliver(env.alloc)
+      if (isSome(&p)) return .Ok(p)
+      if (self.e.isDone) {
+        if let .Err(e) = last { if (!isEndOfFile(e)) return .Err(e) }
+        return .Ok(.None)
+      }
+      if let .Err(e) = self.readCluster(env.alloc, file, io) {
+        if (e.isKind(.OutOfMemory)) return .Err(e)
+        if (!self.e.isDone) last = self.e.synchronize(io, self.e.resync)
+      }
+    }
+  }
+
+  /// `matroska_read_seek`.
+  fn seek(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader, stream: u32, time: i64, mode: SeekMode) -> Result<Option<i64>, Error> {
+    const a = env.alloc
+    if (self.e.cues > 0) {
+      self.e.cues = 0
+      try self.readCues(a, io, file)
+    }
+    const found = try self.findEntry(a, file, io, stream, time, mode)
+    self.queue.clear()
+    self.e.isDone = false
+    if let .Some(i) = found {
+      const all = self.e.data.tracks.asMutSlice()
+      for (var k: usize = 0; k < all.len; k++) {
+        all[k].audio.packetCount = 0
+        all[k].audio.subPacketCount = 0
+        all[k].audio.bufferTime = NO_NUMBER
+        all[k].end = 0
+      }
+      const s = file.stream(stream)
+      const entries = s.index.entries()
+      const entry = entries[i]
+      const from = time < entries[0].time ? entries[0].time : time
+      self.e.reset(io, 0, entry.position)
+      s.waitsForKey = !mode.anyFrame
+      self.reading.skipTo = mode.anyFrame ? from : entry.time
+      self.reading.skips = true
+      return .Ok(.Some(entry.time))
+    }
+    // The driver looks for the place in its own way then.
+    self.e.reset(io, 0, -1)
+    self.e.resync = -1
+    file.stream(stream).waitsForKey = false
+    self.reading.skips = false
+    return .Err(.NotSeekable)
+  }
+}
+
+impl Matroska {
+  /// The entry of the index for a time. When it is the last one, clusters behind it are read, since there may be a better one.
+  fn findEntry(self: &mut Self, a: SyncAllocRef, file: &mut Container, io: &mut Reader, stream: u32, time: i64, mode: SeekMode)
+  -> Result<Option<usize>, Error> {
+    const first = file.stream(stream).index.entries()
+    if (first.len == 0) return .Ok(.None)
+    const wanted = time < first[0].time ? first[0].time : time
+    const last = first[first.len - 1].position
+    var isMoved = false
+    while (true) {
+      const index = &file.stream(stream).index
+      const found = index.find(wanted, mode.isBackward, mode.anyFrame)
+      const count = index.entries().len
+      const isLast = match found { .Some(i) => i == count - 1, .None => true, }
+      if (!isLast) return .Ok(found)
+      if (!isMoved) {
+        self.e.reset(io, 0, last)
+        isMoved = true
+      }
+      self.queue.clear()
+      if let .Err(e) = self.readCluster(a, file, io) {
+        if (e.isKind(.OutOfMemory)) return .Err(e)
+        return .Ok(self.e.cues < 0 && isLastNow(file, stream, found) ? .None : found)
+      }
+    }
+  }
+}
+
+/// Whether `found` still is the last entry after more were added.
+fn isLastNow(file: &mut Container, stream: u32, found: Option<usize>) -> bool {
+  const count = file.stream(stream).index.entries().len
+  return match found { .Some(i) => i == count - 1, .None => true, }
+}
+
+fn open(env: &Env, io: &mut Reader, o: &mut FileOpening) -> Result<AnyDemuxer, Error> {
+  var m: Matroska = {
+    .e = Elements.new(env.alloc, o.mostStreams), .queue = Fifo<Packet>.new(env.alloc),
+    .reading = { .isWebm = false, .isStrict = o.compliance >= 1, .skips = false, .skipTo = 0 }, .ignoresIndex = o.ignoresIndex
+  }
+  try m.readHeader(env.alloc, io, o)
+  return AnyDemuxer.new<Matroska>(env.alloc, m)
+}
+
+pub const MATROSKA_DEMUXER: DemuxerDesc = {
+  .name = "matroska,webm", .license = 0, .extensions = "mkv,mk3d,mka,mks,webm", .probe = .Some(probe), .open = open,
+}
