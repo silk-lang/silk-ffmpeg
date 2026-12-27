@@ -1,6 +1,6 @@
 # Packages
 
-All 150 packages, written by `tools/scaffold/scaffold.py`. `python3 -I tools/scaffold/scaffold.py --status` lists those that have
+All 151 packages, written by `tools/scaffold/scaffold.py`. `python3 -I tools/scaffold/scaffold.py --status` lists those that have
 code. The numbers of lines are those of the C source that belongs to a package, and `docs/inventory/work.json` lists its files.
 "Legacy" is the number of components of tier 4 in a package of an earlier tier: leave them for the end.
 
@@ -52,6 +52,7 @@ code. The numbers of lines are those of the C source that belongs to a package, 
 | av_tags | packages/core/tags | 1 | LGPL | 10424 | format-codec-helpers, format-tags |  |
 | av_tx | packages/core/tx | 1 | LGPL | 2845 | util-tx |  |
 | av_filters_audio | packages/filters/audio | 1 | LGPL | 6412 | filter-essential-audio-1, filter-essential-audio-2 |  |
+| av_filters_movie | packages/filters/movie | 1 | LGPL | 616 | src_movie.c, a part of filter-essential-video-1. It reads and decodes files, which the other filters do not |  |
 | av_filters_video | packages/filters/video | 1 | LGPL | 13824 | filter-essential-video-1, filter-essential-video-2, filter-essential-video-3 | 4 |
 | av_aiff_caf | packages/formats/aiff_caf | 1 | LGPL | 3878 | wav-aiff-caf | 2 |
 | av_audio_es_formats | packages/formats/audio_es_formats | 1 | LGPL | 5228 | audio-es-formats | 1 |
