@@ -57,13 +57,15 @@ write(
 //! Codec numbers. The numbers and names are FFmpeg's, since files, tests and the command line show them.
 import text {{ sameText }}
 
-/// `AVMediaType`.
-pub enum MediaKind : u8 {{ Video = 0, Audio = 1, Data = 2, Subtitle = 3, Attachment = 4 }}
+/// `AVMediaType`. A demuxer that does not know what a stream is says `Unknown`.
+pub enum MediaKind : u8 {{ Video = 0, Audio = 1, Data = 2, Subtitle = 3, Attachment = 4, Unknown = 255 }}
 
 /// `AVCodecID`. The name of a variant is the name of the codec in FFmpeg, with `N` in front of a digit.
 pub enum CodecId : u32 {{
   None = 0,
-{"".join(f"  {n} = {c[0]},{chr(10)}" for n, c in zip(names, codecs))}}}
+{"".join(f"  {n} = {c[0]},{chr(10)}" for n, c in zip(names, codecs))}  /// Tables of MPEG-4 systems. FFmpeg has no name and no kind for it.
+  Mpeg4systems = 131073,
+}}
 
 /// The parts of `AVCodecDescriptor` that demuxers and muxers need. Its name is not here, since every program has this table: `codecName`.
 pub struct CodecInfo {{
