@@ -1,0 +1,792 @@
+/*
+ * PNG image format
+ * Copyright (c) 2003 Fabrice Bellard
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/pngenc.c (FFmpeg 9.1).
+//! The encoders of PNG and APNG. The bytes are those of FFmpeg with zlib 1.3.
+import av_bits { Deflate }
+import av_core {
+  AlphaMode, AnyEncoder, Buffer, CodecParams, copyBytes, copyPicture, Encoder, ENCODER_DELAY, ENCODER_FRAME_DURATION, EncoderDesc,
+  EncoderOpening, Env, Error, Frame, MasteringDisplay, nearest, noMemory, OptionDesc, Packet, PACKET_KEY, PacketSink, PixelFormat, pixelInfo, PIXEL_ALPHA,
+  Rational, setOptions, SideReader, VideoFrame
+}
+import av_dsp { LosslessVideoEncoderDsp, losslessVideoEncoderDsp }
+import av_hash { crc }
+import av_headers { exifOf }
+import png {
+  APNG_BLEND_OVER, APNG_BLEND_SOURCE, APNG_CONTROL_SIZE, APNG_DISPOSE_BACKGROUND, APNG_DISPOSE_NONE, APNG_DISPOSE_PREVIOUS, PASS_ROWS, passRowSize,
+  PNG_GRAY, PNG_GRAY_ALPHA, PNG_INDEXED, PNG_PALETTE, PNG_PASSES, PNG_RGB, PNG_RGBA, PNG_SIGNATURE, pngChannels, rowSize
+}
+import primaries { gammaOf, primariesOf }
+import std.collections.vec { Vec }
+import std.encoding.endian_be { writeU16Be, writeU32Be }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { swap, take }
+
+/// `IOBUF_SIZE`: the most that one chunk with samples has.
+const CHUNK: usize = 4096
+
+// `PNG_FILTER_VALUE_*`.
+const FILTER_NONE: u32 = 0
+const FILTER_SUB: u32 = 1
+const FILTER_UP: u32 = 2
+const FILTER_AVERAGE: u32 = 3
+const FILTER_PAETH: u32 = 4
+/// The filter whose bytes have the smallest sum, for each row.
+const FILTER_MIXED: u32 = 5
+
+[[zeroable]]
+struct Options { dpi: i32, dpm: i32, pred: i32 }
+
+/// `APNGFctlChunk`, without the times: the muxer knows those.
+struct Control { sequence: u32, width: u32, height: u32, x: u32, y: u32, dispose: u32, blend: u32 }
+
+/// The chunks that are being written.
+owned struct Chunks {
+  deflate: Deflate,
+  /// `buf`: samples on their way to a chunk, `used` bytes of them. The headers are put together in it too.
+  room: Vec<u8>,
+  used: usize,
+  out: Vec<u8>,
+  /// The samples go to `fdAT` with a number instead of `IDAT`.
+  isLater: bool,
+  sequence: u32,
+}
+
+impl Chunks {
+  fn be32(self: &mut Self, v: u32) -> Result<void, Error> {
+    const b: [4]u8 = {
+      @cast<u8>(v >> 24), @cast<u8>(v >> 16), @cast<u8>(v >> 8), @cast<u8>(v)
+    }
+    _ = try (self.out.pushSlice(b[..]) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+
+  /// `png_write_chunk`.
+  fn put(self: &mut Self, name: &[u8], data: &[u8]) -> Result<void, Error> {
+    try self.be32(@cast<u32>(data.len))
+    const at = self.out.len()
+    _ = try (self.out.pushSlice(name) |> Result.mapErr(noMemory))
+    _ = try (self.out.pushSlice(data) |> Result.mapErr(noMemory))
+    const sum = ~crc(.N32IeeeLe, 0xFFFFFFFF, self.out.asSlice()[at..])
+    return self.be32(sum)
+  }
+
+  /// `png_write_chunk` with the first `size` bytes of `room`.
+  fn putRoom(self: &mut Self, name: &[u8], size: usize) -> Result<void, Error> {
+    try self.be32(@cast<u32>(size))
+    const at = self.out.len()
+    _ = try (self.out.pushSlice(name) |> Result.mapErr(noMemory))
+    _ = try (self.out.pushSlice(self.room.asSlice()[..size]) |> Result.mapErr(noMemory))
+    const sum = ~crc(.N32IeeeLe, 0xFFFFFFFF, self.out.asSlice()[at..])
+    return self.be32(sum)
+  }
+
+  /// `png_write_image_data` with what is in `room`.
+  fn putSamples(self: &mut Self) -> Result<void, Error> {
+    const size = self.used
+    self.used = 0
+    if (!self.isLater) return self.putRoom("IDAT", size)
+    try self.be32(@cast<u32>(size + 4))
+    const at = self.out.len()
+    _ = try (self.out.pushSlice("fdAT") |> Result.mapErr(noMemory))
+    try self.be32(self.sequence)
+    _ = try (self.out.pushSlice(self.room.asSlice()[..size]) |> Result.mapErr(noMemory))
+    self.sequence++
+    const sum = ~crc(.N32IeeeLe, 0xFFFFFFFF, self.out.asSlice()[at..])
+    return self.be32(sum)
+  }
+
+  /// `png_write_row`.
+  fn write(self: &mut Self, data: &[u8]) -> Result<void, Error> {
+    var at: usize = 0
+    while (at < data.len) {
+      const s = self.deflate.write(data[at..], self.room.asMutSlice()[self.used..CHUNK], false)
+      at += s.used
+      self.used += s.written
+      if (self.used == CHUNK) try self.putSamples()
+    }
+    return .Ok()
+  }
+
+  fn finish(self: &mut Self) -> Result<void, Error> {
+    for (; ;) {
+      const s = self.deflate.write({}, self.room.asMutSlice()[self.used..CHUNK], true)
+      self.used += s.written
+      if (self.used > 0) try self.putSamples()
+      if (s.isDone) break
+    }
+    self.deflate.reset()
+    return .Ok()
+  }
+
+  /// `png_write_iccp`.
+  fn putProfile(self: &mut Self, data: &[u8], name: &[u8]) -> Result<void, Error> {
+    if (data.len == 0) return .Ok()
+    const text: &[u8] = name.len == 0 ? "icc" : name.len > 79 ? name[..79] : name
+    const at = self.out.len()
+    const start = at + 8 + text.len + 2
+    _ = try (self.out.pushRepeated(0, 8 + text.len + 2 + self.deflate.bound(data.len)) |> Result.mapErr(noMemory))
+    copyBytes(self.out.asMutSlice()[at + 4..][..4], "iCCP")
+    copyBytes(self.out.asMutSlice()[at + 8..][..text.len], text)
+    const s = self.deflate.write(data, self.out.asMutSlice()[start..], true)
+    self.deflate.reset()
+    if (!s.isDone) return .Err(.InvalidData)
+    self.out.truncate(start + s.written)
+    const all = self.out.asMutSlice()[at..]
+    writeU32Be(all, 0, @cast<u32>(all.len - 8))
+    const sum = ~crc(.N32IeeeLe, 0xFFFFFFFF, all[4..])
+    return self.be32(sum)
+  }
+}
+
+/// `PNG_LRINT` as `AV_WB32` writes it.
+fn scaled(v: f64, by: f64) -> u32 { return @cast<u32>(nearest(v * by) & 0xFFFFFFFF) }
+fn ratio(q: Rational, by: f64) -> u32 { return scaled(@cast<f64>(q.num) / @cast<f64>(q.den), by) }
+
+/// `png_get_interlaced_row`: the pixels of a row that a pass has.
+fn takePass(dst: &mut [u8], src: &[u8], bits: u32, pass: u32, width: u32) {
+  const MASKS: [7]u8 = { 0x80, 0x08, 0x88, 0x22, 0xAA, 0x55, 0xFF }
+  const mask: u32 = MASKS[pass]
+  if (bits == 1) {
+    for (var i: usize = 0; i < dst.len; i++) dst[i] = 0
+    var at: u32 = 0
+    for (var x: u32 = 0; x < width; x++) {
+      const j = x & 7
+      if ((mask << j & 0x80) == 0) continue
+      const b: u32 = src[x >> 3] >> (7 - j) & 1
+      dst[at >> 3] = @cast<u8>(dst[at >> 3] | b << (7 - (at & 7)))
+      at++
+    }
+    return
+  }
+  const size: usize = bits >> 3
+  var at: usize = 0
+  for (var x: usize = 0; x < width; x++) {
+    if ((mask << (x & 7) & 0x80) == 0) continue
+    for (var k: usize = 0; k < size; k++) dst[at + k] = src[x * size + k]
+    at += size
+  }
+}
+
+/// `png_filter_row`. All have the same length, and `bpp` is how far back the pixel to the left is. `top` is empty for the filters that
+/// do not need it.
+fn filterRow(dsp: &LosslessVideoEncoderDsp, dst: &mut [u8], filter: u32, src: &[u8], top: &[u8], bpp: usize) {
+  const n = dst.len
+  const s = src[..n]
+  if (filter == FILTER_NONE) copyBytes(dst, s)
+  else if (filter == FILTER_SUB) {
+    copyBytes(dst[..bpp], s[..bpp])
+    dsp.diffBytes(dst[bpp..], s[bpp..], s[..n - bpp])
+  } else if (filter == FILTER_UP) dsp.diffBytes(dst, s, top)
+  else if (filter == FILTER_AVERAGE) {
+    const t = top[..n]
+    for (var i: usize = 0; i < bpp; i++) dst[i] = @cast<u8>(@cast<u32>(s[i]) - (t[i] >> 1))
+    for (var i = bpp; i < n; i++) dst[i] = @cast<u8>(@cast<u32>(s[i]) - (@cast<u32>(s[i - bpp]) + t[i] >> 1))
+  } else {
+    const t = top[..n]
+    for (var i: usize = 0; i < bpp; i++) dst[i] = @cast<u8>(s[i] - t[i])
+    const d = dst[bpp..]
+    const now = s[bpp..][..d.len]
+    const up = t[bpp..][..d.len]
+    const left = s[..d.len]
+    const corner = t[..d.len]
+    for (var i: usize = 0; i < d.len; i++) {
+      const a: i32 = left[i]
+      const b: i32 = up[i]
+      const c: i32 = corner[i]
+      const p = b - c
+      const q = a - c
+      const pa = p < 0 ? -p : p
+      const pb = q < 0 ? -q : q
+      const pc = p + q < 0 ? -(p + q) : p + q
+      const best = pa <= pb && pa <= pc ? a : pb <= pc ? b : c
+      d[i] = @cast<u8>(now[i] - best)
+    }
+  }
+}
+
+/// `png_choose_filter`: writes the number of the filter and the row to `room`, which has twice the size of both for `FILTER_MIXED`. Returns
+/// where they begin.
+fn chooseFilter(dsp: &LosslessVideoEncoderDsp, room: &mut [u8], wanted: u32, src: &[u8], top: Option<&[u8]>, bpp: usize) -> usize {
+  const size = src.len
+  var filter = wanted
+  var above: &[u8] = {}
+  if let .Some(t) = top { above = t }
+  else if (filter != FILTER_NONE) filter = FILTER_SUB
+  if (filter != FILTER_MIXED) {
+    room[0] = @cast<u8>(filter)
+    filterRow(dsp, room[1..][..size], filter, src, above, bpp)
+    return 0
+  }
+  var least = 0x7FFFFFFF
+  var next: usize = 0
+  var other = size + 1
+  for (filter = 0; filter < 5; filter++) {
+    const row = room[next..][..size + 1]
+    row[0] = @cast<u8>(filter)
+    filterRow(dsp, row[1..], filter, src, above, bpp)
+    var cost = 0
+    for (var i: usize = 0; i < row.len; i++) {
+      const v: i32 = @cast<i8>(row[i])
+      cost += v < 0 ? -v : v
+    }
+    if (cost < least) {
+      least = cost
+      swap(&mut next, &mut other)
+    }
+  }
+  return other
+}
+
+/// `PNGEncContext`.
+owned struct PngEncoder {
+  params: CodecParams,
+  dsp: LosslessVideoEncoderDsp,
+  isAnimated: bool,
+  filter: u32,
+  /// Dots for each meter, 0 for the aspect instead.
+  density: u32,
+  isInterlaced: bool,
+  depth: u32,
+  colorType: u32,
+  bits: u32,
+  chunks: Chunks,
+  /// A filtered row.
+  line: Vec<u8>,
+  /// Rows of a pass: this one and the last one.
+  pass: Vec<u8>,
+  passTop: Vec<u8>,
+
+  // The rest is for APNG.
+  count: u64,
+  paletteSum: u32,
+  headers: Option<Buffer>,
+  /// `last_frame`, `last_frame_fctl` and `last_frame_packet`: they wait for what the next picture says about them.
+  last: Option<VideoFrame>,
+  control: Control,
+  waiting: Option<Buffer>,
+  /// `prev_frame`: what is shown before `last`.
+  before: Option<VideoFrame>,
+  diff: Option<VideoFrame>,
+}
+
+fn openPng(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> { return open(o, false) }
+fn openApng(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> { return open(o, true) }
+
+/// `png_enc_init`.
+fn open(o: &mut EncoderOpening, isAnimated: bool) -> Result<AnyEncoder, Error> {
+  const a = o.alloc.asAllocRef()
+  var options: Options = {}
+  try setOptions<Options>(o.alloc, &mut options, OPTIONS[..], o.options)
+  var p = o.params.share()
+  p.extradata = .None
+  var depth: u32 = 8
+  var color = PNG_GRAY
+  match p.pixelFormat {
+    .Rgba => {
+      color = PNG_RGBA
+      p.bitsPerCodedSample = 32
+    },
+    .Rgb24 => {
+      color = PNG_RGB
+      p.bitsPerCodedSample = 24
+    },
+    .Gray => { p.bitsPerCodedSample = 0x28 },
+    .Monob => {
+      depth = 1
+      p.bitsPerCodedSample = 1
+      options.pred = 0
+    },
+    .Pal8 => {
+      color = PNG_INDEXED
+      p.bitsPerCodedSample = 8
+    },
+    .Ya8 => { color = PNG_GRAY_ALPHA },
+    .Rgba64be => {
+      depth = 16
+      color = PNG_RGBA
+    },
+    .Rgb48be => {
+      depth = 16
+      color = PNG_RGB
+    },
+    .Gray16be => { depth = 16 },
+    .Ya16be => {
+      depth = 16
+      color = PNG_GRAY_ALPHA
+    },
+    _ => { return .Err(.InvalidArgument) },
+  }
+  if (options.dpi != 0 && options.dpm != 0) return .Err(.InvalidArgument)
+  const level = o.settings.compression |> Option.unwrapOr(-1i32)
+  const bits = pngChannels(color) * depth
+  const row = rowSize(bits, p.width)
+  const filter = @cast<u32>(options.pred)
+  var pass = Vec<u8>.new(a)
+  var passTop = Vec<u8>.new(a)
+  if (o.settings.isInterlaced) {
+    pass = try (Vec<u8>.zeroed(a, row + 1) |> Result.mapErr(noMemory))
+    passTop = try (Vec<u8>.zeroed(a, row + 1) |> Result.mapErr(noMemory))
+  }
+  return AnyEncoder.new<PngEncoder>(o.alloc, {
+    .params = p, .dsp = losslessVideoEncoderDsp(), .isAnimated = isAnimated, .filter = filter,
+    .density = @cast<u32>(options.dpi != 0 ? options.dpi * 10000 / 254 : options.dpm), .isInterlaced = o.settings.isInterlaced, .depth = depth,
+    .colorType = color, .bits = bits,
+    .chunks = {
+      .deflate = try Deflate.new(o.alloc, level == -1 ? -1 : level<0 ? 0: level> 9 ? 9 : level, true),
+      .room = try (Vec<u8>.zeroed(a, CHUNK) |> Result.mapErr(noMemory)), .used = 0, .out = Vec<u8>.new(a), .isLater = false, .sequence = 0,
+    },
+    .line = try (Vec<u8>.zeroed(a, (row + 1) * (filter == FILTER_MIXED ? 2 : 1)) |> Result.mapErr(noMemory)), .pass = pass, .passTop = passTop,
+    .count = 0, .paletteSum = 0, .headers = .None, .last = .None, .control = {}, .waiting = .None, .before = .None, .diff = .None,
+  })
+}
+
+impl PngEncoder {
+  /// `encode_headers`.
+  fn putHeaders(self: &mut Self, a: SyncAllocRef, f: &VideoFrame) -> Result<void, Error> {
+    // A picture whose Exif cannot be written goes without it.
+    var exif: Option<Buffer> = .None
+    match exifOf(f, a, .Tiff) {
+      .Ok(b) => { exif = b },
+      .Err(e) => { if (e.isKind(.OutOfMemory)) return .Err(e) },
+    }
+    const c = &mut self.chunks
+    var b = c.room.asMutSlice()
+    writeU32Be(b, 0, self.params.width)
+    writeU32Be(b, 4, self.params.height)
+    b[8] = @cast<u8>(self.depth)
+    b[9] = @cast<u8>(self.colorType)
+    b[10] = 0
+    b[11] = 0
+    b[12] = self.isInterlaced ? 1 : 0
+    try c.putRoom("IHDR", 13)
+
+    const aspect = self.params.sampleAspect |> Option.unwrapOr(Rational { 0, 1 })
+    const isDense = self.density != 0
+    b = c.room.asMutSlice()
+    writeU32Be(b, 0, isDense ? self.density : @cast<u32>(aspect.num))
+    writeU32Be(b, 4, isDense ? self.density : @cast<u32>(aspect.den))
+    b[8] = isDense ? 1 : 0
+    try c.putRoom("pHYs", 9)
+
+    if let .Some(s) = f.side.get(.Stereo3d) {
+      var r = SideReader.new(s)
+      const SIDE_BY_SIDE: u32 = 1
+      if (r.uint32() == SIDE_BY_SIDE) {
+        c.room.asMutSlice()[0] = (r.uint32() & 1) == 0 ? 1 : 0
+        try c.putRoom("sTER", 1)
+      }
+    }
+    if let .Some(e) = &exif { try c.put("eXIf", e.bytes()) }
+
+    var hasProfile = false
+    const sides = f.side.asSlice()
+    for (var i: usize = 0; i < sides.len; i++) {
+      if (hasProfile || sides[i].kind != .IccProfile) continue
+      hasProfile = true
+      try c.putProfile(sides[i].data.bytes(), sides[i].metadata.get("name") |> Option.unwrapOr(""))
+    }
+    b = c.room.asMutSlice()
+    if (f.color.primaries == .Bt709 && f.color.transfer == .Iec6196621) {
+      b[0] = 1
+      try c.putRoom("sRGB", 1)
+    } else if (f.color.transfer != .Unspecified && !hasProfile) {
+      b[0] = @cast<u8>(f.color.primaries)
+      b[1] = @cast<u8>(f.color.transfer)
+      b[2] = 0
+      b[3] = f.color.range == .Mpeg ? 0 : 1
+      try c.putRoom("cICP", 4)
+    }
+    if let .Some(s) = f.side.get(.ContentLightLevel) {
+      var r = SideReader.new(s)
+      b = c.room.asMutSlice()
+      writeU32Be(b, 0, r.uint32() * 10000)
+      writeU32Be(b, 4, r.uint32() * 10000)
+      try c.putRoom("cLLI", 8)
+    }
+    if let .Some(s) = f.side.get(.MasteringDisplayMetadata) {
+      if let .Some(m) = MasteringDisplay.fromBytes(s) {
+        if (m.hasLuminance && m.hasPrimaries) {
+          b = c.room.asMutSlice()
+          // As in C, the points are written over each other, and what was here before stays between them and the white point.
+          for (var i: usize = 0; i < 3; i++) {
+            writeU16Be(b, 2 * i, ratio(m.primaries[2 * i], 50000.0) & 0xFFFF)
+            writeU16Be(b, 2 * i + 2, ratio(m.primaries[2 * i + 1], 50000.0) & 0xFFFF)
+          }
+          writeU16Be(b, 12, ratio(m.white[0], 50000.0) & 0xFFFF)
+          writeU16Be(b, 14, ratio(m.white[1], 50000.0) & 0xFFFF)
+          writeU32Be(b, 16, ratio(m.maxLuminance, 10000.0))
+          writeU32Be(b, 20, ratio(m.minLuminance, 10000.0))
+          try c.putRoom("mDCV", 24)
+        }
+      }
+    }
+    if let .Some(p) = primariesOf(f.color.primaries) {
+      b = c.room.asMutSlice()
+      for (var i: usize = 0; i < 8; i++) writeU32Be(b, 4 * i, ratio(p.points[i], 100000.0))
+      try c.putRoom("cHRM", 32)
+    }
+    const gamma = gammaOf(f.color.transfer)
+    if (gamma > 1e-6) {
+      writeU32Be(c.room.asMutSlice(), 0, scaled(1.0 / gamma, 100000.0))
+      try c.putRoom("gAMA", 4)
+    }
+    const raw = self.params.bitsPerRawSample
+    const isIndexed = (self.colorType & PNG_PALETTE) != 0
+    if (raw > 0 && raw < (isIndexed ? 8 : self.depth)) {
+      const count: usize = isIndexed ? 3 : pngChannels(self.colorType)
+      b = c.room.asMutSlice()
+      for (var i: usize = 0; i < count; i++) b[i] = @cast<u8>(raw)
+      try c.putRoom("sBIT", count)
+    }
+    if (self.colorType == PNG_INDEXED) {
+      const plane = match f.plane<u32>(1) { .Some(p) => p, .None => { return .Err(.InvalidArgument) }, }
+      const colors = plane.row(0)[..256]
+      b = c.room.asMutSlice()
+      var alphas: [256]u8 = {}
+      var hasAlpha = false
+      for (var i: usize = 0; i < 256; i++) {
+        const v = colors[i]
+        alphas[i] = @cast<u8>(v >> 24)
+        if (v >> 24 != 255) hasAlpha = true
+        b[3 * i] = @cast<u8>(v >> 16)
+        b[3 * i + 1] = @cast<u8>(v >> 8)
+        b[3 * i + 2] = @cast<u8>(v)
+      }
+      try c.putRoom("PLTE", 768)
+      if (hasAlpha) try c.put("tRNS", alphas[..])
+    }
+    return .Ok()
+  }
+
+  /// `encode_frame`: the first `width` pixels of the first `height` rows.
+  fn putPicture(self: &mut Self, f: &VideoFrame, width: u32, height: u32) -> Result<void, Error> {
+    const plane = match f.plane<u8>(0) { .Some(p) => p, .None => { return .Err(.InvalidArgument) }, }
+    const bpp: usize = self.bits >> 3
+    self.chunks.used = 0
+    if (!self.isInterlaced) {
+      const size = rowSize(self.bits, width)
+      var top: Option<&[u8]> = .None
+      for (var y: u32 = 0; y < height; y++) {
+        const row = plane.row(y)[..size]
+        const at = chooseFilter(&self.dsp, self.line.asMutSlice(), self.filter, row, top, bpp)
+        try self.chunks.write(self.line.asSlice()[at..][..size + 1])
+        top = .Some(row)
+      }
+      return self.chunks.finish()
+    }
+    for (var pass: u32 = 0; pass < PNG_PASSES; pass++) {
+      const size = passRowSize(pass, self.bits, width)
+      if (size == 0) continue
+      var isFirst = true
+      for (var y: u32 = 0; y < height; y++) {
+        if ((@cast<u32>(PASS_ROWS[pass]) << (y & 7) & 0x80) == 0) continue
+        swap(&mut self.pass, &mut self.passTop)
+        takePass(self.pass.asMutSlice()[..size], plane.row(y), self.bits, pass, width)
+        const top: Option<&[u8]> = isFirst ? .None : .Some(self.passTop.asSlice()[..size])
+        const at = chooseFilter(&self.dsp, self.line.asMutSlice(), self.filter, self.pass.asSlice()[..size], top, bpp)
+        try self.chunks.write(self.line.asSlice()[at..][..size + 1])
+        isFirst = false
+      }
+    }
+    return self.chunks.finish()
+  }
+
+  /// `encode_png`.
+  fn encodePng(self: &mut Self, a: SyncAllocRef, f: &VideoFrame) -> Result<Packet, Error> {
+    self.chunks.out.clear()
+    try self.chunks.be32(@cast<u32>(PNG_SIGNATURE >> 32))
+    try self.chunks.be32(@cast<u32>(PNG_SIGNATURE & 0xFFFFFFFF))
+    try self.putHeaders(a, f)
+    try self.putPicture(f, f.width, f.height)
+    try self.chunks.put("IEND", {})
+    var p = Packet.over(try Buffer.from(a, self.chunks.out.asSlice()))
+    p.flags |= PACKET_KEY
+    return .Ok(p)
+  }
+}
+
+/// `memset` on a part of a picture.
+fn clear(f: &mut VideoFrame, c: &Control, bpp: usize) {
+  if let .Some(plane) = f.planeMut<u8>(0) {
+    var p = plane
+    for (var y = c.y; y < c.y + c.height; y++) {
+      const row = p.row(y)[bpp * c.x..][..bpp * c.width]
+      for (var i: usize = 0; i < row.len; i++) row[i] = 0
+    }
+  }
+}
+
+fn isSame(a: &[u8], b: &[u8]) -> bool {
+  for (var i: usize = 0; i < a.len; i++) if (a[i] != b[i]) return false
+  return true
+}
+
+/// `apng_do_inverse_blend`: makes `f`, what is there before, to what has to be drawn over it for `next`, in its upper left corner, and
+/// writes where that goes to `c`. False when it cannot be done.
+fn undoBlend(f: &mut VideoFrame, next: &VideoFrame, c: &mut Control, bpp: usize) -> bool {
+  const width = next.width
+  const height = next.height
+  var left = width
+  var right: u32 = 0
+  var top = height
+  var bottom: u32 = 0
+  const from = match next.plane<u8>(0) { .Some(p) => p, .None => { return false }, }
+  var to = match f.planeMut<u8>(0) { .Some(p) => p, .None => { return false }, }
+  const size = bpp * width
+  for (var y: u32 = 0; y < height; y++) {
+    const a = from.row(y)[..size]
+    const b = to.row(y)[..size]
+    var first: usize = 0
+    while (first < size && a[first] == b[first]) first++
+    if (first == size) continue
+    var last = size
+    while (a[last - 1] == b[last - 1]) last--
+    const start = @cast<u32>(first / bpp)
+    const end = @cast<u32>((last - 1) / bpp) + 1
+    if (start < left) left = start
+    if (end > right) right = end
+    if (y < top) top = y
+    bottom = y + 1
+  }
+  if (left == width && right == 0) {
+    left = 0
+    top = 0
+    right = 1
+    bottom = 1
+  }
+  const isOver = c.blend == APNG_BLEND_OVER
+  var clearIndex: usize = 256
+  var colors: &[u32] = {}
+  if (isOver) {
+    match next.format {
+      .Rgba64be | .Ya16be | .Rgba | .Ya8 => {},
+      .Pal8 => {
+        const plane = match next.plane<u32>(1) { .Some(p) => p, .None => { return false }, }
+        colors = plane.row(0)[..256]
+        for (clearIndex = 0; clearIndex < 256; clearIndex++) if (colors[clearIndex] >> 24 == 0) break
+      },
+      _ => { return false },
+    }
+  }
+  for (var y = top; y < bottom; y++) {
+    const a = from.row(y)[bpp * left..][..bpp * (right - left)]
+    if (!isOver) {
+      copyBytes(to.row(y - top)[..a.len], a)
+      continue
+    }
+    for (var x: usize = 0; x < a.len; x += bpp) {
+      const front = a[x..][..bpp]
+      var back: [8]u8 = {}
+      copyBytes(back[..bpp], to.row(y)[bpp * left + x..][..bpp])
+      const out = to.row(y - top)[x..][..bpp]
+      if (isSame(front, back[..bpp])) {
+        if (colors.len != 0) {
+          if (clearIndex == 256) return false
+          out[0] = @cast<u8>(clearIndex)
+        } else for (var i: usize = 0; i < bpp; i++) out[i] = 0
+        continue
+      }
+      const fits = match next.format {
+        .Rgba64be => front[6] == 255 && front[7] == 255 || back[6] == 0 && back[7] == 0,
+        .Ya16be => front[2] == 255 && front[3] == 255 || back[2] == 0 && back[3] == 0,
+        .Rgba => front[3] == 255 || back[3] == 0,
+        .Ya8 => front[1] == 255 || back[1] == 0,
+        _ => colors[front[0]] >> 24 == 255 || colors[back[0]] >> 24 == 0,
+      }
+      if (!fits) return false
+      copyBytes(out, front)
+    }
+  }
+  c.width = right - left
+  c.height = bottom - top
+  c.x = left
+  c.y = top
+  return true
+}
+
+impl PngEncoder {
+  /// `apng_encode_frame`: tries all ways to go on from the last picture, and takes the shortest. It leaves the chunks in `out` behind the
+  /// place for `fcTL`.
+  fn putBest(self: &mut Self, a: SyncAllocRef, f: &VideoFrame, control: &mut Control) -> Result<void, Error> {
+    const START = APNG_CONTROL_SIZE + 12
+    self.chunks.out.clear()
+    _ = try (self.chunks.out.pushRepeated(0, START) |> Result.mapErr(noMemory))
+    if (self.count == 0) {
+      control.width = f.width
+      control.height = f.height
+      return self.putPicture(f, f.width, f.height)
+    }
+    const last = match &self.last { .Some(l) => l.share(), .None => { return .Err(.InvalidArgument) }, }
+    const before: Option<VideoFrame> = match &self.before { .Some(b) => .Some(b.share()), .None => .None, }
+    var diff = match take(&mut self.diff) { .Some(d) => d, .None => try VideoFrame.new(a, f.format, f.width, f.height), }
+    const bpp: usize = (self.bits + 7) >> 3
+    const hasAlpha = match pixelInfo(f.format) { .Some(i) => (i.flags & PIXEL_ALPHA) != 0, .None => false, }
+    const first = self.chunks.sequence
+    const old = self.control
+    var best = Vec<u8>.new(a.asAllocRef())
+    var after = first
+    for (var dispose = APNG_DISPOSE_NONE; dispose <= APNG_DISPOSE_PREVIOUS; dispose++) {
+      if (dispose == APNG_DISPOSE_BACKGROUND && !hasAlpha) continue
+      for (var blend = APNG_BLEND_SOURCE; blend <= APNG_BLEND_OVER; blend++) {
+        if (dispose == APNG_DISPOSE_PREVIOUS) {
+          match &before { .Some(b) => { try copyPicture(&mut diff, b) }, .None => { continue }, }
+        } else {
+          try copyPicture(&mut diff, &last)
+          if (dispose == APNG_DISPOSE_BACKGROUND) clear(&mut diff, &old, bpp)
+        }
+        var c = *control
+        c.blend = blend
+        if (!undoBlend(&mut diff, f, &mut c, bpp)) continue
+        self.chunks.out.truncate(START)
+        self.chunks.sequence = first
+        try self.putPicture(&diff, c.width, c.height)
+        if (best.len() != 0 && self.chunks.out.len() >= best.len()) continue
+        after = self.chunks.sequence
+        *control = c
+        self.control.dispose = dispose
+        if (best.len() == 0) _ = try (best.pushRepeated(0, START) |> Result.mapErr(noMemory))
+        swap(&mut best, &mut self.chunks.out)
+      }
+    }
+    self.diff = .Some(diff)
+    self.chunks.sequence = after
+    swap(&mut best, &mut self.chunks.out)
+    return .Ok()
+  }
+
+  /// The packet of the last picture, now that the way on from it is known.
+  fn takeLast(self: &mut Self, a: SyncAllocRef, last: &VideoFrame) -> Result<Packet, Error> {
+    var p = Packet.over(match take(&mut self.waiting) { .Some(b) => b, .None => { return .Err(.InvalidArgument) }, })
+    p.pts = last.pts
+    p.duration = last.duration
+    if let .Some(h) = take(&mut self.headers) { try p.side.set(a, .NewExtradata, h) }
+    const b = try p.data.own(a)
+    const c = &self.control
+    writeU32Be(b, 0, @cast<u32>(APNG_CONTROL_SIZE))
+    copyBytes(b[4..8], "fcTL")
+    writeU32Be(b, 8, c.sequence)
+    writeU32Be(b, 12, c.width)
+    writeU32Be(b, 16, c.height)
+    writeU32Be(b, 20, c.x)
+    writeU32Be(b, 24, c.y)
+    // The delay is left to the muxer.
+    writeU32Be(b, 28, 0)
+    b[32] = @cast<u8>(c.dispose)
+    b[33] = @cast<u8>(c.blend)
+    const sum = ~crc(.N32IeeeLe, 0xFFFFFFFF, b[4..34])
+    writeU32Be(b, 34, sum)
+    return .Ok(p)
+  }
+
+  /// `encode_apng` with a picture.
+  fn encodeApng(self: &mut Self, a: SyncAllocRef, f: &VideoFrame) -> Result<Option<Packet>, Error> {
+    if (self.colorType == PNG_INDEXED) {
+      const plane = match f.plane<u8>(1) { .Some(p) => p, .None => { return .Err(.InvalidArgument) }, }
+      const sum = crc(.N32IeeeLe, 0xFFFFFFFF, plane.row(0)[..1024])
+      // There is one palette for all pictures.
+      if (self.count != 0 && sum != self.paletteSum) return .Err(.Io(1))
+      self.paletteSum = sum
+    }
+    if (self.count == 0) {
+      self.chunks.out.clear()
+      try self.putHeaders(a, f)
+      self.headers = .Some(try Buffer.from(a, self.chunks.out.asSlice()))
+    }
+    self.chunks.isLater = self.count != 0
+    var control: Control = { .sequence = self.chunks.sequence, .blend = APNG_BLEND_SOURCE }
+    self.chunks.sequence++
+    try self.putBest(a, f, &mut control)
+    var out: Option<Packet> = .None
+    if let .Some(last) = take(&mut self.last) {
+      out = .Some(try self.takeLast(a, &last))
+      if (self.control.dispose != APNG_DISPOSE_PREVIOUS) {
+        var b = last.share()
+        if (self.control.dispose == APNG_DISPOSE_BACKGROUND) {
+          try b.own(a)
+          clear(&mut b, &self.control, (self.bits + 7) >> 3)
+        }
+        self.before = .Some(b)
+      }
+    }
+    self.last = .Some(f.share())
+    self.control = control
+    self.waiting = .Some(try Buffer.from(a, self.chunks.out.asSlice()))
+    self.count++
+    return .Ok(out)
+  }
+}
+
+impl Encoder for PngEncoder {
+  fn params(self: &Self) -> &CodecParams { return &self.params }
+
+  fn encode(self: &mut Self, env: &Env, f: &Frame, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const v: &VideoFrame = match f {
+      .Video(v) => v,
+      .Audio(_) | .Subtitle(_) => { return .Err(.InvalidArgument) },
+    }
+    if (!self.isAnimated) return out.packet(try self.encodePng(env.alloc, v))
+    if let .Some(p) = try self.encodeApng(env.alloc, v) { return out.packet(p) }
+    return .Ok()
+  }
+
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> {
+    if (!self.isAnimated) return .Ok()
+    if (self.count == 0) return .Err(.InvalidArgument)
+    self.control.dispose = APNG_DISPOSE_NONE
+    if let .Some(last) = take(&mut self.last) { return out.packet(try self.takeLast(env.alloc, &last)) }
+    return .Ok()
+  }
+}
+
+const fn filterName(name: &'static [u8], value: u32) -> OptionDesc {
+  return { .name = name, .kind = .Constant, .usual = .Number(value), .unit = "pred" }
+}
+const OPTIONS: [9]OptionDesc = {
+  {
+    .name = "dpi", .help = "Set image resolution (in dots per inch)", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 65536.0
+  },
+  {
+    .name = "dpm", .help = "Set image resolution (in dots per meter)", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 65536.0
+  },
+  {
+    .name = "pred", .help = "Prediction method", .kind = .Int, .usual = .Number(FILTER_PAETH), .min = 0.0, .max = 5.0, .unit = "pred"
+  },
+  filterName("none", FILTER_NONE),
+  filterName("sub", FILTER_SUB),
+  filterName("up", FILTER_UP),
+  filterName("avg", FILTER_AVERAGE),
+  filterName("paeth", FILTER_PAETH),
+  filterName("mixed", FILTER_MIXED),
+}
+const FORMATS: [10]PixelFormat = {
+  .Rgb24, .Rgba, .Rgb48be, .Rgba64be, .Pal8, .Gray, .Ya8, .Gray16be, .Ya16be, .Monob
+}
+const ALPHAS: [1]AlphaMode = { .Straight }
+
+pub const PNG_ENCODER: EncoderDesc = {
+  .name = "png", .codec = .Png, .license = 0, .flags = ENCODER_FRAME_DURATION, .options = OPTIONS[..], .pixelFormats = FORMATS[..],
+  .alphas = ALPHAS[..], .open = openPng,
+}
+pub const APNG_ENCODER: EncoderDesc = {
+  .name = "apng", .codec = .Apng, .license = 0, .flags = ENCODER_DELAY | ENCODER_FRAME_DURATION, .options = OPTIONS[..],
+  .pixelFormats = FORMATS[..9], .alphas = ALPHAS[..], .open = openApng,
+}
