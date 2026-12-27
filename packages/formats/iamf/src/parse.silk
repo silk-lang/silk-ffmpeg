@@ -1,0 +1,644 @@
+/*
+ * Immersive Audio Model and Formats parsing
+ * Copyright (c) 2023 James Almer <jamrial@gmail.com>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/iamf_parse.c (FFmpeg 9.1).
+//! Reads the descriptions of an IAMF sequence: the codecs, the audio elements with their streams, and how they are mixed.
+import av_bits { BigEndian, BitReader }
+import av_core {
+  Buffer, ChannelLayout, CodecId, CodecParams, Dictionary, DICT_DONT_OVERWRITE, Error, IAMF_RECON_GAIN, IamfAudioElement, IamfDemixing, IamfLayer, IamfMixGain, IamfMixPresentation, IamfReconGain,
+  IamfParameters, IamfSubmix, IamfSubmixElement, IamfSubmixLayout, MONO, noMemory, Rational, rawTime, Reader, rescale, STEREO, tag
+}
+import av_headers { Mpeg4Audio }
+import tables {
+  append,
+  AUDIO_ELEMENT, CODEC_CONFIG, CodecConfig, configOf, Definition, definitionOf, DEMIXING, Element, EXPANDED, HEAD_SIZE, LayerStreams, MIX_GAIN,
+  MIX_PRESENTATION, noSubblocks, PARAMETER_BLOCK, RECON_GAIN, SCALABLE, SEQUENCE_HEADER, SOUND_SYSTEMS
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+
+const INT_MAX: i64 = 0x7FFFFFFF
+const ZERO: Rational = { 0, 1 }
+
+/// `IAMFMixPresentation` of a demuxer.
+pub owned struct Mix { pub id: u32, pub own: IamfMixPresentation }
+
+/// `IAMFContext` of a demuxer.
+pub owned struct Scene {
+  pub configs: Vec<CodecConfig>, pub elements: Vec<Element>, pub mixes: Vec<Mix>, pub definitions: Vec<Definition>
+}
+
+/// An `AVIOContext` over bytes: behind the end it gives zeros and stays where it is.
+pub struct Bytes<'a> { pub b: &'a [u8], pub at: usize, pub isEnd: bool }
+impl<'a> Bytes<'a> {
+  pub fn new(b: &'a [u8]) -> Self { return { b, 0, false } }
+  pub fn left(self: &Self) -> usize { return self.b.len - self.at }
+  pub fn byte(self: &mut Self) -> u32 {
+    if (self.at >= self.b.len) {
+      self.isEnd = true
+      return 0
+    }
+    self.at++
+    return self.b[self.at - 1]
+  }
+  pub fn be16(self: &mut Self) -> u32 {
+    const high = self.byte()
+    return high << 8 | self.byte()
+  }
+  pub fn be32(self: &mut Self) -> u32 {
+    const high = self.be16()
+    return high << 16 | self.be16()
+  }
+  /// A number with a sign in units of `1 / unit`.
+  pub fn ratio(self: &mut Self, unit: i32) -> Rational { return { @cast<i16>(self.be16()), unit } }
+  /// `ffio_read_leb`.
+  pub fn leb(self: &mut Self) -> u32 {
+    var v: u32 = 0
+    for (var i: u32 = 0; i < 8; i++) {
+      const b = self.byte()
+      if (i <= 4) v |= (b & 0x7F) << (i * 7)
+      if ((b & 0x80) == 0) break
+    }
+    return v
+  }
+  /// Leaves out what has its size in front of it.
+  pub fn skipCounted(self: &mut Self) {
+    const n = self.leb()
+    self.skip(n)
+  }
+  pub fn skip(self: &mut Self, n: u32) {
+    if (n > self.left()) self.isEnd = true
+    else self.at += n
+  }
+  /// `label_string`: a text of up to 127 bytes.
+  fn text(self: &mut Self, a: SyncAllocRef) -> Result<Vec<u8>, Error> {
+    var out = Vec<u8>.new(a.asAllocRef())
+    for (var i: usize = 0; i < 128; i++) {
+      const c = self.byte()
+      if (c == 0) break
+      if (i < 127) try append(&mut out, @cast<u8>(c))
+    }
+    return self.isEnd ? .Err(.InvalidData) : .Ok(out)
+  }
+}
+
+/// The head of a part: `ff_iamf_parse_obu_header`. `whole` is the size with the head, and `size` what is behind the head.
+pub struct Head {
+  pub kind: u32, pub start: usize, pub size: u32, pub whole: u32, pub skip: u32, pub discard: u32
+}
+pub fn readHead(b: &[u8]) -> Result<Head, Error> {
+  var r = Bytes.new(b[..b.len < HEAD_SIZE ? b.len : HEAD_SIZE])
+  const first = r.byte()
+  const size = r.leb()
+  if (size > INT_MAX) return .Err(.InvalidData)
+  const start = r.at
+  var h: Head = { first >> 3, 0, size, 0, 0, 0 }
+  if ((first & 2) != 0) {
+    h.discard = r.leb()
+    h.skip = r.leb()
+  }
+  if ((first & 1) != 0) {
+    const n = r.leb()
+    if (n > INT_MAX / 8) return .Err(.InvalidData)
+    r.skip(n)
+  }
+  if (r.isEnd || size + start > INT_MAX) return .Err(.InvalidData)
+  h.whole = size + @cast<u32>(start)
+  h.start = r.at
+  h.size = h.whole - @cast<u32>(h.start)
+  return .Ok(h)
+}
+
+/// `ffio_read_size`.
+fn readAll(a: SyncAllocRef, io: &mut Reader, size: usize) -> Result<Vec<u8>, Error> {
+  // A size that a small file cannot have is not worth its memory.
+  if let .Some(total) = io.size() { if (total < io.position() + size) return .Err(.InvalidData) }
+  var out = Vec<u8>.new(a.asAllocRef())
+  var piece: [4096]u8 = {}
+  while (out.len() < size) {
+    const want = size - out.len() < 4096 ? size - out.len() : 4096
+    const n = io.read(piece[..want])
+    try (out.pushSlice(piece[..n]) |> Result.mapErr(noMemory))
+    if (n < want) {
+      try io.check()
+      return .Err(.InvalidData)
+    }
+  }
+  return .Ok(out)
+}
+
+/// `update_extradata`: extradata say how many channels the stream has.
+fn withChannels(a: SyncAllocRef, p: &mut CodecParams) -> Result<void, Error> {
+  const channels = p.layout.channels
+  const codec = p.codec
+  if (codec != .Opus && codec != .Aac && codec != .Flac) return .Ok()
+  const extra = p.extra()
+  const from = extra.bytes()
+  var b = Vec<u8>.new(a.asAllocRef())
+  try (b.pushSlice(from) |> Result.mapErr(noMemory))
+  const out = b.asMutSlice()
+  if (codec == .Opus) {
+    // The version and the channels, and then numbers with the low byte first.
+    out[9] = @cast<u8>(channels)
+    const swapped: [8]u8 = {
+      from[11], from[10], from[15], from[14], from[13], from[12], from[17], from[16]
+    }
+    for (var i: usize = 0; i < 8; i++) out[10 + i] = swapped[i]
+  } else if (codec == .Flac) {
+    if (out.len == 0) return .Err(.InvalidData)
+    if (out.len < 13) return .Err(.InvalidData)
+    out[12] = out[12] & 0xF1 | @cast<u8>((channels - 1) & 7) << 1
+  } else {
+    const held = try Buffer.from(a, from)
+    var r = try BitReader<BigEndian>.new(held.padded())
+    var at: u32 = 5
+    if (r.read(5) == 31) {
+      r.skip(6)
+      at += 6
+    }
+    at += 4
+    if (r.read(4) == 15) at += 24
+    if (at + 4 > (out.len < 6 ? out.len : 6usize) * 8) return .Err(.InvalidData)
+    for (var i: u32 = 0; i < 4; i++) {
+      const n = at + i
+      const bit = @cast<u8>(0x80u32 >> (n & 7))
+      out[n >> 3] = (channels >> (3 - i) & 1) != 0 ? out[n >> 3] | bit : out[n >> 3] & ~bit
+    }
+  }
+  p.extradata = .Some(try Buffer.from(a, b.asSlice()))
+  return .Ok()
+}
+
+/// `ff_mp4_read_descr`.
+struct Descriptor { kind: u32, size: u32 }
+fn readDescriptor(r: &mut Bytes) -> Descriptor {
+  const kind = r.byte()
+  var size: u32 = 0
+  for (var i: u32 = 0; i < 4; i++) {
+    const c = r.byte()
+    size = size << 7 | c & 0x7F
+    if ((c & 0x80) == 0) break
+  }
+  return { kind, size }
+}
+
+/// The pairs of `parse_coupled_substream`, in the order in which it looks for them.
+const PAIRS: [7][2]i32 = { { 0, 1 }, { 6, 7 }, { 9, 10 }, { 4, 5 }, { 12, 14 }, { 36, 37 }, { 15, 17 } }
+fn takePair(ids: &mut Vec<i32>, mask: &mut u64) -> Result<void, Error> {
+  for (var i: usize = 0; i < 7; i++) {
+    const both = 1u64 << @cast<u32>(PAIRS[i][0]) | 1u64 << @cast<u32>(PAIRS[i][1])
+    if ((*mask & both) == 0) continue
+    _ = try (ids.pushSlice(PAIRS[i][..]) |> Result.mapErr(noMemory))
+    *mask &= ~both
+    break
+  }
+  return .Ok()
+}
+
+impl Scene {
+  pub fn new(a: SyncAllocRef) -> Self {
+    const r = a.asAllocRef()
+    return {
+      .configs = Vec<CodecConfig>.new(r), .elements = Vec<Element>.new(r), .mixes = Vec<Mix>.new(r), .definitions = Vec<Definition>.new(r)
+    }
+  }
+
+  /// `codec_config_obu`.
+  fn readConfig(self: &mut Self, a: SyncAllocRef, b: &[u8]) -> Result<void, Error> {
+    var r = Bytes.new(b)
+    const id = r.leb()
+    const name = @bswap(r.be32())
+    const samples = r.leb()
+    const roll: i32 = @cast<i16>(r.be16())
+    if let .Some(_) = configOf(self.configs.asSlice(), id) { return .Err(.InvalidData) }
+    var c: CodecConfig = {
+      .id = id, .codec = .None, .tag = 0, .samples = samples, .roll = roll, .rate = 0, .extra = Vec<u8>.new(a.asAllocRef())
+    }
+    if (name == tag("Opus")) {
+      c.codec = .Opus
+      if (r.left() < 11 || roll >= 0) return .Err(.InvalidData)
+      _ = try (c.extra.pushSlice("OpusHead") |> Result.mapErr(noMemory))
+      _ = try (c.extra.pushSlice(r.b[r.at..]) |> Result.mapErr(noMemory))
+      c.rate = 48000
+    } else if (name == tag("mp4a")) {
+      c.codec = .Aac
+      if (roll >= 0) return .Err(.InvalidData)
+      if (readDescriptor(&mut r).kind != 4 || r.byte() != 0x40) return .Err(.InvalidData)
+      const kind = r.byte()
+      if (kind >> 2 != 5 || (kind >> 1 & 1) != 0) return .Err(.InvalidData)
+      r.skip(3)
+      r.skip(4)
+      r.skip(4)
+      const d = readDescriptor(&mut r)
+      if (d.kind != 5 || d.size == 0 || d.size > r.left()) return .Err(.InvalidData)
+      const extra = r.b[r.at..][..d.size]
+      _ = try (c.extra.pushSlice(extra) |> Result.mapErr(noMemory))
+      const held = try Buffer.from(a, extra)
+      const sound = try Mpeg4Audio.of(held.padded(), true)
+      c.rate = @cast<i32>(sound.sampleRate)
+      if (c.rate <= 0) return .Err(.InvalidData)
+    } else if (name == tag("fLaC")) {
+      c.codec = .Flac
+      if (roll != 0) return .Err(.InvalidData)
+      r.skip(4)
+      if (r.left() < 34) return .Err(.InvalidData)
+      const extra = r.b[r.at..]
+      _ = try (c.extra.pushSlice(extra) |> Result.mapErr(noMemory))
+      c.rate = @cast<i32>((@cast<u32>(extra[10]) << 16 | @cast<u32>(extra[11]) << 8 | extra[12]) >> 4)
+      if (c.rate <= 0) return .Err(.InvalidData)
+    } else if (name == tag("ipcm")) {
+      const isLittle = r.byte()
+      const size = @cast<i32>(r.byte() / 8) - 2
+      if (isLittle > 1 || size < 0 || size > 2 || roll != 0) return .Err(.InvalidData)
+      c.rate = @cast<i32>(r.be32())
+      if (c.rate <= 0) return .Err(.InvalidData)
+      const all: [2][3]CodecId = { { .PcmS16be, .PcmS24be, .PcmS32be }, { .PcmS16le, .PcmS24le, .PcmS32le } }
+      c.codec = all[isLittle][size]
+      if (r.left() != 0) return .Err(.InvalidData)
+    }
+    if (samples == 0 || samples > INT_MAX || -@cast<i64>(roll) > INT_MAX / samples) return .Err(.InvalidData)
+    return append(&mut self.configs, c)
+  }
+
+  /// `param_parse`. `element` is what the parameters are for, and `weight` its `default_w`.
+  fn readParameters(
+    self: &mut Self, a: SyncAllocRef, r: &mut Bytes, kind: u32, element: Option<usize>, config: usize, weight: Option<&mut u32>
+  ) -> Result<IamfParameters, Error> {
+    const id = r.leb()
+    const known = definitionOf(self.definitions.asSlice(), id)
+    const rate = r.leb()
+    if (rate == 0) return .Err(.InvalidData)
+    const hasNone = r.byte() >> 7 != 0
+    var duration: u32 = 0
+    var constant: u32 = 0
+    var count: u32 = 0
+    var total: u32 = 0
+    if (!hasNone) {
+      const c = &self.configs.asSlice()[config]
+      duration = r.leb()
+      if (duration == 0 || duration > rawTime(rescale(c.samples, c.rate, rate, .NearInf))) return .Err(.InvalidData)
+      constant = r.leb()
+      if (constant == 0) count = r.leb()
+      else {
+        if (constant > duration) return .Err(.InvalidData)
+        count = duration / constant
+        total = duration
+      }
+    }
+    if (count > duration) return .Err(.InvalidData)
+    var p: IamfParameters = {
+      .subblocks = try noSubblocks(a, kind), .id = id, .rate = rate, .duration = duration, .constantDuration = constant
+    }
+    var own: u32 = 0
+    for (var i: u32 = 0; i < count; i++) {
+      var each = constant
+      if (constant == 0) {
+        each = r.leb()
+        if (each > duration - total) return .Err(.InvalidData)
+        total += each
+      } else if (i == count - 1) each = duration - i * constant
+      match &mut p.subblocks {
+        .MixGain(v) => try append<IamfMixGain>(v, {
+          .duration = each, .animation = .Step, .start = ZERO, .end = ZERO, .control = ZERO, .controlTime = ZERO
+        }),
+        .Demixing(v) => {
+          const mode = r.byte() >> 5
+          own = r.byte() >> 4
+          try append<IamfDemixing>(v, { each, mode })
+        },
+        .ReconGain(v) => try append<IamfReconGain>(v, { .duration = each, .gain = {} }),
+      }
+    }
+    if (count != 0 && kind == DEMIXING) if let .Some(w) = weight { *w = own }
+    if (!hasNone && constant == 0 && total != duration) return .Err(.InvalidData)
+    const d = try Definition.of(a, &p, element)
+    if let .Some(at) = known {
+      return isSame(&self.definitions.asSlice()[at], &d) ? .Ok(p) : .Err(.InvalidData)
+    }
+    try append(&mut self.definitions, d)
+    return .Ok(p)
+  }
+
+  /// `scalable_channel_layout_config`.
+  fn readLayers(self: &Self, a: SyncAllocRef, r: &mut Bytes, e: &mut Element, own: &mut IamfAudioElement) -> Result<void, Error> {
+    const count: usize = r.byte() >> 5
+    if (count == 0 || count > 6) return .Err(.InvalidData)
+    var at: usize = 0
+    var kept: u32 = 0
+    for (var i: usize = 0; i < count; i++) {
+      const first = r.byte()
+      const number = first >> 4
+      var layer = newLayer(a)
+      if ((first >> 2 & 1) != 0) {
+        layer.flags = IAMF_RECON_GAIN
+        e.reconLayers |= 1u32 << i
+      }
+      const streams = r.byte()
+      const coupled = r.byte()
+      if (streams == 0 || coupled > streams || streams + at > e.streams.len()) return .Err(.InvalidData)
+      if ((first >> 3 & 1) != 0) {
+        layer.outputGainFlags = r.byte() >> 2
+        layer.outputGain = r.ratio(256)
+      }
+      var expanded: u32 = 255
+      if (number == 15) {
+        if (i != 0) return .Err(.InvalidData)
+        expanded = r.byte()
+      }
+      const before: ChannelLayout = i == 0 ? { .order = .Unspecified, .channels = 0 } : own.layers.asSlice()[i - 1].layout
+      var layout: ChannelLayout = { .order = .Unspecified, .channels = 0 }
+      var mask: u64 = 0
+      if (expanded < 13) {
+        layout = EXPANDED[expanded]
+        mask = layout.mask
+      } else if (number < 10) {
+        layout = SCALABLE[number]
+        mask = layout.mask
+        if (i != 0) {
+          const there = before.speakers()
+          // Behind mono there can be a layout without a channel in the middle, such as stereo.
+          if (before.channels == 1) kept--
+          else if ((mask & there) != there) return .Err(.InvalidData)
+          mask &= ~there
+        }
+      } else return .Err(.PatchWelcome)
+      if (i != 0 && layout.channels <= before.channels) return .Err(.InvalidData)
+      if (layout.channels - before.channels != streams + coupled) return .Err(.InvalidData)
+      for (var k: u32 = 0; k < streams; k++) {
+        const p = &mut e.params.asMutSlice()[at]
+        p.layout = k < coupled ? STEREO : MONO
+        try withChannels(a, p)
+        at++
+      }
+      var ids = Vec<i32>.new(a.asAllocRef())
+      for (var k: u32 = 0; k < kept; k++) try append(&mut ids, before.channelAt(k))
+      for (var k: u32 = 0; k < coupled; k++) try takePair(&mut ids, &mut mask)
+      // One more, for a first layer with one channel.
+      try takePair(&mut ids, &mut mask)
+      for (var k = coupled; k < streams; k++) {
+        for (var c: i32 = 2; c < 4; c++) if ((mask >> @cast<u32>(c) & 1) != 0) {
+          try append(&mut ids, c)
+          mask &= ~(1u64 << @cast<u32>(c))
+        }
+      }
+      if (ids.len() != layout.channels) return .Err(.InvalidData)
+      kept = layout.channels
+      layer.layout = try ChannelLayout.ofChannels(ids.asSlice())
+      try append<LayerStreams>(&mut e.layers, { streams, coupled })
+      try append(&mut own.layers, layer)
+    }
+    return at == e.streams.len() ? .Ok() : .Err(.InvalidData)
+  }
+
+  /// `ambisonics_config`.
+  fn readAmbisonics(self: &Self, a: SyncAllocRef, r: &mut Bytes, e: &mut Element, own: &mut IamfAudioElement) -> Result<void, Error> {
+    const mode = r.leb()
+    if (mode > 1) return .Err(.InvalidData)
+    const channels = r.byte()
+    const streams = r.byte()
+    if (streams != e.streams.len() || channels == 0) return .Err(.InvalidData)
+    var side: u32 = 0
+    while (side * side < channels) side++
+    if (side * side != channels) return .Err(.InvalidData)
+    var layer = newLayer(a)
+    var coupled: u32 = 0
+    if (mode == 0) {
+      var ids = Vec<i32>.new(a.asAllocRef())
+      for (var i: u32 = 0; i < channels; i++) try append(&mut ids, @cast<i32>(r.byte()) + 0x400)
+      layer.layout = try ChannelLayout.ofChannels(ids.asSlice())
+    } else {
+      coupled = r.byte()
+      layer.ambisonics = .Projection
+      layer.layout = { .order = .Ambisonic, .channels = channels }
+      for (var i: u32 = 0; i < (streams + coupled) * channels; i++) try append(&mut layer.demixingMatrix, r.ratio(32768))
+    }
+    for (var i: usize = 0; i < streams; i++) {
+      const p = &mut e.params.asMutSlice()[i]
+      p.layout = i < coupled ? STEREO : MONO
+      try withChannels(a, p)
+    }
+    try append<LayerStreams>(&mut e.layers, { streams, coupled })
+    return append(&mut own.layers, layer)
+  }
+
+  /// `audio_element_obu`.
+  fn readElement(self: &mut Self, a: SyncAllocRef, b: &[u8]) -> Result<void, Error> {
+    var r = Bytes.new(b)
+    const id = r.leb()
+    for (var i: usize = 0; i < self.elements.len(); i++) if (self.elements.asSlice()[i].id == id) return .Err(.InvalidData)
+    const kind = r.byte() >> 5
+    // What is not known is left out.
+    if (kind > 1) return .Ok()
+    const configId = r.leb()
+    const config = match configOf(self.configs.asSlice(), configId) { .Some(i) => i, .None => { return .Err(.InvalidData) }, }
+    if (self.configs.asSlice()[config].codec == .None) return .Ok()
+    const count = r.leb()
+    if (count == 0 || count > r.left()) return .Err(.InvalidData)
+    const v = a.asAllocRef()
+    var e: Element = {
+      .id = id, .config = configId, .streams = Vec<u32>.new(v), .params = Vec<CodecParams>.new(v), .layers = Vec<LayerStreams>.new(v), .reconLayers = 0,
+      .own = .None, .group = 0,
+    }
+    var own: IamfAudioElement = {
+      .layers = Vec<IamfLayer>.new(v), .demixing = .None, .reconGain = .None, .kind = kind == 0 ? .Channel : .Scene, .defaultWeight = 0
+    }
+    {
+      const c = &self.configs.asSlice()[config]
+      const extra = try Buffer.from(a, c.extra.asSlice())
+      for (var i: u32 = 0; i < count; i++) {
+        try append(&mut e.streams, r.leb())
+        var p = CodecParams.new(c.codec)
+        p.kind = .Audio
+        p.frameSize = c.samples
+        p.sampleRate = @cast<u32>(c.rate)
+        p.seekPreroll = @cast<u32>(-c.roll * @cast<i32>(c.samples))
+        if (extra.len() != 0) p.extradata = .Some(extra.share())
+        try append(&mut e.params, p)
+      }
+    }
+    const parameters = r.leb()
+    if (parameters > 2 && kind == 0 || parameters != 0 && kind != 0) return .Err(.InvalidData)
+    const place = self.elements.len()
+    for (var i: u32 = 0; i < parameters; i++) {
+      const which = r.leb()
+      if (which == MIX_GAIN) return .Err(.InvalidData)
+      if (which == DEMIXING) {
+        if let .Some(_) = &own.demixing { return .Err(.InvalidData) }
+        own.demixing = .Some(try self.readParameters(a, &mut r, which, .Some(place), config, .Some(&mut own.defaultWeight)))
+      } else if (which == RECON_GAIN) {
+        if let .Some(_) = &own.reconGain { return .Err(.InvalidData) }
+        own.reconGain = .Some(try self.readParameters(a, &mut r, which, .Some(place), config, .None))
+      } else r.skipCounted()
+    }
+    if (kind == 0) try self.readLayers(a, &mut r, &mut e, &mut own)
+    else try self.readAmbisonics(a, &mut r, &mut e, &mut own)
+    e.own = .Some(own)
+    return append(&mut self.elements, e)
+  }
+
+  /// `mix_presentation_obu`.
+  fn readMix(self: &mut Self, a: SyncAllocRef, b: &[u8]) -> Result<void, Error> {
+    var r = Bytes.new(b)
+    const id = r.leb()
+    for (var i: usize = 0; i < self.mixes.len(); i++) if (self.mixes.asSlice()[i].id == id) return .Err(.InvalidData)
+    const v = a.asAllocRef()
+    const count = r.leb()
+    if (count > r.left()) return .Err(.InvalidData)
+    var labels = Vec<Vec<u8>>.new(v)
+    for (var i: u32 = 0; i < count; i++) try append(&mut labels, try r.text(a))
+    var own: IamfMixPresentation = { .submixes = Vec<IamfSubmix>.new(v), .annotations = Dictionary.new() }
+    try readAnnotations(a, &mut r, labels.asSlice(), &mut own.annotations)
+    const submixes = r.leb()
+    if (submixes == 0) return .Err(.InvalidData)
+    for (var i: u32 = 0; i < submixes; i++) try append(&mut own.submixes, try self.readSubmix(a, &mut r, labels.asSlice()))
+    return append<Mix>(&mut self.mixes, { id, own })
+  }
+
+  fn readSubmix(self: &mut Self, a: SyncAllocRef, r: &mut Bytes, labels: &[Vec<u8>]) -> Result<IamfSubmix, Error> {
+    const v = a.asAllocRef()
+    var s: IamfSubmix = {
+      .elements = Vec<IamfSubmixElement>.new(v), .layouts = Vec<IamfSubmixLayout>.new(v), .mix = .None, .defaultGain = ZERO
+    }
+    const count = r.leb()
+    if (count == 0) return .Err(.InvalidData)
+    var longest: Option<usize> = .None
+    for (var i: u32 = 0; i < count; i++) {
+      const id = r.leb()
+      var element: Option<usize> = .None
+      for (var k = self.elements.len(); k > 0; k--) if (self.elements.asSlice()[k - 1].id == id) element = .Some(k - 1)
+      const place = match element { .Some(k) => k, .None => { return .Err(.InvalidData) }, }
+      const config = match configOf(self.configs.asSlice(), self.elements.asSlice()[place].config) { .Some(k) => k, .None => { return .Err(.InvalidData) }, }
+      var e: IamfSubmixElement = {
+        .audioElement = id, .mix = .None, .defaultGain = ZERO, .headphones = .Stereo, .annotations = Dictionary.new()
+      }
+      try readAnnotations(a, r, labels, &mut e.annotations)
+      e.headphones = (r.byte() >> 6) == 1 ? .Binaural : .Stereo
+      r.skipCounted()
+      e.mix = .Some(try self.readParameters(a, r, MIX_GAIN, .Some(place), config, .None))
+      e.defaultGain = r.ratio(256)
+      try append(&mut s.elements, e)
+      const all = self.configs.asSlice()
+      const isLonger = match longest {
+        .Some(k) => all[config].samples > rawTime(rescale(all[k].samples, all[k].rate, all[config].rate, .NearInf)),
+        .None => true,
+      }
+      if (isLonger) longest = .Some(config)
+    }
+    s.mix = .Some(try self.readParameters(a, r, MIX_GAIN, .None, longest |> Option.unwrapOr(0usize), .None))
+    s.defaultGain = r.ratio(256)
+    const layouts = r.leb()
+    for (var i: u32 = 0; i < layouts; i++) {
+      const first = r.byte()
+      if (first >> 6 < 2) return .Err(.InvalidData)
+      var l: IamfSubmixLayout = {
+        .kind = first >> 6 == 2 ? .Loudspeakers : .Binaural, .soundSystem = SCALABLE[9], .integratedLoudness = ZERO, .digitalPeak = ZERO, .truePeak = ZERO,
+        .dialogueLoudness = ZERO, .albumLoudness = ZERO,
+      }
+      if (l.kind == .Loudspeakers) {
+        const system = first >> 2 & 15
+        if (system >= 14) return .Err(.InvalidData)
+        l.soundSystem = SOUND_SYSTEMS[system]
+      }
+      const info = r.byte()
+      l.integratedLoudness = r.ratio(256)
+      l.digitalPeak = r.ratio(256)
+      if ((info & 1) != 0) l.truePeak = r.ratio(256)
+      if ((info & 2) != 0) {
+        const n = r.byte()
+        for (var k: u32 = 0; k < n; k++) {
+          const which = r.byte()
+          const loudness = r.ratio(256)
+          if (which == 1) l.dialogueLoudness = loudness
+          else if (which <= 2) l.albumLoudness = loudness
+        }
+      }
+      if ((info & 0xFC) != 0) r.skipCounted()
+      try append(&mut s.layouts, l)
+    }
+    return .Ok(s)
+  }
+
+  /// `ff_iamfdec_read_descriptors`: everything in front of the first frame, or `most` bytes.
+  pub fn read(self: &mut Self, a: SyncAllocRef, io: &mut Reader, most: i64) -> Result<void, Error> {
+    var left = most
+    while (true) {
+      const want: usize = left < HEAD_SIZE ? @cast<usize>(left) : HEAD_SIZE
+      try io.keepBack(@cast<u32>(want))
+      const at = io.position()
+      var head: [HEAD_SIZE]u8 = {}
+      const n = io.read(head[..want])
+      if (n == 0) {
+        try io.check()
+        return .Err(.EndOfFile)
+      }
+      const h = match readHead(head[..n]) {
+        .Ok(h) => h,
+        .Err(e) => {
+          _ = io.trySeek(at)
+          return .Err(e)
+        },
+      }
+      if (h.size > left) {
+        _ = io.trySeek(at)
+        // C returns the size of the head and of what is behind it, which is no error.
+        return .Ok()
+      }
+      if (h.kind >= PARAMETER_BLOCK && h.kind < SEQUENCE_HEADER) {
+        _ = io.trySeek(at)
+        return .Ok()
+      }
+      _ = io.trySeek(at + h.start)
+      if (h.kind == CODEC_CONFIG || h.kind == AUDIO_ELEMENT || h.kind == MIX_PRESENTATION) {
+        const b = try readAll(a, io, h.size)
+        if (h.kind == CODEC_CONFIG) try self.readConfig(a, b.asSlice())
+        else if (h.kind == AUDIO_ELEMENT) try self.readElement(a, b.asSlice())
+        else try self.readMix(a, b.asSlice())
+      } else io.skip(h.size)
+      left -= @cast<i64>(h.size) + @cast<i64>(h.start)
+      if (left < 0) return .Err(.InvalidData)
+      if (left == 0) return .Ok()
+    }
+    return .Ok()
+  }
+}
+
+/// `memcmp` of two `AVIAMFParamDefinition`.
+fn isSame(x: &Definition, y: &Definition) -> bool {
+  if (x.kind != y.kind || x.rate != y.rate || x.duration != y.duration || x.constant != y.constant || x.durations.len() != y.durations.len()) return false
+  for (var i: usize = 0; i < x.durations.len(); i++) {
+    if (x.durations.asSlice()[i] != y.durations.asSlice()[i]) return false
+    if (x.kind == DEMIXING && x.modes.asSlice()[i] != y.modes.asSlice()[i]) return false
+  }
+  return true
+}
+fn newLayer(a: SyncAllocRef) -> IamfLayer {
+  return {
+    .layout = { .order = .Unspecified, .channels = 0 }, .flags = 0, .outputGainFlags = 0, .outputGain = { 0, 1 }, .ambisonics = .Mono,
+    .demixingMatrix = Vec<Rational>.new(a.asAllocRef()),
+  }
+}
+fn readAnnotations(a: SyncAllocRef, r: &mut Bytes, labels: &[Vec<u8>], to: &mut Dictionary) -> Result<void, Error> {
+  for (var i: usize = 0; i < labels.len; i++) {
+    const s = try r.text(a)
+    try to.set(a, labels[i].asSlice(), s.asSlice(), DICT_DONT_OVERWRITE)
+  }
+  return .Ok()
+}
