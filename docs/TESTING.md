@@ -83,6 +83,43 @@ What is in the first one, by the names in a module from LLVM, which has 176,751 
 | `Player`, with its times and the page's side | 9,466 |
 | The heap | 3,582 |
 
+## Results of the scaler, the resampler and their filters
+
+`av_scale`, the rest of `av_resample`, and `scale`, `scale2ref`, `aresample`, `pan`, `volume`, `channelmap`, `channelsplit`, `join`, `amerge` and `amix`. Compiler 12960-7ebb5c2885fd. The C code is FFmpeg 9.1 without assembly.
+
+**FATE**: 422 of 422 cases that can run, native and in `av.wasm`. No case lacks only one of these filters any more.
+
+**Against the C functions**, with random formats, sizes, options and content, by small C programs linked with FFmpeg's libraries:
+
+| What | Compared | Different |
+| --- | -: | --- |
+| `swr_convert` with all formats, layouts, engines of dither, rates, maps and compensation | 24,000 calls of a program with several steps each | 0, and 306 where C stops itself |
+| `sws_scale`, all formats and algorithms, with ranges, matrices, dither, blending, gamma, places of chroma | more than 200,000 pictures | 0 but what [`lib.silk`](../packages/core/scale/src/lib.silk) lists |
+| `sws_scale_frame` with colors, primaries, transfers, intents and fields | 45,000 pictures | the same. C stops itself for 133 |
+| The same where every pair needs a table in three dimensions | 258 | 0, and 3 where C stops itself. C needs about 2.5 seconds for a table, the port 4 |
+| Random graphs with `scale` and `scale2ref`, pictures that change their size, through the command line | 1,830, of which 1,456 succeed in C | 0 with one thread for each graph in C. With more threads C gives another picture for 7 of 300, see `lib.silk` |
+| The same in `av.wasm` | 150 | 0 |
+| Damaged Matroska with `-s`, `-pix_fmt`, `-ar`, `-ac` and filters | 600 | 0, and 17 where C changes from run to run, since FFV1 shows what was in the memory |
+
+**Speed**, one thread, milliseconds of processor time for a picture, the best of many runs on a machine with other work, so take a fifth as noise:
+
+| Conversion | C, gcc 13 | Direct `-O3` | LLVM `-O3` |
+| --- | -: | -: | -: |
+| yuv420p to rgb24, 1920x1080 | 1.52 | 2.76 (1.82) | 2.61 (1.72) |
+| yuv420p to bgra | 1.43 | 2.20 (1.54) | 2.09 (1.46) |
+| rgb24 to yuv420p | 13.08 | 10.99 (0.84) | 8.03 (0.61) |
+| bgra to yuv420p | 14.18 | 14.81 (1.04) | 10.95 (0.77) |
+| nv12 to yuv420p | 0.27 | 0.61 (2.26) | 0.50 (1.85) |
+| yuv420p10le to yuv420p, with dither | 1.91 | 4.50 (2.36) | 3.86 (2.02) |
+| yuv444p to yuv420p | 16.04 | 13.22 (0.82) | 10.56 (0.66) |
+| yuv420p to 1280x720, bicubic | 10.83 | 10.42 (0.96) | 9.78 (0.90) |
+| yuv420p from 1280x720 to 1920x1080, bilinear | 7.48 | 9.24 (1.24) | 7.91 (1.06) |
+| yuv420p to rgb24 and 1280x720, bicubic | 11.30 | 11.86 (1.05) | 11.35 (1.00) |
+
+Neither side has vector code of its own, but GCC turns simple loops into it, which is where C is ahead.
+
+In WebAssembly, the resampler in double precision (`tsf=dblp`) differs from glibc in the last bit of some samples, since `sin` does: 832 of 28,800 in one case, by 1.1e-16. All other kinds of samples and all pictures were the same.
+
 ## Results of milestone 1
 
 The packages of the sections above and Matroska, merged. Compiler 12510-3a453827c733, x86-64 Linux, node 22.24, Chrome 159.
@@ -316,7 +353,6 @@ Those that belong to one package stand in its `src/lib.silk`. These are of the d
 | An ID3 tag in front of a FLAC file | its metadata is read | skipped | ID3 is not ported |
 | `ffprobe` of a stream with the private data of H.264, HEVC, VP9, AV1, AC-3 or MPEG-4 | shows it | an error | Their headers are not ported |
 | `pad`, `overlay` and `nullsrc` | depends on memory and threads | does not | `packages/filters/video/src/lib.silk` |
-| `aformat` with a sample rate that nothing converts to | 234 | 218 | There is no `aresample`. Both refuse |
 | Graph with several inputs, one of which has no frame behind `-ss` | mostly an empty stream, sometimes 234, from run to run | mostly 234 | Threads: it depends on which input ends first |
 | 69, too many packets that cannot be decoded | stops somewhere | may have written more before it stops | Threads |
 | An output of a chained graph (`concat`) that gets no frame | says a time base of 1/1000000 | that of the filter in front | |
@@ -352,7 +388,7 @@ Direct and LLVM agree in every number, natively and on wasm.
 | `exp`, `exp2`, `pow`, `log`, `log2` in `f32` | 3,000,000 each | 0 |
 | `sinf`, `cosf`, `cbrtf`, `log10f` of musl | 3,000,000 each, windows for the first two | about 1 in 100 of the first two, 1 in 10 of `cbrtf`, 1 in 25 of `log10f` |
 
-So `av_core` has its own `sinF32`, `cosF32`, `cbrtF32`, `cbrtF64`, `log10F32` and `log10F64`, from the sources of glibc. **Use them for tables.** Against glibc they were compared for all 2^32 numbers of `f32`: 0 differ without FMA; with it 12 sines and 22 cosines
+So `av_core` has its own `sinF32`, `cosF32`, `cbrtF32`, `cbrtF64`, `log10F32`, `log10F64` and `atan2F32`, from the sources of glibc. **Use them for tables.** Against glibc they were compared for all 2^32 numbers of `f32`: 0 differ without FMA; with it 12 sines and 22 cosines
 do, all for arguments above 17. `cbrtF64` and `log10F64` had no difference in 200,000,000 numbers. A table in `f64` that is not rounded, such as one of `sin`, has a few results that differ on wasm; no codec of the port has one so far.
 
 ## Fuzzing

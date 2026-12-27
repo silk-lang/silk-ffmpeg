@@ -225,7 +225,7 @@ ran, and all ten components were in the program. The first layout of this reposi
 
 What still has to wait for something else:
 
-- **Core.** `av_core`, `av_bits`, `av_dsp`, `av_tx`, `av_hash`, `av_codec`, `av_demux`, `av_mux`, `av_graph`, `av_resample` and the tags of `av_riff` have code, and [section 10](#10-signatures-of-the-shared-packages) has their signatures.
+- **Core.** `av_core`, `av_bits`, `av_dsp`, `av_tx`, `av_hash`, `av_codec`, `av_demux`, `av_mux`, `av_graph`, `av_resample`, `av_scale` and the tags of `av_riff` have code, and [section 10](#10-signatures-of-the-shared-packages) has their signatures.
   The rest of `packages/core` is empty, `scaffold.py --status` says which. A family that needs one of those waits for it.
 - **Other families.** When core is done, 15 packages of tier 1 that are not started need nothing else: `av_h264`, `av_aac`, `av_vp9`, `av_vorbis`, `av_flac_alac_tta`, `av_dca`, `av_png_gif`,
   `av_pnm_dpx_bmp_raw`, `av_text_subtitles`, `av_cbs_h264`, `av_cbs_h265`, `av_cbs_h266`, `av_filters_audio`, `av_filters_video` and `av_net_http`. The others wait, the longest chain is 16 packages.
@@ -534,8 +534,10 @@ pub fn end(self, env: &Env, output: &mut dyn Output) -> Result<void, Error>
 // av_graph: Graph and FrameSync
 pub fn addSource(self, name: &[u8], format: &Link) -> Result<u32, Error>
 pub fn addSink(self, name: &[u8], kind: MediaKind, takes: &SinkFormats) -> Result<u32, Error>
+pub fn addFormat(self, name: &[u8], kind: MediaKind, takes: &SinkFormats) -> Result<u32, Error>   // `format` in front of a sink, for programs without the filter
 pub fn addFilter(self, d: &'static FilterDesc, name: &[u8], options: &mut Dictionary) -> Result<u32, Error>
 pub fn parseFilters(g: &mut Graph, text: &[u8]) -> Result<OpenPads, Error>
+pub fn setConverterOptions(self, scale: &[u8], resample: &[u8]) -> Result<void, Error>            // for each `scale` and `aresample` that the graph adds
 pub fn configure(self, env: &Env) -> Result<void, Error>
 pub fn push(self, env: &Env, source: u32, frame: Frame) -> Result<bool, Error>
 pub fn pull(self, env: &Env, sink: u32, mayRun: bool) -> Result<Pulled, Error>
@@ -543,7 +545,22 @@ pub fn forTwo(a: SyncAllocRef, main: Rational, second: Rational, unit: Rational,
 pub fn advance(self, pads: &mut dyn Pads) -> bool
 pub fn get(self, i: u32) -> Option<&Frame>
 pub fn done(self)
+
+// av_scale: Scaler, `sws_scale_frame`. `out` says with its size, format and colors what it shall be.
+pub fn new(options: ScaleOptions) -> Self
+pub fn run(self, a: SyncAllocRef, from: &VideoFrame, out: &mut VideoFrame) -> Result<void, Error>
+
+// av_resample: Resampling, `SwrContext`. convertFrame alone changes samples and nothing else, and links less.
+pub fn new(a: SyncAllocRef, options: &ResampleOptions) -> Result<Self, Error>
+pub fn mapped(a: SyncAllocRef, options: &ResampleOptions, matrix: Option<Matrix>, map: Option<[64]i32>) -> Result<Self, Error>
+pub fn convert(self, out: &mut AudioFrame, from: &AudioFrame) -> Result<u32, Error>
+pub fn finish(self, out: &mut AudioFrame) -> Result<u32, Error>
+pub fn delay(self, base: i64) -> i64
 ```
+
+**Filters that convert.** A graph puts `scale`, `aresample` or `premultiply_dynamic` between filters that do not agree, when the program has them, and refuses the graph when it does not.
+A filter whose links change while frames flow, as those of `scale` do, tells its neighbors with `Pads.setInput` and `Pads.setOutput`: two filters share the link between them, as in C.
+An encoder that takes pictures of any size has `ENCODER_ANY_SIZE`. All others refuse a picture that is not like the first one.
 
 ### What can be added without a change to these
 
