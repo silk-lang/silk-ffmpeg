@@ -1,0 +1,742 @@
+/*
+ * Copyright (c) Lynne
+ *
+ * Power of two FFT:
+ * Copyright (c) Lynne
+ * Copyright (c) 2008 Loren Merritt
+ * Copyright (c) 2002 Fabrice Bellard
+ * Partly based on libdjbfft by D. J. Bernstein
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavutil/tx.c and of the `init` functions of libavutil/tx_template.c (FFmpeg 9.1), without the log of the plan.
+//
+// FFmpeg looks for the codelets that can do a transform and takes the one with the highest priority that can be prepared. A codelet
+// looks for the transforms that it needs in the same way. The choice decides how floats are rounded, so it is the same here, down to the
+// order that `AV_QSORT` gives to equals.
+import av_core { Error, gcd, noMemory }
+import compound {
+  runFactor, runFft, runFftInPlace, runNaive, runNaiveSmall, runNull, runPfa, runPfaShuffled, runPower
+}
+import fft {
+  FACTOR_TABLE_LEN, fillFactorTables, fillPowerTables, Fifteen, Five, Nine, powerTableLen, Seven, Three
+}
+import mdct {
+  runForward, runFull, runInverse, runNaiveForward, runNaiveInverse, runPfaForward, runPfaInverse
+}
+import node {
+  Codelet, CODELETS, FORWARD_ONLY, FULL_IMDCT, IN_PLACE, INVERSE_ONLY, Kind, MapDirection, Method, Node, NULL, OUT_OF_PLACE,
+  PRESHUFFLED, REAL_TO_IMAGINARY, REAL_TO_REAL, Run, UNLIMITED
+}
+import real {
+  runDctI, runDctII, runDctIII, runDstI, runImaginary, runImaginaryOdd, runRdftForward, runRdftInverse, runReal, runRealOdd
+}
+import sample { Complex, rescale, roundScale }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.num { ctz32 }
+import trig { cos, PI, sin, sqrt }
+
+/// A codelet that fits, or a way to split a length.
+struct Match { priority: i32, codelet: usize, len: i32, rest: i32 }
+
+/// Above 0 when `a` comes after `b`.
+fn compare(p: &[Match], a: isize, b: isize) -> i32 {
+  return @cast<i32>(p[b].priority > p[a].priority) - @cast<i32>(p[b].priority < p[a].priority)
+}
+
+fn swap(p: &mut [Match], a: isize, b: isize) {
+  const t = p[a]
+  p[a] = p[b]
+  p[b] = t
+}
+
+/// `AV_QSORT` of libavutil/qsort.h. It is not stable, and the order of equals decides which codelet is used.
+fn sort(p: &mut [Match]) {
+  struct Range { first: isize, last: isize }
+  var stack: [64]Range = {}
+  var depth = 1
+  stack[0] = { 0, @cast<isize>(p.len) - 1 }
+  while (depth > 0) {
+    depth--
+    var start = stack[depth].first
+    var end = stack[depth].last
+    while (start < end) {
+      if (start == end - 1) {
+        if (compare(p, start, end) > 0) swap(p, start, end)
+        break
+      }
+      var isSorted = false
+      var right = end - 2
+      var left = start + 1
+      var mid = start + ((end - start) >> 1)
+      if (compare(p, start, end) > 0) {
+        if (compare(p, end, mid) > 0) swap(p, start, mid)
+        else swap(p, start, end)
+      } else {
+        if (compare(p, start, mid) > 0) swap(p, start, mid)
+        else isSorted = true
+      }
+      if (compare(p, mid, end) > 0) {
+        swap(p, mid, end)
+        isSorted = false
+      }
+      if (start == end - 2) break
+      swap(p, end - 1, mid)
+      while (left <= right) {
+        while (left <= right && compare(p, left, end - 1) < 0) left++
+        while (left <= right && compare(p, right, end - 1) > 0) right--
+        if (left <= right) {
+          swap(p, left, right)
+          left++
+          right--
+        }
+      }
+      swap(p, end - 1, left)
+      if (isSorted && (mid == left - 1 || mid == left)) {
+        mid = start
+        while (mid < end && compare(p, mid, mid + 1) <= 0) mid++
+        if (mid == end) break
+      }
+      if (end - left < left - start) {
+        stack[depth] = { start, right }
+        start = left + 1
+      } else {
+        stack[depth] = { left + 1, end }
+        end = right
+      }
+      depth++
+    }
+  }
+}
+
+/// `get_codelet_prio`.
+fn priorityOf(c: &Codelet, len: i32) -> i32 {
+  var priority = c.priority
+  // Codelets for one length, and those for one direction, are faster in general.
+  if (len == c.minLen && len == c.maxLen) priority += 64
+  if ((c.flags & (FORWARD_ONLY | INVERSE_ONLY)) != 0) priority += 64
+  var most = 0
+  for (var i = 0; i < 4; i++) {
+    if (c.factors[i] > most) most = c.factors[i]
+  }
+  return priority + 16 * most
+}
+
+fn fitsDirection(c: &Codelet, isInverse: bool) -> bool {
+  return isInverse ? (c.flags & (FORWARD_ONLY | REAL_TO_REAL | REAL_TO_IMAGINARY)) == 0 : (c.flags & (INVERSE_ONLY | FULL_IMDCT)) == 0
+}
+
+/// `check_cd_factors`: the factors have to cover the length.
+fn fitsFactors(c: &Codelet, len: i32) -> bool {
+  var left = len
+  var matches = 0
+  var isAny = false
+  for (var i = 0; i < 5; i++) {
+    const f = c.factors[i]
+    if (f < 0) {
+      isAny = true
+      matches++
+      continue
+    }
+    if (left <= 1 || f == 0) break
+    if (f == 2) {
+      const twos = ctz32(@cast<u32>(left))
+      if (twos == 0) continue
+      left >>= twos
+      matches++
+    } else {
+      if (left % f != 0) continue
+      while (left % f == 0) left /= f
+      matches++
+    }
+  }
+  return c.needed <= matches && (isAny || left == 1)
+}
+
+const CODELETS_LEN: usize = 58
+
+/// `ff_tx_decompose_length`: the best first part of `len` for an FFT that has two parts. C asks for all of them and then uses only the
+/// first one, since its loop ends when the first one fails.
+pub fn _splitLength(len: i32, isInverse: bool) -> Option<i32> {
+  var found: [CODELETS_LEN]Match = {}
+  var count: usize = 0
+  for (var at: usize = 0; at < CODELETS_LEN; at++) {
+    const c = &CODELETS[at]
+    if (c.kind != .Fft || !fitsDirection(c, isInverse)) continue
+    var rest = len
+    var product = 1
+    var matches = 0
+    for (var i = 0; i < 5; i++) {
+      const f = c.factors[i]
+      if (f == 0 || rest == 1) break
+      if (f < 0) {
+        matches++
+        product *= rest
+      } else if (rest % f == 0) {
+        matches++
+        while (rest % f == 0) {
+          rest /= f
+          product *= f
+        }
+      }
+    }
+    if (matches < c.needed || product == len || gcd(product, rest) != 1) continue
+    if (product < c.minLen || (c.maxLen != UNLIMITED && product > c.maxLen)) continue
+    const priority = priorityOf(c, product) * product
+    var isNew = true
+    for (var i: usize = 0; i < count && isNew; i++) {
+      if (found[i].len == product) {
+        if (priority > found[i].priority) found[i].priority = priority
+        isNew = false
+      }
+    }
+    if (isNew) {
+      found[count] = { priority, at, product, rest }
+      count++
+    }
+  }
+  if (count == 0) return .None
+  sort(found[..count])
+  return .Some(CODELETS[found[0].codelet].needed > 1 ? found[0].rest : found[0].len)
+}
+
+/// The first half of `ff_tx_init_subtx`: the codelets that may do this, the best one first. Returns how many there are.
+pub fn _candidates(kind: Kind, flags: u32, isInverse: bool, len: i32, out: &mut [Codelet]) -> usize {
+  const strict = FULL_IMDCT | REAL_TO_REAL | REAL_TO_IMAGINARY | PRESHUFFLED
+  // With both flags either way is right.
+  const wanted = (flags & IN_PLACE) != 0 && (flags & OUT_OF_PLACE) != 0 ? flags & ~(IN_PLACE | OUT_OF_PLACE) : flags
+  var found: [MOST_CANDIDATES]Match = {}
+  var count: usize = 0
+  for (var i: usize = 0; i < MOST_CANDIDATES; i++) {
+    const c = i == 0 ? &NULL : &CODELETS[i - 1]
+    if ((i != 0 && c.kind != kind) || !fitsDirection(c, isInverse)) continue
+    if ((wanted & c.flags) != wanted || (strict & c.flags) != (wanted & strict)) continue
+    if (len < c.minLen || (c.maxLen != UNLIMITED && len > c.maxLen) || !fitsFactors(c, len)) continue
+    found[count] = { priorityOf(c, len), i, 0, 0 }
+    count++
+  }
+  sort(found[..count])
+  for (var i: usize = 0; i < count; i++) out[i] = found[i].codelet == 0 ? NULL : CODELETS[found[i].codelet - 1]
+  return count
+}
+
+pub const MOST_CANDIDATES: usize = CODELETS_LEN + 1
+
+pub fn _isOutOfMemory(e: Error) -> bool {
+  return match e {
+    .OutOfMemory => true,
+    _ => false,
+  }
+}
+
+pub fn _functionOf<S>(m: Method) -> Run<S> {
+  return match m {
+    .Null => runNull<S>,
+    .Power => runPower<S>,
+    .Factor3 => runFactor<S, Three>,
+    .Factor5 => runFactor<S, Five>,
+    .Factor7 => runFactor<S, Seven>,
+    .Factor9 => runFactor<S, Nine>,
+    .Factor15 => runFactor<S, Fifteen>,
+    .Fft | .FftInPlaceSmall => runFft<S>,
+    .FftInPlace => runFftInPlace<S>,
+    .Pfa => runPfa<S>,
+    .PfaShuffled => runPfaShuffled<S>,
+    .Naive => runNaive<S>,
+    .NaiveSmall => runNaiveSmall<S>,
+    .MdctForward => runForward<S>,
+    .MdctInverse => runInverse<S>,
+    .MdctPfa3Forward => runPfaForward<S, Three>,
+    .MdctPfa5Forward => runPfaForward<S, Five>,
+    .MdctPfa7Forward => runPfaForward<S, Seven>,
+    .MdctPfa9Forward => runPfaForward<S, Nine>,
+    .MdctPfa15Forward => runPfaForward<S, Fifteen>,
+    .MdctPfa3Inverse => runPfaInverse<S, Three>,
+    .MdctPfa5Inverse => runPfaInverse<S, Five>,
+    .MdctPfa7Inverse => runPfaInverse<S, Seven>,
+    .MdctPfa9Inverse => runPfaInverse<S, Nine>,
+    .MdctPfa15Inverse => runPfaInverse<S, Fifteen>,
+    .MdctNaiveForward => runNaiveForward<S>,
+    .MdctNaiveInverse => runNaiveInverse<S>,
+    .MdctFull => runFull<S>,
+    .RdftForward => runRdftForward<S>,
+    .RdftReal => runReal<S>,
+    .RdftRealOdd => runRealOdd<S>,
+    .RdftImaginary => runImaginary<S>,
+    .RdftImaginaryOdd => runImaginaryOdd<S>,
+    .RdftInverse => runRdftInverse<S>,
+    .DctII => runDctII<S>,
+    .DctIII => runDctIII<S>,
+    .DctI => runDctI<S>,
+    .DstI => runDstI<S>,
+  }
+}
+
+/// `ff_tx_init_subtx`: the best transform for these wishes. `direction` is what `opts` asks for the map, if there are options.
+pub fn _create<S>(
+  a: AllocRef, kind: Kind, flags: u32, direction: Option<MapDirection>, len: i32, isInverse: bool, scale: f64
+) -> Result<Node<S>, Error> {
+  var found: [MOST_CANDIDATES]Codelet = {}
+  const count = _candidates(kind, flags, isInverse, len, found[..])
+  // C has ENOSYS here, "Function not implemented".
+  var failure: Error = .PatchWelcome
+  for (var i: usize = 0; i < count; i++) {
+    const c = &found[i]
+    var s: Node<S> = {
+      .method = c.method, .kind = kind, .flags = c.flags | flags, .len = len, .isInverse = isInverse, .mapDirection = .None,
+      .scale = roundScale<S>(scale), .run = _functionOf<S>(c.method), .map = Vec<i32>.new(a), .exp = Vec<Complex<S>>.new(a),
+      .tmp = Vec<Complex<S>>.new(a), .table = Vec<S>.new(a), .sub = Vec<Node<S>>.new(a),
+    }
+    match _prepare(a, &mut s, c, flags, direction) {
+      .Ok(_) => {},
+      .Err(e) => {
+        failure = e
+        if (_isOutOfMemory(e)) break
+        continue
+      },
+    }
+    if let .Some(d) = direction { try _turnMap(a, &mut s.map, s.mapDirection, d, len) }
+    return .Ok(s)
+  }
+  return .Err(failure)
+}
+
+/// The end of `ff_tx_init_subtx`: makes the map that was asked for when the codelet has none or the opposite one.
+pub fn _turnMap(a: AllocRef, map: &mut Vec<i32>, has: MapDirection, wanted: MapDirection, len: i32) -> Result<void, Error> {
+  if (has == wanted) return .Ok()
+  var out = try (Vec<i32>.zeroed(a, @cast<usize>(len)) |> Result.mapErr(noMemory))
+  const to = out.asMutSlice()
+  if (has == .None) {
+    for (var i = 0; i < len; i++) to[i] = i
+  } else {
+    const from = map.asSlice()
+    for (var i = 0; i < len; i++) to[from[i]] = i
+  }
+  *map = out
+  return .Ok()
+}
+
+fn mapOf(a: AllocRef, len: i32) -> Result<Vec<i32>, Error> { return Vec<i32>.zeroed(a, @cast<usize>(len)) |> Result.mapErr(noMemory) }
+
+/// `ff_tx_gen_default_map`: the order of the input, which is also what turns a kernel around.
+pub fn _defaultMap(a: AllocRef, isInverse: bool, len: i32) -> Result<Vec<i32>, Error> {
+  var map = try mapOf(a, len)
+  const m = map.asMutSlice()
+  for (var i = 1; i < len; i++) m[i] = isInverse ? len - i : i
+  return .Ok(map)
+}
+
+/// `ff_tx_gen_pfa_input_map` for one transform of the length `d1 * d2`.
+pub fn _inputMap(a: AllocRef, isInverse: bool, isScatter: bool, d1: i32, d2: i32) -> Result<Vec<i32>, Error> {
+  const len = d1 * d2
+  var map = try mapOf(a, len)
+  const to = map.asMutSlice()
+  for (var m = 0; m < d2; m++) {
+    for (var n = 0; n < d1; n++) {
+      if (isInverse || isScatter) to[(m * d1 + n * d2) % len] = m * d1 + n
+      else to[m * d1 + n] = (m * d1 + n * d2) % len
+    }
+  }
+  if (isInverse) {
+    for (var w = 1; w <= len >> 1; w++) {
+      const t = to[w]
+      to[w] = to[len - w]
+      to[len - w] = t
+    }
+  }
+  return .Ok(map)
+}
+
+/// `mulinv`: the number that gives 1 when it is multiplied with `n`, modulo `m`.
+fn inverseOf(n: i64, m: i64) -> i64 {
+  for (var x: i64 = 1; x < m; x++) {
+    if (n % m * x % m == 1) return x
+  }
+  return 0
+}
+
+/// `ff_tx_gen_compound_mapping`: the map of the input, followed by that of the output, for two lengths without a common factor.
+pub fn _compoundMap(a: AllocRef, isScatter: bool, isInverse: bool, n: i32, m: i32) -> Result<Vec<i32>, Error> {
+  if (gcd(n, m) != 1) return .Err(.InvalidArgument)
+  const len = n * m
+  var map = try mapOf(a, 2 * len)
+  const to = map.asMutSlice()
+  // 64 bits, since C overflows when the longer part has 32768 or more.
+  const inStep = @cast<i64>(m) * inverseOf(m, n)
+  const outStep = @cast<i64>(n) * inverseOf(n, m)
+  for (var j = 0; j < m; j++) {
+    for (var i = 0; i < n; i++) {
+      const at = @cast<i32>((@cast<i64>(i) * m + @cast<i64>(j) * n) % len)
+      if (isScatter) to[at] = j * n + i
+      else to[j * n + i] = at
+      to[len + (i * inStep + j * outStep) % len] = i * m + j
+    }
+  }
+  if (isInverse) {
+    for (var i = 0; i < m; i++) {
+      const row = to[i * n + 1..][..n - 1]
+      for (var j = 0; j < (n - 1) >> 1; j++) {
+        const t = row[j]
+        row[j] = row[n - j - 2]
+        row[n - j - 2] = t
+      }
+    }
+  }
+  return .Ok(map)
+}
+
+/// `split_radix_permutation`.
+fn splitRadix(i: i32, len: i32, isInverse: bool) -> i32 {
+  const half = len >> 1
+  if (half <= 1) return i & 1
+  if ((i & half) == 0) return splitRadix(i, half, isInverse) * 2
+  const quarter = half >> 1
+  return splitRadix(i, quarter, isInverse) * 4 + 1 - 2 * @cast<i32>(((i & quarter) == 0) != isInverse)
+}
+
+/// `ff_tx_gen_ptwo_revtab`.
+pub fn _powerMap(a: AllocRef, isScatter: bool, isInverse: bool, len: i32) -> Result<Vec<i32>, Error> {
+  var map = try mapOf(a, len)
+  const m = map.asMutSlice()
+  for (var i = 0; i < len; i++) {
+    const at = -splitRadix(i, len, isInverse) & (len - 1)
+    if (isScatter) m[at] = i
+    else m[i] = at
+  }
+  return .Ok(map)
+}
+
+/// `ff_tx_gen_inplace_map`: one position of each cycle of the permutation `src`, with a 0 at the end.
+pub fn _cycles(a: AllocRef, src: &[i32], len: i32) -> Result<Vec<i32>, Error> {
+  var map = try mapOf(a, len)
+  const m = map.asMutSlice()
+  var count: usize = 0
+  for (var start = 1; start < len; start++) {
+    var at = src[start]
+    if (at <= start) continue
+    // C looks for each position in the list of cycles. A cycle is new when nothing in it is before `start`.
+    var isNew = true
+    do {
+      if (at < start) isNew = false
+      at = src[at]
+    } while (at != start && isNew)
+    if (isNew) {
+      m[count] = start
+      count++
+    }
+  }
+  return .Ok(map)
+}
+
+pub fn _samples<S>(a: AllocRef, len: usize) -> Result<Vec<S>, Error> {
+  var v = Vec<S>.new(a)
+  _ = try (v.pushRepeated(@cast<S>(0), len) |> Result.mapErr(noMemory))
+  return .Ok(v)
+}
+
+pub fn _complexes<S>(a: AllocRef, len: i32) -> Result<Vec<Complex<S>>, Error> {
+  var v = Vec<Complex<S>>.new(a)
+  _ = try (v.pushRepeated({}, @cast<usize>(len)) |> Result.mapErr(noMemory))
+  return .Ok(v)
+}
+
+/// Makes a transform that another one calls.
+pub fn _add<S>(
+  a: AllocRef, to: &mut Vec<Node<S>>, kind: Kind, flags: u32, direction: Option<MapDirection>, len: i32, isInverse: bool, scale: f64
+) -> Result<void, Error> {
+  const sub = try _create<S>(a, kind, flags, direction, len, isInverse, scale)
+  _ = try (to.push(sub) |> Result.mapErr(noMemory))
+  return .Ok()
+}
+
+pub fn _isScatter(d: Option<MapDirection>) -> bool {
+  if let .Some(x) = d { return x == .Scatter }
+  return false
+}
+
+/// `ff_tx_fft_init` to `ff_tx_dcstI_init`: the maps, tables, scratch memory and inner transforms of a codelet.
+pub fn _prepare<S>(a: AllocRef, s: &mut Node<S>, c: &Codelet, flags: u32, direction: Option<MapDirection>) -> Result<void, Error> {
+  const len = s.len
+  return match c.method {
+    .Null => s.kind == .Mdct || s.kind == .Rdft ? .Err(.InvalidArgument) : .Ok(),
+    .Power => _preparePower(a, s, direction),
+    .Factor3 | .Factor5 | .Factor7 | .Factor9 | .Factor15 => _prepareFactor(a, s, flags, direction),
+    .Fft | .FftInPlace => _prepareFft(a, s, flags),
+    .FftInPlaceSmall => _prepareSmall(a, s, flags),
+    .Pfa | .PfaShuffled => _preparePfa(a, s, flags, direction),
+    .Naive | .MdctNaiveForward | .MdctNaiveInverse => .Ok(),
+    .NaiveSmall => _prepareNaive(a, s),
+    .MdctForward | .MdctInverse => _prepareMdct(a, s, flags),
+    .MdctFull => _add(a, &mut s.sub, .Mdct, flags & ~FULL_IMDCT, .None, len, true, s.scale),
+    .RdftForward | .RdftReal | .RdftRealOdd | .RdftImaginary | .RdftImaginaryOdd | .RdftInverse => _prepareRdft(a, s, flags),
+    .DctII | .DctIII => _prepareDct(a, s, flags),
+    .DctI | .DstI => _prepareFirstKind(a, s, flags),
+    // The compound MDCTs.
+    _ => _prepareMdctPfa(a, s, c.factors[0], flags, direction),
+  }
+}
+
+pub fn _preparePower<S>(a: AllocRef, s: &mut Node<S>, direction: Option<MapDirection>) -> Result<void, Error> {
+  s.table = try _samples<S>(a, powerTableLen(s.len))
+  fillPowerTables<S>(s.table.asMutSlice(), s.len)
+  s.map = try _powerMap(a, _isScatter(direction), s.isInverse, s.len)
+  s.mapDirection = direction |> Option.unwrapOr(MapDirection.Gather)
+  return .Ok()
+}
+
+/// `ff_tx_fft_factor_init`.
+pub fn _prepareFactor<S>(a: AllocRef, s: &mut Node<S>, flags: u32, direction: Option<MapDirection>) -> Result<void, Error> {
+  s.table = try _samples<S>(a, FACTOR_TABLE_LEN)
+  fillFactorTables<S>(s.table.asMutSlice())
+  if (s.len == 15) {
+    s.map = try _inputMap(a, s.isInverse, _isScatter(direction), 3, 5)
+    s.mapDirection = direction |> Option.unwrapOr(MapDirection.Gather)
+  } else if ((flags & PRESHUFFLED) != 0) {
+    s.map = try _defaultMap(a, s.isInverse, s.len)
+    s.mapDirection = .Gather
+  }
+  return .Ok()
+}
+
+/// `ff_tx_fft_init`.
+pub fn _prepareFft<S>(a: AllocRef, s: &mut Node<S>, flags: u32) -> Result<void, Error> {
+  const isInPlace = (flags & IN_PLACE) != 0
+  const order: MapDirection = isInPlace ? .Scatter : .Gather
+  // This function puts the input in order, and the inner transform works in place.
+  try _add(a, &mut s.sub, .Fft, flags & ~OUT_OF_PLACE | IN_PLACE | PRESHUFFLED, .Some(order), s.len, s.isInverse, s.scale)
+  if (isInPlace) s.map = try _cycles(a, s.sub.at(0).map.asSlice(), s.len)
+  return .Ok()
+}
+
+/// `ff_tx_fft_inplace_small_init`.
+pub fn _prepareSmall<S>(a: AllocRef, s: &mut Node<S>, flags: u32) -> Result<void, Error> {
+  s.tmp = try _complexes<S>(a, s.len)
+  return _prepareFft(a, s, flags & ~IN_PLACE)
+}
+
+/// `ff_tx_fft_init_naive_small`.
+pub fn _prepareNaive<S>(a: AllocRef, s: &mut Node<S>) -> Result<void, Error> {
+  const len = s.len
+  const phase = s.isInverse ? 2.0 * PI / @cast<f64>(len) : -2.0 * PI / @cast<f64>(len)
+  s.exp = try _complexes<S>(a, (len - 1) * (len - 1) + 1)
+  const exp = s.exp.asMutSlice()
+  // Several pairs have the same product, and rounding makes their angles differ. The last pair counts, as in C.
+  for (var i = 0; i < len; i++) {
+    for (var j = 0; j < len; j++) {
+      const angle = phase * @cast<f64>(i) * @cast<f64>(j)
+      exp[i * j] = { rescale<S>(cos(angle)), rescale<S>(sin(angle)) }
+    }
+  }
+  return .Ok()
+}
+
+/// `ff_tx_fft_pfa_init`.
+pub fn _preparePfa<S>(a: AllocRef, s: &mut Node<S>, wanted: u32, direction: Option<MapDirection>) -> Result<void, Error> {
+  const len = s.len
+  const isInverse = s.isInverse
+  var len1 = match _splitLength(len, isInverse) { .Some(n) => n, .None => { return .Err(.InvalidArgument) }, }
+  var len2 = len / len1
+  // The transforms for powers of two cannot spread their output.
+  if ((len2 & (len2 - 1)) != 0) {
+    const t = len1
+    len1 = len2
+    len2 = t
+  }
+
+  // This function puts the input in order, if the first transform can take it that way.
+  var flags = wanted & ~IN_PLACE | OUT_OF_PLACE | PRESHUFFLED
+  match _add(a, &mut s.sub, .Fft, flags, .Some(.Gather), len1, isInverse, s.scale) {
+    .Ok(_) => {},
+    .Err(e) => {
+      if (_isOutOfMemory(e)) return .Err(e)
+      flags &= ~PRESHUFFLED
+      try _add(a, &mut s.sub, .Fft, flags, .Some(.Gather), len1, isInverse, s.scale)
+    },
+  }
+
+  // The second one: in place if possible, and shuffled if possible.
+  const ways: [4]u32 = { IN_PLACE | PRESHUFFLED, OUT_OF_PLACE | PRESHUFFLED, IN_PLACE, OUT_OF_PLACE }
+  var failure: Option<Error> = .Some(Error.InvalidArgument)
+  for (var i = 0; i < 4; i++) {
+    match _add(a, &mut s.sub, .Fft, flags & ~(IN_PLACE | OUT_OF_PLACE | PRESHUFFLED) | ways[i], .Some(.Scatter), len2, isInverse, s.scale) {
+      .Ok(_) => {
+        failure = .None
+        break
+      },
+      .Err(e) => {
+        if (_isOutOfMemory(e)) return .Err(e)
+        failure = .Some(e)
+      },
+    }
+  }
+  if let .Some(e) = failure { return .Err(e) }
+
+  const n = s.sub.at(0).len
+  s.map = try _compoundMap(a, _isScatter(direction), false, n, s.sub.at(1).len)
+  s.mapDirection = direction |> Option.unwrapOr(MapDirection.Gather)
+  s.tmp = try _complexes<S>(a, len)
+
+  // Puts the map of the first transform into the one of the input.
+  const old = try (Vec<i32>.fromSlice(a, s.map.asSlice()[..len]) |> Result.mapErr(noMemory))
+  const first = s.sub.at(0).map.asSlice()
+  const map = s.map.asMutSlice()
+  for (var k = 0; k < len; k += n) {
+    for (var i = 0; i < n; i++) map[k + i] = *old.at(k + first[i])
+  }
+
+  if ((s.sub.at(1).flags & IN_PLACE) == 0) s.exp = try _complexes<S>(a, len)
+  else if ((wanted & PRESHUFFLED) == 0) s.exp = try _complexes<S>(a, n)
+  return .Ok()
+}
+
+/// `ff_tx_mdct_gen_exp`. With an order there are two copies, and the first one is in that order.
+pub fn _twiddles<S>(a: AllocRef, s: &mut Node<S>, hasOrder: bool) -> Result<void, Error> {
+  const len4 = s.len >> 1
+  const theta = @cast<f64>(s.scale < 0.0 ? len4 : 0) + 1.0 / 8.0
+  const scale = sqrt(s.scale < 0.0 ? -s.scale : s.scale)
+  const off = hasOrder ? len4 : 0
+  s.exp = try _complexes<S>(a, off + len4)
+  const exp = s.exp.asMutSlice()
+  for (var i = 0; i < len4; i++) {
+    const alpha = PI / 2.0 * (@cast<f64>(i) + theta) / @cast<f64>(len4)
+    exp[off + i] = { rescale<S>(cos(alpha) * scale), rescale<S>(sin(alpha) * scale) }
+  }
+  if (hasOrder) {
+    const map = s.map.asSlice()
+    for (var i = 0; i < len4; i++) exp[i] = exp[len4 + map[i]]
+  }
+  return .Ok()
+}
+
+/// `ff_tx_mdct_init`.
+pub fn _prepareMdct<S>(a: AllocRef, s: &mut Node<S>, wanted: u32) -> Result<void, Error> {
+  const half = s.len >> 1
+  const isInverse = s.isInverse
+  const order: MapDirection = isInverse ? .Gather : .Scatter
+  const flags = wanted & ~OUT_OF_PLACE | IN_PLACE
+  match _add(a, &mut s.sub, .Fft, flags | PRESHUFFLED, .Some(order), half, isInverse, s.scale) {
+    .Ok(_) => {},
+    .Err(_) => {
+      try _add(a, &mut s.sub, .Fft, flags & ~PRESHUFFLED, .Some(order), half, isInverse, s.scale)
+    },
+  }
+  s.map = try _defaultMap(a, false, half)
+  const map = s.map.asMutSlice()
+  if ((s.sub.at(0).flags & PRESHUFFLED) != 0) {
+    const from = s.sub.at(0).map.asSlice()
+    for (var i = 0; i < half; i++) map[i] = from[i]
+  }
+  try _twiddles(a, s, isInverse)
+  if (isInverse) {
+    for (var i = 0; i < half; i++) s.map.asMutSlice()[i] <<= 1
+  }
+  return .Ok()
+}
+
+/// `ff_tx_mdct_pfa_init` for `n` times a length.
+pub fn _prepareMdctPfa<S>(
+  a: AllocRef, s: &mut Node<S>, n: i32, wanted: u32, direction: Option<MapDirection>
+) -> Result<void, Error> {
+  const len = s.len >> 1
+  const isInverse = s.isInverse
+  const flags = wanted & ~OUT_OF_PLACE | IN_PLACE | PRESHUFFLED
+  try _add(a, &mut s.sub, .Fft, flags, .Some(.Scatter), len / n, s.isInverse, s.scale)
+  s.map = try _compoundMap(a, _isScatter(direction), s.isInverse, n, len / n)
+  s.mapDirection = direction |> Option.unwrapOr(MapDirection.Gather)
+
+  // TX_EMBED_INPUT_PFA_MAP: the kernel for 15 is made of two parts itself.
+  if (n == 15) {
+    const map = s.map.asMutSlice()
+    var row: [15]i32 = {}
+    for (var k = 0; k < len; k += 15) {
+      for (var i = 0; i < 15; i++) row[i] = map[k + i]
+      for (var i = 0; i < 5; i++) {
+        for (var j = 0; j < 3; j++) map[k + i * 3 + j] = row[(i * 3 + j * 5) % 15]
+      }
+    }
+  }
+
+  try _twiddles(a, s, isInverse)
+  for (var i = 0; i < len; i++) s.map.asMutSlice()[i] <<= 1
+  s.tmp = try _complexes<S>(a, len)
+  s.table = try _samples<S>(a, FACTOR_TABLE_LEN)
+  fillFactorTables<S>(s.table.asMutSlice())
+  return .Ok()
+}
+
+/// `ff_tx_rdft_init`.
+pub fn _prepareRdft<S>(a: AllocRef, s: &mut Node<S>, wanted: u32) -> Result<void, Error> {
+  const len = s.len
+  const isInverse = s.isInverse
+  const quarter = (len + 3) >> 2
+  try _add(a, &mut s.sub, .Fft, wanted & ~(REAL_TO_REAL | REAL_TO_IMAGINARY), .None, len >> 1, isInverse, s.scale)
+  s.table = try _samples<S>(a, @cast<usize>(16 + 4 * quarter))
+  const tab = s.table.asMutSlice()
+  const f = 2.0 * PI / @cast<f64>(len)
+  const m = isInverse ? 2.0 * s.scale : s.scale
+  const sign = isInverse ? 1.0 : 0.0
+  tab[0] = rescale<S>((isInverse ? 0.5 : 1.0) * m)
+  tab[1] = rescale<S>((isInverse ? 0.5 : 1.0) * m)
+  tab[2] = rescale<S>(m)
+  tab[3] = rescale<S>(-m)
+  tab[4] = rescale<S>(0.5 * m)
+  tab[5] = (wanted & REAL_TO_REAL) != 0 ? _reciprocal<S>(s.scale) : rescale<S>(-0.5 * m)
+  tab[6] = rescale<S>((0.5 - sign) * m)
+  tab[7] = rescale<S>(-(0.5 - sign) * m)
+  for (var i = 0; i < quarter; i++) {
+    tab[8 + i] = rescale<S>(cos(@cast<f64>(i) * f))
+    const sine = rescale<S>(cos(@cast<f64>(len - i * 4) / 4.0 * f))
+    tab[8 + quarter + i] = isInverse ? sine : -sine
+  }
+  return .Ok()
+}
+
+/// `1 / s->scale_f`, as an integer in fixed point. The smallest integer stands for what does not fit, as on x86.
+pub fn _reciprocal<S>(scale: f64) -> S {
+  const x = 1.0f32 / @cast<f32>(scale)
+  static if (Type.same<S, i32>()) { return x > -2147483648.0f32 && x < 2147483648.0f32 ? @cast<i32>(x) : -0x7FFFFFFF - 1 }
+  else { return x }
+}
+
+/// `ff_tx_dct_init`. The length of an inverse one is half of what it transforms.
+pub fn _prepareDct<S>(a: AllocRef, s: &mut Node<S>, flags: u32) -> Result<void, Error> {
+  const isInverse = s.isInverse
+  const len = isInverse ? s.len * 2 : s.len
+  s.len = len
+  try _add(a, &mut s.sub, .Rdft, flags, .None, len, isInverse, isInverse ? s.scale * 0.5 : s.scale)
+  s.table = try _samples<S>(a, @cast<usize>(len / 2 * 3))
+  const tab = s.table.asMutSlice()
+  const freq = PI / @cast<f64>(len * 2)
+  for (var i = 0; i < len; i++) tab[i] = rescale<S>(cos(@cast<f64>(i) * freq) * (isInverse ? 1.0 : 2.0))
+  for (var i = 0; i < len / 2; i++) {
+    tab[len + i] = rescale<S>(isInverse ? 0.5 / sin(@cast<f64>(2 * i + 1) * freq) : cos(@cast<f64>(len - 2 * i - 1) * freq))
+  }
+  return .Ok()
+}
+
+/// `ff_tx_dcstI_init`.
+pub fn _prepareFirstKind<S>(a: AllocRef, s: &mut Node<S>, flags: u32) -> Result<void, Error> {
+  const isSine = s.kind == .DstI
+  const len = s.isInverse ? s.len * 2 : s.len
+  s.len = len
+  const half = isSine ? REAL_TO_IMAGINARY : REAL_TO_REAL
+  try _add(a, &mut s.sub, .Rdft, flags | half, .None, (isSine ? len + 1 : len - 1) * 2, false, s.isInverse ? s.scale * 0.5 : s.scale)
+  s.tmp = try _complexes<S>(a, len + 1)
+  return .Ok()
+}
