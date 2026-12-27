@@ -1,0 +1,532 @@
+/*
+ * Ogg demuxer
+ * Copyright (C) 2005 Michael Ahlberg, Måns Rullgård
+ *
+ * Permission is hereby granted, free of charge, to any person
+ * obtaining a copy of this software and associated documentation
+ * files (the "Software"), to deal in the Software without
+ * restriction, including without limitation the rights to use, copy,
+ * modify, merge, publish, distribute, sublicense, and/or sell copies
+ * of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be
+ * included in all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+ * NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+ * HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+ * WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+ * DEALINGS IN THE SOFTWARE.
+ */
+
+// Port of libavformat/oggdec.c (FFmpeg 9.1).
+//! Pages and the packets in them, streams that follow each other, and the way to a time.
+import av_core {
+  AnyDemuxer, Buffer, CodecId, CodecParams, Container, Demuxer, DEMUXER_GENERIC_INDEX, DEMUXER_NO_BINARY_SEARCH, DEMUXER_TIME_JUMPS, DemuxerDesc, DETECT_EXPLODE, Env, Error,
+  FileOpening, MediaKind, minus, NO_TIME, noMemory, Packet, PACKET_KEY, Probing, Reader, SeekMode, SkipSamples, someTime, Stream, TimeFinder
+}
+import av_demux { searchTimes }
+import av_hash { crc }
+import headers { readHeader }
+import logical {
+  headerCount, Logical, Mapping, mappingOf, nextTimes, NO_GRANULE, Own, PAGE_CONTINUES, PAGE_FIRST, PAGE_LAST, timesOf
+}
+import packets { readPacket }
+import std.collections.vec { Vec }
+import std.encoding.endian_be { readU32Be }
+import std.encoding.endian_le { readU32Le, readU64Le }
+import std.mem.ops { replace }
+
+/// The size of the largest page.
+const MOST_BYTES: usize = 65307
+
+/// What `ogg_packet` found: a packet at `start` in the buffer of its stream, and the first page of it.
+struct Piece { stream: usize, start: usize, size: usize, position: i64 }
+
+/// `struct ogg_state`.
+owned struct Saved { position: u64, current: Option<usize>, streams: Vec<Logical>, hadOwn: Vec<bool> }
+
+owned struct Ogg {
+  streams: Vec<Logical>,
+  own: Vec<Own>,
+  current: Option<usize>,
+  pagePosition: i64,
+  /// All headers of some stream are there.
+  isOpen: bool,
+  /// Between `save` and `restore` no stream can be added.
+  isSaved: bool,
+  dataStart: u64,
+  page: Vec<u8>,
+}
+
+impl Ogg {
+  /// `ogg_save`.
+  fn save(self: &mut Self, env: &Env, io: &Reader) -> Result<Saved, Error> {
+    var copies = Vec<Logical>.new(env.alloc.asAllocRef())
+    var had = Vec<bool>.new(env.alloc.asAllocRef())
+    for (var i: usize = 0; i < self.streams.len(); i++) {
+      _ = try (copies.push(try self.streams.asSlice()[i].copy(env.alloc)) |> Result.mapErr(noMemory))
+      _ = try (had.push(match self.own.asSlice()[i] { .None => false, _ => true, }) |> Result.mapErr(noMemory))
+    }
+    self.isSaved = true
+    return .Ok({
+      .position = io.position(), .current = self.current, .streams = replace(&mut self.streams, copies), .hadOwn = had
+    })
+  }
+  /// `ogg_restore`. The state of the mappings stays as it is now, but one that came in between goes.
+  fn restore(self: &mut Self, io: &mut Reader, s: Saved) {
+    for (var i: usize = 0; i < self.own.len(); i++) if (!s.hadOwn.asSlice()[i]) self.own.asMutSlice()[i] = .None
+    io.seek(s.position)
+    self.pagePosition = -1
+    self.current = s.current
+    self.streams = s.streams
+    self.isSaved = false
+  }
+
+  /// `ogg_reset`: forgets all parts of packets.
+  fn reset(self: &mut Self, io: &Reader) {
+    const isAtStart = io.position() <= self.dataStart
+    const all = self.streams.asMutSlice()
+    for (var i: usize = 0; i < all.len; i++) all[i].reset(isAtStart)
+    self.pagePosition = -1
+    self.current = .None
+  }
+
+  fn find(self: &Self, serial: u32) -> Option<usize> {
+    const all = self.streams.asSlice()
+    for (var i: usize = 0; i < all.len; i++) if (all[i].m.serial == serial) return .Some(i)
+    return .None
+  }
+
+  /// `ogg_new_stream`.
+  fn add(self: &mut Self, env: &Env, file: &mut Container, serial: u32) -> Result<usize, Error> {
+    if (self.isSaved) return .Err(.PatchWelcome)
+    const i = self.streams.len()
+    _ = try (self.streams.push(try Logical.new(env.alloc, serial)) |> Result.mapErr(noMemory))
+    _ = try (self.own.push(.None) |> Result.mapErr(noMemory))
+    var s = Stream.new(CodecParams.new(.None), { 1, 1000000 })
+    s.id = @cast<i32>(@cast<u32>(i))
+    _ = try file.add(s)
+    return .Ok(i)
+  }
+
+  /// `ogg_replace_stream`: a new serial number behind the headers is the next piece of a radio station or of a chained file.
+  fn follow(self: &mut Self, serial: u32, mapping: Mapping, isLook: bool) -> Result<usize, Error> {
+    if (self.streams.len() != 1) return .Err(.PatchWelcome)
+    if (mapping == Mapping.None && !isLook) return .Err(.InvalidData)
+    const m = &mut self.streams.asMutSlice()[0].m
+    if (m.mapping != mapping) return .Err(.InvalidArgument)
+    m.serial = serial
+    m.pts = 0
+    m.dts = 0
+    m.pageFlags = 0
+    m.trimStart = 0
+    m.trimEnd = 0
+    m.isReplaced = true
+    return .Ok(0usize)
+  }
+
+  /// `ogg_read_page`: the stream of the next page, `.None` for one that is damaged.
+  fn readPage(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader, isLook: bool) -> Result<Option<usize>, Error> {
+    var mark: [4]u8 = {}
+    if (io.read(mark[..]) < 4) {
+      try io.check()
+      return .Err(.EndOfFile)
+    }
+    var at: usize = 0
+    var tries: usize = 0
+    while (true) {
+      if (mark[at & 3] == 'O' && mark[(at + 1) & 3] == 'g' && mark[(at + 2) & 3] == 'g' && mark[(at + 3) & 3] == 'S') break
+      if (tries == 0 && self.pagePosition > 0 && io.isSeekable()) {
+        // Not behind the page that was read last, so look again from its start.
+        mark = {}
+        io.seek(@cast<u64>(self.pagePosition + 4))
+        self.pagePosition = -1
+      }
+      const c = io.byte()
+      if (io.isEnd()) return .Err(.EndOfFile)
+      mark[at & 3] = @cast<u8>(c)
+      at++
+      tries++
+      if (tries > MOST_BYTES) return .Err(.InvalidData)
+    }
+    if (tries >= MOST_BYTES) return .Err(.InvalidData)
+
+    try io.keepBack(@cast<u32>(MOST_BYTES))
+    const start = io.position()
+    var head: [27]u8 = { 'O', 'g', 'g', 'S' }
+    for (var i: usize = 4; i < 27; i++) head[i] = @cast<u8>(io.byte())
+    const version = head[4]
+    const flags: u32 = head[5]
+    const granule = readU64Le(head[..], 6)
+    const serial = readU32Le(head[..], 14)
+    const wanted = readU32Be(head[..], 22)
+    for (var i: usize = 22; i < 26; i++) head[i] = 0
+    const count: usize = head[26]
+    const position = @cast<i64>(io.position()) - 27
+    var sizes: [255]u8 = {}
+    if (io.read(sizes[..count]) < count) {
+      try io.check()
+      return .Err(.EndOfFile)
+    }
+    var size: usize = 0
+    for (var i: usize = 0; i < count; i++) size += sizes[i]
+    if (self.page.len() < size) _ = try (self.page.pushRepeated(0, size - self.page.len()) |> Result.mapErr(noMemory))
+    if (io.read(self.page.asMutSlice()[..size]) < size) {
+      try io.check()
+      return .Err(.EndOfFile)
+    }
+    const sum = crc(.N32Ieee, crc(.N32Ieee, crc(.N32Ieee, 0, head[..]), sizes[..count]), self.page.asSlice()[..size])
+    if (sum != wanted || version != 0) {
+      io.seek(start)
+      return .Ok(.None)
+    }
+
+    var stream: usize = 0
+    if let .Some(i) = self.find(serial) { stream = i }
+    else {
+      var hasData = false
+      for (var i: usize = 0; i < self.streams.len(); i++) if (self.streams.asSlice()[i].m.hasData) hasData = true
+      const mapping = mappingOf(self.page.asSlice()[..size])
+      stream = hasData ? try self.follow(serial, mapping, isLook) : try self.add(env, file, serial)
+    }
+    self.pagePosition = position
+    const l = &mut self.streams.asMutSlice()[stream]
+    l.m.pagePosition = position
+    l.m.lacingCount = count
+    l.m.lacing = 0
+    l.m.hasData = (flags & PAGE_FIRST) == 0
+    // Nobody ever takes the bytes of a stream whose codec is not known. C keeps them.
+    if (l.m.mapping != Mapping.None || l.m.isHeader) try l.append(self.page.asSlice()[..size])
+    l.m.granule = granule
+    l.m.pageFlags = flags
+    l.sizes = sizes
+    if ((flags & PAGE_CONTINUES) != 0 || l.m.isIncomplete) {
+      if (l.m.size == 0) {
+        // The start of this packet is not there, so the rest of it goes.
+        while (l.m.lacing < count) {
+          const n = sizes[l.m.lacing]
+          l.m.lacing++
+          l.m.start += n
+          if (n < 255) break
+        }
+        l.m.syncPosition = position
+      }
+    } else {
+      l.m.size = 0
+      l.m.syncPosition = position
+    }
+    return .Ok(.Some(stream))
+  }
+
+  /// `ogg_packet`: the next packet, or `.None` after a header and after what has no codec.
+  fn read(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader) -> Result<Option<Piece>, Error> {
+    var stream: usize = 0
+    var lacing: usize = 0
+    var size: usize = 0
+    var isComplete = false
+    while (!isComplete) {
+      if let .Some(i) = self.current { stream = i }
+      else {
+        while (true) {
+          if let .Some(i) = try self.readPage(env, file, io, false) {
+            stream = i
+            break
+          }
+        }
+      }
+      const l = &mut self.streams.asMutSlice()[stream]
+      if (l.m.mapping == Mapping.None) {
+        if (!l.m.isNew) return .Ok(.None)
+        l.m.mapping = mappingOf(l.bytes.asSlice()[..l.m.end])
+        if (l.m.mapping == Mapping.None) {
+          l.m.isNew = false
+          l.m.isHeader = false
+          return .Ok(.None)
+        }
+      }
+      lacing = l.m.lacing
+      size = l.m.size
+      while (l.m.lacing < l.m.lacingCount) {
+        const n = l.sizes[l.m.lacing]
+        l.m.lacing++
+        l.m.size += n
+        if (n < 255) {
+          isComplete = true
+          break
+        }
+      }
+      if (!isComplete) {
+        self.current = .None
+        l.m.isIncomplete = l.m.size != 0
+      }
+    }
+    self.current = .Some(stream)
+    self.streams.asMutSlice()[stream].m.isIncomplete = false
+    // The packet started at the first piece of the page that it ends in.
+    self.streams.asMutSlice()[stream].m.isPageStart = lacing == 0
+
+    var piece: Option<Piece> = .None
+    const number = @cast<u32>(stream)
+    if (self.streams.asSlice()[stream].m.isHeader) {
+      const isHeader = try readHeader(env, file, self.streams.asMutSlice(), &mut self.own.asMutSlice()[stream], number)
+      const l = &mut self.streams.asMutSlice()[stream]
+      l.m.isNew = false
+      l.m.isHeader = isHeader
+      if (isHeader) {
+        l.m.headers++
+        l.m.start += l.m.size
+        l.m.size = 0
+      } else {
+        // The first packet that is no header is read again as data. Other streams may still have headers.
+        l.m.lacing = lacing
+        l.m.size = size
+        self.isOpen = true
+        if (self.dataStart == 0) self.dataStart = l.m.syncPosition > 0 ? @cast<u64>(l.m.syncPosition) : 0u64
+        const all = self.streams.asSlice()
+        for (var i: usize = 0; i < all.len; i++) {
+          if (all[i].m.isIncomplete && all[i].m.syncPosition >= 0 && @cast<u64>(all[i].m.syncPosition) < self.dataStart) {
+            self.dataStart = @cast<u64>(all[i].m.syncPosition)
+          }
+        }
+      }
+    } else {
+      {
+        const m = &mut self.streams.asMutSlice()[stream].m
+        m.flags = 0
+        m.duration = 0
+      }
+      const isHeader = try readPacket(env, file, &mut self.streams.asMutSlice()[stream], &mut self.own.asMutSlice()[stream], number)
+      const m = &mut self.streams.asMutSlice()[stream].m
+      if (!isHeader) piece = .Some({ stream, m.start, m.size, m.syncPosition })
+      m.start += m.size
+      m.size = 0
+      // The bytes stay until the next page comes.
+      if (m.start == m.end) {
+        m.start = 0
+        m.end = 0
+      }
+      m.syncPosition = m.pagePosition
+    }
+    const l = &mut self.streams.asMutSlice()[stream]
+    l.m.isPageEnd = true
+    for (var i = l.m.lacing; i < l.m.lacingCount; i++) if (l.sizes[i] < 255) {
+      l.m.isPageEnd = false
+      break
+    }
+    if (l.m.lacing == l.m.lacingCount) self.current = .None
+    return .Ok(piece)
+  }
+
+  /// `ogg_get_length`: the durations from the last pages of the file.
+  fn findDurations(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader) -> Result<void, Error> {
+    const size = match io.size() { .Some(n) => n, .None => { return .Ok() }, }
+    var left: i32 = 0
+    const first = try self.save(env, io)
+    io.seek(size > MOST_BYTES ? size - MOST_BYTES : 0)
+    self.pagePosition = -1
+    while (true) {
+      const got = match self.readPage(env, file, io, true) {
+        .Ok(g) => g,
+        .Err(e) => {
+          if (e.isKind(.OutOfMemory)) return .Err(e)
+          break
+        },
+      }
+      if let .Some(i) = got {
+        const l = &mut self.streams.asMutSlice()[i]
+        if (l.m.granule == NO_GRANULE || l.m.granule == 0 || l.m.mapping == Mapping.None) continue
+        const end = timesOf(l, &self.own.asSlice()[i], l.m.granule).pts
+        const s = file.stream(@cast<u32>(i))
+        s.duration = someTime(end)
+        if let .Some(start) = s.start {
+          s.duration = someTime(minus(end, start))
+          if (l.m.hasStart == -1) left--
+          l.m.hasStart = 1
+        } else if (l.m.hasStart == 0) {
+          l.m.hasStart = -1
+          left++
+        }
+      }
+    }
+    self.restore(io, first)
+
+    const second = try self.save(env, io)
+    io.seek(self.dataStart)
+    self.reset(io)
+    while (left > 0) {
+      const got = match self.read(env, file, io) {
+        .Ok(g) => g,
+        .Err(e) => {
+          if (e.isKind(.OutOfMemory)) return .Err(e)
+          break
+        },
+      }
+      if let .Some(p) = got {
+        const l = &mut self.streams.asMutSlice()[p.stream]
+        const pts = nextTimes(l, &self.own.asSlice()[p.stream]).pts
+        const s = file.stream(@cast<u32>(p.stream))
+        const duration = match s.duration { .Some(d) => d, .None => { continue }, }
+        const isUnknown = match s.start { .None => true, .Some(_) => false, }
+        if (l.m.hasStart != 0 || (isUnknown && pts == NO_TIME)) continue
+        if (isUnknown) s.duration = someTime(minus(duration, pts))
+        l.m.hasStart = 1
+        left--
+      }
+    }
+    self.restore(io, second)
+    return .Ok()
+  }
+
+  /// `ogg_validate_keyframe`: the first bit of a frame says better than the position of the page whether it is a key frame.
+  fn checkKey(self: &mut Self, codec: CodecId, p: &Piece) {
+    const l = &mut self.streams.asMutSlice()[p.stream]
+    if (p.size == 0 || (codec != CodecId.Theora && codec != CodecId.Vp8)) return
+    const first = l.bytes.asSlice()[p.start]
+    const isKey = (first & (codec == CodecId.Theora ? 0x40 : 1)) == 0
+    l.m.flags = isKey ? l.m.flags | PACKET_KEY : l.m.flags & ~PACKET_KEY
+  }
+}
+
+/// `ogg_probe`.
+fn probe(p: &Probing) -> u32 {
+  const b = p.head
+  return b.len >= 6 && b[0] == 'O' && b[1] == 'g' && b[2] == 'g' && b[3] == 'S' && b[4] == 0 && b[5] <= 7 ? 100u32 : 0u32
+}
+
+/// `ogg_read_header`.
+fn open(env: &Env, io: &mut Reader, o: &mut FileOpening) -> Result<AnyDemuxer, Error> {
+  const file = &mut *o.file
+  const a = env.alloc.asAllocRef()
+  var g: Ogg = {
+    .streams = Vec<Logical>.new(a), .own = Vec<Own>.new(a), .current = .None, .pagePosition = 0, .isOpen = false, .isSaved = false, .dataStart = 0,
+    .page = Vec<u8>.new(a),
+  }
+  while (!g.isOpen) _ = try g.read(env, file, io)
+  for (var i: usize = 0; i < g.streams.len(); i++) {
+    const l = &mut g.streams.asMutSlice()[i]
+    if (l.m.isHeader && l.m.isNew) {
+      l.m.mapping = .None
+      g.own.asMutSlice()[i] = .None
+    } else if (l.m.mapping != Mapping.None && l.m.headers < headerCount(l.m.mapping) && (o.detect & DETECT_EXPLODE) != 0) return .Err(.InvalidData)
+    if (l.m.firstGranule != NO_GRANULE) {
+      const first = l.m.firstGranule
+      l.m.pts = timesOf(l, &g.own.asSlice()[i], first).pts
+      file.stream(@cast<u32>(i)).start = someTime(l.m.pts)
+    }
+  }
+  try g.findDurations(env, file, io)
+  file.dataStart = .Some(g.dataStart)
+  return AnyDemuxer.new<Ogg>(env.alloc, g)
+}
+
+impl Demuxer for Ogg {
+  /// `ogg_read_packet`.
+  fn next(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader) -> Result<Option<Packet>, Error> {
+    if (file.isMoved) {
+      self.reset(io)
+      file.isMoved = false
+    }
+    while (true) {
+      const got = match self.read(env, file, io) {
+        .Ok(g) => g,
+        .Err(e) => { return e.isKind(.EndOfFile) ? .Ok(.None) : .Err(e) },
+      }
+      const piece = match got { .Some(p) => p, .None => { continue }, }
+      const codec = file.stream(@cast<u32>(piece.stream)).params.codec
+      const t = nextTimes(&mut self.streams.asMutSlice()[piece.stream], &self.own.asSlice()[piece.stream])
+      self.checkKey(codec, &piece)
+      const l = &mut self.streams.asMutSlice()[piece.stream]
+      if (l.m.wantsKey && (l.m.flags & PACKET_KEY) == 0) continue
+      l.m.wantsKey = false
+      var p = Packet.over(try Buffer.from(env.alloc, l.bytes.asSlice()[piece.start..][..piece.size]))
+      p.stream = @cast<u32>(piece.stream)
+      p.flags = l.m.flags
+      p.duration = l.m.duration
+      if (piece.position >= 0) p.position = .Some(@cast<u64>(piece.position))
+      if (l.m.trimStart != 0 || l.m.trimEnd != 0) {
+        const s: SkipSamples = { l.m.trimStart, l.m.trimEnd, 0, 0 }
+        try p.side.setBytes(env.alloc, .SkipSamples, s.toBytes().asBytes())
+        l.m.trimStart = 0
+        l.m.trimEnd = 0
+      }
+      if (!l.m.isReplaced) {
+        p.pts = someTime(t.pts)
+        p.dts = someTime(t.dts)
+      }
+      l.m.isReplaced = false
+      if let .Some(m) = replace(&mut l.metadata, .None) { try p.side.set(env.alloc, .StringsMetadata, m) }
+      if let .Some(x) = replace(&mut l.extradata, .None) { try p.side.set(env.alloc, .NewExtradata, x) }
+      return .Ok(.Some(p))
+    }
+    return .Ok(.None)
+  }
+
+  /// `ogg_read_seek`: to a key frame of a video first. When that does not work, the driver goes through the file for its index.
+  fn seek(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader, stream: u32, time: i64, mode: SeekMode) -> Result<Option<i64>, Error> {
+    // A cover has no pages. C reads behind its table then.
+    if (stream >= self.streams.len()) return .Err(.NotSeekable)
+    self.reset(io)
+    if (file.stream(stream).params.kind == MediaKind.Video && !mode.anyFrame) self.streams.asMutSlice()[stream].m.wantsKey = true
+    const start = self.dataStart
+    const found = try searchTimes(self, env, file, io, stream, start, time, mode)
+    if let .Some(p) = found {
+      io.seek(@cast<u64>(p.position))
+      self.reset(io)
+      return .Ok(.Some(p.time))
+    }
+    self.reset(io)
+    self.streams.asMutSlice()[stream].m.wantsKey = false
+    return .Err(.NotSeekable)
+  }
+}
+
+impl TimeFinder for Ogg {
+  /// `ogg_read_timestamp`.
+  fn timeAt(
+    self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader, stream: u32, position: &mut u64, limit: u64
+  ) -> Result<Option<i64>, Error> {
+    io.seek(*position)
+    self.reset(io)
+    const codec = file.stream(stream).params.codec
+    var pts = NO_TIME
+    var key: Option<u64> = .None
+    while (io.position() <= limit) {
+      const got = match self.read(env, file, io) {
+        .Ok(g) => g,
+        .Err(e) => {
+          if (e.isKind(.OutOfMemory)) return .Err(e)
+          break
+        },
+      }
+      const piece = match got { .Some(p) => p, .None => { continue }, }
+      if (piece.position >= 0) *position = @cast<u64>(piece.position)
+      if (piece.stream == stream) {
+        const l = &mut self.streams.asMutSlice()[piece.stream]
+        // The last times of a video in OGM are not right.
+        if ((l.m.pageFlags & (PAGE_LAST | PAGE_FIRST)) == PAGE_LAST && l.m.mapping == Mapping.OgmVideo) continue
+        pts = nextTimes(l, &self.own.asSlice()[piece.stream]).pts
+        self.checkKey(codec, &piece)
+        const m = self.streams.asSlice()[piece.stream].m
+        if ((m.flags & PACKET_KEY) != 0) key = .Some(*position)
+        else if (m.wantsKey) {
+          // The key frame before had no time, so it gets this one.
+          if let .Some(k) = key { *position = k }
+          else pts = NO_TIME
+        }
+      }
+      if (pts != NO_TIME) break
+    }
+    self.reset(io)
+    return .Ok(someTime(pts))
+  }
+}
+
+pub const OGG_DEMUXER: DemuxerDesc = {
+  .name = "ogg", .license = 0, .flags = DEMUXER_GENERIC_INDEX | DEMUXER_TIME_JUMPS | DEMUXER_NO_BINARY_SEARCH, .options = {}, .extensions = "ogg",
+  .probe = .Some(probe), .open = open,
+}
