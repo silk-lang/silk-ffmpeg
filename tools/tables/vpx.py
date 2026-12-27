@@ -82,6 +82,9 @@ def const(name, kind, file, c, shape=None):
     v = parse(file, c)
     if name.endswith("_NEIGHBORS"):
         v = sum(v, [])
+    # The two ways of node n are at 2 * n and 2 * n + 1. TODO(silk const_rows): a constant of rows cannot be passed as a slice of rows.
+    if "_TREE" in name:
+        v = sum(v, [])
     if shape:
         v = fill(v, shape)
     dims = "".join(f"[{n}]" for n in shape_of(v))
@@ -134,15 +137,15 @@ EIGHT = "vp8data.h"
 write(
     "codecs/vp8_webp/src/vp8_tables.silk",
     [EIGHT, "vp8data.c"],
-    [const(name, kind, EIGHT, "vp8_" + c) for name, kind, c in [
+    [const(name, kind, EIGHT, "vp8_" + c, *shape) for name, kind, c, *shape in [
         ("PRED4X4_MODE", "u8", "pred4x4_mode"), ("PRED16X16_TREE_INTRA", "i8", "pred16x16_tree_intra"),
         ("PRED16X16_TREE_INTER", "i8", "pred16x16_tree_inter"), ("MODE_CONTEXTS", "u8", "mode_contexts"), ("MB_SPLITS", "u8", "mbsplits"),
-        ("MB_FIRST_INDEX", "u8", "mbfirstidx"), ("MB_SPLIT_COUNT", "u8", "mbsplit_count"), ("MB_SPLIT_PROB", "u8", "mbsplit_prob"),
+        ("MB_FIRST_INDEX", "u8", "mbfirstidx", [4, 16]), ("MB_SPLIT_COUNT", "u8", "mbsplit_count"), ("MB_SPLIT_PROB", "u8", "mbsplit_prob"),
         ("SUB_MV_PROB", "u8", "submv_prob"), ("PRED16X16_PROB_INTRA", "u8", "pred16x16_prob_intra"),
         ("PRED16X16_PROB_INTER", "u8", "pred16x16_prob_inter"), ("PRED4X4_TREE", "i8", "pred4x4_tree"), ("PRED8X8C_TREE", "i8", "pred8x8c_tree"),
         ("PRED8X8C_PROB_INTRA", "u8", "pred8x8c_prob_intra"), ("PRED8X8C_PROB_INTER", "u8", "pred8x8c_prob_inter"),
         ("PRED4X4_PROB_INTER", "u8", "pred4x4_prob_inter"), ("PRED4X4_PROB_INTRA", "u8", "pred4x4_prob_intra"),
-        ("COEFF_BAND", "u8", "coeff_band"), ("COEFF_BAND_INDEXES", "i8", "coeff_band_indexes"), ("DCT_CAT1_PROB", "u8", "dct_cat1_prob"),
+        ("COEFF_BAND", "u8", "coeff_band"), ("COEFF_BAND_INDEXES", "i8", "coeff_band_indexes", [8, 10]), ("DCT_CAT1_PROB", "u8", "dct_cat1_prob"),
         ("DCT_CAT2_PROB", "u8", "dct_cat2_prob"), ("TOKEN_DEFAULT_PROBS", "u8", "token_default_probs"), ("DC_QUANTIZERS", "u8", "dc_qlookup"),
         ("AC_QUANTIZERS", "u16", "ac_qlookup"), ("MV_UPDATE_PROB", "u8", "mv_update_prob"), ("MV_DEFAULT_PROB", "u8", "mv_default_prob"),
     ]] + [const(f"DCT_CAT{n}_PROB", "u8", "vp8data.c", f"vp8_dct_cat{n}_prob") for n in (3, 4, 5, 6)],

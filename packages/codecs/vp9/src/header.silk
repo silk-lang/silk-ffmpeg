@@ -1,0 +1,499 @@
+/*
+ * VP9 compatible video decoder
+ *
+ * Copyright (C) 2013 Ronald S. Bultje <rsbultje gmail com>
+ * Copyright (C) 2013 Clément Bœsch <u pkh me>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of decode_frame_header of libavcodec/vp9.c and what it calls (FFmpeg 9.1).
+//! The two headers of a frame, one of bits and one of symbols. What a damaged header has changed before its error stays, as in C.
+import adaptation { SavedContexts }
+import av_bits { BigEndian, BitReader }
+import av_core { CodecParams, ColorRange, ColorSpace, DecodeSettings, Error, Padded, PixelFormat }
+import state {
+  Coder, COMPOUND_REFERENCE, Contexts, FILTER_SWITCHABLE, Header, INVALID_SCALE, SINGLE_REFERENCE, SWITCHABLE_REFERENCE, SWITCHABLE_TRANSFORM
+}
+import tables { AC_QUANTIZERS, DC_QUANTIZERS, DEFAULT_COEF_PROBS, DEFAULT_PROBS, MODEL_PARETO8 }
+
+/// What a header needs to know of an earlier picture.
+pub struct PictureSize { pub width: u32, pub height: u32, pub format: PixelFormat }
+
+/// What a packet has: the number of an earlier picture that is shown now, or a new picture whose tiles begin at this byte.
+pub enum Found { Shown(u32), Tiles(usize) }
+
+/// The part of `VP9Context` that lasts from one header to the next.
+pub struct Headers {
+  pub h: Header,
+  /// `last_keyframe`.
+  pub wasKey: bool,
+  pub bits: u32,
+  pub ssH: u32,
+  pub ssV: u32,
+  pub cols: i32,
+  pub rows: i32,
+  pub sbCols: i32,
+  pub sbRows: i32,
+  /// All that has the size of a picture must be made anew, with zeros.
+  pub isRestarted: bool,
+  pub saved: [4]SavedContexts,
+  pub probs: Contexts,
+  pub limits: [64]u8,
+  pub edgeLimits: [64]u8,
+  /// `mvscale` and `mvstep`.
+  pub scales: [3][2]u32,
+  pub steps: [3][2]i32,
+  /// `pix_fmt`, `gf_fmt` and `last_fmt`.
+  _format: PixelFormat,
+  _givenFormat: PixelFormat,
+  _lastFormat: PixelFormat,
+  _width: u32,
+  _height: u32,
+  _lastBits: u32,
+  _sharpness: i32,
+  _tileCols: u32,
+}
+
+const SYNC_CODE: u32 = 0x498342
+const COLOR_SPACES: [8]ColorSpace = {
+  .Unspecified, .Bt470bg, .Bt709, .Smpte170m, .Smpte240m, .Bt2020Ncl, .Reserved, .Rgb
+}
+/// `pix_fmt_for_ss`: [8, 10, 12 bits][rows are halved][columns are halved].
+const FORMATS: [3][2][2]PixelFormat = {
+  { { .Yuv444p, .Yuv422p }, { .Yuv440p, .Yuv420p } }, { { .Yuv444p10le, .Yuv422p10le }, { .Yuv440p10le, .Yuv420p10le } },
+  { { .Yuv444p12le, .Yuv422p12le }, { .Yuv440p12le, .Yuv420p12le } },
+}
+const RGB_FORMATS: [3]PixelFormat = { .Gbrp, .Gbrp10le, .Gbrp12le }
+
+/// `inv_map_table`: 20 rough steps, and then all others.
+const fn steps() -> [255]u8 {
+  var t: [255]u8 = {}
+  var n = 20
+  for (var i = 0; i < 20; i++) t[i] = @cast<u8>(7 + 13 * i)
+  for (var v = 1; v < 254; v++) {
+    if (v % 13 == 7) continue
+    t[n] = @cast<u8>(v)
+    n++
+  }
+  t[254] = 253
+  return t
+}
+const STEPS: [255]u8 = steps()
+
+/// `get_sbits_inv`: the sign comes last.
+fn readSignedLast(r: &mut BitReader<BigEndian>, n: u32) -> i32 {
+  const v = @cast<i32>(r.read(n))
+  return r.readBit() != 0 ? -v : v
+}
+fn readDelta(r: &mut BitReader<BigEndian>) -> i32 { return r.readBit() != 0 ? readSignedLast(r, 4) : 0 }
+fn readFlag(r: &mut BitReader<BigEndian>) -> bool { return r.readBit() != 0 }
+
+/// `av_clip_uintp2`.
+fn clipTo(v: i32, most: i32) -> i32 { return v < 0 ? 0 : v > most ? most : v }
+
+/// `inv_recenter_nonneg`.
+fn recenter(v: i32, m: i32) -> i32 { return v > 2 * m ? v : (v & 1) != 0 ? m - (v + 1 >> 1) : m + (v >> 1) }
+
+/// `update_prob`: a new probability as its distance to the old one.
+fn readProbability(c: &mut Coder, old: u8) -> u8 {
+  const p: i32 = old
+  var d: u32 = 0
+  if (c.readBit() == 0) d = c.readUint(4)
+  else if (c.readBit() == 0) d = c.readUint(4) + 16
+  else if (c.readBit() == 0) d = c.readUint(5) + 32
+  else {
+    d = c.readUint(7)
+    if (d >= 65) d = (d << 1) - 65 + c.readBit()
+    d += 64
+  }
+  const v: i32 = STEPS[d]
+  return @cast<u8>(p <= 128 ? 1 + recenter(v, p - 1) : 255 - recenter(v, 255 - p))
+}
+fn update(c: &mut Coder, p: &mut u8) { if (c.isSet<u8>(252)) *p = readProbability(c, *p) }
+fn updateAll(c: &mut Coder, p: &mut [u8]) {
+  for (var i: usize = 0; i < p.len; i++) update(c, &mut p[i])
+}
+/// The probabilities of vectors come as they are.
+fn replace(c: &mut Coder, p: &mut u8) { if (c.isSet<u8>(252)) *p = @cast<u8>(c.readUint(7) << 1 | 1) }
+fn replaceAll(c: &mut Coder, p: &mut [u8]) {
+  for (var i: usize = 0; i < p.len; i++) replace(c, &mut p[i])
+}
+
+fn isHere(all: &[8]Option<PictureSize>, i: u32) -> bool { return match all[i] { .Some(_) => true, .None => false, } }
+fn sizeOf(all: &[8]Option<PictureSize>, i: u32) -> PictureSize { return all[i] |> Option.unwrapOr(PictureSize { 0, 0, .None }) }
+
+impl Headers {
+  pub fn new() -> Self {
+    return {
+      .h = {}, .wasKey = false, .bits = 0, .ssH = 0, .ssV = 0, .cols = 0, .rows = 0, .sbCols = 0, .sbRows = 0, .isRestarted = true,
+      .saved = {
+        { DEFAULT_PROBS, DEFAULT_COEF_PROBS }, { DEFAULT_PROBS, DEFAULT_COEF_PROBS }, { DEFAULT_PROBS, DEFAULT_COEF_PROBS },
+        { DEFAULT_PROBS, DEFAULT_COEF_PROBS }
+      },
+      .probs = { DEFAULT_PROBS, {} }, .limits = {}, .edgeLimits = {}, .scales = {}, .steps = {}, ._format = .None, ._givenFormat = .None, ._lastFormat = .None,
+      ._width = 0, ._height = 0, ._lastBits = 0, ._sharpness = -1, ._tileCols = 0,
+    }
+  }
+  pub fn format(self: &Self) -> PixelFormat { return self._format }
+
+  /// `read_colorspace_details`.
+  fn readColor(self: &mut Self, r: &mut BitReader<BigEndian>, p: &mut CodecParams, profile: u32) -> Result<void, Error> {
+    const depth: u32 = profile <= 1 ? 0 : 1 + r.readBit()
+    self.bits = 8 + 2 * depth
+    p.color.space = COLOR_SPACES[r.read(3)]
+    if (p.color.space == ColorSpace.Rgb) {
+      self.ssH = 0
+      self.ssV = 0
+      p.color.range = .Jpeg
+      self._format = RGB_FORMATS[depth]
+      // Only the profiles 1 and 3 have it, and the bit behind it is reserved.
+      return (profile & 1) != 0 && !readFlag(r) ? .Ok() : .Err(.InvalidData)
+    }
+    p.color.range = readFlag(r) ? .Jpeg : .Mpeg
+    if ((profile & 1) == 0) {
+      self.ssH = 1
+      self.ssV = 1
+      self._format = FORMATS[depth][1][1]
+      return .Ok()
+    }
+    self.ssH = r.readBit()
+    self.ssV = r.readBit()
+    self._format = FORMATS[depth][self.ssV][self.ssH]
+    return !(self.ssH == 1 && self.ssV == 1) && !readFlag(r) ? .Ok() : .Err(.InvalidData)
+  }
+
+  /// `update_size`.
+  fn setSize(self: &mut Self, p: &mut CodecParams, s: &DecodeSettings, w: u32, h: u32) -> Result<void, Error> {
+    if (self._format != self._givenFormat || w != self._width || h != self._height) {
+      self.isRestarted = true
+      try p.setSize(w, h, 0, s.mostPixels)
+      p.pixelFormat = self._format
+      self._givenFormat = self._format
+      self._width = w
+      self._height = h
+    }
+    const cols = @cast<i32>(w + 7 >> 3)
+    const rows = @cast<i32>(h + 7 >> 3)
+    if (cols == self.cols && rows == self.rows && self._format == self._lastFormat) return .Ok()
+    self.isRestarted = true
+    self._lastFormat = self._format
+    self.cols = cols
+    self.rows = rows
+    self.sbCols = @cast<i32>(w + 63 >> 6)
+    self.sbRows = @cast<i32>(h + 63 >> 6)
+    return .Ok()
+  }
+
+  fn readFilter(self: &mut Self, r: &mut BitReader<BigEndian>) {
+    const h = &mut self.h
+    h.level = @cast<i32>(r.read(6))
+    const sharp = @cast<i32>(r.read(3))
+    if (self._sharpness != sharp) {
+      for (var i: i32 = 1; i < 64; i++) {
+        var limit = i
+        if (sharp > 0) {
+          limit >>= @cast<u32>(sharp + 3 >> 2)
+          limit = limit < 9 - sharp ? limit : 9 - sharp
+        }
+        limit = limit < 1 ? 1 : limit
+        self.limits[i] = @cast<u8>(limit)
+        self.edgeLimits[i] = @cast<u8>(2 * (i + 2) + limit)
+      }
+    }
+    self._sharpness = sharp
+    h.hasDeltas = readFlag(r)
+    if (!h.hasDeltas || !readFlag(r)) return
+    for (var i: usize = 0; i < 4; i++) if (readFlag(r)) h.referenceDeltas[i] = readSignedLast(r, 6)
+    for (var i: usize = 0; i < 2; i++) if (readFlag(r)) h.modeDeltas[i] = readSignedLast(r, 6)
+  }
+
+  fn readSegments(self: &mut Self, r: &mut BitReader<BigEndian>) {
+    const h = &mut self.h
+    h.hasSegments = readFlag(r)
+    if (!h.hasSegments) {
+      h.isTemporal = false
+      h.updatesMap = false
+      return
+    }
+    h.updatesMap = readFlag(r)
+    if (h.updatesMap) {
+      for (var i: usize = 0; i < 7; i++) h.segmentProbs[i] = readFlag(r) ? @cast<u8>(r.read(8)) : 255u8
+      h.isTemporal = readFlag(r)
+      if (h.isTemporal) for (var i: usize = 0; i < 3; i++) h.predictionProbs[i] = readFlag(r) ? @cast<u8>(r.read(8)) : 255u8
+    }
+    if (!readFlag(r)) return
+    h.isAbsolute = readFlag(r)
+    for (var i: usize = 0; i < 8; i++) {
+      const s = &mut h.features[i]
+      s.hasQuantizer = readFlag(r)
+      if (s.hasQuantizer) s.quantizer = @cast<i16>(readSignedLast(r, 8))
+      s.hasLevel = readFlag(r)
+      if (s.hasLevel) s.level = @cast<i8>(readSignedLast(r, 6))
+      s.hasReference = readFlag(r)
+      if (s.hasReference) s.reference = @cast<u8>(r.read(2))
+      s.skips = readFlag(r)
+    }
+  }
+
+  /// The quantizers and the strength of the loop filter for each segment.
+  fn deriveSegments(self: &mut Self) {
+    const h = &mut self.h
+    const depth = self.bits - 8 >> 1
+    const count: usize = h.hasSegments ? 8 : 1
+    for (var i: usize = 0; i < count; i++) {
+      const s = &mut h.features[i]
+      var q = h.quantizer
+      if (h.hasSegments && s.hasQuantizer) q = clipTo(h.isAbsolute ? s.quantizer : h.quantizer + s.quantizer, 255)
+      s.quantizers = {
+        { DC_QUANTIZERS[depth][clipTo(q + h.lumaDcDelta, 255)], AC_QUANTIZERS[depth][q] },
+        {
+          DC_QUANTIZERS[depth][clipTo(q + h.chromaDcDelta, 255)], AC_QUANTIZERS[depth][clipTo(q + h.chromaAcDelta, 255)]
+        }
+      }
+      const shift: u32 = h.level >= 32 ? 1 : 0
+      var level = h.level
+      if (h.hasSegments && s.hasLevel) level = clipTo(h.isAbsolute ? s.level : h.level + s.level, 63)
+      for (var j: usize = 0; j < 4; j++) {
+        for (var k: usize = 0; k < 2; k++) {
+          const d = h.hasDeltas ? h.referenceDeltas[j] + (j != 0 ? h.modeDeltas[k] : 0) : 0
+          s.levels[j][k] = @cast<u8>(clipTo(level + (d << shift), 63))
+        }
+      }
+    }
+  }
+
+  fn readTiles(self: &mut Self, r: &mut BitReader<BigEndian>) {
+    const h = &mut self.h
+    var least: u32 = 0
+    while (self.sbCols > 64i32 << least) least++
+    var most: u32 = 0
+    while (self.sbCols >> most >= 4) most++
+    most = most > 0 ? most - 1 : 0
+    while (most > least && readFlag(r)) least++
+    h.tileColsLog2 = least
+    h.tileRowsLog2 = r.read012()
+    if (self._tileCols != 1u32 << least) {
+      self._tileCols = 1u32 << least
+      self.isRestarted = true
+    }
+  }
+
+  /// `decode_frame_header`. `last` is the picture of the packet in front.
+  pub fn read(
+    self: &mut Self, p: &mut CodecParams, s: &DecodeSettings, data: Padded<'static>, refs: &[8]Option<PictureSize>, last: Option<PictureSize>
+  ) -> Result<Found, Error> {
+    var r = try BitReader<BigEndian>.new(data)
+    if (r.read(2) != 2) return .Err(.InvalidData)
+    var profile = r.readBit()
+    profile |= r.readBit() << 1
+    if (profile == 3) profile += r.readBit()
+    p.profile = .Some(@cast<i32>(profile))
+    if (profile > 3) return .Err(.InvalidData)
+    if (readFlag(&mut r)) return .Ok(.Shown(r.read(3)))
+    self.wasKey = self.h.isKey
+    self.h.isKey = !readFlag(&mut r)
+    const wasInvisible = self.h.isInvisible
+    self.h.isInvisible = !readFlag(&mut r)
+    self.h.isErrorResilient = readFlag(&mut r)
+    self.h.usesLastVectors = !self.h.isErrorResilient && !wasInvisible
+    var width: u32 = 0
+    var height: u32 = 0
+    if (!self.h.isKey) {
+      self.h.isIntraOnly = self.h.isInvisible ? readFlag(&mut r) : false
+      self.h.resets = self.h.isErrorResilient ? 0 : r.read(2)
+    }
+    if (self.h.isIntra()) {
+      if (r.read(24) != SYNC_CODE) return .Err(.InvalidData)
+      if (self.h.isKey || profile >= 1) try self.readColor(&mut r, p, profile)
+      else {
+        self.ssH = 1
+        self.ssV = 1
+        self.bits = 8
+        self._format = .Yuv420p
+        p.color.space = .Bt470bg
+        p.color.range = .Mpeg
+      }
+      self.h.refreshes = self.h.isKey ? 0xFF : r.read(8)
+      width = r.read(16) + 1
+      height = r.read(16) + 1
+      // The size at which it shall be shown.
+      if (readFlag(&mut r)) r.skip(32)
+    } else {
+      self.h.refreshes = r.read(8)
+      for (var i: usize = 0; i < 3; i++) {
+        self.h.references[i] = r.read(3)
+        self.h.signBias[i] = readFlag(&mut r) && !self.h.isErrorResilient
+      }
+      for (var i: usize = 0; i < 3; i++) if (!isHere(refs, self.h.references[i])) return .Err(.InvalidData)
+      var isFound = false
+      for (var i: usize = 0; i < 3 && !isFound; i++) {
+        if (!readFlag(&mut r)) continue
+        const from = sizeOf(refs, self.h.references[i])
+        width = from.width
+        height = from.height
+        isFound = true
+      }
+      if (!isFound) {
+        width = r.read(16) + 1
+        height = r.read(16) + 1
+      }
+      self.h.usesLastVectors = self.h.usesLastVectors && (match last { .Some(l) => l.width == width && l.height == height, .None => false, })
+      if (readFlag(&mut r)) r.skip(32)
+      self.h.hasHighPrecision = readFlag(&mut r)
+      self.h.filter = readFlag(&mut r) ? FILTER_SWITCHABLE : r.read(2)
+      const bias = self.h.signBias
+      self.h.mayCompound = bias[0] != bias[1] || bias[0] != bias[2]
+      if (self.h.mayCompound) {
+        self.h.fixedReference = bias[0] == bias[1] ? 2 : bias[0] == bias[2] ? 1 : 0
+        self.h.variableReferences = { bias[0] == bias[1] || bias[0] == bias[2] ? 0 : 1, bias[0] == bias[1] ? 1 : 2 }
+      }
+    }
+    self.h.refreshesContext = self.h.isErrorResilient ? false : readFlag(&mut r)
+    self.h.isParallel = self.h.isErrorResilient ? true : readFlag(&mut r)
+    const context = r.read(2)
+    // The reference decoder ignores this field in pictures without references.
+    self.h.context = self.h.isIntra() ? 0 : context
+    if (self.h.isIntra() || self.h.isErrorResilient) {
+      self.h.referenceDeltas = { 1, 0, -1, -1 }
+      self.h.modeDeltas = { 0, 0 }
+      self.h.features = {}
+    }
+    self.readFilter(&mut r)
+    self.h.quantizer = @cast<i32>(r.read(8))
+    self.h.lumaDcDelta = readDelta(&mut r)
+    self.h.chromaDcDelta = readDelta(&mut r)
+    self.h.chromaAcDelta = readDelta(&mut r)
+    self.h.isLossless = self.h.quantizer == 0 && self.h.lumaDcDelta == 0 && self.h.chromaDcDelta == 0 && self.h.chromaAcDelta == 0
+    self.readSegments(&mut r)
+    self.deriveSegments()
+    try self.setSize(p, s, width, height)
+    self.readTiles(&mut r)
+    if (!self.h.isIntra()) try self.scaleReferences(p, refs, width, height)
+    if (self.h.isKey || self.h.isErrorResilient || self.h.isIntraOnly && self.h.resets == 3) {
+      for (var i: usize = 0; i < 4; i++) self.saved[i] = { DEFAULT_PROBS, DEFAULT_COEF_PROBS }
+    }
+    else if (self.h.isIntraOnly && self.h.resets == 2) self.saved[context] = { DEFAULT_PROBS, DEFAULT_COEF_PROBS }
+    const size: usize = r.read(16)
+    const at = r.align()
+    if (at > data.len() || size > data.len() - at) return .Err(.InvalidData)
+    var c = try Coder.new(data.after(at).first(size))
+    if (c.isSet<u8>(128)) return .Err(.InvalidData)
+    self.readProbabilities(&mut c, context)
+    return .Ok(.Tiles(at + size))
+  }
+
+  fn scaleReferences(self: &mut Self, p: &CodecParams, refs: &[8]Option<PictureSize>, width: u32, height: u32) -> Result<void, Error> {
+    var isValid = false
+    for (var i: usize = 0; i < 3; i++) {
+      const from = sizeOf(refs, self.h.references[i])
+      if (from.format != p.pixelFormat) return .Err(.InvalidData)
+      if (from.width == width && from.height == height) self.scales[i] = { 0, 0 }
+      else {
+        if (width * 2 < from.width || height * 2 < from.height || width > 16 * from.width || height > 16 * from.height) {
+          self.scales[i] = { INVALID_SCALE, INVALID_SCALE }
+          continue
+        }
+        const x = (from.width << 14) / width
+        const y = (from.height << 14) / height
+        self.scales[i] = { x, y }
+        self.steps[i] = { @cast<i32>(16 * x >> 14), @cast<i32>(16 * y >> 14) }
+      }
+      isValid = true
+    }
+    return isValid ? .Ok() : .Err(.InvalidData)
+  }
+
+  /// The compressed header.
+  fn readProbabilities(self: &mut Self, c: &mut Coder, context: u32) {
+    const h = &mut self.h
+    const from = &self.saved[context]
+    self.probs.modes = from.modes
+    const p = &mut self.probs.modes
+    if (h.isLossless) h.transforms = 0
+    else {
+      h.transforms = c.readUint(2)
+      if (h.transforms == 3) h.transforms += c.readBit()
+      if (h.transforms == SWITCHABLE_TRANSFORM) {
+        updateAll(c, p.tx8p[..])
+        for (var i: usize = 0; i < 2; i++) updateAll(c, p.tx16p[i][..])
+        for (var i: usize = 0; i < 2; i++) updateAll(c, p.tx32p[i][..])
+      }
+    }
+    for (var i: u32 = 0; i < 4; i++) {
+      const isUpdated = c.readBit() != 0
+      for (var n: usize = 0; n < 4; n++) {
+        const to = &mut self.probs.coefficients[i][n >> 1][n & 1]
+        for (var k: usize = 0; k < 36; k++) {
+          // The first band has only three contexts.
+          if (k >= 3 && k < 6) continue
+          const old = &from.coefficients[i][n >> 1][n & 1][k / 6][k % 6]
+          for (var j: usize = 0; j < 3; j++) to[11 * k + j] = isUpdated && c.isSet<u8>(252) ? readProbability(c, old[j]) : old[j]
+          const rest = &MODEL_PARETO8[to[11 * k + 2]]
+          for (var j: usize = 0; j < 8; j++) to[11 * k + 3 + j] = rest[j]
+        }
+      }
+      if (h.transforms == i) break
+    }
+    updateAll(c, p.skip[..])
+    if (h.isIntra()) return
+    for (var i: usize = 0; i < 7; i++) updateAll(c, p.mvMode[i][..])
+    if (h.filter == FILTER_SWITCHABLE) for (var i: usize = 0; i < 4; i++) updateAll(c, p.filter[i][..])
+    updateAll(c, p.intra[..])
+    h.compound = SINGLE_REFERENCE
+    if (h.mayCompound) {
+      h.compound = c.readBit()
+      if (h.compound != 0) h.compound += c.readBit()
+      if (h.compound == SWITCHABLE_REFERENCE) updateAll(c, p.comp[..])
+    }
+    if (h.compound != COMPOUND_REFERENCE) for (var i: usize = 0; i < 5; i++) updateAll(c, p.singleRef[i][..])
+    if (h.compound != SINGLE_REFERENCE) updateAll(c, p.compRef[..])
+    for (var i: usize = 0; i < 4; i++) updateAll(c, p.yMode[i][..])
+    for (var i: usize = 0; i < 4; i++) for (var j: usize = 0; j < 4; j++) updateAll(c, p.partition[3 - i][j][..])
+    replaceAll(c, p.mvJoint[..])
+    for (var i: usize = 0; i < 2; i++) {
+      const v = &mut p.mvComp[i]
+      replace(c, &mut v.sign)
+      replaceAll(c, v.classes[..])
+      replace(c, &mut v.class0)
+      replaceAll(c, v.bits[..])
+    }
+    for (var i: usize = 0; i < 2; i++) {
+      const v = &mut p.mvComp[i]
+      for (var j: usize = 0; j < 2; j++) replaceAll(c, v.class0Fp[j][..])
+      replaceAll(c, v.fp[..])
+    }
+    if (!h.hasHighPrecision) return
+    for (var i: usize = 0; i < 2; i++) {
+      replace(c, &mut p.mvComp[i].class0Hp)
+      replace(c, &mut p.mvComp[i].hp)
+    }
+  }
+
+  /// Keeps the probabilities of this picture as they are, for those that need no counts.
+  pub fn keepProbabilities(self: &mut Self) {
+    const to = &mut self.saved[self.h.context]
+    for (var i: u32 = 0; i < 4; i++) {
+      for (var n: usize = 0; n < 4; n++) {
+        const all = &self.probs.coefficients[i][n >> 1][n & 1]
+        for (var k: usize = 0; k < 36; k++) for (var j: usize = 0; j < 3; j++) to.coefficients[i][n >> 1][n & 1][k / 6][k % 6][j] = all[11 * k + j]
+      }
+      if (self.h.transforms == i) break
+    }
+    to.modes = self.probs.modes
+  }
+}

@@ -1,0 +1,279 @@
+/*
+ * VP9 compatible video decoder
+ *
+ * Copyright (C) 2013 Ronald S. Bultje <rsbultje gmail com>
+ * Copyright (C) 2013 Clément Bœsch <u pkh me>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of vp9_decode_frame of libavcodec/vp9.c (FFmpeg 9.1).
+//! The decoder: which pictures a packet refers to, and what it leaves for the next one.
+import adaptation { adaptProbabilities }
+import av_cbs { readFragment }
+import av_cbs_av1_vpx { Vp9Bitstream }
+import av_core {
+  AnyDecoder, AnyTask, CodecParams, DecodeSettings, DECODER_SETS_PROPERTIES, DecoderDesc, DecoderOpening, Env, Error, FramePool, noMemory, Packet, PACKET_DISCARD, Padded, Picture, setPictureProperties, StepDecoder, StepSink, Table, TableWriter, VideoFrame
+}
+import frame_job { FrameJob, Shared, Threads }
+import header { Found, Headers, PictureSize }
+import state { Above, Cells, Earlier, FilterMask, Frame, MotionRef, Pixels, Reference }
+import std.mem.allocator { SyncAllocRef }
+import std.sync.arc { Arc }
+
+/// A picture that later ones may refer to.
+owned struct Kept { picture: Picture, pixels: Pixels, size: PictureSize }
+impl Kept {
+  fn share(self: &Self) -> Self { return { self.picture.share(), self.pixels, self.size } }
+}
+/// A table of a picture and where its values are.
+owned struct KeptTable<T> { table: Table<T>, cells: Cells<T> }
+impl<T> KeptTable<T> {
+  fn share(self: &Self) -> Self { return { self.table.share(), self.cells } }
+}
+/// `CUR_FRAME`: the picture of the last packet.
+owned struct Last { size: PictureSize, motion: KeptTable<MotionRef>, segments: KeptTable<u8> }
+
+/// `VP9Context`.
+owned struct Decoder {
+  params: CodecParams,
+  settings: DecodeSettings,
+  headers: Headers,
+  bitstream: Vp9Bitstream,
+  frames: FramePool,
+  shared: Option<Arc<Shared>>,
+  last: Option<Last>,
+  /// `REF_FRAME_SEGMAP`.
+  segments: Option<KeptTable<u8>>,
+  refs: [8]Option<Kept>,
+  hasWarned: bool,
+}
+
+pub fn openDecoder(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  const c: Decoder = {
+    .params = o.params.share(), .settings = o.settings, .headers = Headers.new(), .bitstream = try Vp9Bitstream.new(o.alloc), .frames = FramePool.new(),
+    .shared = .None, .last = .None, .segments = .None, .refs = { .None, .None, .None, .None, .None, .None, .None, .None }, .hasWarned = false,
+  }
+  return AnyDecoder.steps<Decoder>(o.alloc, c)
+}
+
+/// Where the samples of a frame are.
+fn pixelsOf(f: &VideoFrame, isWide: bool) -> Pixels {
+  const size: usize = isWide ? 2 : 1
+  var p = Pixels.none()
+  const all = f.data.bytes()
+  for (var i: usize = 0; i < 3; i++) {
+    const l = f.planes[i]
+    const n = @cast<usize>(l.stride) * l.height
+    // SAFETY: the pool has just given the buffer to nobody else, and from now on only the job of the picture writes to it.
+    p.start[i] = unsafe { @cast<*u8>(all[l.first..][..n].ptr) }
+    p.len[i] = n / size
+    p.stride[i] = l.stride / @cast<isize>(size)
+  }
+  return p
+}
+
+fn cellsOf<T>(w: &mut TableWriter<T>) -> Cells<T> {
+  // SAFETY: only the job of the picture writes to it, and readers wait for the rows.
+  return Cells<T>.over(unsafe { w.shared().flat() }.data)
+}
+
+/// The packet as data that lives as long as the decoder reads it.
+fn longer(p: Padded) -> Padded<'static> {
+  // SAFETY: the headers keep nothing of it, and the job has a share of the buffer.
+  return unsafe { Padded.assume({ .ptr = p.bytes().ptr, .len = p.bytes().len }) }
+}
+
+impl Decoder {
+  fn sizes(self: &Self) -> [8]Option<PictureSize> {
+    var all: [8]Option<PictureSize> = { .None, .None, .None, .None, .None, .None, .None, .None }
+    for (var i: usize = 0; i < 8; i++) if let .Some(k) = &self.refs[i] { all[i] = .Some(k.size) }
+    return all
+  }
+
+  /// `vp9_warn_unsupported_webm_alpha`.
+  fn warnOfAlpha(self: &mut Self, env: &Env, packet: &Packet) {
+    if (self.hasWarned) return
+    const b = match packet.side.get(.MatroskaBlockadditional) { .Some(b) => b, .None => { return }, }
+    if (b.len < 8) return
+    for (var i: usize = 0; i < 8; i++) if (b[i] != (i == 7 ? 1u8 : 0u8)) return
+    self.hasWarned = true
+    env.say("Ignoring unsupported WebM alpha channel side data; use the libvpx-vp9 decoder to decode it.\n")
+  }
+
+  /// A packet that only says which earlier picture is shown.
+  fn showAgain(self: &mut Self, i: u32, packet: &Packet, out: &mut dyn StepSink) -> Result<void, Error> {
+    if let .Some(k) = &self.refs[i] {
+      var p = k.picture.share()
+      p.info.pts = packet.pts
+      p.info.dts = packet.dts
+      p.info.isDiscard = (packet.flags & PACKET_DISCARD) != 0
+      return out.picture(p)
+    }
+    return .Err(.InvalidData)
+  }
+
+  fn threads(self: &Self, env: &Env) -> Threads {
+    return self.settings.hasFrameThreads ? .Pictures : !self.settings.isAlone && env.jobs.workers() > 1 ? .Tiles : .None
+  }
+
+  /// `vp9_decode_frame`.
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, out: &mut dyn StepSink) -> Result<void, Error> {
+    const a = env.alloc
+    const before = &self.headers.h
+    const keepsSegments = (match &self.segments { .Some(_) => true, .None => false, }) && (!before.hasSegments || !before.updatesMap)
+    self.warnOfAlpha(env, packet)
+    try readFragment(&mut self.bitstream, a, &packet.data, false, true)
+    const sizes = self.sizes()
+    const last: Option<PictureSize> = match &self.last { .Some(l) => .Some(l.size), .None => .None, }
+    const found = try self.headers.read(&mut self.params, &self.settings, longer(packet.data.padded()), &sizes, last)
+    const at = match found { .Shown(i) => { return self.showAgain(i, packet, out) }, .Tiles(n) => n, }
+    const threads = self.threads(env)
+    if (self.headers.isRestarted) self.shared = .None
+    self.headers.isRestarted = false
+    const q = &self.headers
+    const h = &q.h
+    const isIntra = h.isIntra()
+    if let .None = self.shared {
+      const s = Shared.new(a, q.bits, q.ssH, q.ssV, q.cols, q.rows, 1usize << h.tileColsLog2, threads)
+      self.shared = .Some(try (Arc.new(a, s) |> Result.mapErr(noMemory)))
+    }
+
+    // `REF_FRAME_SEGMAP` and `REF_FRAME_MVPAIR`.
+    const seesLast = !isIntra && !h.isErrorResilient
+    if (!keepsSegments || isIntra) {
+      self.segments = .None
+      if (seesLast) if let .Some(l) = &self.last { self.segments = .Some(l.segments.share()) }
+    }
+    const size: PictureSize = { self.params.width, self.params.height, self.params.pixelFormat }
+    const isSameSize = seesLast && (match last { .Some(l) => l.width == size.width && l.height == size.height, .None => false, })
+    if (!isSameSize) self.segments = .None
+    var lastMotion: Option<KeptTable<MotionRef>> = .None
+    if (seesLast && isSameSize) if let .Some(l) = &self.last { lastMotion = .Some(l.motion.share()) }
+    self.last = .None
+
+    const width: usize = 8 * @cast<usize>(q.sbCols)
+    const height: usize = 8 * @cast<usize>(q.sbRows)
+    // The filter works on 8 samples at once also where halved chroma has only 4 left.
+    var f = try self.frames.get(a, size.format, @cast<u32>(8 * q.cols), @cast<u32>(8 * (q.rows + 1 & ~1)))
+    const pixels = pixelsOf(&f, q.bits > 8)
+    try f.show(size.width, size.height)
+    try setPictureProperties(&mut f, a, &self.params, .Some(packet))
+    f.isKey = h.isKey
+    f.isLossless = h.isLossless
+    f.kind = isIntra ? .I : .P
+    const fresh = try Picture.start(a, f)
+    var motion = try Table<MotionRef>.start(a, width, height, MotionRef {})
+    var segments = try Table<u8>.start(a, width, height, 0)
+    const motionCells = cellsOf<MotionRef>(&mut motion.writer)
+    const segmentCells = cellsOf<u8>(&mut segments.writer)
+    self.last = .Some({ size, { motion.table, motionCells }, { segments.table, segmentCells } })
+
+    const isAhead = threads == Threads.Pictures
+    var frame: Frame = {
+      .h = *h, .probs = q.probs, .bits = q.bits, .ssH = q.ssH, .ssV = q.ssV, .cols = q.cols, .rows = q.rows, .sbCols = q.sbCols, .sbRows = q.sbRows,
+      .limits = q.limits, .edgeLimits = q.edgeLimits, .pixels = pixels, .references = { noReference(), noReference(), noReference() }, .motion = motionCells,
+      .segments = segmentCells, .lastMotion = Cells<MotionRef>.none(), .lastSegments = Cells<u8>.none(), .above = noneAbove(),
+      .edges = { Cells<u8>.none(), Cells<u8>.none(), Cells<u8>.none() }, .masks = Cells<FilterMask>.none(),
+    }
+    // Everything that is read is kept until the job ends. It is waited for only when pictures are decoded at the same time.
+    var earlier: Earlier = { .pictures = { .None, .None, .None }, .motion = .None, .segments = .None }
+    if let .Some(m) = lastMotion {
+      frame.lastMotion = m.cells
+      earlier.motion = .Some(m.table)
+    }
+    if let .Some(s) = &self.segments {
+      frame.lastSegments = s.cells
+      earlier.segments = .Some(s.table.share())
+    }
+    if (!isIntra) {
+      for (var i: usize = 0; i < 3; i++) {
+        if let .Some(k) = &self.refs[h.references[i]] {
+          frame.references[i] = {
+            k.pixels, @cast<i32>(k.size.width), @cast<i32>(k.size.height), q.scales[i], q.steps[i]
+          }
+          earlier.pictures[i] = .Some(k.picture.share())
+        }
+      }
+    }
+    const shared = match &self.shared { .Some(s) => s.clone(), .None => { return .Err(.InvalidArgument) }, }
+    const isShown = !h.isInvisible
+    const refreshes = h.refreshes
+    const adapts = h.refreshesContext && !h.isParallel
+    if (h.refreshesContext && h.isParallel) self.headers.keepProbabilities()
+    const kept: Kept = { fresh.picture, pixels, size }
+    var job: FrameJob = {
+      .shared = shared, .frame = frame, .earlier = earlier, .writer = fresh.writer, .motion = .Some(motion.writer), .segments = .Some(segments.writer),
+      .data = packet.data.share(), .at = at, .room = .None, .hasSymbols = false, .isStopped = false,
+    }
+    if (isAhead) {
+      // The pictures that later packets see are known now, and the rest can go to another thread.
+      self.refresh(&kept, refreshes)
+      if (adapts) {
+        try job.prepare(a)
+        try job.readSymbols(env)
+        self.adapt(&mut job)
+      }
+      try out.task(try AnyTask.new<FrameJob>(a, job))
+    } else {
+      try job.prepare(a)
+      const r = job.finish(env)
+      if (adapts && !job.isStopped) self.adapt(&mut job)
+      job.leave()
+      try r
+      self.refresh(&kept, refreshes)
+    }
+    return isShown ? out.picture(kept.picture) : .Ok()
+  }
+
+  fn refresh(self: &mut Self, k: &Kept, mask: u32) {
+    for (var i: u32 = 0; i < 8; i++) if ((mask >> i & 1) != 0) self.refs[i] = .Some(k.share())
+  }
+
+  fn adapt(self: &mut Self, job: &mut FrameJob) {
+    const q = &mut self.headers
+    if let .Some(n) = job.counts() {
+      adaptProbabilities(&mut q.saved[q.h.context], &q.h, &q.probs.modes, n, q.wasKey)
+    }
+  }
+}
+
+fn noReference() -> Reference { return { Pixels.none(), 0, 0, {}, {} } }
+fn noneAbove() -> Above {
+  const n = Cells<u8>.none()
+  return {
+    .partition = n, .skip = n, .tx = n, .predicted = n, .intra = n, .comp = n, .ref = n, .filter = n, .mode = n, .nonZero = { n, n, n },
+    .mv = Cells<[2]u32>.none()
+  }
+}
+
+impl StepDecoder for Decoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn begin(self: &mut Self, env: &Env, packet: &Packet, out: &mut dyn StepSink) -> Result<void, Error> { return self.decode(env, packet, out) }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn StepSink) -> Result<void, Error> { return .Ok() }
+  /// `vp9_decode_flush`.
+  fn flush(self: &mut Self) {
+    self.last = .None
+    self.segments = .None
+    for (var i: usize = 0; i < 8; i++) self.refs[i] = .None
+    self.bitstream.flush()
+  }
+}
+
+pub const VP9_DECODER: DecoderDesc = {
+  .name = "vp9", .codec = .Vp9, .license = 0, .flags = DECODER_SETS_PROPERTIES, .options = {}, .filters = "vp9_superframe_split", .open = openDecoder,
+}
