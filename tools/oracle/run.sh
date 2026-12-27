@@ -15,4 +15,5 @@ echo FILE_PROTOCOL > "$have"
 $program -components >> "$have"
 python3 -I "$root/tools/oracle/run_cases.py" --cases "$root/tests/fate/cases.json" --extra "$root/tests/fate/refs-extra" \
   --src "$cache/source" --samples "$cache/fate-suite" --gen "$cache/build" --ffmpeg "$program" --ffprobe "$cache/build/ffprobe" \
+  --seek "$root/apps/seek/.silk-cache/out/seek" \
   --have "$have" "$@"
