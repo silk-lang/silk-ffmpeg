@@ -1,0 +1,251 @@
+/*
+ * Copyright (c) 2011 Stefano Sabatini
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavdevice/lavfi.c (FFmpeg 9.1).
+//! A filter graph without inputs as a file: `-f lavfi -i testsrc=d=3`. The name of the input is the text of the graph.
+import av_codec { wrapFrame }
+import av_core {
+  bytesPerSample,
+  AnyDemuxer, CodecId, CodecParams, Container, Demuxer, DEMUXER_NO_FILE, DemuxerDesc, Env, Error, FileOpening, Frame, isSome, linkedSets, MediaKind, MICROSECONDS, noMemory,
+  OptionDesc, Packet, PACKET_TRUSTED, Reader, rawTime, SampleFormat, scaledTime, SeekMode, setOptions, startsWith, Stream, textFrom
+}
+import av_graph { Graph, OpenPad, parseFilters, SinkFormats }
+import std.collections.vec { Vec }
+import std.mem.ops { replace }
+
+owned struct Options { graph: Option<Vec<u8>>, graphFile: Option<Vec<u8>>, dump: Option<Vec<u8>> }
+const OPTIONS: [3]OptionDesc = {
+  { .name = "graph", .help = "set libavfilter graph", .kind = .Text }, {
+    .name = "graph_file", .help = "set libavfilter graph filename", .kind = .Text
+  },
+  {
+    .name = "dumpgraph", .help = "dump graph to stderr", .kind = .Text, .field = "dump"
+  },
+}
+const SAMPLES: [5]SampleFormat = { .U8, .S16, .S32, .Flt, .Dbl }
+
+/// One output of the graph.
+owned struct Sink { node: u32, stream: u32, captions: Option<u32>, hasEnded: bool, held: Option<Frame> }
+/// `LavfiContext`.
+owned struct Lavfi { graph: Graph, sinks: Vec<Sink>, captions: Option<Packet> }
+
+struct Place { stream: u32, hasCaptions: bool }
+/// The names of outputs: `out0`, `out1` and so on, and `out` for the first one. `sscanf` allows spaces and a sign in front of the number.
+fn placeOf(label: &[u8]) -> Result<Place, Error> {
+  if (!startsWith(label, "out")) return .Err(.InvalidArgument)
+  var at: usize = 3
+  while (at < label.len && (label[at] == ' ' || label[at] >= 9 && label[at] <= 13)) at++
+  const isNegative = at < label.len && label[at] == '-'
+  if (at < label.len && (label[at] == '-' || label[at] == '+')) at++
+  const first = at
+  var n: u32 = 0
+  while (at < label.len && label[at] >= '0' && label[at] <= '9') {
+    n = n > 100000 ? n : n * 10 + (label[at] - '0')
+    at++
+  }
+  if (at == first) at = 3
+  const rest = label[at..]
+  if (isNegative && n != 0 || rest.len != 0 && rest != "+subcc") return .Err(.InvalidArgument)
+  return .Ok({ n, rest.len != 0 })
+}
+
+fn readFile(env: &Env, name: &[u8]) -> Result<Vec<u8>, Error> {
+  const files = try env.ownFiles()
+  var f = try files.open(name)
+  var out = Vec<u8>.new(env.alloc.asAllocRef())
+  var part: [4096]u8 = {}
+  while (true) {
+    const n = try f.get().readAt(out.len(), part[..])
+    if (n == 0) return .Ok(out)
+    _ = try (out.pushSlice(part[..n]) |> Result.mapErr(noMemory))
+  }
+  return .Ok(out)
+}
+
+/// `av_get_pcm_codec` with the order of this machine.
+fn pcmOf(f: SampleFormat) -> CodecId {
+  return match f {
+    .U8 => .PcmU8, .S16 => .PcmS16le, .S32 => .PcmS32le, .Flt => .PcmF32le, .Dbl => .PcmF64le, _ => .None,
+  }
+}
+
+/// `lavfi_read_header`.
+fn open(env: &Env, io: &mut Reader, o: &mut FileOpening) -> Result<AnyDemuxer, Error> {
+  const a = env.alloc
+  var own: Options = { .None, .None, .None }
+  try setOptions<Options>(a, &mut own, OPTIONS[..], o.options)
+  if (isSome(&own.graph) && isSome(&own.graphFile)) return .Err(.InvalidArgument)
+  // TODO(port): `avfilter_graph_dump`.
+  if (isSome(&own.dump)) return .Err(.PatchWelcome)
+  var text = try textFrom(a, o.name)
+  if let .Some(t) = &own.graph { text = try textFrom(a, t.asSlice()) }
+  if let .Some(f) = &own.graphFile { text = try readFile(env, f.asSlice()) }
+
+  var g = Graph.new(a, linkedSets(o.linked))
+  const pads = try parseFilters(&mut g, text.asSlice())
+  // "Open inputs in the filtergraph are not acceptable".
+  if (pads.inputs.len() != 0) return .Err(.InvalidArgument)
+  const count = @cast<u32>(pads.outputs.len())
+  // `avfilter_graph_parse_ptr`: what comes last has the name "out" when it has none.
+  const last = g.filterCount() - 1
+  var sinks = Vec<Sink>.new(a.asAllocRef())
+  for (var i: usize = 0; i < count; i++) {
+    const pad: &OpenPad = &pads.outputs.asSlice()[i]
+    const label = pad.label.len() == 0 && pad.node == last ? "out" : pad.label.asSlice()
+    const p = try placeOf(label)
+    if (p.stream >= count) return .Err(.InvalidArgument)
+    for (var k: usize = 0; k < i; k++) if (sinks.asSlice()[k].stream == p.stream) return .Err(.InvalidArgument)
+    const takes: SinkFormats = { .samples = SAMPLES[..] }
+    const node = try g.addSink(label, pad.kind, &takes)
+    try g.connect(pad.node, pad.pad, node, 0)
+    const s: Sink = {
+      .node = node, .stream = p.stream, .captions = p.hasCaptions ? .Some(0) : .None, .hasEnded = false, .held = .None
+    }
+    _ = try (sinks.push(s) |> Result.mapErr(noMemory))
+  }
+  try g.configure(env)
+
+  for (var i: u32 = 0; i < count; i++) {
+    const l = *g.sinkFormat(nodeOf(sinks.asSlice(), i))
+    var s = Stream.new(CodecParams.new(.None), l.timeUnit)
+    s.params.kind = l.kind
+    s.id = @cast<i32>(i)
+    s.wrapBits = 64
+    if (l.kind == MediaKind.Video) {
+      s.params.codec = .WrappedAvframe
+      s.params.pixelFormat = l.pixelFormat
+      s.params.width = l.width
+      s.params.height = l.height
+      s.params.sampleAspect = .Some(l.sampleAspect)
+      s.sampleAspect = l.sampleAspect
+      if (l.frameRate.num > 0 && l.frameRate.den > 0) {
+        s.averageRate = l.frameRate
+        s.realRate = l.frameRate
+      }
+    } else {
+      s.params.sampleRate = l.sampleRate
+      s.params.layout = l.layout
+      s.params.sampleFormat = l.sampleFormat
+      s.params.codec = pcmOf(l.sampleFormat)
+    }
+    _ = try (o.file.streams.push(s) |> Result.mapErr(noMemory))
+  }
+  // `create_subcc_streams`.
+  for (var i: u32 = 0; i < count; i++) {
+    for (var k: usize = 0; k < count; k++) {
+      const s = &mut sinks.asMutSlice()[k]
+      if (s.stream != i || !isSome(&s.captions)) continue
+      s.captions = .Some(@cast<u32>(o.file.streams.len()))
+      var c = Stream.new(CodecParams.new(.Eia608), o.file.streams.asSlice()[i].timeUnit)
+      c.wrapBits = 33
+      _ = try (o.file.streams.push(c) |> Result.mapErr(noMemory))
+    }
+  }
+  return AnyDemuxer.new<Lavfi>(a, { .graph = g, .sinks = sinks, .captions = .None })
+}
+fn nodeOf(all: &[Sink], stream: u32) -> u32 {
+  for (var i: usize = 0; i < all.len; i++) if (all[i].stream == stream) return all[i].node
+  return 0
+}
+
+impl Lavfi {
+  /// The sink whose next frame is the earliest one.
+  fn earliest(self: &mut Self, env: &Env) -> Result<Option<usize>, Error> {
+    var at: Option<usize> = .None
+    var least: f64 = 0.0
+    for (var i: usize = 0; i < self.sinks.len(); i++) {
+      const s = &mut self.sinks.asMutSlice()[i]
+      if (s.hasEnded) continue
+      if (!isSome(&s.held)) {
+        match try self.graph.pull(env, s.node, true) {
+          .Frame(f) => { s.held = .Some(f) },
+          .Later => { return .Err(.Io(11)) },
+          .Ended(e) => {
+            if (!e.reason.isKind(.EndOfFile)) return .Err(e.reason)
+            s.hasEnded = true
+            continue
+          },
+        }
+      }
+      const unit = self.graph.sinkFormat(s.node).timeUnit
+      const time = @cast<f64>(scaledTime(match &s.held { .Some(f) => rawTime(f.pts()), .None => 0, }, unit, MICROSECONDS))
+      if (!isSome(&at) || time < least) {
+        at = .Some(i)
+        least = time
+      }
+    }
+    return .Ok(at)
+  }
+}
+
+impl Demuxer for Lavfi {
+  /// `lavfi_read_packet`.
+  fn next(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader) -> Result<Option<Packet>, Error> {
+    const waiting: Option<Packet> = replace(&mut self.captions, .None)
+    if let .Some(p) = waiting { return .Ok(.Some(p)) }
+    const at = match try self.earliest(env) { .Some(i) => i, .None => { return .Ok(.None) }, }
+    const s = &mut self.sinks.asMutSlice()[at]
+    const held: Option<Frame> = replace(&mut s.held, .None)
+    const f = match held { .Some(f) => f, .None => { return .Ok(.None) }, }
+    const time = f.pts()
+    var p: Packet = match &f {
+      .Video(v) => {
+        var x = try wrapFrame(env.alloc, f.share())
+        x.flags |= PACKET_TRUSTED
+        x.duration = 0
+        if (v.metadata.len() != 0) try x.side.setBytes(env.alloc, .StringsMetadata, (try v.metadata.pack(env.alloc)).asSlice())
+        // `create_subcc_packet`.
+        if let .Some(stream) = s.captions {
+          if let .Some(b) = v.side.get(.A53Cc) {
+            var c = try Packet.new(env.alloc, b.len)
+            if let .Some(to) = c.data.bytesMut() {
+              for (var i: usize = 0; i < b.len; i++) to[i] = b[i]
+            }
+            c.stream = stream
+            c.pts = time
+            self.captions = .Some(c)
+          }
+        }
+        x
+      },
+      .Audio(sound) => {
+        const n = @cast<usize>(sound.samples) * sound.layout.channels * bytesPerSample(sound.format)
+        var x = try Packet.new(env.alloc, n)
+        const from = sound.plane(0)
+        if let .Some(to) = x.data.bytesMut() {
+          for (var i: usize = 0; i < n; i++) to[i] = from[i]
+        }
+        if (sound.metadata.len() != 0) try x.side.setBytes(env.alloc, .StringsMetadata, (try sound.metadata.pack(env.alloc)).asSlice())
+        x
+      },
+      .Subtitle(_) => { return .Err(.InvalidArgument) },
+    }
+    p.stream = s.stream
+    p.pts = time
+    return .Ok(.Some(p))
+  }
+  fn seek(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader, stream: u32, time: i64, mode: SeekMode) -> Result<Option<i64>, Error> {
+    return .Err(.NotSeekable)
+  }
+}
+
+pub const LAVFI_DEMUXER: DemuxerDesc = {
+  .name = "lavfi", .license = 0, .flags = DEMUXER_NO_FILE, .options = OPTIONS[..], .extensions = "", .open = open
+}
