@@ -2,21 +2,24 @@
 
 A port of [FFmpeg](https://ffmpeg.org) 9.1 to [Silk](https://github.com/silk-lang/silk): the same formats, in packages that can be used one by one, natively and in WebAssembly.
 
-**This is a skeleton with one part that works.** It can read, write and convert WAV files with PCM sound. It cannot play MP4, MP3 or anything else yet, and it says so when asked. The parts that work give exactly what FFmpeg gives.
+**Early work: the shared parts are there, and the first formats run through them.** It reads Matroska and WebM, FLAC and WAV, decodes FFV1, FLAC and PCM, encodes the same three, and filters pictures and sound. It cannot play MP4, H.264, MP3 or anything else yet, and it says so when asked.
+What works gives what FFmpeg gives, bit for bit; [docs/TESTING.md](docs/TESTING.md) says how that was compared, and what differs.
 
 ## What works
 
 | | |
 | --- | --- |
-| Demuxer | WAV, with seeking |
-| Muxers | WAV, `framecrc`, `crc`, `md5`, `framemd5` |
-| Decoders | 33 PCM formats |
-| Encoders | 29 PCM formats |
-| Programs | `ffmpeg` with a small part of its options, a module for browsers and node, a player for sound |
+| Demuxers | Matroska and WebM, FLAC, WAV, raw video (`rawvideo`, `bitpacked`, `v210`, `v210x`), all with seeking; the manifest of WebM for DASH |
+| Muxers | FLAC, WAV, `framecrc`, `crc`, `md5`, `framemd5`. **No Matroska yet**, so FFV1 can be made but not put into a file |
+| Decoders | FFV1, FLAC, raw video, 33 PCM formats |
+| Encoders | FFV1, FLAC, raw video, 29 PCM formats |
+| Parsers, bitstream filters | FFV1 and FLAC; `noise` |
+| Filters | 31: cutting and joining, times and rates, `crop`, `pad`, `overlay`, flips, `split`, `concat`, formats, test sources. No scaling, and no change of the sample rate |
+| Programs | `ffmpeg` and `ffprobe` with a part of their options, a module for browsers and node, a player for sound |
 
-10 of 150 packages have code. The others are stubs: they have a name, their dependencies and nothing else. [docs/PACKAGES.md](docs/PACKAGES.md) lists all, and
-`python3 -I tools/scaffold/scaffold.py --status` those with code. The whole of FFmpeg 9.1 has 2,219 components;
-[docs/ROADMAP.md](docs/ROADMAP.md) says in which order they come. Legacy formats are last.
+32 of 150 packages have code: 12 with components, and 20 with shared parts and programs. The others are stubs: they have a name, their dependencies and nothing else. [docs/PACKAGES.md](docs/PACKAGES.md) lists all, and
+`python3 -I tools/scaffold/scaffold.py --status` those with code. The whole of FFmpeg 9.1 has 2,219 components, and 116 of them are here;
+[docs/ROADMAP.md](docs/ROADMAP.md) says in which order the others come. Legacy formats are last.
 
 ## Build
 
@@ -29,6 +32,7 @@ apps/ffmpeg/.silk-cache/out/ffmpeg -i tests/samples/s24_5.1_ext.wav -f framecrc 
 ```
 
 ```text
+#software: Lavf63.16.100
 #tb 0: 1/2000
 #media_type 0: audio
 #codec_id 0: pcm_s16le
@@ -38,7 +42,7 @@ apps/ffmpeg/.silk-cache/out/ffmpeg -i tests/samples/s24_5.1_ext.wav -f framecrc 
 0,        128,        128,       72,      864, 0xf357acb4
 ```
 
-`ffmpeg -components` prints what is built in. As in FFmpeg, a file that exists is only replaced with `-y`.
+`ffmpeg -components` prints what is built in, and `apps/ffprobe/.silk-cache/out/ffprobe -show_streams FILE` what is in a file. As in FFmpeg, a file that exists is only replaced with `-y`.
 
 ## In a page or in node
 

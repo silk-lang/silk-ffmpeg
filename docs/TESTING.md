@@ -13,6 +13,67 @@ The reference is FFmpeg 9.1, built in plain C. Where C gives exact output, the p
 | Browser | `node apps/web/browser_test.mjs` | Chrome or Chromium | broken reading in a worker or with JSPI |
 | FATE | `sh tools/oracle/run.sh` | FFmpeg's source, a C compiler | any difference in what is ported, by FFmpeg's own cases |
 
+## Results of milestone 1
+
+The packages of the sections above and Matroska, merged. Compiler 12510-3a453827c733, x86-64 Linux, node 22.24, Chrome 159.
+
+| Check | Result |
+| --- | --- |
+| `silk test` with `-O0`, with `-O3 --no-cache`, with `--backend=llvm --leak-check --no-cache` | 38 in `av_native`, 36 in `av_all_gpl`, 70 in `conformance`, no failure |
+| FATE: native `-O0`, Direct `-O3` and LLVM `-O3`; wasm from Direct, without SIMD, from LLVM | 69 of 69 for each of the six |
+| `test.mjs` for the three modules, `browser_test.mjs` | 38 samples each; 4 of 4 in a worker and 4 of 4 with JSPI |
+| `tools/facades.py` | 20 packages, no error |
+
+**1,686 of the 1,755 FATE cases do not run**, since they need a component that is not ported. For 617 it is only one: 324 `aresample`, 216 the decoder of VP9, 19 `scale`, 10 `pan`, 8 the demuxer of MP4, 7 that of MP3, 33 others.
+What is ported has cases that wait as well: 19 need the muxer of Matroska, `matroska-xiph-lacing` and `mkv-1242` need the parsers of Vorbis and H.264, and **no case with FFV1 runs**: they need AVI and `scale`.
+So FFV1 in Matroska is judged by the comparison below.
+
+### Compared with the reference program
+
+Exit code and all of the output, on Direct `-O3`. The reference is FFmpeg with only the components of the port and `aresample`, so that both take the same demuxer. Files were made by FFmpeg: Matroska with 1 to 4 streams of FFV1 in all its formats, versions, coders and
+slices, FLAC, PCM and raw video, from 1x1 to 216x150 pixels, with small clusters, room for an index in front, shifted times and tags; and 389 Matroska and WebM files that were there already.
+
+| What | Compared | Different |
+| --- | -: | --- |
+| Good files: decoding, copying, seeking, filters, encoding to FFV1, FLAC, PCM and WAV | 17,055, of which 14,010 succeed in C | 1, `pad`, see [below](#known-differences) |
+| Random graphs of sources, with `overlay` and `pad` | 6,500, of which 3,181 succeed in C | 36. 30 ask for a sample rate that nothing converts to: both refuse, with other codes. 5 show the memory of `nullsrc`, and one is `pad`, see [below](#known-differences). FFmpeg had one thread for each graph |
+| Raw video of random bytes; `-bsf noise` on good files | 5,500, of which 3,845 succeed in C | 2. One fails in both, with another code. In the other, FFmpeg changes from run to run |
+| `ffprobe`, all sections | 2,424 | 0 |
+| The seek program | 808 | 0 |
+
+### Damaged files
+
+21,500 files made from these and from FLAC and WAV files, with changed bytes and numbers, parts taken out or doubled, and cut off. Each was decoded or copied once, and 2,400 of them were given to seven more commands each. FFmpeg's decoder got frames with zeros in them for this, since it shows what was in the memory where a slice is missing, and the port got new memory for each frame.
+
+| What | Compared | Different |
+| --- | -: | --- |
+| Decoding or copying | 21,500 | 52: 46 float samples that do not fit, 5 with more than 64 channels and no frame, 1 with an unknown number for the matrix of colors |
+| The same with filters, encoders and seeks | 16,800 | 21: float samples, and `pad` |
+| `ffprobe` | 6,000 | 58, where the damage turns a codec into one that is not ported, and its private data cannot be shown |
+| The seek program | 5,000 | 0 |
+
+- None crashed, stopped at a bounds check at `-O0`, or was stopped by the limit of 30 seconds. In 12,000 runs none needed more than 32 MB, which is where the measurement begins; FFmpeg needed up to 90 MB.
+- **All builds of the port agree.** On 66,230 of these command lines, good and damaged, `-O0`, Direct `-O3` and LLVM `-O3` gave the same exit code and the same bytes. So did the three wasm modules on 7,000 of them, picked at random, with at
+  most 28 MB of memory. An earlier build of the same day had also run all 12,500 of the first damaged files on the three modules, without a difference to `-O0`.
+- Valgrind, LLVM `-O3`, 240 runs: no memory is left at the end, and no error but one false one, in the search for a byte of the standard library, which reads whole vectors.
+- One wasm instance that ran 603 commands four times gave the same as a new one for each, and its memory did not grow. Neither did it for 1,776 players that were opened and closed, most of them on damaged files.
+- There are no variables that outlive a call outside of `packages/native`, `packages/wasm` and `apps`.
+
+The comparison found these mistakes, all repaired: the parser of FFV1 gave up after damaged extradata, ID3 tags in front of a file were not skipped, a decoder that did not open left its channel layout, a seek behind the end was no error, an encoder
+kept a shape of pixels that cannot be, sound without frames had a wrong time base, FFV1 took full-range pictures, and `format=pal8` had another palette.
+
+### Sizes
+
+With `--no-cache`, in bytes: `ffmpeg` 2,696,288 with `-O3`, 2,242,008 with `-O3 --backend=llvm`. `av.wasm` 1,415,588 (481,209 with gzip), without SIMD 1,411,440, from LLVM 1,637,245 (540,097). These have everything.
+A module with a `Player` has only what it names. The names of its functions in the module from LLVM were searched for others:
+
+| Module, Direct | Bytes | gzip |
+| --- | -: | -: |
+| WAV demuxer, PCM decoders | 234,611 | 89,497 |
+| Matroska demuxer, FLAC decoder | 504,054 | 199,499 |
+| Matroska demuxer, FFV1 decoder | 548,852 | 211,593 |
+| Matroska demuxer, both | 577,700 | 222,280 |
+
 ## Results of the first version
 
 Compiler 12363-952ecb15c3dd, x86-64 Linux, node 22.24, Chrome 159, December 2026. The build, `silk test` and `test.mjs` were run again on 12510-3a453827c733, with the same counts.
@@ -43,7 +104,7 @@ $ sh tools/oracle/run.sh                                  # and with --wasm for 
 - The output of `silk test` is shortened here. The first two programs repeat the 13 tests of `av_core`. All three passed with `-O3 --no-cache`, on Direct and with `--backend=llvm --leak-check`.
 - `cd apps/web && silk build --target web_scalar` makes the module without SIMD, `--target web_llvm` the one from LLVM. `test.mjs` gives the same line for them, but for the memory.
 - Of the five FATE cases that pass, three use the port: `acodec-pcm-alaw`, `acodec-pcm-mulaw`, `acodec-pcm-s16le`. The other two run only `ffprobe`, for which the runner takes the reference program until the port has one.
-  The four that are skipped need the seek program.
+  The four that are skipped need the seek program, which came later.
 - Direct comparison with the reference program, `framecrc` of decoded and of copied packets: all 38 samples are equal, 76 of 76.
 - Damaged and odd files: see [Fuzzing](#fuzzing).
 
@@ -125,7 +186,7 @@ All were compared with the C functions in programs outside of this repository, o
 - C reads memory that it did not set in damaged files with `remap`. It was compared with an allocator that fills memory with zeros.
 - About 1 of 100 random settings of the FFV1 encoder crash C, and as many are refused by the port only. `packages/codecs/ffv1/src/lib.silk` says which.
 - Wasm from Direct, without SIMD and from LLVM gave the checksums of the native program for these FFV1 and FLAC files with 6 seeds of damage and for 4,000 random inputs of the FFV1 encoder.
-- FATE has no case for FFV1 that runs yet: they need AVI and the filter `scale`. The encoder's packets are checked in `packages/codecs/ffv1/src/reference_test.silk` instead, with sums from `tools/reference/ffv1.c`.
+- FATE has no case for FFV1 that runs. The encoder's packets are checked in `packages/codecs/ffv1/src/reference_test.silk` instead, with sums from `tools/reference/ffv1.c`.
 
 ### Speed of decoding whole files
 
@@ -187,13 +248,17 @@ sh tools/oracle/run.sh --wasm apps/web/out/av.wasm  # wasm
 
 ## Known differences
 
-Those that belong to one package will stand in its `src/lib.silk`. These are of the first version:
+Those that belong to one package stand in its `src/lib.silk`. These are of the drivers and programs, or of more than one package:
 
 | Where | C | The port | Why |
 | --- | --- | --- | --- |
 | Float samples to integers that do not fit | `lrintf` gives the smallest number or 0 | the largest or smallest number | Undefined in C. The port checks the range first, so it is the same on all targets. The smallest value that differed was 65,569.3 for 16 bits, where the limit is 65,536 |
 | `-c copy` of a codec that is not PCM to WAV | written | refused | The header of such a file is not ported. To `framecrc` it is copied, with other packets where C has a parser |
-| Metadata of WAV: a chunk with ID3 | read | ignored | Needs `av_tags` |
+| Metadata of WAV: a chunk with ID3 | read | ignored | ID3 is not ported |
+| An ID3 tag in front of a FLAC file | its metadata is read | skipped | ID3 is not ported |
+| `ffprobe` of a stream with the private data of H.264, HEVC, VP9, AV1, AC-3 or MPEG-4 | shows it | an error | Their headers are not ported |
+| `pad`, `overlay` and `nullsrc` | depends on memory and threads | does not | `packages/filters/video/src/lib.silk` |
+| `aformat` with a sample rate that nothing converts to | 234 | 218 | There is no `aresample`. Both refuse |
 | Graph with several inputs, one of which has no frame behind `-ss` | mostly an empty stream, sometimes 234, from run to run | mostly 234 | Threads: it depends on which input ends first |
 | 69, too many packets that cannot be decoded | stops somewhere | may have written more before it stops | Threads |
 | An output of a chained graph (`concat`) that gets no frame | says a time base of 1/1000000 | that of the filter in front | |

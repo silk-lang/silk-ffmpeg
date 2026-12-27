@@ -88,7 +88,7 @@ A set can also have a part of a package. This plays WAV and has no muxer and no 
 const LINKED: [2]ComponentSet = { { .demuxers = av_wav.components().demuxers }, { .decoders = av_pcm.components().decoders } }
 ```
 
-A wasm module with a `Player` for the first list has 299,447 bytes (94,316 with gzip), for the second one 236,974 (89,220). Neither has the text of a muxer that it does not name. The first version had 114,129 and 55,072: what came since is
+A wasm module with a `Player` for the first list has 296,886 bytes (94,202 with gzip), for the second one 234,611 (89,497). With Matroska and the decoders of FFV1 and FLAC it has 577,700 (222,280). Neither has the text of a muxer that it does not name. The first version had 114,129 and 55,072: what came since is
 the driver of demuxers, which is the same for every format, so a second format adds only itself.
 One decoder of a package cannot be chosen yet, since a package gives its descriptors as one list.
 
@@ -152,6 +152,16 @@ How the four large codecs fit. This was read from their C code. Programs with th
 
 Threads inside one picture are `forEach(env.jobs, n, &job)`, in both kinds of decoder. A task can use it too: an executor lets a thread that waits for its own jobs do them.
 `transcode` turns frame threads on when the program lends more than one thread, as the command line of FFmpeg does.
+
+### What is frozen
+
+`Decoder`, `Encoder`, `Parser`, `PacketFilter`, `Demuxer`, `Muxer`, `Filter`, `FrameFilter`, their descriptors, and the drivers around them are frozen: a change needs a commit of its own that moves all callers. Each of them has
+carried real components that were compared with C, and what the comparison found was repaired in drivers and not in the interfaces. A field with a default can be added to a descriptor at any time.
+
+`StepDecoder` is **not frozen**: only a test with a toy codec uses it. It stays open until H.264 decodes with several threads.
+
+Frozen but tried little: `TimeFinder` has one real user, the demuxer of FLAC, and `check` of a muxer, which asks for bitstream filters, has only tests. No muxer yet needs an index, or several streams with an order of their own;
+MP4 and Matroska will be the first.
 
 ### What is still open
 
@@ -484,6 +494,8 @@ pub fn done(self)
 | Commands to a filter (`process_command`, `sendcmd`) | An interface of its own and `AnyFilter.withCommands`, as `AnyDemuxer.withFinder` |
 | Demuxers that open other files (HLS, DASH, concat) | Something in `Env` that opens an input by its name |
 | Muxers with an order of packets of their own (`interleave_packet`), and flushing one | A field in `MuxerDesc` with a default, and an interface of its own |
+| What an encoder takes, when that depends on its other options (MJPEG with `-strict`, chroma locations of MPEG-2) | `EncoderDesc` has fixed lists. A function in it with a default that is asked first |
+| Statistics of a first pass for encoders (`-pass`) | Text in `EncodeSettings`, and side data of a packet |
 | Groups of streams, coded size next to the shown one | Fields in `Container` and `CodecParams` |
 | Sound frames from a pool, pictures with room around them | `BufferPool` and `VideoFrame.over` exist; a pool on top of them |
 | Side data that belongs to a link of a graph | A field in `Link` |

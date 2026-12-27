@@ -4,7 +4,7 @@ Where Silk lacks something, is wrong or is slow, it is fixed in Silk. The port m
 place, where N is an item below. The table is in the order of what the items hold up: wrong results first, then what a
 milestone of [ROADMAP.md](ROADMAP.md) cannot do without, then speed, then comfort. A number is a name for `TODO(silk N)` and never changes.
 
-- **The port builds with the compiler of today**, release 12510-3a453827c733. Every reproducer was run on it. No item stops the next milestone. The sizes and timings below
+- **The port builds with the compiler of today**, release 12510-3a453827c733. Every reproducer was run on it, and again after the packages of milestone 1 were merged: none is repaired. No item stops the next milestone. The sizes and timings below
   are from 12363-952ecb15c3dd unless they say otherwise.
 - `sh compiler-items/run.sh [NAME...]` runs every reproducer and prints what it does now. Run it after an update of the compiler. When an
   item is fixed, search for its `TODO(silk N)`, take the detour out, and delete the reproducer and the item.
