@@ -1,6 +1,6 @@
 # Roadmap
 
-The aim is every format that FFmpeg 9.1 has. The order: what people use most, then professional formats, then older ones, and **legacy formats last**.
+The aim is every format that FFmpeg 9.1 has. The order: what people use most, then older formats that are still in wide use, then professional formats, then the other older ones, and **legacy formats last**.
 
 ## The size of it
 
@@ -63,15 +63,16 @@ Vector kernels for what profiles show, frame threads, threads in wasm. Compiler:
 
 Done when the decoders of tier 1 are measured against FFmpeg with assembly and the numbers are published.
 
-### 5. Tier 2
+### 5. Older formats still in wide use, then tier 2
 
-ProRes, DNxHD, AC-3, DTS, TrueHD, JPEG 2000, EXR, TIFF, MXF, HLS and DASH, RTMP and RTP, the remaining filters, those under the GPL in `packages/gpl`, the full command line.
+First MPEG-1, MPEG-2, MPEG-4 Part 2, H.263, AVI and FLV: archives and broadcasters still use them, so they come before the professional formats. They are the items `mpegvideo-common`, `mpeg12-video`,
+`mpeg4-video`, `h263-h261`, `avi` and `flv-swf` (23,636 lines). They keep tier 3 in the inventory. Of tier 2 they also need `mpegvideo-me-rc`, `mpegvideo-enc` and `mpegps-vob-dv`, so those come first.
 
-### 6. Tier 3
+Then ProRes, DNxHD, AC-3, DTS, TrueHD, JPEG 2000, EXR, TIFF, MXF, HLS and DASH, RTMP and RTP, the remaining filters, those under the GPL in `packages/gpl`, the full command line.
 
-MPEG-1, MPEG-2, MPEG-4 Part 2, H.263, WMV and VC-1, WMA, RealVideo, Theora, ADPCM, speech codecs, AVI, ASF, FLV.
+### 6. The rest of tier 3
 
-MPEG-2, MPEG-4 Part 2, AVI and FLV are here because they are older, but archives and broadcasters still use them. **They can move before milestone 5** (`mpeg12-video`, `mpeg4-video`, `mpegvideo-common`, `avi`, `flv-swf`; 19,364 lines) if that matters more.
+WMV and VC-1, WMA, RealVideo, Theora, ADPCM, speech codecs, ASF.
 
 ### 7. Tier 4, legacy, last
 
