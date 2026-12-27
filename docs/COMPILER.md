@@ -28,7 +28,7 @@ milestone of [ROADMAP.md](ROADMAP.md) cannot do without, then speed, then comfor
 | 11 | Tests cannot run on wasm | `test_on_wasm`, `test_target_ignored` | tools | 1 | no, node runs whole files |
 | 12 | Direct does not inline across modules, nor closures | `always_inline`, `closure_inline` | speed | 2 | no |
 | 13 | Direct leaves pixel loops scalar | `pixel_loop` | speed | 4 | no, releases use LLVM |
-| 14 | Owner of a `dyn` value, `dyn A + B`, generic implementations | `dyn_field`, `dyn_sync`, `generic_impl` | language | 1 | no |
+| 14 | Owner of a `dyn` value, `dyn A + B`, generic implementations | `dyn_field`, `dyn_sync`, `generic_impl`, `default_methods`, `array_method` | language, bug | 1 | no |
 | 15 | A generic named only in a `const fn` is not compiled | `const_fn_generic_address` | bug | 2 | no, leave out `const` |
 | 16 | Alignment and widths on fields and locals; one form is ignored silently | `aligned_ignored`, `field_attributes` | bug, language | 2 | no |
 | 17 | `sin` at compile time; the address of one `const` in a `const` | `ctfe_sin`, `const_address` | language | 2 | no |
@@ -153,6 +153,9 @@ most common of codecs scalar *: round, shift and clip to 8 bits; add in place; a
 - `dyn_sync`: `&(dyn Job + Sync)` does not parse, so `Executor._run` is `unsafe`. `lang/parser/typespec.silk` near 4136.
 - `generic_impl`: `impl<D> Decoder for State<D>` is refused, by design, since implementations could overlap. A narrow rule would do: allowed in the module
   of the type when it is the only one for that interface.
+- `default_methods`: a method with a body in an interface does not parse, except in `ambient` interfaces. The interfaces of components are full of methods that
+  most components do not need. Until then the port has small interfaces with few methods, and flags in the description of a component.
+- `array_method`: calling a method of an interface on a field `[4]u8` through `&T` says "invalid operands to arithmetic or bitwise operator". Through `&mut T` it works.
 
 ## 15. A generic named only in a `const fn`
 

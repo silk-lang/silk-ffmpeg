@@ -39,7 +39,7 @@ def write(name, files, what, text):
 
 codecs = rows("codec")
 assert [int(c[0]) for c in codecs] == sorted(int(c[0]) for c in codecs), "binary search needs the order"
-names = variants([c[4] for c in codecs])
+names = variants([c[5] for c in codecs])
 write(
     "codec_id.silk",
     ("libavcodec/codec_desc.c", "libavcodec/utils.c"),
@@ -63,11 +63,24 @@ pub struct CodecInfo {{
   pub bits: u8,
   /// `av_get_exact_bits_per_sample`: 0 when blocks also hold other data.
   pub exactBits: u8,
+  /// `CODEC_*` bits: `AV_CODEC_PROP_*`.
+  pub flags: u32,
   pub name: &'static [u8],
 }}
 
+pub const CODEC_INTRA_ONLY: u32 = 1
+pub const CODEC_LOSSY: u32 = 2
+pub const CODEC_LOSSLESS: u32 = 4
+/// Frames can leave the decoder in another order than their packets came, so pts and dts differ.
+pub const CODEC_REORDER: u32 = 8
+/// A packet can hold one field, so its duration can be half a frame.
+pub const CODEC_FIELDS: u32 = 16
+pub const CODEC_ENHANCEMENT: u32 = 32
+pub const CODEC_BITMAP_SUBTITLE: u32 = 0x10000
+pub const CODEC_TEXT_SUBTITLE: u32 = 0x20000
+
 const CODECS: [{len(codecs)}]CodecInfo = {{
-{"".join(f'  {{ CodecId.{n}, MediaKind.{KIND[c[1]]}, {c[2]}, {c[3]}, "{c[4]}" }},{chr(10)}' for n, c in zip(names, codecs))}}}
+{"".join(f'  {{ CodecId.{n}, MediaKind.{KIND[c[1]]}, {c[2]}, {c[3]}, {c[4]}, "{c[5]}" }},{chr(10)}' for n, c in zip(names, codecs))}}}
 
 /// `avcodec_descriptor_get`. `.None` for `CodecId.None`.
 pub fn codecInfo(id: CodecId) -> Option<&'static CodecInfo> {{
@@ -96,6 +109,14 @@ pub fn exactBitsPerSample(id: CodecId) -> u32 {{
   return match codecInfo(id) {{
     .Some(c) => c.exactBits,
     .None => 0,
+  }}
+}}
+
+/// Whether the codec is known and has all of the `CODEC_*` bits.
+pub fn codecHas(id: CodecId, flags: u32) -> bool {{
+  return match codecInfo(id) {{
+    .Some(c) => (c.flags & flags) == flags,
+    .None => false,
   }}
 }}
 
@@ -162,5 +183,119 @@ pub struct PixelInfo {{
 
 pub const _PIXELS: [{len(pixels)}]PixelInfo = {{
 {"".join(f'  {{ "{p[9]}", {p[4]}, {p[1]}, {p[2]}, {p[3]}, {{ {parts(p)} }} }},{chr(10)}' for p in pixels)}}}
+""",
+)
+
+# The names of the numbers are in the headers only.
+HEADERS = {n: (source / n).read_text() for n in ("libavcodec/packet.h", "libavutil/frame.h", "libavutil/pixfmt.h")}
+
+
+def side(kind, header, prefix, numbers):
+    """Rows of (variant, number, the rest of the line of tables.c)."""
+    body = re.sub(r"/\*.*?\*/", "", HEADERS[header], flags=re.S)
+    body = re.search(r"enum AV\w+SideDataType \{(.*?)\}", body, re.S).group(1)
+    all = re.findall(rf"{prefix}(\w+)", body)
+    known = {int(l.split(" ")[1]): l.split(" ", 2)[2] for l in listing if l.startswith(kind + " ")}
+    first = 0
+    out = [(variant(n.lower()), first + i, known[first + i]) for i, n in enumerate(n for n in all if n != "NB")]
+    assert len(out) == len(known), (kind, len(out), len(known))
+    return out
+
+
+packet, frame = side("packetside", "libavcodec/packet.h", "AV_PKT_DATA_", 0), side("frameside", "libavutil/frame.h", "AV_FRAME_DATA_", 0)
+write(
+    "side_data_table.silk",
+    ("libavutil/side_data.c", "libavcodec/packet.c"),
+    "Port of AVPacketSideDataType, AVFrameSideDataType and the names of libavutil/side_data.c and libavcodec/packet.c",
+    f"""\
+/// `AVPacketSideDataType`.
+pub enum PacketSide : u8 {{
+{"".join(f"  {v} = {n},{chr(10)}" for v, n, _ in packet)}}}
+
+/// `AVFrameSideDataType`.
+pub enum FrameSide : u8 {{
+{"".join(f"  {v} = {n},{chr(10)}" for v, n, _ in frame)}}}
+
+const PACKET_NAMES: [{len(packet)}]&'static [u8] = {{
+{"".join(f'  "{t}",{chr(10)}' for _, _, t in packet)}}}
+
+/// `AVSideDataDescriptor`.
+struct FrameSideInfo {{ flags: u8, name: &'static [u8] }}
+const FRAME_SIDES: [{len(frame)}]FrameSideInfo = {{
+{"".join(f'  {{ {t.split(" ", 1)[0]}, "{t.split(" ", 1)[1]}" }},{chr(10)}' for _, _, t in frame)}}}
+
+// `AV_SIDE_DATA_PROP_*`: what makes a kind of frame side data wrong.
+pub const SIDE_GLOBAL: u32 = 1
+pub const SIDE_MULTIPLE: u32 = 2
+pub const SIDE_DEPENDS_ON_SIZE: u32 = 4
+pub const SIDE_DEPENDS_ON_COLOR: u32 = 8
+pub const SIDE_DEPENDS_ON_CHANNELS: u32 = 16
+
+/// `av_packet_side_data_name`.
+pub fn packetSideName(kind: PacketSide) -> &'static [u8] {{ return PACKET_NAMES[@cast<u32>(kind)] }}
+/// `av_frame_side_data_name`.
+pub fn frameSideName(kind: FrameSide) -> &'static [u8] {{ return FRAME_SIDES[@cast<u32>(kind)].name }}
+/// `AVSideDataDescriptor.props`: `SIDE_*` bits.
+pub fn frameSideFlags(kind: FrameSide) -> u32 {{ return FRAME_SIDES[@cast<u32>(kind)].flags }}
+""",
+)
+
+COLORS = (
+    ("ColorRange", "AVColorRange", "AVCOL_RANGE_", "av_color_range_name"),
+    ("ColorPrimaries", "AVColorPrimaries", "AVCOL_PRI_", "av_color_primaries_name"),
+    ("ColorTransfer", "AVColorTransferCharacteristic", "AVCOL_TRC_", "av_color_transfer_name"),
+    ("ColorSpace", "AVColorSpace", "AVCOL_SPC_", "av_color_space_name"),
+    ("ChromaLocation", "AVChromaLocation", "AVCHROMA_LOC_", "av_chroma_location_name"),
+    ("AlphaMode", "AVAlphaMode", "AVALPHA_MODE_", "av_alpha_mode_name"),
+)
+text = ""
+for name, enum, prefix, function in COLORS:
+    body = re.search(rf"enum {enum} \{{(.*?)\n\}}", re.sub(r"/\*.*?\*/", "", HEADERS["libavutil/pixfmt.h"], flags=re.S), re.S).group(1)
+    known, seen, numbers = {int(l.split(" ")[1]): l.split(" ", 2)[2] for l in listing if l.startswith(name + " ")}, set(), {}
+    for n, value in re.findall(rf"{prefix}(\w+)\s*(?:=\s*(\w+))?", body):
+        numbers[prefix + n] = numbers.get(value) if value in numbers else int(value or -1)
+        number = numbers[prefix + n]
+        if number in known and number not in seen and n not in ("NB", "EXT_BASE"):
+            seen.add(number)
+            known[number] = (variant(n.lower()), known[number])
+    assert len(seen) == len(known), (name, known)
+    text += f"""
+/// `{enum}`.
+pub enum {name} : u16 {{
+{"".join(f"  {v} = {n},{chr(10)}" for n, (v, _) in known.items())}}}
+/// `{function}`.
+pub fn {name[0].lower() + name[1:]}Name(v: {name}) -> &'static [u8] {{
+  return match v {{
+{"".join(f'    .{v} => "{t}",{chr(10)}' for n, (v, t) in known.items())}  }}
+}}
+"""
+text += """
+/// The color fields that `AVFrame` and `AVCodecParameters` have in common.
+pub struct Color {
+  pub range: ColorRange,
+  pub primaries: ColorPrimaries,
+  pub transfer: ColorTransfer,
+  pub space: ColorSpace,
+  pub location: ChromaLocation,
+  pub alpha: AlphaMode,
+}
+impl Color {
+  /// What a frame starts with. The number for "not known" is 2 in the enums that come from H.273.
+  pub const fn unknown() -> Self {
+    return { .Unspecified, .Unspecified, .Unspecified, .Unspecified, .Unspecified, .Unspecified }
+  }
+}
+"""
+write("color.silk", ("libavutil/pixdesc.c", "libavutil/pixfmt.h"), "Port of the color enums of libavutil/pixfmt.h and their names of pixdesc.c", text)
+
+named = rows("color")
+write(
+    "color_name.silk",
+    ("libavutil/parseutils.c",),
+    "The table of libavutil/parseutils.c with the names of colors",
+    f"""\
+pub struct _NamedColor {{ pub name: &'static [u8], pub red: u8, pub green: u8, pub blue: u8 }}
+pub const _COLORS: [{len(named)}]_NamedColor = {{
+{"".join(f'  {{ "{c[0]}", {c[1]}, {c[2]}, {c[3]} }},{chr(10)}' for c in named)}}}
 """,
 )

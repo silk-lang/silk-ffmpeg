@@ -2,10 +2,17 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <libavcodec/defs.h>
+#include <libavutil/downmix_info.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/mastering_display_metadata.h>
 #include <libavutil/mathematics.h>
 #include <libavutil/pixdesc.h>
 #include <libavutil/rational.h>
+#include <libavutil/replaygain.h>
+#include <libavutil/stereo3d.h>
 static uint64_t state = 1;
 static uint64_t next_random(void)
 {
@@ -61,8 +68,80 @@ static uint64_t images(void)
   return sum;
 }
 
+/* Texts of numbers with up to 30 digits and all exponents, through strtod. */
+static uint64_t numbers(void)
+{
+  uint64_t sum = 0;
+  state = 1;
+  for (int i = 0; i < 20000; i++) {
+    char text[48], *end;
+    int n = 0;
+    const int digits = 1 + next_random() % 30, point = next_random() % 32;
+    for (int k = 0; k < digits; k++) {
+      if (k == point)
+        text[n++] = '.';
+      text[n++] = '0' + next_random() % 10;
+    }
+    sprintf(text + n, "e%+04d", (int)(next_random() % 700) - 350);
+    const double v = strtod(text, &end);
+    uint64_t bits;
+    memcpy(&bits, &v, 8);
+    sum = sum * 31 + bits + (end - text);
+  }
+  return sum;
+}
+
+static uint64_t mixed(uint64_t sum, const void *p, size_t size)
+{
+  sum = sum * 31 + size;
+  for (size_t i = 0; i < size; i++)
+    sum = sum * 31 + ((const uint8_t *)p)[i];
+  return sum;
+}
+
+/* The bytes of structs that are side data. */
+static uint64_t structs(void)
+{
+  const AVRational q = { 3, 50000 };
+  AVMasteringDisplayMetadata m;
+  AVContentLightMetadata light = { 1000, 400 };
+  AVReplayGain gain = { -5, 100000, 7, 9 };
+  AVCPBProperties cpb = { 1, 2, 3, 4, UINT64_MAX };
+  AVDownmixInfo mix;
+  AVStereo3D *stereo = av_stereo3d_alloc();
+  memset(&m, 0, sizeof(m));
+  memset(&mix, 0, sizeof(mix));
+  for (int i = 0; i < 6; i++)
+    m.display_primaries[i / 2][i % 2] = q;
+  m.display_primaries[0][1] = (AVRational){ 7, 11 };
+  m.display_primaries[2][0] = (AVRational){ -1, 2 };
+  m.white_point[0] = q;
+  m.white_point[1] = (AVRational){ 5, 6 };
+  m.min_luminance = (AVRational){ 1, 10000 };
+  m.max_luminance = (AVRational){ 1000, 1 };
+  m.has_primaries = m.has_luminance = 1;
+  stereo->type = AV_STEREO3D_TOPBOTTOM;
+  stereo->flags = 1;
+  stereo->baseline = 65000;
+  mix.preferred_downmix_type = 2;
+  mix.center_mix_level = 0.5;
+  mix.center_mix_level_ltrt = 0.25;
+  mix.surround_mix_level = 0.7;
+  mix.surround_mix_level_ltrt = 1;
+  mix.lfe_mix_level = 0.1;
+  uint64_t sum = mixed(0, &m, sizeof(m));
+  sum = mixed(sum, &light, sizeof(light));
+  sum = mixed(sum, stereo, sizeof(*stereo));
+  sum = mixed(sum, &gain, sizeof(gain));
+  sum = mixed(sum, &cpb, sizeof(cpb));
+  return mixed(sum, &mix, sizeof(mix));
+}
+
 int main(void)
 {
-  printf("math   %" PRIu64 "\nimages %" PRIu64 "\n", math(), images());
+  printf("math    %" PRIu64 "\n", math());
+  printf("images  %" PRIu64 "\n", images());
+  printf("numbers %" PRIu64 "\n", numbers());
+  printf("structs %" PRIu64 "\n", structs());
   return 0;
 }

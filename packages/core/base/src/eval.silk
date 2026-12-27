@@ -1,0 +1,603 @@
+/*
+ * Copyright (c) 2002-2006 Michael Niedermayer <michaelni@gmx.at>
+ * Copyright (c) 2006 Oded Shimon <ods15@ods15.dyndns.org>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavutil/eval.c (FFmpeg 9.1), with the random numbers of libavutil/sfc64.h.
+//! Arithmetic in options: `2*1M`, `iw/2`, `if(gt(t,3),1,0)`. Numbers can have the suffixes of `av_strtod`.
+// TODO(silk wasm_math): the functions of the C library, `^` and `dB` are errors on WebAssembly, which has no `std.math` yet.
+import error { Error, noMemory }
+import math { gcd }
+import number {
+  ceil, floor, INFINITE, notANumber, parseDouble, ParsedNumber, parseUnsigned, round, truncate
+}
+import std.collections.vec { Vec }
+import std.math as libm
+import std.mem.allocator { SyncAllocRef }
+import std.num { f64FromBits, f64IsNan, f64ToBits }
+import text { _byteAt, isSpace }
+test import std.testing { expectEqual, expectErr, expectOk, expectTrue, testAlloc }
+
+const HAS_LIBM: bool = Target.arch != TargetArch.Wasm32
+
+/// `si_prefixes`: the letter, 1024 to its power, 1000 to its power. The numbers are the ones that C has.
+struct Prefix { letter: u8, binary: f64, decimal: f64 }
+const PREFIXES: [20]Prefix = {
+  { 'y', 8.271806125530276749e-25, 1e-24 }, { 'z', 8.4703294725430034e-22, 1e-21 }, { 'a', 8.6736173798840355e-19, 1e-18 },
+  { 'f', 8.8817841970012523e-16, 1e-15 }, { 'p', 9.0949470177292824e-13, 1e-12 }, { 'n', 9.3132257461547852e-10, 1e-9 },
+  { 'u', 9.5367431640625e-7, 1e-6 }, { 'm', 9.765625e-4, 1e-3 }, { 'c', 9.8431332023036951e-3, 1e-2 },
+  { 'd', 9.921256574801246e-2, 1e-1 }, { 'h', 1.0159366732596479e2, 1e2 }, { 'k', 1.024e3, 1e3 }, { 'K', 1.024e3, 1e3 },
+  { 'M', 1.048576e6, 1e6 }, { 'G', 1.073741824e9, 1e9 }, { 'T', 1.099511627776e12, 1e12 }, { 'P', 1.125899906842624e15, 1e15 },
+  { 'E', 1.152921504606847e18, 1e18 }, { 'Z', 1.1805916207174113e21, 1e21 }, { 'Y', 1.2089258196146292e24, 1e24 },
+}
+
+/// `av_strtod`: a number with an optional `dB`, or a prefix such as `k` or `Mi` and a `B` for bytes, which counts 8.
+pub fn parseQuantity(s: &[u8]) -> Result<ParsedNumber, Error> {
+  var r: ParsedNumber = parseDouble(s)
+  if (_byteAt(s, 0) == '0' && (_byteAt(s, 1) | 0x20) == 'x') {
+    const h = parseUnsigned(s, 16)
+    r = { @cast<f64>(@cast<u64>(h.value)), h.used }
+  }
+  if (r.used == 0) return .Ok(r)
+  const next = _byteAt(s, r.used)
+  if (next == 'd' && _byteAt(s, r.used + 1) == 'B') {
+    static if (HAS_LIBM) { r.value = libm.exp2(3.32192809488736234787 * (r.value / 20.0)) }
+    else { return .Err(.PatchWelcome) }
+    r.used += 2
+  } else {
+    for (var i: usize = 0; i < PREFIXES[..].len; i++) {
+      if (PREFIXES[i].letter != next) continue
+      const isBinary = _byteAt(s, r.used + 1) == 'i'
+      r.value *= isBinary ? PREFIXES[i].binary : PREFIXES[i].decimal
+      r.used += isBinary ? 2 : 1
+      break
+    }
+  }
+  if (_byteAt(s, r.used) == 'B') {
+    r.value *= 8.0
+    r.used++
+  }
+  return .Ok(r)
+}
+
+enum Kind : u8 {
+  Value, Const, Libm, Func1, Func2, Squish, Gauss, Load, IsNan, IsInf, Mod, Max, Min, Eq, Gt, Gte, Lte, Lt, Pow, Mul, Div, Add, Last, Store,
+  While, Taylor, Root, Floor, Ceil, Trunc, Round, Sqrt, Not, Random, Hypot, Gcd, If, IfNot, Print, BitAnd, BitOr, Between, Clip, Atan2, Lerp,
+  Sign, RandomInt, Abs,
+}
+
+/// Which function of the C library `Kind.Libm` calls.
+enum Libm : u8 { Sinh, Cosh, Tanh, Sin, Cos, Tan, Atan, Asin, Acos, Exp, Log }
+
+const NONE: u32 = 0xFFFFFFFF
+
+struct Node { kind: Kind, index: u32, depth: u32, value: f64, args: [3]u32 }
+
+struct Function { name: &'static [u8], kind: Kind, index: u32 }
+// The order is that of C. It does not matter, since a name has to match up to its end.
+const FUNCTIONS: [52]Function = {
+  { "sinh", .Libm, 0 }, { "cosh", .Libm, 1 }, { "tanh", .Libm, 2 }, { "sin", .Libm, 3 }, { "cos", .Libm, 4 }, { "tan", .Libm, 5 },
+  { "atan", .Libm, 6 }, { "asin", .Libm, 7 }, { "acos", .Libm, 8 }, { "exp", .Libm, 9 }, { "log", .Libm, 10 }, { "abs", .Abs, 0 },
+  { "squish", .Squish, 0 }, { "gauss", .Gauss, 0 }, { "mod", .Mod, 0 }, { "max", .Max, 0 }, { "min", .Min, 0 }, { "eq", .Eq, 0 },
+  { "gte", .Gte, 0 }, { "gt", .Gt, 0 }, { "lte", .Lte, 0 }, { "lt", .Lt, 0 }, { "ld", .Load, 0 }, { "isnan", .IsNan, 0 },
+  { "isinf", .IsInf, 0 }, { "st", .Store, 0 }, { "while", .While, 0 }, { "taylor", .Taylor, 0 }, { "root", .Root, 0 },
+  { "floor", .Floor, 0 }, { "ceil", .Ceil, 0 }, { "trunc", .Trunc, 0 }, { "round", .Round, 0 }, { "sqrt", .Sqrt, 0 }, { "not", .Not, 0 },
+  { "pow", .Pow, 0 }, { "print", .Print, 0 }, { "random", .Random, 0 }, { "randomi", .RandomInt, 0 }, { "hypot", .Hypot, 0 },
+  { "gcd", .Gcd, 0 }, { "if", .If, 0 }, { "ifnot", .IfNot, 0 }, { "bitand", .BitAnd, 0 }, { "bitor", .BitOr, 0 },
+  { "between", .Between, 0 }, { "clip", .Clip, 0 }, { "atan2", .Atan2, 0 }, { "lerp", .Lerp, 0 }, { "sgn", .Sign, 0 },
+  { "time", .Value, 0 }, { "", .Value, 0 },
+}
+
+const MOST_DEPTH: u32 = 100
+const VARS: usize = 10
+
+fn isIdentifier(c: u8) -> bool { return c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' }
+
+/// The names that an expression can use besides those of `eval.c`. The values come later, in the same order.
+pub struct ExpressionNames {
+  pub constants: &'static [&'static [u8]],
+  /// Functions with one and with two arguments.
+  pub functions1: &'static [&'static [u8]],
+  pub functions2: &'static [&'static [u8]],
+}
+
+/// The functions behind `functions1` and `functions2`.
+pub interface ExpressionFunctions {
+  fn call1(self: &Self, index: u32, x: f64) -> f64
+  fn call2(self: &Self, index: u32, x: f64, y: f64) -> f64
+}
+struct NoFunctions {}
+impl ExpressionFunctions for NoFunctions {
+  fn call1(self: &Self, index: u32, x: f64) -> f64 { return notANumber() }
+  fn call2(self: &Self, index: u32, x: f64, y: f64) -> f64 { return notANumber() }
+}
+
+struct Random { a: u64, b: u64, c: u64, counter: u64 }
+impl Random {
+  fn next(self: &mut Self) -> u64 {
+    const r = self.a + self.b + self.counter
+    self.counter++
+    self.a = self.b ^ (self.b >> 11)
+    self.b = self.c + (self.c << 3)
+    self.c = (self.c << 24 | self.c >> 40) + r
+    return r
+  }
+}
+
+/// `AVExpr`. It keeps the variables of `st` and `ld` and the state of `random` from one evaluation to the next.
+pub owned struct Expression { _nodes: Vec<Node>, _root: u32, _vars: [VARS]f64, _random: [VARS]Random }
+
+struct Parser<'a> {
+  s: &'a [u8], at: usize, left: u32, names: &'a [&'a [u8]], extra: &'a ExpressionNames, nodes: &'a mut Vec<Node>
+}
+
+impl<'a> Parser<'a> {
+  fn peek(self: &Self) -> u8 { return _byteAt(self.s, self.at) }
+
+  fn isWord(self: &Self, at: usize, word: &[u8]) -> bool {
+    for (var i: usize = 0; i < word.len; i++) if (_byteAt(self.s, at + i) != word[i]) return false
+    return !isIdentifier(_byteAt(self.s, at + word.len))
+  }
+
+  fn add(self: &mut Self, n: Node) -> Result<u32, Error> {
+    _ = try (self.nodes.push(n) |> Result.mapErr(noMemory))
+    return .Ok(@cast<u32>(self.nodes.asSlice().len - 1))
+  }
+  fn node(self: &mut Self, i: u32) -> &mut Node { return &mut self.nodes.asMutSlice()[i] }
+  fn depth(self: &Self, i: u32) -> u32 { return i == NONE ? 0 : self.nodes.asSlice()[i].depth + 1 }
+
+  /// `make_eval_expr`. Too deep is no memory in C.
+  fn pair(self: &mut Self, kind: Kind, x: u32, y: u32) -> Result<u32, Error> {
+    const a = self.depth(x)
+    const b = self.depth(y)
+    const d = a > b ? a : b
+    if (d > MOST_DEPTH) return .Err(.OutOfMemory)
+    return self.add({ kind, 0, d, 1.0, { x, y, NONE } })
+  }
+
+  fn primary(self: &mut Self) -> Result<u32, Error> {
+    const start = self.at
+    const none: [3]u32 = { NONE, NONE, NONE }
+    const n = try parseQuantity(self.s[start..])
+    if (n.used != 0) {
+      self.at += n.used
+      return self.add({ .Value, 0, 0, n.value, none })
+    }
+    for (var i: usize = 0; i < self.extra.constants.len; i++) {
+      if (!self.isWord(start, self.extra.constants[i])) continue
+      self.at += self.extra.constants[i].len
+      return self.add({ .Const, @cast<u32>(i), 0, 1.0, none })
+    }
+    for (var i: usize = 0; i < self.names.len; i++) {
+      if (!self.isWord(start, self.names[i])) continue
+      self.at += self.names[i].len
+      return self.add({ .Const, @cast<u32>(i), 0, 1.0, none })
+    }
+    const words: [4]&[u8] = { "E", "PI", "PHI", "QP2LAMBDA" }
+    const values: [4]f64 = { 2.7182818284590452354, 3.14159265358979323846, 1.61803398874989484820, 118.0 }
+    for (var i: usize = 0; i < 4; i++) {
+      if (!self.isWord(start, words[i])) continue
+      self.at += words[i].len
+      return self.add({ .Value, 0, 0, values[i], none })
+    }
+    while (self.at < self.s.len && self.s[self.at] != '(') self.at++
+    if (self.at >= self.s.len) {
+      self.at = start
+      return .Err(.InvalidArgument)
+    }
+    self.at++
+    if (self.s[start] == '(') {
+      const inside = try self.all()
+      if (self.peek() != ')') return .Err(.InvalidArgument)
+      self.at++
+      return .Ok(inside)
+    }
+    var args = none
+    args[0] = try self.all()
+    // In C an error in the second or third argument leaves none, and what follows fails or not.
+    for (var i: usize = 1; i < 3; i++) {
+      if (self.peek() != ',') continue
+      self.at++
+      match self.all() {
+        .Ok(e) => { args[i] = e },
+        .Err(e) => { match e { .InvalidArgument => {}, _ => { return .Err(e) }, } },
+      }
+    }
+    if (self.peek() != ')') return .Err(.InvalidArgument)
+    self.at++
+    var depth: u32 = 0
+    for (var i: usize = 0; i < 3; i++) {
+      const d = self.depth(args[i])
+      if (d > depth) depth = d
+    }
+    if (depth > MOST_DEPTH) return .Err(.InvalidArgument)
+    for (var i: usize = 0; i < FUNCTIONS[..].len - 1; i++) {
+      const f = &FUNCTIONS[i]
+      if (!self.isWord(start, f.name)) continue
+      // `time` needs a clock, which nothing here has.
+      if (f.kind == Kind.Value) return .Err(.PatchWelcome)
+      if (!HAS_LIBM && needsLibm(f.kind)) return .Err(.PatchWelcome)
+      return self.add({ f.kind, f.index, depth, 1.0, args })
+    }
+    for (var i: usize = 0; i < self.extra.functions1.len; i++) {
+      if (self.isWord(start, self.extra.functions1[i])) return self.add({ .Func1, @cast<u32>(i), depth, 1.0, args })
+    }
+    for (var i: usize = 0; i < self.extra.functions2.len; i++) {
+      if (self.isWord(start, self.extra.functions2[i])) return self.add({ .Func2, @cast<u32>(i), depth, 1.0, args })
+    }
+    return .Err(.InvalidArgument)
+  }
+
+  fn withSign(self: &mut Self, sign: &mut f64) -> Result<u32, Error> {
+    *sign = 1.0
+    // "-3dB" is not the same as -(3dB).
+    if (self.peek() == '-') {
+      const n = parseDouble(self.s[self.at..])
+      if (n.used != 0 && _byteAt(self.s, self.at + n.used) == 'd' && _byteAt(self.s, self.at + n.used + 1) == 'B') return self.primary()
+      *sign = -1.0
+      self.at++
+    } else if (self.peek() == '+') self.at++
+    return self.primary()
+  }
+
+  fn factor(self: &mut Self) -> Result<u32, Error> {
+    var sign: f64 = 1.0
+    var e = try self.withSign(&mut sign)
+    while (self.peek() == '^') {
+      self.at++
+      var sign2: f64 = 1.0
+      const y = try self.withSign(&mut sign2)
+      if (!HAS_LIBM) return .Err(.PatchWelcome)
+      e = try self.pair(.Pow, e, y)
+      self.node(y).value *= sign2
+    }
+    self.node(e).value *= sign
+    return .Ok(e)
+  }
+
+  fn term(self: &mut Self) -> Result<u32, Error> {
+    var e = try self.factor()
+    while (self.peek() == '*' || self.peek() == '/') {
+      const kind: Kind = self.peek() == '*' ? .Mul : .Div
+      self.at++
+      const y = try self.factor()
+      e = try self.pair(kind, e, y)
+    }
+    return .Ok(e)
+  }
+
+  fn sum(self: &mut Self) -> Result<u32, Error> {
+    var e = try self.term()
+    while (self.peek() == '+' || self.peek() == '-') {
+      const y = try self.term()
+      e = try self.pair(.Add, e, y)
+    }
+    return .Ok(e)
+  }
+
+  /// `parse_expr`.
+  fn all(self: &mut Self) -> Result<u32, Error> {
+    if (self.left == 0) return .Err(.InvalidArgument)
+    self.left--
+    var e = try self.sum()
+    while (self.peek() == ';') {
+      self.at++
+      const y = try self.sum()
+      e = try self.pair(.Last, e, y)
+    }
+    self.left++
+    return .Ok(e)
+  }
+
+  /// `verify_expr`: whether each function has as many arguments as it wants.
+  fn isComplete(self: &Self, i: u32) -> bool {
+    if (i == NONE) return false
+    const n = self.nodes.asSlice()[i]
+    const x = n.args[0]
+    const y = n.args[1]
+    const z = n.args[2]
+    return match n.kind {
+      .Value | .Const => true,
+      .Libm | .Abs | .Func1 | .Squish | .Load | .Gauss | .IsNan | .IsInf | .Floor | .Ceil | .Trunc | .Round | .Sqrt | .Not | .Random | .Sign =>
+      self.isComplete(x) && y == NONE,
+      .Print => self.isComplete(x) && (y == NONE || self.isComplete(y)),
+      .If | .IfNot | .Taylor => self.isComplete(x) && self.isComplete(y) && (z == NONE || self.isComplete(z)),
+      .Between | .Clip | .Lerp | .RandomInt => self.isComplete(x) && self.isComplete(y) && self.isComplete(z),
+      _ => self.isComplete(x) && self.isComplete(y) && z == NONE,
+    }
+  }
+}
+
+fn needsLibm(k: Kind) -> bool {
+  return match k { .Libm | .Squish | .Gauss | .Pow | .Root | .Sqrt | .Hypot | .Atan2 => true, _ => false, }
+}
+
+fn callLibm(which: u32, x: f64, y: f64) -> f64 {
+  static if (HAS_LIBM) {
+    return match which {
+      0 => libm.sinh(x),
+      1 => libm.cosh(x),
+      2 => libm.tanh(x),
+      3 => libm.sin(x),
+      4 => libm.cos(x),
+      5 => libm.tan(x),
+      6 => libm.atan(x),
+      7 => libm.asin(x),
+      8 => libm.acos(x),
+      9 => libm.exp(x),
+      10 => libm.log(x),
+      11 => libm.pow(x, y),
+      12 => libm.sqrt(x),
+      13 => libm.hypot(x, y),
+      _ => libm.atan2(x, y),
+    }
+  } else { return notANumber() }
+}
+
+/// `FFMIN` and `FFMAX`. They differ in which of two zeros they take.
+fn smaller(a: f64, b: f64) -> f64 { return a > b ? b : a }
+fn larger(a: f64, b: f64) -> f64 { return a > b ? a : b }
+
+fn truth(b: bool) -> f64 { return b ? 1.0 : 0.0 }
+
+/// `av_clip` of a number that becomes an `int`: what does not fit is the lowest `int` on x86-64.
+fn slot(v: f64) -> usize {
+  if (!(v > -2147483649.0 && v < 2147483648.0)) return 0
+  const i = @cast<i32>(v)
+  return i < 0 ? 0 : i > 9 ? 9 : @cast<usize>(i)
+}
+fn toLong(v: f64) -> i64 { return v >= -0x1p63 && v < 0x1p63 ? @cast<i64>(v) : -0x7FFFFFFFFFFFFFFF - 1 }
+
+struct Machine<'a> {
+  nodes: &'a [Node], values: &'a [f64], functions: &'a dyn ExpressionFunctions, vars: &'a mut [f64], random: &'a mut [Random]
+}
+
+impl<'a> Machine<'a> {
+  fn nextRandom(self: &mut Self, at: f64) -> f64 {
+    const i = slot(at)
+    if (self.random[i].counter == 0) {
+      const v = self.vars[i]
+      const seed: u64 = f64IsNan(v) ? 0 : v >= 0x1p63 ? (v < 0x1p64 ? @cast<u64>(v) : 1u64 << 63) : @cast<u64>(toLong(v))
+      self.random[i] = { seed, seed, seed, 1 }
+      for (var k = 0; k < 12; k++) _ = self.random[i].next()
+    }
+    const r = self.random[i].next()
+    self.vars[i] = @cast<f64>(r)
+    return @cast<f64>(r)
+  }
+
+  /// `eval_expr`.
+  fn run(self: &mut Self, i: u32) -> f64 {
+    if (i == NONE) return 0.0
+    const n = self.nodes[i]
+    const v = n.value
+    match n.kind {
+      .Value => { return v },
+      .Const => { return v * (n.index < self.values.len ? self.values[n.index] : 0.0) },
+      .While => {
+        var d = notANumber()
+        while (self.run(n.args[0]) != 0.0) d = self.run(n.args[1])
+        return d
+      },
+      .Taylor => {
+        const x = self.run(n.args[1])
+        const id = n.args[2] == NONE ? 0usize : slot(self.run(n.args[2]))
+        var t: f64 = 1.0
+        var d: f64 = 0.0
+        const before = self.vars[id]
+        for (var k: i32 = 0; k < 1000; k++) {
+          const last = d
+          self.vars[id] = @cast<f64>(k)
+          const y = self.run(n.args[0])
+          d += t * y
+          if (last == d && y != 0.0) break
+          t *= x / @cast<f64>(k + 1)
+        }
+        self.vars[id] = before
+        return d
+      },
+      .Root => { return self.root(n.args[0], n.args[1]) },
+      .If | .IfNot => {
+        const isTrue = self.run(n.args[0]) != 0.0
+        return v * self.run(n.args[isTrue == (n.kind == Kind.If) ? 1usize : 2usize])
+      },
+      .Between => {
+        // The upper end is only looked at when the lower one is fine.
+        const d = self.run(n.args[0])
+        return v * truth(d >= self.run(n.args[1]) && d <= self.run(n.args[2]))
+      },
+      _ => {},
+    }
+    if (n.kind == Kind.RandomInt) {
+      const low = self.run(n.args[1])
+      const high = self.run(n.args[2])
+      const id = self.run(n.args[0])
+      const r = self.nextRandom(id)
+      return low + (high - low) * r / 18446744073709551615.0
+    }
+    const x = self.run(n.args[0])
+    if (n.kind == Kind.Sign) {
+      // The macro `FFDIFFSIGN` evaluates its argument twice, which shows when it has random numbers in it.
+      const again = self.run(n.args[0])
+      return v * (truth(x > 0.0) - truth(again < 0.0))
+    }
+    if (n.kind == Kind.Print) {
+      if (n.args[1] != NONE) _ = self.run(n.args[1])
+      return v * x
+    }
+    if (n.kind == Kind.Random) return self.nextRandom(x) * (1.0 / 18446744073709551615.0)
+    const y = self.run(n.args[1])
+    const z = self.run(n.args[2])
+    return match n.kind {
+      .Libm => v * callLibm(n.index, x, 0.0),
+      .Abs => v * f64FromBits(f64ToBits(x) & 0x7FFFFFFFFFFFFFFF),
+      .Func1 => v * self.functions.call1(n.index, x),
+      .Func2 => v * self.functions.call2(n.index, x, y),
+      .Squish => v / (1.0 + callLibm(9, 4.0 * x, 0.0)),
+      .Gauss => v * callLibm(9, -x * x / 2.0, 0.0) / callLibm(12, 2.0 * 3.14159265358979323846, 0.0),
+      .Load => v * self.vars[slot(x)],
+      .IsNan => v * truth(f64IsNan(x)),
+      .IsInf => v * truth(x == INFINITE || x == -INFINITE),
+      .Floor => v * floor(x),
+      .Ceil => v * ceil(x),
+      .Trunc => v * truncate(x),
+      .Round => v * round(x),
+      .Sqrt => v * callLibm(12, x, 0.0),
+      .Not => v * truth(x == 0.0),
+      .Clip => f64IsNan(x) || f64IsNan(y) || f64IsNan(z) || y > z ? notANumber() : v * smaller(larger(x, y), z),
+      .Lerp => v * (x + (y - x) * z),
+      .Mod => v * (x - floor(y != 0.0 ? x / y : x * INFINITE) * y),
+      .Gcd => v * @cast<f64>(gcd(toLong(x), toLong(y))),
+      .Max => v * (x > y ? x : y),
+      .Min => v * (x < y ? x : y),
+      .Eq => v * truth(x == y),
+      .Gt => v * truth(x > y),
+      .Gte => v * truth(x >= y),
+      .Lt => v * truth(x < y),
+      .Lte => v * truth(x <= y),
+      .Pow => v * callLibm(11, x, y),
+      .Mul => v * (x * y),
+      .Div => v * (y != 0.0 ? x / y : x * INFINITE),
+      .Add => v * (x + y),
+      .Last => v * y,
+      .Store => v * self.store(slot(x), y),
+      .Hypot => v * callLibm(13, x, y),
+      .Atan2 => v * callLibm(14, x, y),
+      .BitAnd => f64IsNan(x) || f64IsNan(y) ? notANumber() : v * @cast<f64>(toLong(x) & toLong(y)),
+      .BitOr => f64IsNan(x) || f64IsNan(y) ? notANumber() : v * @cast<f64>(toLong(x) | toLong(y)),
+      _ => notANumber(),
+    }
+  }
+
+  fn store(self: &mut Self, i: usize, v: f64) -> f64 {
+    self.random[i].counter = 0
+    self.vars[i] = v
+    return v
+  }
+
+  fn root(self: &mut Self, f: u32, most: u32) -> f64 {
+    const top: f64 = 1.7976931348623157e308
+    var low: f64 = -1.0
+    var high: f64 = -1.0
+    var lowV = -top
+    var highV = top
+    const before = self.vars[0]
+    const x = self.run(most)
+    for (var i: i32 = -1; i < 1024; i++) {
+      if (i < 255) self.vars[0] = @cast<f64>(reversed(@cast<u32>(i) & 255)) * x / 255.0
+      else {
+        self.vars[0] = x * callLibm(11, 0.9, @cast<f64>(i - 255))
+        if ((i & 1) != 0) self.vars[0] *= -1.0
+        self.vars[0] += (i & 2) != 0 ? low : high
+      }
+      var v = self.run(f)
+      if (v <= 0.0 && v > lowV) {
+        low = self.vars[0]
+        lowV = v
+      }
+      if (v >= 0.0 && v < highV) {
+        high = self.vars[0]
+        highV = v
+      }
+      if (low >= 0.0 && high >= 0.0) {
+        for (var j = 0; j < 1000; j++) {
+          self.vars[0] = (low + high) * 0.5
+          if (low == self.vars[0] || high == self.vars[0]) break
+          v = self.run(f)
+          if (v <= 0.0) low = self.vars[0]
+          if (v >= 0.0) high = self.vars[0]
+          if (f64IsNan(v)) {
+            low = v
+            high = v
+            break
+          }
+        }
+        break
+      }
+    }
+    self.vars[0] = before
+    return -lowV < highV ? low : high
+  }
+}
+
+/// `ff_reverse`.
+fn reversed(v: u32) -> u32 {
+  var r: u32 = 0
+  for (var i: u32 = 0; i < 8; i++) r = r << 1 | ((v >> i) & 1)
+  return r
+}
+
+impl Expression {
+  /// `av_expr_parse`.
+  pub fn parse(a: SyncAllocRef, s: &[u8], names: &ExpressionNames) -> Result<Self, Error> { return Self._parseWith(a, s, {}, names) }
+
+  /// `names` are more constants, for a list that is not known when the program is compiled.
+  pub fn _parseWith(a: SyncAllocRef, s: &[u8], names: &[&[u8]], extra: &ExpressionNames) -> Result<Self, Error> {
+    var w = Vec<u8>.new(a.asAllocRef())
+    for (var i: usize = 0; i < s.len; i++) if (!isSpace(s[i])) _ = try (w.push(s[i]) |> Result.mapErr(noMemory))
+    var nodes = Vec<Node>.new(a.asAllocRef())
+    var p: Parser = { w.asSlice(), 0, 100, names, extra, &mut nodes }
+    const root = try p.all()
+    if (p.at < w.asSlice().len || !p.isComplete(root)) return .Err(.InvalidArgument)
+    return .Ok({ ._nodes = nodes, ._root = root, ._vars = {}, ._random = {} })
+  }
+
+  /// `av_expr_eval`. Not a number when the expression has no value.
+  pub fn eval(self: &mut Self, values: &[f64]) -> f64 {
+    const none: NoFunctions = {}
+    return self.evalWith(values, &none)
+  }
+  pub fn evalWith(self: &mut Self, values: &[f64], functions: &dyn ExpressionFunctions) -> f64 {
+    var m: Machine = { self._nodes.asSlice(), values, functions, self._vars[..], self._random[..] }
+    return m.run(self._root)
+  }
+
+  /// `av_expr_count_vars`: how often constant `index` is used. As in C, not inside of itself.
+  pub fn uses(self: &Self, index: u32) -> u32 {
+    var n: u32 = 0
+    const all = self._nodes.asSlice()
+    for (var i: usize = 0; i < all.len; i++) if (all[i].kind == Kind.Const && all[i].index == index) n++
+    return n
+  }
+}
+
+/// `av_expr_parse_and_eval`: a value, or an error when there is none.
+pub fn evaluate(a: SyncAllocRef, s: &[u8], names: &[&[u8]], values: &[f64]) -> Result<f64, Error> {
+  const extra: ExpressionNames = {}
+  var e = try Expression._parseWith(a, s, names, &extra)
+  const v = e.eval(values)
+  return f64IsNan(v) ? .Err(.InvalidArgument) : .Ok(v)
+}
+
+test "arithmetic in options" {
+  const a = unsafe { SyncAllocRef.fromAllocRef(testAlloc()) }
+  const names: [2]&[u8] = { "iw", "ih" }
+  const values: [2]f64 = { 640.0, 360.0 }
+  expectEqual(expectOk(evaluate(a, " iw / 2 - ih*-1 ", names[..], values[..])), 680.0)
+  expectEqual(expectOk(evaluate(a, "1Mi + 2kB", {}, {})), 1064576.0)
+  expectEqual(expectOk(evaluate(a, "st(0,3); while(gt(ld(0),1), st(1,ld(1)+10); st(0,ld(0)-1)); ld(1)", {}, {})), 20.0)
+  expectEqual(expectOk(evaluate(a, "if(between(5,1,4),1,7)+clip(9,0,3)+0x10", {}, {})), 26.0)
+  expectEqual(expectOk(evaluate(a, "taylor(1,0.5)", {}, {})), 0x1.a61298e1e069ap+0)
+  // The seed is the variable, so the number is the same everywhere.
+  expectEqual(expectOk(evaluate(a, "st(2,7); floor(random(2)*1000)", {}, {})), 334.0)
+  expectEqual(expectErr(evaluate(a, "iw", {}, {})), Error.InvalidArgument)
+  expectEqual(expectErr(evaluate(a, "max(1)", {}, {})), Error.InvalidArgument)
+  expectEqual(expectErr(evaluate(a, "0/0", {}, {})), Error.InvalidArgument)
+  expectTrue(expectOk(evaluate(a, "-1/0", {}, {})) == -INFINITE)
+}
