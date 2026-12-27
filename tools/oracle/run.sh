@@ -11,7 +11,8 @@ if [ "${1:-}" = --wasm ]; then
 fi
 have=$(mktemp)
 trap 'rm -f "$have"' EXIT
-echo FILE_PROTOCOL > "$have"
+# Both programs read and write files, and "-". Only the native one says so.
+printf 'FILE_PROTOCOL\nPIPE_PROTOCOL\n' > "$have"
 $program -components >> "$have"
 python3 -I "$root/tools/oracle/run_cases.py" --cases "$root/tests/fate/cases.json" --extra "$root/tests/fate/refs-extra" \
   --src "$cache/source" --samples "$cache/fate-suite" --gen "$cache/build" --ffmpeg "$program" --ffprobe "$cache/build/ffprobe" \
