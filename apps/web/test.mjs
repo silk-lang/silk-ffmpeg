@@ -1,6 +1,6 @@
 // node [--experimental-wasm-jspi] test.mjs [out/av.wasm ...]
 // The modules on tests/samples through av.mjs: the command line, writing a file, and the player. It is not in Silk because the JavaScript
-// host and the imports are what it tests. With JSPI every sample is also read from a source that answers later.
+// host and the imports are what it tests. `apps/player/out/player.wasm` has only the player, with only the parts of the drivers that it needs. With JSPI every sample is also read from a source that answers later.
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fromBlob, fromBytes, MediaError, Module } from './av.mjs'
@@ -13,20 +13,23 @@ const modes = [['bytes', false, fromBytes], ...(WebAssembly.Suspending ? [['JSPI
 
 for (const path of process.argv.length > 2 ? process.argv.slice(2) : ['out/av.wasm']) {
   const module = new WebAssembly.Module(readFileSync(path))
+  const hasCommands = WebAssembly.Module.exports(module).some((e) => e.name === 'av_command')
   for (const [mode, async, source] of modes) {
     const m = await Module.load(module, { async })
-    for (const [name, decoded, copied] of index) {
-      const files = { in: source(file(name + '.wav')) }
-      for (const [options, code, wanted] of [[[], decoded, name + '.decoded'], [['-c', 'copy'], copied, name + '.copied']]) {
-        const r = await m.run(['-i', 'in', ...options, '-bitexact', '-f', 'framecrc', '-'], files)
-        assert.equal(r.code, Number(code), `${name}: ${r.log}`)
-        assert.equal(r.text, text(wanted), name)
+    if (hasCommands) {
+      for (const [name, decoded, copied] of index) {
+        const files = { in: source(file(name + '.wav')) }
+        for (const [options, code, wanted] of [[[], decoded, name + '.decoded'], [['-c', 'copy'], copied, name + '.copied']]) {
+          const r = await m.run(['-i', 'in', ...options, '-bitexact', '-f', 'framecrc', '-'], files)
+          assert.equal(r.code, Number(code), `${name}: ${r.log}`)
+          assert.equal(r.text, text(wanted), name)
+        }
       }
+      // A written file has its sizes, and reads back the same.
+      const { files } = await m.run(['-i', 'in', 'out.wav'], { in: source(file('s16_stereo.wav')) })
+      const again = await m.run(['-i', 'in', '-bitexact', '-f', 'framecrc', '-'], { in: source(files['out.wav'].slice()) })
+      assert.equal(again.text, text('s16_stereo.decoded'))
     }
-    // A written file has its sizes, and reads back the same.
-    const { files } = await m.run(['-i', 'in', 'out.wav'], { in: source(file('s16_stereo.wav')) })
-    const again = await m.run(['-i', 'in', '-bitexact', '-f', 'framecrc', '-'], { in: source(files['out.wav'].slice()) })
-    assert.equal(again.text, text('s16_stereo.decoded'))
     // The player, and a seek into the middle: 600 frames of stereo at 2 kHz.
     const bytes = file('s16_stereo.wav'), raw = new DataView(bytes.buffer, 44)
     const player = await m.open(source(bytes))
@@ -39,6 +42,6 @@ for (const path of process.argv.length > 2 ? process.argv.slice(2) : ['out/av.wa
     assert.deepEqual(await heard(), wanted.slice(400))
     player.close()
     await assert.rejects(m.open(source(new Uint8Array(100))), MediaError)
-    console.log(`${path} (${mode}): ${index.length} samples decoded and copied, written, played and sought; ${m.memoryBytes >> 10} KiB of memory`)
+    console.log(`${path} (${mode}): ${hasCommands ? `${index.length} samples decoded and copied, written, ` : ''}played and sought; ${m.memoryBytes >> 10} KiB of memory`)
   }
 }

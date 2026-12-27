@@ -61,7 +61,7 @@ class Written {
 }
 
 export class Module {
-  #x; #files = []; #log = []; #error = null; #async; #paths = {}
+  #x; #files = []; #players = []; #log = []; #error = null; #async; #paths = {}
 
   /** `module` is a WebAssembly.Module. Set `async` when a source answers with promises. */
   static async load(module, { async = false } = {}) {
@@ -115,26 +115,37 @@ export class Module {
     } finally { this.#x.av_free(p, bytes.length) }
   }
 
-  /** Decoded sound of the first stream that can be decoded. One player for each `Module` at a time. */
+  /** Decoded frames of the best pictures and the best sound, in the order of the file. */
   async open(source) {
-    this.#files = [source]
-    const session = await this.#call('av_player_open', 0)
+    const file = this.#players.push(source) - 1
+    this.#files = this.#players
+    const session = await this.#call('av_player_open', file)
     if (!session) throw this.#fail(this.#x.av_failure())
     return new Player({
       next: async () => {
+        this.#files = this.#players
         const r = await this.#call('av_player_next', session)
         if (r < 0) throw this.#fail(-r)
         if (r === 0) return null
-        const v = new DataView(this.#x.memory.buffer, this.#x.av_sound(), 32)
-        const [data, planeSize, samples, channels, sampleRate, hasTime] = [0, 4, 8, 12, 16, 20].map((o) => v.getUint32(o, true))
-        return {
-          samples, sampleRate, time: hasTime ? v.getFloat64(24, true) : null,
-          // Views into the module that end with the next call. Copy what has to stay, as AudioBuffer.copyToChannel does.
-          channels: Array.from({ length: channels }, (_, i) => new Float32Array(this.#x.memory.buffer, data + i * planeSize, samples)),
+        const memory = this.#x.memory.buffer, v = new DataView(memory, this.#x.av_player_frame(session), 120)
+        const word = (i) => v.getUint32(8 + i * 4, true)
+        const time = word(0) ? v.getFloat64(0, true) : null
+        // Views into the module that end with the next call. Copy what has to stay, as AudioBuffer.copyToChannel and VideoFrame do.
+        if (r === 1) {
+          const [data, planeSize, samples, channels, sampleRate] = [1, 2, 3, 4, 5].map(word)
+          return { kind: 'sound', samples, sampleRate, time, channels: Array.from({ length: channels }, (_, i) => new Float32Array(memory, data + i * planeSize, samples)) }
         }
+        const [width, height, isKey, name, nameSize] = [6, 7, 8, 9, 10].map(word)
+        const planes = [11, 15, 19, 23].map((i) => [0, 1, 2, 3].map((k) => word(i + k))).filter(([data]) => data)
+          .map(([data, stride, rowSize, rows]) => ({ data: new Uint8Array(memory, data, stride * (rows - 1) + rowSize), stride, rowSize, rows }))
+        return { kind: 'picture', width, height, format: new TextDecoder().decode(new Uint8Array(memory, name, nameSize)), isKey: isKey === 1, time, planes }
       },
-      seek: async (seconds) => { const r = await this.#call('av_player_seek', session, seconds); if (r < 0) throw this.#fail(-r) },
-      close: () => this.#x.av_player_close(session),
+      seek: async (seconds) => {
+        this.#files = this.#players
+        const r = await this.#call('av_player_seek', session, seconds)
+        if (r < 0) throw this.#fail(-r)
+      },
+      close: () => { this.#x.av_player_close(session); this.#players[file] = null },
     })
   }
   get memoryBytes() { return this.#x.memory.buffer.byteLength }
