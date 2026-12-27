@@ -1,0 +1,437 @@
+/*
+ * MOV demuxer
+ * Copyright (c) 2001 Fabrice Bellard
+ * Copyright (c) 2009 Baptiste Coudurier <baptiste dot coudurier at gmail dot com>
+ *
+ * first version by Francois Revol <revol@free.fr>
+ * seek function by Gael Chardon <gael.dev@4now.net>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/mov.c (FFmpeg 9.1): what the items of HEIF and AVIF are when all boxes are read.
+//! A picture is a stream. Tiles, a picture and its transparency, and a picture and the map that makes it brighter are groups.
+import av_core {
+  Container, DISPOSITION_DEFAULT, DISPOSITION_DEPENDENT, Error, flipMatrix, GroupEntry, GroupKind, LayeredVideo, matrixToBytes, PacketSides,
+  Rational, Reader, rotationMatrix, StreamGroup, tag, TileGrid, toRational
+}
+import av_headers { Exif, ExifHeader, ExifKind, ExifValue, plainGainMap, readGainMap }
+import groups { addToGroup, placeInGroup }
+import headers { problemOf }
+import index { buildIndex, optionsOf }
+import state { append, goTo, HeifItem, I64_MAX, INT_MAX, Mov, readRest, seekTo }
+import std.mem.allocator { SyncAllocRef }
+
+const HIDDEN: u32 = 1
+const ORIENTATION: u16 = 0x112
+
+/// Where the data of an item is.
+fn placeOf(m: &Mov, item: usize) -> Result<i64, Error> {
+  const x = &m.items.asSlice()[item]
+  if (x.isInIdat && m.idatOffset == 0) return .Err(.InvalidData)
+  const from = x.isInIdat ? m.idatOffset : 0i64
+  return x.extentOffset > I64_MAX - from ? .Err(.InvalidData) : .Ok(x.extentOffset + from)
+}
+
+/// `mov_parse_exif_item`: `item` gets what is in `from`. Without anything useful it has nothing, also when an earlier one was fine.
+fn readExif(m: &mut Mov, io: &mut Reader, item: usize, from: usize) -> Result<void, Error> {
+  const here = @cast<i64>(io.position())
+  if (!io.isSeekable()) return .Err(.PatchWelcome)
+  const x = &m.items.asSlice()[from]
+  if (x.isInIdat && m.idatOffset == 0) return .Err(.InvalidData)
+  const size = x.extentLength
+  if (size < 0 || size > INT_MAX) return .Err(.OutOfMemory)
+  var found: Option<Exif> = .None
+  var r: Result<void, Error> = .Ok()
+  match placeOf(m, from) {
+    .Ok(at) => {
+      seekTo(io, at)
+      match parseExif(m, io, size) {
+        .Ok(e) => { found = .Some(e) },
+        .Err(e) => { r = .Err(e) },
+      }
+    },
+    .Err(e) => { r = .Err(e) },
+  }
+  m.items.asMutSlice()[item].exif = found
+  seekTo(io, here)
+  return r
+}
+fn parseExif(m: &Mov, io: &mut Reader, size: i64) -> Result<Exif, Error> {
+  const b = try readRest(m.a, io, size)
+  var e = try Exif.parse(m.a, b.bytes(), ExifHeader.Offset)
+  e.remove(ORIENTATION)
+  return .Ok(e)
+}
+
+/// `mov_apply_heif_item_references`: side data that is not there already.
+fn addSides(a: SyncAllocRef, item: &HeifItem, usesExif: bool, side: &mut PacketSides) -> Result<void, Error> {
+  if (usesExif) if let .Some(e) = &item.exif {
+    if (e.entries.len() != 0 && !hasSide(side.get(.Exif))) try side.set(a, .Exif, try e.write(a, ExifHeader.Tiff))
+  }
+  if ((item.rotation != 0 || item.isMirrored || item.isFlipped) && !hasSide(side.get(.Displaymatrix))) {
+    var matrix = rotationMatrix(-@cast<f64>(item.rotation))
+    flipMatrix(&mut matrix, item.isMirrored, item.isFlipped)
+    try side.setBytes(a, .Displaymatrix, matrixToBytes(&matrix).asBytes())
+  }
+  if let .Some(icc) = &item.icc {
+    if (icc.len() != 0 && !hasSide(side.get(.IccProfile))) try side.set(a, .IccProfile, icc.share())
+  }
+  return .Ok()
+}
+fn hasSide(s: Option<&[u8]>) -> bool { return match s { .Some(_) => true, .None => false, } }
+
+/// `mov_parse_heif_item_references` up to the side data: Exif that describes an item.
+fn readReferences(m: &mut Mov, io: &mut Reader, item: usize) -> Result<void, Error> {
+  for (var k: usize = 0; k < m.items.asSlice()[item].from.len(); k++) {
+    const from = match m.itemAt(m.items.asSlice()[item].from.asSlice()[k].item) { .Some(i) => i, .None => { continue }, }
+    if (m.items.asSlice()[from].kind != tag("Exif")) continue
+    if let .Err(e) = readExif(m, io, item, from) { if (m.explodes) return .Err(e) }
+  }
+  return .Ok()
+}
+
+/// `mov_parse_heif_items`.
+pub fn readPictures(m: &mut Mov, file: &mut Container, io: &mut Reader) -> Result<void, Error> {
+  const a = m.a
+  for (var i: usize = 0; i < m.items.len(); i++) {
+    const s = match m.items.asSlice()[i].stream { .Some(s) => s, .None => { continue }, }
+    const item = &m.items.asSlice()[i]
+    if (item.isInIdat && m.idatOffset == 0) return .Err(.InvalidData)
+    const p = &mut file.stream(s).params
+    p.width = @cast<u32>(item.width)
+    p.height = @cast<u32>(item.height)
+    const size = @cast<u32>(item.extentLength)
+    const isPrimary = item.id == m.primaryItem
+    const plan = optionsOf(m)
+    const t = m.track(s)
+    t.sampleSize = size
+    t.stszSampleSize = size
+    t.sampleCount = 1
+    if (problemOf(t) != 0) return .Err(.InvalidData)
+    const at = try placeOf(m, i)
+    m.track(s).chunkOffsets.asMutSlice()[0] = at
+    try readReferences(m, io, i)
+    const stream = file.stream(s)
+    const whole = &m.items.asSlice()[i]
+    try addSides(a, whole, true, &mut stream.params.side)
+    if let .Some(name) = &whole.name { try stream.metadata.set(a, "title", name.asSlice(), 0) }
+    if (isPrimary) stream.disposition |= DISPOSITION_DEFAULT
+    buildIndex(plan, stream, m.track(s))
+  }
+  try readTiles(m, file, io)
+  return readLayers(m, file, io)
+}
+
+/// `mov_parse_tiles`: pictures that are made of others beside or over each other.
+fn readTiles(m: &mut Mov, file: &mut Container, io: &mut Reader) -> Result<void, Error> {
+  const a = m.a
+  for (var i: usize = 0; i < m.groups.len(); i++) {
+    const own = m.groups.asSlice()[i].item
+    const kind = m.items.asSlice()[own].kind
+    if (kind != tag("grid") && kind != tag("iovl")) continue
+    var g = StreamGroup.new(a, m.items.asSlice()[own].id, .Unknown)
+    var grid = TileGrid.new(a)
+    const n = m.groups.asSlice()[i].ids.len()
+    var isWhole = true
+    for (var k: usize = 0; k < n; k++) {
+      const at = m.itemAt(m.groups.asSlice()[i].ids.asSlice()[k])
+      var stream: Option<u32> = .None
+      if let .Some(x) = at { stream = m.items.asSlice()[x].stream }
+      const s = match stream {
+        .Some(s) => s,
+        .None => {
+          isWhole = false
+          break
+        },
+      }
+      var entry = @cast<u32>(g.entries.len())
+      if let .Some(there) = placeInGroup(&g, s) { entry = there }
+      else try addToGroup(&mut g, s)
+      try append(&mut grid.tiles, { .entry = entry, .x = 0, .y = 0 })
+      if let .Some(x) = at {
+        if (m.items.asSlice()[x].id != m.primaryItem) file.stream(s).disposition |= DISPOSITION_DEPENDENT
+      }
+    }
+    if (!isWhole) continue
+    if (kind == tag("grid")) try readGrid(m, io, i, &mut grid)
+    else try readOverlay(m, io, own, &mut grid)
+    g.kind = .TileGrid(grid)
+    try finishGroup(m, file, io, own, g)
+  }
+  return .Ok()
+}
+
+/// What every group of an item has: side data, a name, and whether it is what the file is about.
+fn finishGroup(m: &mut Mov, file: &mut Container, io: &mut Reader, own: usize, group: StreamGroup) -> Result<void, Error> {
+  var g = group
+  try readReferences(m, io, own)
+  const item = &m.items.asSlice()[own]
+  try addSides(m.a, item, true, &mut g.side)
+  if let .Some(name) = &item.name { try g.metadata.set(m.a, "title", name.asSlice(), 0) }
+  if (item.id == m.primaryItem) g.disposition |= DISPOSITION_DEFAULT
+  m.items.asMutSlice()[own].group = .Some(@cast<u32>(file.groups.len()))
+  return append(&mut file.groups, g)
+}
+
+fn readNumber(io: &mut Reader, isLong: bool) -> i32 { return @cast<i32>(isLong ? io.be32() : io.be16()) }
+
+struct ItemSize { width: i32, height: i32 }
+fn sizeOf(m: &Mov, id: i32) -> ItemSize {
+  const i = match m.itemAt(id) { .Some(i) => i, .None => { return { 0, 0 } }, }
+  return { m.items.asSlice()[i].width, m.items.asSlice()[i].height }
+}
+
+/// `read_image_grid`: rows of tiles.
+fn readGrid(m: &Mov, io: &mut Reader, group: usize, grid: &mut TileGrid) -> Result<void, Error> {
+  const here = @cast<i64>(io.position())
+  if (!io.isSeekable()) return .Err(.PatchWelcome)
+  const g = &m.groups.asSlice()[group]
+  seekTo(io, try placeOf(m, g.item))
+  _ = io.byte()
+  const isLong = (io.byte() & 1) != 0
+  const rows: usize = io.byte() + 1
+  const columns: usize = io.byte() + 1
+  grid.width = readNumber(io, isLong)
+  grid.height = readNumber(io, isLong)
+  seekTo(io, here)
+  const ids = g.ids.asSlice()
+  if (ids.len != rows * columns) return .Err(.InvalidData)
+  var width: i64 = 0
+  var height: i64 = 0
+  for (var i: usize = 0; i < columns; i++) width += sizeOf(m, ids[i]).width
+  for (var i: usize = 0; i < ids.len; i += columns) height += sizeOf(m, ids[i]).height
+  if (width > INT_MAX || height > INT_MAX || width == 0 || height == 0) return .Err(.InvalidData)
+  grid.codedWidth = @cast<i32>(width)
+  grid.codedHeight = @cast<i32>(height)
+  const tiles = grid.tiles.asMutSlice()
+  var i: usize = 0
+  var y: i64 = 0
+  while (y < height) {
+    const first = i
+    var x: i64 = 0
+    while (x < width) {
+      if (i == ids.len) return .Err(.InvalidData)
+      tiles[i].x = @cast<i32>(x)
+      tiles[i].y = @cast<i32>(y)
+      x += sizeOf(m, ids[i]).width
+      i++
+    }
+    if (x > width) return .Err(.InvalidData)
+    y += sizeOf(m, ids[first]).height
+  }
+  return y > height || i != ids.len ? .Err(.InvalidData) : .Ok()
+}
+
+/// `read_image_iovl`: pictures anywhere on a canvas with a color.
+fn readOverlay(m: &Mov, io: &mut Reader, own: usize, grid: &mut TileGrid) -> Result<void, Error> {
+  const here = @cast<i64>(io.position())
+  if (!io.isSeekable()) return .Err(.PatchWelcome)
+  seekTo(io, try placeOf(m, own))
+  _ = io.byte()
+  const isLong = (io.byte() & 1) != 0
+  for (var i: usize = 0; i < 4; i++) grid.background[i] = @cast<u8>(io.be16())
+  grid.width = readNumber(io, isLong)
+  grid.height = readNumber(io, isLong)
+  grid.codedWidth = grid.width
+  grid.codedHeight = grid.height
+  const tiles = grid.tiles.asMutSlice()
+  for (var i: usize = 0; i < tiles.len; i++) {
+    tiles[i].x = readNumber(io, isLong)
+    tiles[i].y = readNumber(io, isLong)
+  }
+  seekTo(io, here)
+  return .Ok()
+}
+
+/// The stream or the group of an item as an entry of another group.
+fn entryOf(item: &HeifItem) -> Option<GroupEntry> {
+  if let .Some(s) = item.stream { return .Some(.Stream(s)) }
+  if let .Some(g) = item.group { return .Some(.Group(g)) }
+  return .None
+}
+
+/// `avformat_stream_group_add_stream` and `avformat_stream_group_add_stream_group`. Something that is there twice is wrong.
+fn addEntry(g: &mut StreamGroup, e: GroupEntry) -> Result<void, Error> {
+  match e {
+    .Stream(s) => { if let .Some(_) = placeInGroup(g, s) { return .Err(.InvalidData) } },
+    .Group(n) => {
+      const all = g.entries.asSlice()
+      for (var i: usize = 0; i < all.len; i++) match all[i] {
+        .Group(other) => { if (other == n) return .Err(.InvalidData) },
+        _ => {},
+      }
+    },
+  }
+  return append(&mut g.entries, e)
+}
+
+fn sidesOf(file: &mut Container, e: GroupEntry) -> &mut PacketSides {
+  return match e {
+    .Stream(s) => &mut file.stream(s).params.side, .Group(g) => &mut file.groups.asMutSlice()[g].side,
+  }
+}
+
+/// `mov_parse_heif_layered_video`.
+fn readLayers(m: &mut Mov, file: &mut Container, io: &mut Reader) -> Result<void, Error> {
+  for (var i: usize = 0; i < m.groups.len(); i++) {
+    if (m.items.asSlice()[m.groups.asSlice()[i].item].kind == tag("tmap")) try readToneMap(m, file, io, i)
+  }
+  for (var i: usize = 0; i < m.items.len(); i++) {
+    const count = m.items.asSlice()[i].to.len()
+    for (var k: usize = 0; k < count; k++) {
+      const item = &m.items.asSlice()[i]
+      const r = item.to.asSlice()[k]
+      if (r.kind != tag("auxl")) continue
+      const base = match m.itemAt(r.item) { .Some(b) => b, .None => { continue }, }
+      if (item.isAlpha) try addAlpha(m, file, base, i)
+      else if (item.isGainMap) try addAppleMap(m, file, base, i)
+    }
+  }
+  return .Ok()
+}
+
+/// `mov_parse_heif_layered_video_tmap`: a picture and the map that makes it brighter, as ISO 21496 describes it.
+fn readToneMap(m: &mut Mov, file: &mut Container, io: &mut Reader, group: usize) -> Result<void, Error> {
+  if (!io.isSeekable()) return .Ok()
+  const a = m.a
+  const own = m.groups.asSlice()[group].item
+  var g = StreamGroup.new(a, m.items.asSlice()[own].id, .Unknown)
+  const ids = m.groups.asSlice()[group].ids.asSlice()
+  for (var k: usize = 0; k < ids.len; k++) {
+    const at = match m.itemAt(ids[k]) { .Some(x) => x, .None => { return .Ok() }, }
+    const e = match entryOf(&m.items.asSlice()[at]) { .Some(e) => e, .None => { return .Ok() }, }
+    try addEntry(&mut g, e)
+    if ((m.items.asSlice()[at].flags & HIDDEN) != 0) match e {
+      .Stream(s) => { file.stream(s).disposition |= DISPOSITION_DEPENDENT },
+      .Group(n) => { file.groups.asMutSlice()[n].disposition |= DISPOSITION_DEPENDENT },
+    }
+  }
+  const item = &m.items.asSlice()[own]
+  var layers: LayeredVideo = { .layer = 0, .width = item.width, .height = item.height }
+  const size = item.extentLength
+  const at = try placeOf(m, own)
+  if (size < 0 || size > INT_MAX) return .Err(.OutOfMemory)
+  const here = @cast<i64>(io.position())
+  if (!goTo(io, at)) {
+    // C leaves the group as it is then.
+    g.kind = .GainMap(layers)
+    return append(&mut file.groups, g)
+  }
+  _ = io.byte()
+  if (size == 0) return .Err(.InvalidData)
+  // With the byte in front, which was read whether it is there or not.
+  const data = try readRest(a, io, size - 1)
+  if (!goTo(io, here)) return .Err(.InvalidData)
+  const map = match readGainMap(data.bytes()) {
+    .Ok(v) => v, .Err(_) => { return m.isCompliant ? .Err(.InvalidData) : .Ok() },
+  }
+  for (var k: usize = 0; k < ids.len; k++) {
+    const x = match m.itemAt(ids[k]) { .Some(x) => x, .None => { continue }, }
+    if ((m.items.asSlice()[x].flags & HIDDEN) == 0) continue
+    layers.layer = @cast<u32>(k)
+    try sidesOf(file, g.entries.asSlice()[k]).setBytes(a, .GainMapParams, map.toBytes().asBytes())
+    // The map is not also a layer of the picture in the way of Apple.
+    const other = k == 0 ? 1usize : 0usize
+    if (other < ids.len) {
+      const base = ids[other]
+      const to = &mut m.items.asMutSlice()[x].to
+      for (var q: usize = 0; q < to.len(); q++) if (to.asSlice()[q].kind == tag("auxl") && to.asSlice()[q].item == base) {
+        _ = to.swapRemove(q)
+        break
+      }
+    }
+    break
+  }
+  g.kind = .GainMap(layers)
+  return finishGroup(m, file, io, own, g)
+}
+
+/// A group of `base` and of `layer`, which is an item that belongs to it.
+fn pairOf(m: &Mov, base: usize, layer: usize) -> Result<Option<StreamGroup>, Error> {
+  const first = match entryOf(&m.items.asSlice()[base]) { .Some(e) => e, .None => { return .Ok(.None) }, }
+  const second = match entryOf(&m.items.asSlice()[layer]) { .Some(e) => e, .None => { return .Ok(.None) }, }
+  var g = StreamGroup.new(m.a, m.items.asSlice()[layer].id, .Unknown)
+  try addEntry(&mut g, first)
+  try addEntry(&mut g, second)
+  return .Ok(.Some(g))
+}
+fn layersOf(item: &HeifItem) -> LayeredVideo { return { .layer = 1, .width = item.width, .height = item.height } }
+
+/// `mov_parse_heif_layered_video_auxl_alpha`.
+fn addAlpha(m: &mut Mov, file: &mut Container, base: usize, alpha: usize) -> Result<void, Error> {
+  var g = match try pairOf(m, base, alpha) { .Some(g) => g, .None => { return .Ok() }, }
+  const item = &m.items.asSlice()[base]
+  g.kind = .Alpha(layersOf(item))
+  try addSides(m.a, item, true, &mut g.side)
+  return append(&mut file.groups, g)
+}
+
+/// A number in the maker note of Apple. `.None` when it is not there, and an error when it is something else.
+fn appleNumber(note: &Exif, id: u16) -> Result<Option<f64>, Error> {
+  const i = match note.find(id) { .Some(i) => i, .None => { return .Ok(.None) }, }
+  const e = &note.entries.asSlice()[i]
+  if (e.kind != ExifKind.SignedRatio) return .Err(.InvalidData)
+  match &e.value {
+    .Ratios(r) => {
+      if (r.len() != 0) return .Ok(.Some(@cast<f64>(r.asSlice()[0].num) / @cast<f64>(r.asSlice()[0].den)))
+    },
+    _ => {},
+  }
+  return .Err(.InvalidData)
+}
+
+fn treeIn(e: &Exif, id: u16) -> Option<&Exif> {
+  const i = match e.find(id) { .Some(i) => i, .None => { return .None }, }
+  return match &e.entries.asSlice()[i].value { .Tree(t) => .Some(t), _ => .None, }
+}
+
+/// How much brighter a screen has to be for the whole effect, from two numbers that a phone of Apple writes. 0 without them.
+fn headroomOf(exif: &Exif) -> f64 {
+  const camera = match treeIn(exif, 0x8769) { .Some(t) => t, .None => { return 0.0 }, }
+  const note = match treeIn(camera, 0x927C) { .Some(t) => t, .None => { return 0.0 }, }
+  const x33 = match appleNumber(note, 0x21) { .Ok(v) => v, .Err(_) => { return 0.0 }, }
+  const x48 = match appleNumber(note, 0x30) { .Ok(v) => v, .Err(_) => { return 0.0 }, }
+  const a = match x33 { .Some(v) => v, .None => 0.0, }
+  const b = match x48 { .Some(v) => v, .None => 0.0, }
+  const isNothing = match x33 { .Some(_) => false, .None => match x48 { .Some(_) => false, .None => true, }, }
+  if (isNothing) return 0.0
+  if (a < 1.0) return b <= 0.01 ? -20.0 * b + 1.8 : -0.101 * b + 1.601
+  return b <= 0.01 ? -70.0 * b + 3.0 : -0.303 * b + 2.303
+}
+
+/// `mov_parse_heif_layered_video_auxl_gmap`: the map that phones of Apple write.
+fn addAppleMap(m: &mut Mov, file: &mut Container, base: usize, layer: usize) -> Result<void, Error> {
+  const a = m.a
+  const item = &m.items.asSlice()[base]
+  if let .None = entryOf(item) { return .Ok() }
+  const second = match entryOf(&m.items.asSlice()[layer]) { .Some(e) => e, .None => { return .Ok() }, }
+  const headroom = match &item.exif { .Some(e) => headroomOf(e), .None => 0.0, }
+  if (headroom <= 0.0) return .Ok()
+  var g = match try pairOf(m, base, layer) { .Some(g) => g, .None => { return .Ok() }, }
+  var map = plainGainMap()
+  const nothing: Rational = { 0, 1 }
+  map.usesBaseColors = true
+  map.otherHeadroom = toRational(headroom, 0x7FFFFFFF)
+  map.channels[0].baseOffset = nothing
+  map.channels[0].otherOffset = nothing
+  map.channels[0].max = map.otherHeadroom
+  try sidesOf(file, second).setBytes(a, .GainMapParams, map.toBytes().asBytes())
+  g.kind = .GainMap(layersOf(item))
+  try addSides(a, item, false, &mut g.side)
+  return append(&mut file.groups, g)
+}

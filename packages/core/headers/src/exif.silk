@@ -1,0 +1,756 @@
+/*
+ * EXIF metadata parser
+ * Copyright (c) 2013 Thilo Borgmann <thilo.borgmann _at_ mail.de>
+ * Copyright (c) 2024-2025 Leo Izen <leo.izen@gmail.com>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/exif.c, with libavcodec/tiff_common.c for the header, and what libavcodec/decode.c does with Exif (FFmpeg 9.1).
+//! Exif, the metadata of cameras: a tree of numbered entries as in TIFF. Decoders of pictures turn it into metadata of the frame, a matrix for the
+//! orientation and side data, and encoders make it from these.
+import av_bits { ByteReader, ByteWriter }
+import av_core {
+  Buffer, Dictionary, Error, flipMatrix, FrameSide, generalText, Line, matrixAngle, matrixFromBytes, matrixToBytes, noMemory, Rational, rotationMatrix, untilZero, VideoFrame
+}
+import exif_tags { EXIF_TAGS }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.num { f32FromBits, f32ToBits, f64FromBits, f64ToBits }
+
+/// `AVTiffDataType`. `Nothing` is an entry whose type or place is 0.
+pub enum ExifKind : u8 {
+  Nothing = 0,
+  Byte = 1,
+  Text = 2,
+  Short = 3,
+  Long = 4,
+  Ratio = 5,
+  SignedByte = 6,
+  Undefined = 7,
+  SignedShort = 8,
+  SignedLong = 9,
+  SignedRatio = 10,
+  Float = 11,
+  Double = 12,
+  Tree = 13,
+}
+
+/// `exif_sizes`.
+const SIZES: [14]u8 = { 0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8, 4 }
+
+/// `AVExifHeaderMode`: what is in front of the first tree.
+pub enum ExifHeader {
+  /// The header of TIFF, which says the order of the bytes.
+  Tiff,
+  /// Nothing.
+  LittleEndian,
+  BigEndian,
+  /// 4 bytes with how far it is to the header of TIFF.
+  Offset,
+  /// "Exif", two zeros and the header of TIFF.
+  Exif00,
+}
+
+pub owned enum ExifValue {
+  Nothing,
+  /// Of all types with whole numbers of 16 or 32 bits.
+  Integers(Vec<i64>),
+  Reals(Vec<f64>),
+  Ratios(Vec<Rational>),
+  /// Bytes, and text, whose zero at the end is one of them.
+  Bytes(Vec<u8>),
+  Tree(Exif),
+}
+
+/// `AVExifEntry`. `lead` is what a camera has in front of a tree in its maker note.
+pub owned struct ExifEntry {
+  pub id: u16, pub kind: ExifKind, pub count: u32, pub lead: Vec<u8>, pub value: ExifValue
+}
+
+/// `AVExifMetadata`: a tree.
+pub owned struct Exif { pub entries: Vec<ExifEntry> }
+
+const TAG_SIZE: usize = 12
+/// The count of entries and the place of the next tree.
+const TREE_SIZE: usize = 6
+const MAKER_NOTE: u16 = 0x927C
+const ORIENTATION: u16 = 0x112
+const EXIF_TREE: u16 = 0x8769
+const IMAGE_WIDTH: u16 = 0x100
+const IMAGE_LENGTH: u16 = 0x101
+const PIXEL_X: u16 = 0xA002
+const PIXEL_Y: u16 = 0xA003
+/// The name of the second tree of a file. The next ones count down.
+const EXTRA: u16 = 0xFFFC
+const MOST_EXTRA: usize = 16
+
+/// `av_exif_get_tag_name`.
+pub fn exifTagName(id: u16) -> Option<&'static [u8]> {
+  for (var i: usize = 0; i < EXIF_TAGS[..].len; i++) if (EXIF_TAGS[i].id == id) return .Some(EXIF_TAGS[i].name)
+  return .None
+}
+
+/// `ff_tis_ifd`.
+fn isTree(id: u16) -> bool { return id == EXIF_TREE || id == 0x8825 || id == 0xA005 }
+
+/// `makernote_data`: how a maker note starts, and how far its tree is, -1 for one that is not understood.
+struct Maker { start: &'static [u8], offset: i32 }
+const MAKERS: [10]Maker = {
+  { "AOC\0", 6 }, { "Apple iOS\0\0\x01MM", 14 }, { "QVC\0\0\0", -1 }, { "FOVEON\0\0", 10 }, { "FUJI", -1 }, { "OLYMP\0", 8 }, { "OLYMPUS\0II", -1 },
+  { "Panasonic\0\0\0", 12 }, { "SIGMA\0\0\0", 10 }, { "SONY DSC \0\0\0", 12 },
+}
+
+fn starts(b: &[u8], start: &[u8]) -> bool {
+  if (b.len < start.len) return false
+  for (var i: usize = 0; i < start.len; i++) if (b[i] != start[i]) return false
+  return true
+}
+
+/// `exif_get_makernote_offset`.
+fn makerOffset(b: &[u8]) -> i32 {
+  if (b.len < TAG_SIZE) return -1
+  for (var i: usize = 0; i < MAKERS[..].len; i++) if (starts(b, MAKERS[i].start)) return MAKERS[i].offset
+  if (!starts(b, "Nikon\0")) return 0
+  if (b.len < 14 || starts(b[10..], "MM\0*") || starts(b[10..], "II*\0")) return -1
+  return 8
+}
+
+/// What may still come, so that a small file cannot make a big tree: one for the file, one for what is only a guess.
+struct Left { entries: [2]i32, bytes: [2]usize }
+
+struct Parsing<'a> { r: ByteReader<'a>, isLe: bool, alloc: SyncAllocRef, left: Left }
+
+impl<'a> Parsing<'a> {
+  fn word(self: &mut Self) -> u32 { return self.isLe ? self.r.le16() : self.r.be16() }
+  fn dword(self: &mut Self) -> u32 { return self.isLe ? self.r.le32() : self.r.be32() }
+  // A place behind 2^31 is negative in C.
+  fn goTo(self: &mut Self, at: u32) { _ = self.r.seek(@cast<i64>(@cast<i32>(at))) }
+
+  /// `exif_read_values`.
+  fn values(self: &mut Self, kind: ExifKind, count: u32, isGuess: usize) -> Result<ExifValue, Error> {
+    const size = @cast<usize>(SIZES[@cast<u32>(kind)]) * count
+    if (size > self.r.left() || size > self.left.bytes[isGuess]) return .Err(.InvalidData)
+    self.left.bytes[isGuess] -= size
+    const m = self.alloc.asAllocRef()
+    if (kind == ExifKind.Short || kind == ExifKind.Long || kind == ExifKind.SignedShort || kind == ExifKind.SignedLong) {
+      var v = Vec<i64>.new(m)
+      _ = try (v.reserve(count) |> Result.mapErr(noMemory))
+      for (var i: u32 = 0; i < count; i++) {
+        const n = match kind {
+          .Short => @cast<i64>(self.word()),
+          .SignedShort => @cast<i64>(@cast<i16>(self.word())),
+          .Long => @cast<i64>(self.dword()),
+          _ => @cast<i64>(@cast<i32>(self.dword())),
+        }
+        _ = try (v.push(n) |> Result.mapErr(noMemory))
+      }
+      return .Ok(.Integers(v))
+    }
+    if (kind == ExifKind.Float || kind == ExifKind.Double) {
+      var v = Vec<f64>.new(m)
+      _ = try (v.reserve(count) |> Result.mapErr(noMemory))
+      for (var i: u32 = 0; i < count; i++) {
+        const x = kind == ExifKind.Float ? @cast<f64>(f32FromBits(self.dword())) : f64FromBits(self.isLe ? self.r.le64() : self.r.be64())
+        _ = try (v.push(x) |> Result.mapErr(noMemory))
+      }
+      return .Ok(.Reals(v))
+    }
+    if (kind == ExifKind.Ratio || kind == ExifKind.SignedRatio) {
+      var v = Vec<Rational>.new(m)
+      _ = try (v.reserve(count) |> Result.mapErr(noMemory))
+      for (var i: u32 = 0; i < count; i++) {
+        const num = @cast<i32>(self.dword())
+        _ = try (v.push({ num, @cast<i32>(self.dword()) }) |> Result.mapErr(noMemory))
+      }
+      return .Ok(.Ratios(v))
+    }
+    if (kind == ExifKind.Tree || kind == ExifKind.Nothing) return .Err(.InvalidData)
+    const v = try (Vec<u8>.fromSlice(m, self.r.take(count)) |> Result.mapErr(noMemory))
+    return .Ok(.Bytes(v))
+  }
+
+  /// `exif_decode_tag`.
+  fn entry(self: &mut Self, depth: u32, isGuess: usize) -> Result<ExifEntry, Error> {
+    if (depth > 3) return .Err(.InvalidData)
+    const m = self.alloc.asAllocRef()
+    const at = self.r.position()
+    const id = @cast<u16>(self.word())
+    const kind = self.word()
+    const count = self.dword()
+    const place = self.dword()
+    var e: ExifEntry = {
+      .id = id, .kind = .Nothing, .count = 0, .lead = Vec<u8>.new(m), .value = .Nothing
+    }
+    if (kind == 0) {
+      _ = self.r.seek(@cast<i64>(at + TAG_SIZE))
+      return .Ok(e)
+    }
+    if (kind > 13 || count >= 0x7FFFFFFF / 8) return .Err(.InvalidData)
+    var isTreeHere = kind == 13 || isTree(id) || id == MAKER_NOTE
+    if (isTreeHere) {
+      if (place == 0) {
+        _ = self.r.seek(@cast<i64>(at + TAG_SIZE))
+        return .Ok(e)
+      }
+      self.goTo(place)
+    }
+    var offset: i32 = -1
+    if (id == MAKER_NOTE) {
+      offset = makerOffset(self.r.rest())
+      if (offset < 0) isTreeHere = false
+    }
+    if (isTreeHere) {
+      if (offset > 0) e.lead = try (Vec<u8>.fromSlice(m, self.r.take(@cast<usize>(offset))) |> Result.mapErr(noMemory))
+      match self.tree(depth + 1, id == MAKER_NOTE ? 1 : isGuess) {
+        .Ok(t) => {
+          e.kind = .Tree
+          e.count = 1
+          e.value = .Tree(t.exif)
+        },
+        // Then the maker note is just bytes.
+        .Err(x) => {
+          if (id != MAKER_NOTE || x.isKind(.OutOfMemory)) return .Err(x)
+          isTreeHere = false
+          e.lead.clear()
+        },
+      }
+    }
+    if (!isTreeHere) {
+      e.kind = kind == 13 ? ExifKind.Undefined : (Type.enumFrom<ExifKind>(@cast<u8>(kind)) |> Option.unwrapOr(ExifKind.Undefined))
+      e.count = count
+      if (count * SIZES[kind] > 4) self.goTo(place)
+      else _ = self.r.seek(@cast<i64>(at + 8))
+      e.value = try self.values(e.kind, count, isGuess)
+    }
+    _ = self.r.seek(@cast<i64>(at + TAG_SIZE))
+    return .Ok(e)
+  }
+
+  /// `exif_parse_ifd_list`. `next` is where the next tree is.
+  fn tree(self: &mut Self, depth: u32, isGuess: usize) -> Result<Parsed, Error> {
+    if (self.r.left() < 2) return .Err(.InvalidData)
+    const count = self.word()
+    if (self.r.left() < count * TAG_SIZE || count > 4096 || @cast<i32>(count) > self.left.entries[isGuess]) return .Err(.InvalidData)
+    self.left.entries[isGuess] -= @cast<i32>(count)
+    var out = Exif.new(self.alloc)
+    for (var i: u32 = 0; i < count; i++) {
+      const e = try self.entry(depth, isGuess)
+      _ = try (out.entries.push(e) |> Result.mapErr(noMemory))
+    }
+    const next = @cast<i32>(self.dword())
+    if (next < 0) return .Err(.InvalidData)
+    return .Ok({ .exif = out, .next = @cast<u32>(next) })
+  }
+}
+
+owned struct Parsed { exif: Exif, next: u32 }
+
+/// `exif_get_ifd_size`.
+fn treeSize(t: &Exif) -> usize {
+  var size = TREE_SIZE
+  const all = t.entries.asSlice()
+  for (var i: usize = 0; i < all.len; i++) {
+    const e = &all[i]
+    size += TAG_SIZE
+    if let .Tree(inner) = &e.value { size += treeSize(inner) + e.lead.len() }
+    else {
+      const bytes = @cast<usize>(e.count) * SIZES[@cast<u32>(e.kind)]
+      if (bytes > 4) size += bytes
+    }
+  }
+  return size
+}
+
+/// Little endian, as `av_exif_write` does it unless it has to be different.
+struct Writing<'a> { w: ByteWriter<'a>, isLe: bool }
+
+impl<'a> Writing<'a> {
+  fn word(self: &mut Self, v: u32) {
+    if (self.isLe) self.w.le16(v)
+    else self.w.be16(v)
+  }
+  fn dword(self: &mut Self, v: u32) {
+    if (self.isLe) self.w.le32(v)
+    else self.w.be32(v)
+  }
+
+  /// `exif_write_values`.
+  fn values(self: &mut Self, e: &ExifEntry) {
+    match &e.value {
+      .Integers(v) => {
+        const isShort = e.kind == ExifKind.Short || e.kind == ExifKind.SignedShort
+        for (var i: usize = 0; i < v.len(); i++) {
+          const n = @cast<u32>(*v.at(i))
+          if (isShort) self.word(n)
+          else self.dword(n)
+        }
+      },
+      .Reals(v) => {
+        for (var i: usize = 0; i < v.len(); i++) {
+          if (e.kind == ExifKind.Float) self.dword(f32ToBits(@cast<f32>(*v.at(i))))
+          else if (self.isLe) self.w.le64(f64ToBits(*v.at(i)))
+          else self.w.be64(f64ToBits(*v.at(i)))
+        }
+      },
+      .Ratios(v) => {
+        for (var i: usize = 0; i < v.len(); i++) {
+          self.dword(@cast<u32>(v.at(i).num))
+          self.dword(@cast<u32>(v.at(i).den))
+        }
+      },
+      .Bytes(v) => { _ = self.w.write(v.asSlice()) },
+      _ => {},
+    }
+  }
+
+  /// `exif_write_ifd`: returns the size of the tree. Entries of `without` stay out.
+  fn tree(self: &mut Self, t: &Exif, depth: u32, without: &[u16]) -> usize {
+    const at = self.w.position()
+    const all = t.entries.asSlice()
+    var count: usize = 0
+    for (var i: usize = 0; i < all.len; i++) if (!isIn(all, i, without)) count++
+    self.word(@cast<u32>(count))
+    var offset = at + TREE_SIZE + TAG_SIZE * count
+    for (var i: usize = 0; i < all.len; i++) {
+      if (isIn(all, i, without)) continue
+      const e = &all[i]
+      self.word(e.id)
+      if let .Tree(inner) = &e.value {
+        self.word(e.id == MAKER_NOTE ? 7u32 : 13u32)
+        self.dword(e.id == MAKER_NOTE ? @cast<u32>(treeSize(inner)) : 1u32)
+        self.dword(@cast<u32>(offset))
+        const back = self.w.position()
+        _ = self.w.seek(@cast<i64>(offset))
+        _ = self.w.write(e.lead.asSlice())
+        offset += self.tree(inner, depth + 1, {}) + e.lead.len()
+        _ = self.w.seek(@cast<i64>(back))
+        continue
+      }
+      self.word(@cast<u32>(e.kind))
+      self.dword(e.count)
+      const size = @cast<usize>(e.count) * SIZES[@cast<u32>(e.kind)]
+      if (size > 4) {
+        self.dword(@cast<u32>(offset))
+        const back = self.w.position()
+        _ = self.w.seek(@cast<i64>(offset))
+        self.values(e)
+        offset += size
+        _ = self.w.seek(@cast<i64>(back))
+      } else {
+        self.values(e)
+        for (var k = size; k < 4; k++) self.w.byte(0)
+      }
+    }
+    self.dword(depth != 0 ? @cast<u32>(offset) : 0)
+    return offset - at
+  }
+}
+
+/// Whether entry `i` is the first one with an id of `ids`.
+fn isIn(all: &[ExifEntry], i: usize, ids: &[u16]) -> bool {
+  for (var k: usize = 0; k < ids.len; k++) {
+    if (all[i].id != ids[k]) continue
+    for (var j: usize = 0; j < i; j++) if (all[j].id == ids[k]) return false
+    return true
+  }
+  return false
+}
+
+fn append(out: &mut Vec<u8>, s: &[u8]) -> Result<void, Error> {
+  _ = try (out.pushSlice(s) |> Result.mapErr(noMemory))
+  return .Ok()
+}
+
+/// `COLUMN_SEP`.
+fn separator(i: usize, columns: usize) -> &'static [u8] { return i == 0 ? "" : i % columns != 0 ? ", " : "\n" }
+
+impl Exif {
+  pub fn new(a: SyncAllocRef) -> Self { return { Vec<ExifEntry>.new(a.asAllocRef()) } }
+
+  /// `av_exif_parse_buffer`. More trees behind the first one become entries with ids from 0xFFFC down.
+  pub fn parse(a: SyncAllocRef, data: &[u8], header: ExifHeader) -> Result<Self, Error> {
+    if (data.len > 0x7FFFFFFF) return .Err(.InvalidArgument)
+    var from: usize = 0
+    if (header == ExifHeader.Exif00) {
+      if (data.len < 6) return .Err(.InvalidData)
+      from = 6
+    } else if (header == ExifHeader.Offset) {
+      if (data.len < 4) return .Err(.InvalidData)
+      var r = ByteReader.new(data)
+      from = @cast<usize>(r.be32() + 4)
+    }
+    if (data.len <= from && header != ExifHeader.LittleEndian && header != ExifHeader.BigEndian) return .Err(.InvalidData)
+    var p: Parsing = {
+      .r = ByteReader.new(data[from..]), .isLe = header == ExifHeader.LittleEndian, .alloc = a,
+      .left = {
+        { @cast<i32>(data.len / TAG_SIZE), @cast<i32>(data.len / TAG_SIZE) }, { data.len, data.len }
+      },
+    }
+    if (header != ExifHeader.LittleEndian && header != ExifHeader.BigEndian) {
+      // `ff_tdecode_header`.
+      if (p.r.left() < 8) return .Err(.InvalidData)
+      const order = p.r.be16()
+      if (order != 0x4949 && order != 0x4D4D) return .Err(.InvalidData)
+      p.isLe = order == 0x4949
+      if (p.word() != 42) return .Err(.InvalidData)
+      const place = p.dword()
+      p.goTo(place)
+    }
+    var seen: [17]u32 = {}
+    var count: usize = 1
+    seen[0] = @cast<u32>(p.r.position())
+    var first = try p.tree(0, 0)
+    var next = first.next
+    if (next == 0) return .Ok(first.exif)
+    p.goTo(next)
+    for (var i: usize = 0; i < MOST_EXTRA; i++) {
+      for (var k: usize = 0; k < count; k++) if (seen[k] == next) return .Ok(first.exif)
+      seen[count] = next
+      count++
+      const more = match p.tree(0, 1) {
+        .Ok(t) => t,
+        .Err(x) => {
+          if (x.isKind(.OutOfMemory)) return .Err(x)
+          break
+        },
+      }
+      next = more.next
+      p.goTo(next)
+      const id = @cast<u16>(EXTRA - i)
+      if let .Err(x) = first.exif.set({
+        .id = id, .kind = .Tree, .count = 1, .lead = Vec<u8>.new(a.asAllocRef()), .value = .Tree(more.exif)
+      }) {
+        if (x.isKind(.OutOfMemory)) return .Err(x)
+        break
+      }
+      if (next == 0 || p.r.left() == 0) break
+    }
+    return .Ok(first.exif)
+  }
+
+  /// `av_exif_get_entry` without `AV_EXIF_FLAG_RECURSIVE`.
+  pub fn find(self: &Self, id: u16) -> Option<usize> {
+    const all = self.entries.asSlice()
+    for (var i: usize = 0; i < all.len; i++) if (all[i].id == id) return .Some(i)
+    return .None
+  }
+
+  /// `av_exif_set_entry`: takes the place of an entry with the same id.
+  pub fn set(self: &mut Self, e: ExifEntry) -> Result<void, Error> {
+    if (self.entries.len() == 0xFFFF) return .Err(.InvalidArgument)
+    if let .Some(i) = self.find(e.id) {
+      self.entries.asMutSlice()[i] = e
+      return .Ok()
+    }
+    _ = try (self.entries.push(e) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+
+  /// `set` for one number, as `Short` or `Long`.
+  pub fn setNumber(self: &mut Self, a: SyncAllocRef, id: u16, kind: ExifKind, value: u32) -> Result<void, Error> {
+    const m = a.asAllocRef()
+    var v = Vec<i64>.new(m)
+    _ = try (v.push(@cast<i64>(value)) |> Result.mapErr(noMemory))
+    return self.set({
+      .id = id, .kind = kind, .count = 1, .lead = Vec<u8>.new(m), .value = .Integers(v)
+    })
+  }
+
+  /// `av_exif_remove_entry` without `AV_EXIF_FLAG_RECURSIVE`.
+  pub fn remove(self: &mut Self, id: u16) {
+    if let .Some(i) = self.find(id) { _ = self.entries.remove(i) }
+  }
+
+  /// `av_exif_write`.
+  pub fn write(self: &Self, a: SyncAllocRef, header: ExifHeader) -> Result<Buffer, Error> {
+    const all = self.entries.asSlice()
+    var extra: [16]u16 = {}
+    var count: usize = 0
+    for (var i: usize = 0; i < MOST_EXTRA; i++) {
+      const id = @cast<u16>(EXTRA - i)
+      if let .Some(_) = self.find(id) {
+        extra[count] = id
+        count++
+      }
+    }
+    const from: usize = header == ExifHeader.Exif00 ? 6 : header == ExifHeader.Offset ? 4 : 0
+    const hasHeader = header != ExifHeader.LittleEndian && header != ExifHeader.BigEndian
+    var out = try Buffer.zeroed(a, treeSize(self) + from + (hasHeader ? 8 : 0) - TAG_SIZE * count)
+    if let .Some(bytes) = out.bytesMut() {
+      if (header == ExifHeader.Exif00) {
+        const name: &[u8] = "Exif"
+        for (var i: usize = 0; i < 4; i++) bytes[i] = name[i]
+      }
+      var w: Writing = { ByteWriter.new(bytes[from..]), header != ExifHeader.BigEndian }
+      if (hasHeader) {
+        w.w.be32(0x49492A00)
+        w.dword(8)
+      }
+      var next = w.w.position()
+      next += w.tree(self, 0, extra[..count])
+      for (var i: usize = 0; i < count; i++) {
+        _ = w.w.move (-4)
+        w.dword(@cast<u32>(next))
+        _ = w.w.seek(@cast<i64>(next))
+        const nothing = Self.new(a)
+        const at = self.find(extra[i]) |> Option.unwrapOr(0usize)
+        next += match &all[at].value { .Tree(t) => w.tree(t, 0, {}), _ => w.tree(&nothing, 0, {}), }
+      }
+    }
+    return .Ok(out)
+  }
+
+  /// `av_exif_ifd_to_dict`: the name of an entry in a tree has the name of the tree and a slash in front.
+  pub fn describe(self: &Self, a: SyncAllocRef, out: &mut Dictionary) -> Result<void, Error> { return self.toDictionary(a, "", out) }
+
+  fn toDictionary(self: &Self, a: SyncAllocRef, prefix: &[u8], out: &mut Dictionary) -> Result<void, Error> {
+    const all = self.entries.asSlice()
+    for (var i: usize = 0; i < all.len; i++) {
+      const e = &all[i]
+      var key = Vec<u8>.new(a.asAllocRef())
+      try append(&mut key, prefix)
+      if (prefix.len != 0) try append(&mut key, "/")
+      if let .Some(name) = exifTagName(e.id) { try append(&mut key, name) }
+      else {
+        var l = Line.new()
+        l.text("0x")
+        l.hexUpper(e.id, 4)
+        try append(&mut key, l.asBytes())
+      }
+      var text = Vec<u8>.new(a.asAllocRef())
+      match &e.value {
+        .Tree(t) => {
+          try t.toDictionary(a, key.asSlice(), out)
+          continue
+        },
+        .Nothing => {},
+        .Integers(v) => {
+          for (var j: usize = 0; j < v.len(); j++) {
+            var l = Line.new()
+            l.text(separator(j, 8))
+            l.number(*v.at(j), 7)
+            try append(&mut text, l.asBytes())
+          }
+        },
+        .Ratios(v) => {
+          for (var j: usize = 0; j < v.len(); j++) {
+            var l = Line.new()
+            l.text(separator(j, 4))
+            l.number(v.at(j).num, 7)
+            l.text(":")
+            const from = l.asBytes().len
+            l.number(v.at(j).den, 0)
+            while (l.asBytes().len < from + 7) l.text(" ")
+            try append(&mut text, l.asBytes())
+          }
+        },
+        .Reals(v) => {
+          for (var j: usize = 0; j < v.len(); j++) {
+            try append(&mut text, separator(j, 4))
+            try append(&mut text, generalText(*v.at(j), 15).asBytes())
+          }
+        },
+        .Bytes(v) => {
+          if (e.kind == ExifKind.Text) try append(&mut text, untilZero(v.asSlice()))
+          else for (var j: usize = 0; j < v.len(); j++) {
+            var l = Line.new()
+            l.text(separator(j, 16))
+            l.number(e.kind == ExifKind.SignedByte ? @cast<i64>(@cast<i8>(*v.at(j))) : @cast<i64>(*v.at(j)), 3)
+            try append(&mut text, l.asBytes())
+          }
+        },
+      }
+      try out.set(a, key.asSlice(), text.asSlice(), 0)
+    }
+    return .Ok()
+  }
+
+  /// The first number of an entry of a tree, when it has the type.
+  fn number(self: &Self, id: u16, kind: ExifKind) -> Option<i64> {
+    // The last one counts, as in `ff_exif_sanitize_ifd`.
+    const all = self.entries.asSlice()
+    for (var i = all.len; i > 0; i--) {
+      const e = &all[i - 1]
+      if (e.id == id && e.kind == kind && e.count > 0) {
+        if let .Integers(v) = &e.value { return .Some(*v.at(0)) }
+      }
+    }
+    return .None
+  }
+
+  fn changeNumber(self: &mut Self, id: u16, kind: ExifKind, value: i64) {
+    const all = self.entries.asMutSlice()
+    for (var i = all.len; i > 0; i--) {
+      const e = &mut all[i - 1]
+      if (e.id == id && e.kind == kind && e.count > 0) {
+        if let .Integers(v) = &mut e.value { v.asMutSlice()[0] = value }
+        return
+      }
+    }
+  }
+}
+
+/// `av_exif_orientation_to_matrix`: for 1 to 8.
+pub fn orientationMatrix(orientation: i64) -> Option<[9]i32> {
+  if (orientation < 1 || orientation > 8) return .None
+  const angle = orientation < 3 ? 0.0 : orientation < 5 ? 180.0 : orientation < 7 ? 90.0 : -90.0
+  var m = rotationMatrix(angle)
+  if (orientation == 2 || orientation == 4 || orientation == 5 || orientation == 7) flipMatrix(&mut m, true, false)
+  return .Some(m)
+}
+
+const TURNS: [2][4]u8 = { { 1, 8, 3, 6 }, { 4, 7, 2, 5 } }
+
+/// `av_exif_matrix_to_orientation`: 0 for a matrix that leaves nothing of the picture.
+pub fn matrixOrientation(m: &[9]i32) -> u32 {
+  const angle = matrixAngle(m)
+  if (angle - angle != 0.0) return 0
+  const isFlipped = @cast<i64>(m[0]) * @cast<i64>(m[4]) - @cast<i64>(m[1]) * @cast<i64>(m[3]) < 0
+  const turn = (@cast<i32>(angle + 0.5) % 360 + 360) % 360 / 90
+  return TURNS[isFlipped ? 1 : 0][turn]
+}
+
+/// `ff_decode_exif_attach_ifd`: gives `f` the matrix of the orientation, which leaves the tree, the rest as side data and `metadata` the text of it.
+/// `whole` is what the tree was read from. It is used when nothing changed.
+pub fn attachExif(f: &mut VideoFrame, metadata: &mut Dictionary, a: SyncAllocRef, tree: Exif, whole: Option<Buffer>) -> Result<void, Error> {
+  var t = tree
+  var data = whole
+  const all = t.entries.asSlice()
+  var turn: Option<i64> = .None
+  for (var i: usize = 0; i < all.len; i++) {
+    if (all[i].id != ORIENTATION || all[i].count == 0 || all[i].kind != ExifKind.Short) continue
+    if let .Integers(v) = &all[i].value { turn = .Some(*v.at(0)) }
+    break
+  }
+  if let .Some(o) = turn {
+    if let .Some(m) = orientationMatrix(o) {
+      try f.side.setBytes(a, .Displaymatrix, matrixToBytes(&m).asBytes())
+      t.remove(ORIENTATION)
+      data = .None
+    }
+  }
+  try t.describe(a, metadata)
+  const bytes = match data { .Some(b) => b, .None => try t.write(a, .Tiff), }
+  try f.side.remove(a, .Exif)
+  return f.side.set(a, .Exif, bytes)
+}
+
+/// `ff_decode_exif_attach_buffer`.
+pub fn attachExifData(f: &mut VideoFrame, metadata: &mut Dictionary, a: SyncAllocRef, data: Buffer, header: ExifHeader) -> Result<void, Error> {
+  const tree = try Exif.parse(a, data.bytes(), header)
+  return attachExif(f, metadata, a, tree, .Some(data))
+}
+
+/// `ff_exif_sanitize_ifd`: brings orientation and size in line with the picture. Returns whether that changed something.
+fn matchPicture(t: &mut Exif, a: SyncAllocRef, f: &VideoFrame) -> Result<bool, Error> {
+  var turn: u32 = 1
+  if let .Some(b) = f.side.get(.Displaymatrix) {
+    if let .Some(m) = matrixFromBytes(b) { turn = matrixOrientation(&m) }
+    if (turn == 0) turn = 1
+  }
+  const w = f.width
+  const h = f.height
+  var isChanged = false
+  const oldTurn = t.number(ORIENTATION, .Short)
+  const oldWidth = t.number(IMAGE_WIDTH, .Long)
+  const oldHeight = t.number(IMAGE_LENGTH, .Long)
+  var oldX: Option<i64> = .None
+  var oldY: Option<i64> = .None
+  {
+    const all = t.entries.asMutSlice()
+    var lastX: Option<usize> = .None
+    var lastY: Option<usize> = .None
+    for (var i: usize = 0; i < all.len; i++) {
+      if (all[i].id != EXIF_TREE) continue
+      if let .Tree(inner) = &all[i].value {
+        if let .Some(v) = inner.number(PIXEL_X, .Short) {
+          oldX = .Some(v)
+          lastX = .Some(i)
+        }
+        if let .Some(v) = inner.number(PIXEL_Y, .Short) {
+          oldY = .Some(v)
+          lastY = .Some(i)
+        }
+      }
+    }
+    if let .Some(i) = lastX {
+      if let .Tree(inner) = &mut all[i].value { inner.changeNumber(PIXEL_X, .Short, w) }
+    }
+    if let .Some(i) = lastY {
+      if let .Tree(inner) = &mut all[i].value { inner.changeNumber(PIXEL_Y, .Short, h) }
+    }
+  }
+  if let .Some(v) = oldTurn {
+    if (v != turn) isChanged = true
+    t.changeNumber(ORIENTATION, .Short, turn)
+  }
+  if let .Some(v) = oldWidth {
+    if (v != w) isChanged = true
+    t.changeNumber(IMAGE_WIDTH, .Long, w)
+  }
+  if let .Some(v) = oldHeight {
+    if (v != h) isChanged = true
+    t.changeNumber(IMAGE_LENGTH, .Long, h)
+  }
+  if let .Some(v) = oldX { if (v != w) isChanged = true }
+  if let .Some(v) = oldY { if (v != h) isChanged = true }
+  if (isNone(oldTurn) && turn != 1) {
+    isChanged = true
+    try t.setNumber(a, ORIENTATION, .Short, turn)
+  }
+  if (isNone(oldWidth) && w != 0) {
+    isChanged = true
+    try t.setNumber(a, IMAGE_WIDTH, .Long, w)
+  }
+  if (isNone(oldHeight) && h != 0) {
+    isChanged = true
+    try t.setNumber(a, IMAGE_LENGTH, .Long, h)
+  }
+  const needsX = isNone(oldX) && w != 0 && w <= 0xFFFF
+  const needsY = isNone(oldY) && h != 0 && h <= 0xFFFF
+  if (needsX || needsY) {
+    isChanged = true
+    const at = match t.find(EXIF_TREE) {
+      .Some(i) => i,
+      .None => {
+        try t.set({
+          .id = EXIF_TREE, .kind = .Tree, .count = 1, .lead = Vec<u8>.new(a.asAllocRef()), .value = .Tree(Exif.new(a))
+        })
+        t.entries.len() - 1
+      },
+    }
+    if let .Tree(inner) = &mut t.entries.asMutSlice()[at].value {
+      if (needsX) try inner.setNumber(a, PIXEL_X, .Short, w)
+      if (needsY) try inner.setNumber(a, PIXEL_Y, .Short, h)
+    }
+  }
+  return .Ok(isChanged)
+}
+
+fn isNone(v: Option<i64>) -> bool { return match v { .Some(_) => false, .None => true, } }
+
+/// `ff_exif_get_buffer`: what an encoder writes for the side data of `f`, the matrix included. `.None` when it has neither.
+pub fn exifOf(f: &VideoFrame, a: SyncAllocRef, header: ExifHeader) -> Result<Option<Buffer>, Error> {
+  const old = f.side.data(.Exif)
+  var t = Exif.new(a)
+  if let .Some(b) = &old { t = try Exif.parse(a, b.bytes(), .Tiff) }
+  else if let .None = f.side.get(.Displaymatrix) { return .Ok(.None) }
+  const isChanged = try matchPicture(&mut t, a, f)
+  if ((isChanged || header != ExifHeader.Tiff) && t.entries.len() != 0) return .Ok(.Some(try t.write(a, header)))
+  return .Ok(old)
+}

@@ -1,0 +1,608 @@
+/*
+ * MOV demuxer
+ * Copyright (c) 2001 Fabrice Bellard
+ * Copyright (c) 2009 Baptiste Coudurier <baptiste dot coudurier at gmail dot com>
+ *
+ * first version by Francois Revol <revol@free.fr>
+ * seek function by Gael Chardon <gael.dev@4now.net>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/mov.c (FFmpeg 9.1): the index of a track.
+//! Makes the list of packets of a track out of its tables, and changes it to what the edit list shows.
+import av_core {
+  CodecId, IndexEntry, MediaKind, minus, NO_TIME, plus, rawTime, saturatingAdd, scaled, scaledTime, SeekIndex, someTime, Stream
+}
+import av_demux { addRate }
+import state { append, IndexRange, I64_MAX, INT_MAX, OffsetRun, Run, TimeToSample, Track, UINT_MAX, Mov }
+import std.collections.slice { sortBy }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { Ordering }
+
+/// What building an index needs of the demuxer.
+/// What the index of a stream needs of the file.
+pub struct IndexOptions { pub a: SyncAllocRef, pub timeScale: i32, pub ignoresEdits: bool, pub usesEdits: bool }
+
+pub fn optionsOf(m: &Mov) -> IndexOptions { return { m.a, m.timeScale, m.options.ignoreEditlist, m.options.advancedEditlist } }
+
+/// The size of `AVIndexEntry` and of `MOVTimeToSample`, for the places where a large file has no index in C.
+const ENTRY: i64 = 24
+const TTS: i64 = 12
+
+/// `av_sat_sub64`.
+pub fn saturatingSub(a: i64, b: i64) -> i64 {
+  const r = minus(a, b)
+  if (b >= 0 && r > a) return NO_TIME
+  if (b < 0 && r < a) return I64_MAX
+  return r
+}
+
+/// `mov_current_sample_inc`.
+pub fn nextSample(t: &mut Track) {
+  t.currentSample++
+  t.currentIndex++
+  if (t.ranges.len() == 0) return
+  const r = t.ranges.asSlice()
+  if (t.currentIndex >= r[t.range].end && r[t.range].end != 0) {
+    t.range++
+    t.currentIndex = r[t.range].start
+  }
+}
+
+/// `mov_current_sample_dec`.
+pub fn previousSample(t: &mut Track) {
+  t.currentSample--
+  t.currentIndex--
+  if (t.ranges.len() == 0) return
+  const r = t.ranges.asSlice()
+  if (t.currentIndex < r[t.range].start && t.range > 0) {
+    t.range--
+    t.currentIndex = r[t.range].end - 1
+  }
+}
+
+/// `mov_current_sample_set`.
+pub fn setSample(t: &mut Track, sample: i32) {
+  t.currentSample = sample
+  t.currentIndex = sample
+  if (t.ranges.len() == 0) return
+  var left = sample
+  const r = t.ranges.asSlice()
+  for (t.range = 0; r[t.range].end != 0; t.range++) {
+    const size = r[t.range].end - r[t.range].start
+    if (size > left) {
+      t.currentIndex = r[t.range].start + left
+      return
+    }
+    left -= @cast<i32>(size)
+  }
+}
+
+/// `mov_estimate_video_delay`.
+fn estimateDelay(s: &mut Stream, t: &Track) {
+  if (s.params.videoDelay != 0 || t.cttsCount == 0 || s.params.codec != CodecId.H264) return
+  var pts: [17]i64 = {}
+  for (var j: usize = 0; j < 17; j++) pts[j] = NO_TIME
+  const entries = s.index.entries()
+  const tts = t.tts.asSlice()
+  var run: usize = 0
+  var sample: u32 = 0
+  var start: usize = 0
+  for (var i: usize = 0; i < entries.len && run < tts.len; i++) {
+    var j = start
+    start = start == 16 ? 0 : start + 1
+    pts[j] = plus(entries[i].time, tts[run].offset)
+    var swaps: u32 = 0
+    while (j != start) {
+      const r = j == 0 ? 16 : j - 1
+      if (pts[j] >= pts[r]) break
+      const v = pts[j]
+      pts[j] = pts[r]
+      pts[r] = v
+      swaps++
+      j = r
+    }
+    if (swaps > s.params.videoDelay) s.params.videoDelay = swaps
+    sample++
+    if (sample == tts[run].count) {
+      run++
+      sample = 0
+    }
+  }
+}
+
+/// Where an edit starts: an entry of the old index, and where its times are.
+struct Start { at: i64, run: i64, sample: i64 }
+
+/// `find_prev_closest_index`. Without offsets the run stays where the edit before left it, as in C.
+fn findStart(t: &Track, old: &SeekIndex, tts: &[TimeToSample], wanted: i64, anyFrame: bool, r: &mut Start) -> bool {
+  const time = t.dtsShift > 0 ? minus(wanted, t.dtsShift) : wanted
+  const e = old.entries()
+  match old.find(time, true, anyFrame) { .Some(i) => { r.at = i }, .None => { return false }, }
+  for (var i = r.at; i > 0 && e[i].time == e[i - 1].time; i--) if (anyFrame || e[i - 1].isKey) r.at = i - 1
+  if (t.cttsCount != 0) {
+    // The time that counts here is the one at which it is shown.
+    r.run = r.at < tts.len ? r.at : tts.len
+    r.sample = 0
+    while (r.at >= 0 && r.run >= 0 && r.run < tts.len) {
+      if (plus(e[r.at].time, tts[r.run].offset) <= time && e[r.at].isKey) break
+      r.at--
+      if (r.sample == 0) {
+        r.run--
+        if (r.run >= 0) r.sample = tts[r.run].count - 1
+      } else r.sample--
+    }
+  }
+  return r.at >= 0
+}
+
+/// `fix_index_entry_timestamps`: gives the entries in front of `end` the times that lead there.
+fn fixTimes(entries: &mut Vec<IndexEntry>, end: i64, durations: &mut Vec<i64>) {
+  const e = entries.asMutSlice()
+  const d = durations.asSlice()
+  var time = end
+  for (var i: usize = 0; i < d.len; i++) {
+    time = minus(time, d[d.len - 1 - i])
+    e[e.len - 1 - i].time = time
+  }
+  durations.clear()
+}
+
+/// `mov_fix_index`: keeps what the edit list shows, and marks what is only there to decode the rest.
+fn applyEdits(m: IndexOptions, s: &mut Stream, t: &mut Track) {
+  const a = m.a
+  const old = s.index.share()
+  const e = old.entries()
+  if (t.edits.len() == 0 || e.len == 0) return
+  const kind = s.params.kind
+  const isVorbis = s.params.codec == CodecId.Vorbis
+  // Many edits of the same samples must not make a small file large.
+  const most = @cast<i64>(e.len) * 16 + (1 << 16)
+  var ranges = Vec<IndexRange>.new(a.asAllocRef())
+  var entries = Vec<IndexEntry>.new(a.asAllocRef())
+  var tts = Vec<TimeToSample>.new(a.asAllocRef())
+  var held = Vec<i64>.new(a.asAllocRef())
+  const oldTts = t.tts.asSlice()
+  t.range = 0
+  t.ttsIndex = 0
+  t.ttsSample = 0
+  t.minCorrectedPts = -1
+  var end: i64 = t.dtsShift > 0 ? -@cast<i64>(t.dtsShift) : 0
+  const start = end
+  var emptySum: i64 = 0
+  var hasShown = false
+  // Whether the audio edit is the first one that is not empty, -1 when there was none yet.
+  var firstAudio: i32 = -1
+  var skipped: i64 = s.skip.now
+  var isFull = false
+  var from: Start = { 0, 0, 0 }
+  for (var i: usize = 0; i < t.edits.len() && !isFull; i++) {
+    const mediaTime = t.edits.asSlice()[i].time
+    var duration = t.edits.asSlice()[i].duration
+    if (m.timeScale == 0) break
+    duration = scaled(duration, t.timeScale, m.timeScale)
+    if (duration < 0 || mediaTime > I64_MAX - duration) duration = 0
+    var dts = end
+    end = saturatingAdd(end, duration)
+    if (end == I64_MAX) break
+    held.clear()
+    if (mediaTime == -1) {
+      if (!hasShown) emptySum = plus(emptySum, duration)
+      continue
+    }
+    hasShown = true
+    var wanted = mediaTime
+    if (kind == MediaKind.Audio) {
+      firstAudio = firstAudio < 0 ? 1 : 0
+      if (firstAudio > 0) {
+        skipped = 0
+        s.params.initialPadding = 0
+      }
+      wanted = saturatingSub(wanted, t.timeScale)
+      if (wanted < e[0].time) wanted = e[0].time
+    }
+    if (!findStart(t, &old, oldTts, wanted, false, &mut from) && !findStart(t, &old, oldTts, wanted, true, &mut from)) from = { 0, 0, 0 }
+    var run = from.run
+    var sample = from.sample
+    var firstSample = sample
+    var hasStarted = false
+    var hasKeyBehind = false
+    for (var at = from.at; at < e.len; at++) {
+      if (entries.len() >= most) {
+        isFull = true
+        break
+      }
+      const c = e[at]
+      const frame = at + 1 < e.len ? minus(e[at + 1].time, c.time) : duration
+      var isDiscard = c.isDiscard
+      var cts = plus(c.time, t.dtsShift)
+      var offset: i64 = 0
+      if (run < oldTts.len) {
+        const o = oldTts[run]
+        offset = o.offset
+        cts = plus(cts, offset)
+        sample++
+        if (sample == o.count) {
+          if let .Err(_) = append(&mut tts, {
+            .count = @cast<u32>(o.count - firstSample), .duration = o.duration, .offset = o.offset
+          }) { break }
+          run++
+          sample = 0
+          firstSample = 0
+        }
+      }
+      if (cts < mediaTime || cts >= plus(duration, mediaTime)) {
+        if (kind == MediaKind.Audio && !isVorbis && cts < mediaTime && plus(cts, frame) > mediaTime && firstAudio > 0) {
+          const part = @cast<i32>(minus(mediaTime, cts))
+          skipped = @cast<i32>(skipped + part)
+          dts = minus(dts, part)
+          if (!hasStarted) {
+            hasStarted = true
+            fixTimes(&mut entries, dts, &mut held)
+          }
+        } else {
+          isDiscard = true
+          if (!hasStarted) {
+            if let .Err(_) = append(&mut held, frame) { break }
+            if (kind == MediaKind.Audio && firstAudio > 0 && !isVorbis) skipped = @cast<i32>(plus(skipped, frame))
+          }
+        }
+      } else {
+        const pts = plus(plus(dts, offset), t.dtsShift)
+        if (t.minCorrectedPts < 0 || pts < t.minCorrectedPts) t.minCorrectedPts = pts
+        if (!hasStarted) {
+          hasStarted = true
+          fixTimes(&mut entries, dts, &mut held)
+        }
+      }
+      if let .Err(_) = append(&mut entries, {
+        .position = c.position, .time = dts, .size = c.size, .distance = c.distance, .isKey = c.isKey, .isDiscard = isDiscard
+      }) { break }
+      if (ranges.len() == 0 || at != ranges.asSlice()[ranges.len() - 1].end) {
+        if let .Err(_) = append(&mut ranges, { .start = at, .end = 0 }) { break }
+      }
+      ranges.asMutSlice()[ranges.len() - 1].end = at + 1
+      if (hasStarted) dts = plus(dts, frame)
+      // An edit of pictures ends at a key frame behind it, since pictures that are shown before can come later.
+      if (plus(cts, frame) >= plus(duration, mediaTime) && (c.isKey || kind == MediaKind.Audio)) {
+        if (t.cttsCount != 0) {
+          if (kind != MediaKind.Audio && !hasKeyBehind) {
+            hasKeyBehind = true
+            continue
+          }
+          if (sample != 0 && run < oldTts.len) {
+            const o = oldTts[run]
+            if let .Err(_) = append(&mut tts, {
+              .count = @cast<u32>(sample - firstSample), .duration = o.duration, .offset = o.offset
+            }) { break }
+          }
+        }
+        break
+      }
+    }
+    from.run = run
+    from.sample = sample
+  }
+  t.minCorrectedPts = minus(t.minCorrectedPts, emptySum)
+  if (kind == MediaKind.Video && t.minCorrectedPts > 0) {
+    const all = entries.asMutSlice()
+    for (var i: usize = 0; i < all.len; i++) all[i].time = minus(all[i].time, t.minCorrectedPts)
+  }
+  s.start = someTime(emptySum)
+  const shown = minus(end, start)
+  if (rawTime(s.duration) > shown) s.duration = someTime(shown)
+  s.skip.now = skipped
+  s.params.initialPadding = @cast<u32>(@cast<i32>(skipped))
+  if let .Err(_) = append(&mut ranges, { .start = 0, .end = 0 }) { return }
+  t.currentIndex = ranges.asSlice()[0].start
+  t.ranges = ranges
+  t.tts = tts
+  s.index = SeekIndex.new()
+  if let .Ok(to) = s.index.own(a) { *to = entries }
+}
+
+/// `build_open_gop_key_points`: the pictures of HEVC that a reader can start at although others before them need more.
+fn findOpenKeys(s: &Stream, t: &mut Track) -> bool {
+  if (s.params.codec != CodecId.Hevc || t.syncGroups.len() == 0) return true
+  t.openOffsets.clear()
+  var count: i64 = 0
+  for (var i: usize = 0; i < t.ctts.len(); i++) {
+    const c = t.ctts.asSlice()[i]
+    count += c.count
+    if (count * 4 > INT_MAX) return false
+    if let .Err(_) = append(&mut t.openOffsets, c) { return false }
+  }
+  var cra: u32 = 0
+  for (var i: usize = t.sgpdSync.len(); i > 0; i--) if (t.sgpdSync.asSlice()[i - 1] == 21) cra = @cast<u32>(i)
+  if (cra == 0) return true
+  t.openKeys.clear()
+  const g = t.syncGroups.asSlice()
+  count = 0
+  for (var i: usize = 0; i < g.len; i++) if (g[i].value == cra) {
+    count += g[i].count
+    if (count * 4 > INT_MAX) return false
+  }
+  var sample: i64 = 0
+  for (var i: usize = 0; i < g.len; i++) {
+    if (g[i].value == cra && g[i].count != 0) {
+      if let .Err(_) = append(&mut t.openKeys, { .count = g[i].count, .value = @cast<u32>(sample) }) { return false }
+    }
+    sample += g[i].count
+    if (sample > INT_MAX) return false
+  }
+  t.minSampleDuration = 0xFFFFFFFF
+  for (var i: usize = 0; i < t.stts.len(); i++) if (t.stts.asSlice()[i].value < t.minSampleDuration) t.minSampleDuration = t.stts.asSlice()[i].value
+  return true
+}
+
+/// `mov_merge_tts_data`: one entry for each sample.
+fn mergeTimes(a: SyncAllocRef, t: &mut Track, withDurations: bool) -> bool {
+  const hasStts = t.stts.len() != 0 && withDurations
+  if (!t.hasCtts && t.stts.len() == 0) return true
+  if (t.sampleCount == 0 || t.sampleCount * TTS > INT_MAX) return false
+  const most: usize = t.sampleCount
+  if (t.hasCtts) {
+    t.tts.clear()
+    for (var i: usize = 0; i < t.ctts.len() && t.tts.len() < most; i++) {
+      const c = t.ctts.asSlice()[i]
+      for (var j: u32 = 0; j < c.count && t.tts.len() < most; j++) {
+        if let .Err(_) = append(&mut t.tts, { .count = 1, .duration = 0, .offset = c.offset }) { return false }
+      }
+    }
+  } else t.cttsCount = 0
+  t.ctts = Vec<OffsetRun>.new(a.asAllocRef())
+  t.hasCtts = false
+  t.cttsRoom = 0
+  if (hasStts) {
+    var at: usize = 0
+    for (var i: usize = 0; i < t.stts.len() && at < most; i++) {
+      const c = t.stts.asSlice()[i]
+      for (var j: u32 = 0; j < c.count && at < most; j++) {
+        if (at < t.tts.len()) {
+          t.tts.asMutSlice()[at].duration = c.value
+          t.tts.asMutSlice()[at].count = 1
+        } else if let .Err(_) = append(&mut t.tts, { .count = 1, .duration = c.value, .offset = 0 }) { return false }
+        at++
+      }
+    }
+  } else t.sttsCount = 0
+  t.stts = Vec<Run>.new(a.asAllocRef())
+  t.sttsRoom = 0
+  return true
+}
+
+fn startOfEdits(m: IndexOptions, s: &mut Stream, t: &mut Track) -> i64 {
+  const all = t.edits.asSlice()
+  var first: usize = 0
+  var isMany = false
+  var empty: i64 = 0
+  var start: i64 = 0
+  for (var i: usize = 0; i < all.len; i++) {
+    if (i == 0 && all[i].time == -1) {
+      empty = all[i].duration
+      first = 1
+    } else if (i == first && all[i].time >= 0) start = all[i].time
+    else isMany = true
+  }
+  var dts: i64 = 0
+  if ((empty != 0 || start != 0) && m.timeScale > 0) {
+    if (empty != 0) empty = scaled(empty, t.timeScale, m.timeScale)
+    t.timeOffset = minus(start, empty)
+    t.minCorrectedPts = start
+    if (!m.usesEdits) dts = -(t.timeOffset == NO_TIME ? -I64_MAX : t.timeOffset)
+  }
+  if (!isMany && !m.usesEdits && s.params.codec == CodecId.Aac && start > 0) {
+    s.params.initialPadding = @cast<u32>(@cast<i32>(scaledTime(start, s.timeUnit, { 1, @cast<i32>(s.params.sampleRate) })))
+  }
+  return dts
+}
+
+/// The first half of `mov_build_index`: an entry for each sample. False when it ends early, and then no edit counts.
+fn addSamples(m: IndexOptions, s: &mut Stream, t: &mut Track, firstDts: i64) -> bool {
+  const a = m.a
+  const hasGroups = t.rapGroups.len() != 0
+  const hasKeys = t.keyframes.len() != 0
+  const keyOff: u32 = hasKeys && t.keyframes.asSlice()[0] > 0 || t.stps.len() != 0 && t.stps.asSlice()[0] > 0 ? 1 : 0
+  if (firstDts < NO_TIME + t.dtsShift) return false
+  var dts = firstDts - t.dtsShift
+  if (t.sampleCount == 0 || s.index.entries().len != 0 || t.tts.len() != 0) return false
+  if (t.sampleCount * ENTRY > INT_MAX) return false
+  if (!mergeTimes(a, t, true)) return false
+  const entries = match s.index.own(a) { .Ok(v) => v, .Err(_) => { return false }, }
+  const chunks = t.chunkOffsets.asSlice()
+  const runs = t.stsc.asSlice()
+  const tts = t.tts.asSlice()
+  const groups = t.rapGroups.asSlice()
+  const keys = t.keyframes.asSlice()
+  const partial = t.stps.asSlice()
+  const isAudio = s.params.kind == MediaKind.Audio
+  var run: usize = 0
+  var key: usize = 0
+  var partialKey: usize = 0
+  var group: usize = 0
+  var inGroup: u32 = 0
+  var tt: usize = 0
+  var inTt: u32 = 0
+  var sample: u32 = 0
+  var distance: u32 = 0
+  var total: u64 = 0
+  for (var i: usize = 0; i < chunks.len; i++) {
+    const next = i + 1 < chunks.len ? chunks[i + 1] : I64_MAX
+    var offset = chunks[i]
+    while (run + 1 < runs.len && i + 1 == runs[run + 1].first) run++
+    // The size in the description of the samples can be right when that of the table is not.
+    if (next > offset && t.sampleSize > 0 && t.sampleSize < t.stszSampleSize && @cast<i64>(runs[run].count) * t.stszSampleSize > next - offset) {
+      t.stszSampleSize = t.sampleSize
+    }
+    if (t.stszSampleSize > 0 && t.stszSampleSize < t.sampleSize) t.stszSampleSize = t.sampleSize
+    for (var j: i32 = 0; j < runs[run].count; j++) {
+      if (sample >= t.sampleCount) return false
+      var isKey = false
+      if (!t.hasNoKeys && (!hasKeys || sample + keyOff == @cast<u32>(keys[key]))) {
+        isKey = true
+        if (key + 1 < keys.len) key++
+      } else if (partial.len != 0 && sample + keyOff == partial[partialKey]) {
+        isKey = true
+        if (partialKey + 1 < partial.len) partialKey++
+      }
+      if (hasGroups && group < groups.len) {
+        if (groups[group].value > 0) isKey = true
+        inGroup++
+        if (inGroup == groups[group].count) {
+          inGroup = 0
+          group++
+        }
+      }
+      if (t.hasNoKeys && partial.len == 0 && !hasGroups && (isAudio || i == 0 && j == 0)) isKey = true
+      if (isKey) distance = 0
+      const sizes = t.sampleSizes.asSlice()
+      if (t.stszSampleSize == 0 && sample >= sizes.len) return false
+      const size = t.stszSampleSize > 0 ? t.stszSampleSize : sizes[sample]
+      if (offset > I64_MAX - size) return false
+      if (t.pseudoStream == -1 || runs[run].id - 1 == t.pseudoStream) {
+        if (size > 0x3FFFFFFF) return false
+        if let .Err(_) = append(entries, {
+          .position = offset, .time = dts, .size = size, .distance = distance, .isKey = isKey, .isDiscard = false
+        }) {
+          return false
+        }
+        if (s.params.kind == MediaKind.Video && entries.len() < 100) { if let .Err(_) = addRate(a, &mut t.rate, s.timeUnit, dts) { return false } }
+      }
+      offset += size
+      total += size
+      const step = tt < tts.len ? tts[tt].duration : 0
+      if (dts > I64_MAX - step) return false
+      dts += step
+      distance++
+      inTt++
+      sample++
+      if (tt + 1 < tts.len && inTt == tts[tt].count) {
+        inTt = 0
+        tt++
+      }
+    }
+  }
+  const duration = rawTime(s.duration)
+  if (duration > 0) s.params.bitRate = @cast<i64>(total * 8 * @cast<u64>(@cast<i64>(t.timeScale)) / @cast<u64>(duration))
+  return true
+}
+
+/// The other half, for sound without a header in front of each packet: an entry for a part of a chunk.
+fn addSound(m: IndexOptions, s: &mut Stream, t: &mut Track, firstDts: i64) -> bool {
+  if (t.chunkOffsets.len() == 0 || t.tts.len() != 0) return false
+  const runs = t.stsc.asSlice()
+  const chunks = t.chunkOffsets.asSlice()
+  const frame = t.samplesPerFrame
+  // Whole frames in about 1024 samples.
+  const block: u32 = frame > 1 && frame < 160 ? 1024 / frame * frame : 1024
+  var total: u32 = 0
+  for (var i: usize = 0; i < runs.len; i++) {
+    const samples = @cast<u32>(runs[i].count)
+    if (i != runs.len - 1 && frame != 0 && samples % frame != 0) return false
+    const count = frame >= 160 ? samples / frame : (samples + block - 1) / block
+    const n = i + 1 < runs.len ? runs[i + 1].first - runs[i].first : @cast<i32>(chunks.len) - (runs[i].first - 1)
+    total += @cast<u32>(n) * count
+  }
+  if (@cast<i64>(total) + s.index.entries().len >= UINT_MAX / ENTRY || (@cast<i64>(total) + s.index.entries().len) * ENTRY > INT_MAX) {
+    if (@cast<i64>(total) + s.index.entries().len < UINT_MAX / ENTRY) s.index = SeekIndex.new()
+    return false
+  }
+  const entries = match s.index.own(m.a) { .Ok(v) => v, .Err(_) => { return false }, }
+  var dts = firstDts
+  var run: usize = 0
+  for (var i: usize = 0; i < chunks.len; i++) {
+    var offset = chunks[i]
+    if (run + 1 < runs.len && i + 1 == runs[run + 1].first) run++
+    var left = @cast<u32>(runs[run].count)
+    while (left > 0) {
+      if (frame > 1 && t.bytesPerFrame == 0) return false
+      var samples = frame
+      var size = t.bytesPerFrame
+      if (frame < 160) {
+        samples = block < left ? block : left
+        size = frame > 1 ? samples / frame * t.bytesPerFrame : samples * t.sampleSize
+      }
+      if (entries.len() >= total || size > 0x3FFFFFFF) return false
+      if let .Err(_) = append(entries, {
+        .position = offset, .time = dts, .size = size, .distance = 0, .isKey = true, .isDiscard = false
+      }) { return false }
+      offset += size
+      if (dts > I64_MAX - samples) return false
+      dts += samples
+      left -= samples
+    }
+  }
+  return mergeTimes(m.a, t, false)
+}
+
+/// `mov_build_index`.
+pub fn buildIndex(m: IndexOptions, s: &mut Stream, t: &mut Track) {
+  if (!findOpenKeys(s, t)) return
+  const dts = t.edits.len() != 0 ? startOfEdits(m, s, t) : 0i64
+  const isRawSound = s.params.kind == MediaKind.Audio && t.stts.len() == 1 && t.stts.asSlice()[0].value == 1
+  if (!(isRawSound ? addSound(m, s, t, dts) : addSamples(m, s, t, dts))) return
+  if (!m.ignoresEdits && m.usesEdits) applyEdits(m, s, t)
+  const e = s.index.entries()
+  if (rawTime(s.start) == NO_TIME && s.params.kind == MediaKind.Video && e.len > 0) {
+    var start = saturatingAdd(e[0].time, t.dtsShift)
+    if (t.tts.len() != 0) start = saturatingAdd(start, t.tts.asSlice()[0].offset)
+    s.start = someTime(start)
+  }
+  estimateDelay(s, t)
+}
+
+struct Shown { at: usize, pts: i64 }
+fn compareShown(a: &Shown, b: &Shown) -> Ordering {
+  if (a.pts != b.pts) return a.pts < b.pts ? .Less : .Greater
+  return a.at < b.at ? .Less : a.at > b.at ? .Greater : .Equal
+}
+
+/// `mov_update_sample_durations`: with a variable rate, a picture lasts until the next one that is shown.
+pub fn updateDurations(a: SyncAllocRef, s: &Stream, t: &mut Track) {
+  const e = s.index.entries()
+  if (s.params.kind != MediaKind.Video || t.cttsCount == 0 || t.sttsCount < 2 || t.tts.len() == 0 || e.len < 2) return
+  var samples = Vec<Shown>.new(a.asAllocRef())
+  var tts = Vec<TimeToSample>.new(a.asAllocRef())
+  const old = t.tts.asSlice()
+  var run: usize = 0
+  var inRun: u32 = 0
+  for (var i: usize = 0; i < e.len; i++) {
+    if (run >= old.len || old[run].count == 0) return
+    const offset = @cast<i64>(t.dtsShift) + old[run].offset
+    const dts = e[i].time
+    if (dts == NO_TIME || offset > 0 && dts > I64_MAX - offset || offset < 0 && dts < NO_TIME - offset) return
+    if let .Err(_) = append(&mut tts, { .count = 1, .duration = old[run].duration, .offset = old[run].offset }) { return }
+    if let .Err(_) = append(&mut samples, { .at = i, .pts = dts + offset }) { return }
+    inRun++
+    if (inRun == old[run].count) {
+      run++
+      inRun = 0
+    }
+  }
+  if (run != old.len || inRun != 0) return
+  sortBy(samples.asMutSlice(), compareShown)
+  const all = samples.asSlice()
+  for (var i: usize = 0; i + 1 < all.len; i++) {
+    if (all[i].pts >= all[i + 1].pts) return
+    const duration = @cast<u64>(all[i + 1].pts) - @cast<u64>(all[i].pts)
+    if (duration > 0xFFFFFFFF) return
+    tts.asMutSlice()[all[i].at].duration = @cast<u32>(duration)
+  }
+  t.tts = tts
+}
