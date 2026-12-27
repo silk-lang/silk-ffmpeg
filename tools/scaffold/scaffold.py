@@ -87,7 +87,7 @@ write(
 )
 
 members = {p["name"]: p["directory"] for p in layout} | {
-    "av_all": "packages/all_lgpl", "av_all_gpl": "packages/all_gpl", "ffmpeg": "apps/ffmpeg", "seek": "apps/seek", "web": "apps/web", "conformance": "tests/conformance",
+    "av_all": "packages/all_lgpl", "av_all_gpl": "packages/all_gpl", "ffmpeg": "apps/ffmpeg", "ffprobe": "apps/ffprobe", "seek": "apps/seek", "web": "apps/web", "conformance": "tests/conformance",
 }  # fmt: skip
 write(
     "silk.work.toml",

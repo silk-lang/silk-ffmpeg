@@ -859,7 +859,7 @@ test "short codes, a long one and one without an end" {
 
 ## 14. WebAssembly
 
-Every package must build for `wasm32-unknown-unknown`, except `packages/native` and `apps/ffmpeg`. `silk build` in the root builds both programs, so a package that is in `av_all` and does not fit fails there.
+Every package must build for `wasm32-unknown-unknown`, except `packages/native` and the native programs `apps/ffmpeg`, `apps/ffprobe` and `apps/seek`. `silk build` in the root builds all programs, so a package that is in `av_all` and does not fit fails there.
 
 - No `std.os`, no files, no threads, no locks: they do not compile for this target (item 3).
 - `usize` has 32 bits. Sizes and offsets in files are `u64`, and a size is checked before it becomes `usize`.
