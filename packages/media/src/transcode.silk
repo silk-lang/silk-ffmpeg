@@ -18,130 +18,397 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
-// Port of the parts of fftools/ffmpeg_mux_init.c and ffmpeg_enc.c (FFmpeg 9.1) that one stream of sound needs.
+// Port of the parts of fftools/ffmpeg_mux_init.c (FFmpeg 9.1) that set up a stream of the output, and of enc_open of ffmpeg_enc.c.
 //! From one file to another, with the packets as they are or decoded and encoded again: the core of the command line.
+import av_codec { checkEncoder, Decoding, Encoding }
 import av_core {
-  AnyEncoder, AnyMuxer, ComponentSet, DemuxerDesc, EncoderDesc, Env, Error, exactBitsPerSample, findEncoder, Frame, FrameSink, Input, MediaKind,
-  MuxerDesc, Output, Packet, PacketSink, SampleFormat, Stream, CodecParams
+  CodecId, codecInfo, CodecParams, ComponentSet, Container, DecodeSettings, DEMUXER_NO_TIMES, DEMUXER_TIME_JUMPS, DemuxerDesc, Dictionary, Discard,
+  EncoderDesc, EncodeSettings, Env, Error, Fifo, findDecoder, findEncoder, Frame, FrameSink, Input, MediaKind, MUXER_GLOBAL_HEADER, MuxerDesc, noMemory,
+  Output, Packet, PacketSink, Rational, SampleFormat, Stream, VideoFrame
 }
+import av_demux { Demuxing, DemuxSettings, findFormat, findStreamInfo, Found }
+import av_mux { Muxing, MuxSettings }
 import av_resample { convertFrame }
-import decoding { Decoding, guessLayout }
-import find_format { findFormat }
+import choice { chooseStreams, copyMetadata }
+import decoded_times { DecodedTimes, guessLayout }
+import frame_rate { FrameRate, guessRate, PictureSink, usualMethod }
+import input_times { InputTimes }
+import output_times { OutputTimes }
+import std.collections.vec { Vec }
 
-/// What happens to the stream.
+/// What happens to the streams of one kind.
 pub enum Target {
   /// `-c copy`.
   Copy,
   /// The encoder that the muxer prefers.
   Usual,
   Encoder(&'static EncoderDesc),
+  /// `-vn`, `-an` and `-sn`.
+  None,
 }
 
-pub struct Report { pub frames: u64, pub errors: u64 }
-
-/// `mux_check_init`: the output starts with the first packet, so an input that fails before that leaves no trace.
-struct ToMuxer<'a> { env: &'a Env<'a>, muxer: &'a mut AnyMuxer, out: &'a mut dyn Output, isBegun: bool }
-impl<'a> ToMuxer<'a> {
-  fn begin(self: &mut Self) -> Result<void, Error> {
-    if (self.isBegun) return .Ok()
-    self.isBegun = true
-    try self.out.create()
-    return self.muxer.get().begin(self.env, self.out)
-  }
-  fn end(self: &mut Self) -> Result<void, Error> {
-    try self.begin()
-    return self.muxer.get().end(self.env, self.out)
-  }
-}
-impl<'a> PacketSink for ToMuxer<'a> {
-  fn packet(self: &mut Self, p: Packet) -> Result<void, Error> {
-    try self.begin()
-    return self.muxer.get().packet(self.env, &p, self.out)
-  }
+/// What the command line says about a run.
+pub struct Job<'a> {
+  /// The format of the input, when it is not to be found out.
+  pub from: Option<&'static DemuxerDesc>,
+  pub inputName: &'a [u8],
+  pub muxer: &'static MuxerDesc,
+  pub picture: Target,
+  pub sound: Target,
+  pub text: Target,
+  pub bitexact: Bitexact,
 }
 
-struct ToEncoder<'a> {
-  env: &'a Env<'a>, encoder: &'a mut AnyEncoder, format: SampleFormat, out: &'a mut dyn PacketSink
+/// Which parts say nothing about the program and take the way that is the same on every machine: `-fflags` and `-flags` in front of the
+/// input, and in front of the output.
+[[zeroable]]
+pub struct Bitexact { pub demuxer: bool, pub decoder: bool, pub encoder: bool, pub muxer: bool }
+
+/// What happened. `failure` is why reading stopped before the end of the input: what was read until then is written.
+[[zeroable]]
+pub owned struct Report {
+  pub frames: u64, pub errors: u64, pub hasTooManyErrors: bool, pub failure: Option<Error>
 }
-impl<'a> FrameSink for ToEncoder<'a> {
-  fn frame(self: &mut Self, f: Frame) -> Result<void, Error> {
-    match &f {
-      .Audio(s) => {
-        const converted: Frame = .Audio(try convertFrame(self.env.alloc, s, self.format))
-        return self.encoder.get().encode(self.env, &converted, self.out)
-      },
-      .Video(_) => { return .Err(.PatchWelcome) },
+
+/// One stream of the output: `OutputStream` with what is in front of it.
+owned struct Route {
+  source: u32,
+  kind: MediaKind,
+  encoder: Option<&'static EncoderDesc>,
+  decoding: Option<Decoding>,
+  decoded: DecodedTimes,
+  rate: FrameRate,
+  encoding: Option<Encoding>,
+  times: OutputTimes,
+  /// The stream for the muxer, when it is known.
+  stream: Option<Stream>,
+  /// Packets, with times in `unit`, that wait until all streams are known.
+  packets: Fifo<Packet>,
+  unit: Rational,
+}
+
+struct Frames<'a> { all: &'a mut Fifo<Frame> }
+impl<'a> FrameSink for Frames<'a> {
+  fn frame(self: &mut Self, f: Frame) -> Result<void, Error> { return self.all.push(f) }
+}
+struct Pictures<'a> { all: &'a mut Fifo<Frame> }
+impl<'a> PictureSink for Pictures<'a> {
+  fn picture(self: &mut Self, f: VideoFrame) -> Result<void, Error> { return self.all.push(.Video(f)) }
+}
+struct Packets<'a> { all: &'a mut Fifo<Packet> }
+impl<'a> PacketSink for Packets<'a> {
+  fn packet(self: &mut Self, p: Packet) -> Result<void, Error> { return self.all.push(p) }
+}
+
+fn newStream(p: CodecParams, unit: Rational) -> Stream { return Stream.new(p, unit) }
+
+impl Route {
+  /// `streamcopy_init`.
+  fn copy(self: &mut Self, s: &Stream) {
+    var p = s.params.share()
+    guessLayout(&mut p)
+    // TODO(port): the tag, when the muxer has another one for the same codec.
+    if (p.codec == CodecId.Mp3 && (p.blockAlign == 1 || p.blockAlign == 1152 || p.blockAlign == 576) || p.codec == CodecId.Ac3) p.blockAlign = 0
+    var out = newStream(p, s.timeUnit)
+    out.averageRate = s.averageRate
+    if (s.params.kind == MediaKind.Video) {
+      const aspect = s.sampleAspect.num != 0 ? s.sampleAspect : (s.params.sampleAspect |> Option.unwrapOr(Rational { 0, 1 }))
+      out.sampleAspect = aspect
+      out.params.sampleAspect = .Some(aspect)
+      out.realRate = s.realRate
+    }
+    self.stream = .Some(out)
+    self.unit = s.timeUnit
+  }
+
+  /// `enc_open` with the first frame, or with what the decoder knows when there was none.
+  fn open(self: &mut Self, env: &Env, f: Option<&Frame>, m: &MuxerDesc, isBitexact: bool) -> Result<void, Error> {
+    const d = match self.encoder { .Some(e) => e, .None => { return .Err(.InvalidArgument) }, }
+    const known = match &self.decoding { .Some(x) => x.params().share(), .None => { return .Err(.InvalidArgument) }, }
+    var p = CodecParams.new(d.codec)
+    p.bitsPerRawSample = known.bitsPerRawSample
+    var unit: Rational = { 0, 1 }
+    var aspect: Rational = { 0, 1 }
+    if (self.kind == MediaKind.Audio) {
+      p.sampleFormat = known.sampleFormat
+      p.sampleRate = known.sampleRate
+      p.layout = known.layout
+      if let .Some(any) = f {
+        if let .Audio(s) = any {
+          p.sampleFormat = s.format
+          p.sampleRate = s.sampleRate
+          p.layout = s.layout
+        }
+      }
+      p.sampleFormat = soundFormat(d, p.sampleFormat)
+      unit = { 1, @cast<i32>(p.sampleRate) }
+    } else {
+      p.width = known.width
+      p.height = known.height
+      p.pixelFormat = known.pixelFormat
+      p.color = known.color
+      if let .Some(any) = f {
+        if let .Video(v) = any {
+          p.width = v.width
+          p.height = v.height
+          p.pixelFormat = v.format
+          p.color = v.color
+          aspect = v.sampleAspect
+        }
+      }
+      unit = self.rate.timeUnit()
+      p.sampleAspect = .Some(aspect)
+      p.frameRate = .Some(self.rate.rate())
+    }
+    try checkEncoder(d, &p, unit)
+    var settings = EncodeSettings.new(unit)
+    settings.isBitexact = isBitexact
+    settings.hasGlobalHeader = (m.flags & MUXER_GLOBAL_HEADER) != 0
+    var none = Dictionary.new()
+    var e = try Encoding.new(env.alloc, d, &p, settings, false, &mut none)
+    var s = newStream(e.params().share(), unit)
+    s.averageRate = self.rate.rate()
+    s.sampleAspect = aspect
+    self.stream = .Some(s)
+    self.unit = unit
+    self.encoding = .Some(e)
+    return .Ok()
+  }
+
+  /// Frames that are ready go to the encoder. `isEnd` when there are no more.
+  fn encode(self: &mut Self, env: &Env, frames: &mut Fifo<Frame>, isEnd: bool, m: &MuxerDesc, isBitexact: bool) -> Result<void, Error> {
+    while let .Some(f) = frames.pop() {
+      const isOpen = match &self.encoding { .Some(_) => true, .None => false, }
+      if (!isOpen) try self.open(env, .Some(&f), m, isBitexact)
+      if let .Some(e) = &mut self.encoding {
+        var out: Packets = { &mut self.packets }
+        // TODO(port): `-ar`, `-ac` and frames of the size that the encoder wants, with a filter graph.
+        if let .Audio(s) = &f {
+          const converted: Frame = .Audio(try convertFrame(env.alloc, s, e.params().sampleFormat))
+          try e.frame(env, &converted, &mut out)
+        } else try e.frame(env, &f, &mut out)
+      }
+    }
+    if (isEnd) {
+      const isOpen = match &self.encoding { .Some(_) => true, .None => false, }
+      if (!isOpen) try self.open(env, .None, m, isBitexact)
+      if let .Some(e) = &mut self.encoding {
+        var out: Packets = { &mut self.packets }
+        try e.drain(env, &mut out)
+      }
+    }
+    return .Ok()
+  }
+
+  /// A packet of the input for the decoder, or its end.
+  fn decode(self: &mut Self, env: &Env, p: Option<&Packet>, hasNoTimes: bool, m: &MuxerDesc, isBitexact: bool, inputUnit: Rational) -> Result<void, Error> {
+    var got = Fifo<Frame>.new(env.alloc)
+    var ready = Fifo<Frame>.new(env.alloc)
+    if let .Some(d) = &mut self.decoding {
+      var sink: Frames = { &mut got }
+      match p {
+        .Some(packet) => {
+          if (packet.data.len() == 0) return .Ok()
+          var q = packet.share()
+          if (hasNoTimes) {
+            q.pts = .None
+            q.dts = .None
+          }
+          try d.packet(env, &q, &mut sink)
+        },
+        .None => { try d.drain(env, &mut sink) },
+      }
+      while let .Some(f) = got.pop() {
+        match f {
+          .Audio(sound) => {
+            var s = sound
+            self.decoded.sound(&mut s)
+            try ready.push(.Audio(s))
+          },
+          .Video(picture) => {
+            var v = picture
+            self.decoded.picture(&mut v, d.params())
+            self.rate.choose(inputUnit)
+            var sink: Pictures = { &mut ready }
+            try self.rate.picture(.Some(v), inputUnit, &mut sink)
+          },
+          // TODO(port): `process_subtitle` and `do_subtitle_out`.
+          .Subtitle(_) => { return .Err(.PatchWelcome) },
+        }
+      }
+    }
+    if let .None = p {
+      if (self.kind == MediaKind.Video) {
+        self.rate.choose(inputUnit)
+        var sink: Pictures = { &mut ready }
+        try self.rate.picture(.None, inputUnit, &mut sink)
+      }
+    }
+    const isEnd = match p { .Some(_) => false, .None => true, }
+    return self.encode(env, &mut ready, isEnd, m, isBitexact)
+  }
+}
+
+/// The format itself when the encoder has it, and else its first one.
+// TODO(port): the choice of the filter graph, `av_get_best_format`-like, between several.
+fn soundFormat(d: &EncoderDesc, f: SampleFormat) -> SampleFormat {
+  for (var i: usize = 0; i < d.sampleFormats.len; i++) if (d.sampleFormats[i] == f) return f
+  return d.sampleFormats.len == 0 ? f : d.sampleFormats[0]
+}
+
+/// The packets that all routes have for the muxer. It opens the output when every stream is known: `mux_check_init`.
+fn write(env: &Env, routes: &mut Vec<Route>, muxing: &mut Option<Muxing>, sets: &'static [ComponentSet], j: &Job, file: &Container, output: &mut dyn Output) -> Result<void, Error> {
+  const hasBegun = match muxing { .Some(_) => true, .None => false, }
+  if (!hasBegun) {
+    var to = Container.new(env.alloc)
+    var from = Vec<u32>.new(env.alloc.asAllocRef())
+    var names = Vec<&'static [u8]>.new(env.alloc.asAllocRef())
+    for (var i: usize = 0; i < routes.len(); i++) {
+      const r = &routes.asSlice()[i]
+      if let .Some(s) = &r.stream {
+        const name: &'static [u8] = match r.encoder { .Some(e) => e.name, .None => "", }
+        _ = try (to.streams.push(s.share()) |> Result.mapErr(noMemory))
+        _ = try (from.push(r.source) |> Result.mapErr(noMemory))
+        _ = try (names.push(name) |> Result.mapErr(noMemory))
+      } else return .Ok()
+    }
+    try copyMetadata(env.alloc, file, from.asSlice(), names.asSlice(), j.bitexact.muxer, &mut to)
+    var settings = MuxSettings.new()
+    settings.isBitexact = j.bitexact.muxer
+    var none = Dictionary.new()
+    var m = try Muxing.new(env, sets, j.muxer, to, settings, &mut none)
+    try m.begin(env, output)
+    *muxing = .Some(m)
+  }
+  if let .Some(m) = muxing {
+    for (var i: usize = 0; i < routes.len(); i++) {
+      const r = &mut routes.asMutSlice()[i]
+      const isCopied = match r.encoder { .Some(_) => false, .None => true, }
+      while let .Some(packet) = r.packets.pop() {
+        var p = packet
+        p.stream = @cast<u32>(i)
+        const s = &m.file.streams.asSlice()[i]
+        r.times.fix(&mut p, &s.params, r.unit, s.timeUnit, j.muxer.flags, isCopied)
+        try m.packet(env, output, p)
+      }
     }
   }
+  return .Ok()
 }
 
-/// Writes the first sound stream of `input` to `output`. `from` is the format of the input, when it is not to be found out.
-// TODO(port): more than one stream, pictures, and filters between decoder and encoder.
-pub fn transcode(
-  env: &Env, sets: &[ComponentSet], from: Option<&DemuxerDesc>, input: &mut dyn Input, output: &mut dyn Output, muxer: &MuxerDesc, target: Target
-) -> Result<Report, Error> {
-  var demuxer = match from {
-    .Some(f) => try f.open(env, input, 0),
-    .None => {
-      const found = try findFormat(env.alloc, sets, input)
-      try found.demuxer.open(env, input, found.start)
+/// `choose_encoder`: none for a copy.
+fn encoderFor(sets: &[ComponentSet], m: &MuxerDesc, t: Target, kind: MediaKind) -> Result<Option<&'static EncoderDesc>, Error> {
+  match t {
+    .Copy | .None => { return .Ok(.None) },
+    .Encoder(e) => {
+      if let .Some(i) = codecInfo(e.codec) { if (i.kind == kind) return .Ok(.Some(e)) }
+      return .Err(.InvalidArgument)
+    },
+    .Usual => {
+      const usual = kind == MediaKind.Video ? m.videoCodec : kind == MediaKind.Audio ? m.audioCodec : m.subtitleCodec
+      if let .Some(e) = findEncoder(sets, usual) { return .Ok(.Some(e)) }
+      return .Err(.NotFound)
     },
   }
-  var at: u32 = 0
-  while (at < demuxer.get().streams().len && demuxer.get().streams()[at].params.kind != MediaKind.Audio) at++
-  if (at == demuxer.get().streams().len) return .Err(.NotFound)
-  var s = demuxer.get().streams()[at].share()
-  guessLayout(&mut s)
-
-  const encoderDesc = match target {
-    .Copy => {
-      // Without the length of its frames the times of a codec would be wrong.
-      if (exactBitsPerSample(s.params.codec) == 0) return .Err(.PatchWelcome)
-      const streams: [1]Stream = { s.share() }
-      var m = try muxer.open(env.alloc, streams[..])
-      var to: ToMuxer = { env, &mut m, output, false }
-      // `ist_dts_update`: a packet without a time gets the one of the packet before it. TODO(port): plus its length, when the codec has frames.
-      var time: i64 = 0
-      while let .Some(packet) = try demuxer.get().next(env, input) {
-        var p = packet
-        if (p.stream != at) continue
-        p.stream = 0
-        if let .Some(t) = p.dts { time = t }
-        else {
-          p.dts = .Some(time)
-          p.pts = p.dts
-        }
-        try to.packet(p)
-      }
-      try to.end()
-      return .Ok({ 0, 0 })
-    },
-    .Encoder(e) => e,
-    .Usual => match findEncoder(sets, muxer.audioCodec) {
-      .Some(e) => e,
-      .None => { return .Err(.NotFound) },
-    },
-  }
-
-  var decoding = try Decoding.new(env, sets, &s)
-  var wanted = CodecParams.new(encoderDesc.codec)
-  wanted.sampleFormat = encoderDesc.sampleFormat
-  wanted.sampleRate = s.params.sampleRate
-  wanted.layout = s.params.layout
-  var encoder = try encoderDesc.open(env.alloc, &wanted)
-  const streams: [1]Stream = {
-    {
-      .params = encoder.get().params().share(), .timeUnit = { 1, @cast<i32>(wanted.sampleRate) }, .start = .None, .duration = .None
-    },
-  }
-  var m = try muxer.open(env.alloc, streams[..])
-  var packets: ToMuxer = { env, &mut m, output, false }
-  var frames: ToEncoder = { env, &mut encoder, encoderDesc.sampleFormat, &mut packets }
-  while let .Some(p) = try demuxer.get().next(env, input) {
-    if (p.stream == at) try decoding.packet(env, &p, &mut frames)
-  }
-  try decoding.drain(env, &mut frames)
-  try encoder.get().drain(env, &mut packets)
-  try packets.end()
-  return .Ok({ decoding.frames, decoding.errors })
 }
+
+/// `ost_add` with the decoder of `ist_use`.
+fn newRoute(env: &Env, sets: &'static [ComponentSet], j: &Job, file: &Demuxing, at: u32, t: Target) -> Result<Route, Error> {
+  const s = file.stream(at)
+  const kind = s.params.kind
+  const flags = file.desc.flags
+  const encoder = try encoderFor(sets, j.muxer, t, kind)
+  var r: Route = {
+    .source = at, .kind = kind, .encoder = encoder, .decoding = .None, .decoded = DecodedTimes.new(s, (flags & DEMUXER_NO_TIMES) != 0),
+    .rate = FrameRate.new(usualMethod(j.muxer, file.streamCount() == 1), guessRate(s)), .encoding = .None, .times = OutputTimes.new(), .stream = .None,
+    .packets = Fifo<Packet>.new(env.alloc), .unit = s.timeUnit,
+  }
+  if let .None = encoder {
+    r.copy(s)
+    return .Ok(r)
+  }
+  const desc = match findDecoder(sets, s.params.codec) { .Some(d) => d, .None => { return .Err(.NotFound) }, }
+  var known = s.params.share()
+  guessLayout(&mut known)
+  var settings = DecodeSettings.new()
+  settings.isBitexact = j.bitexact.decoder
+  settings.hasFrameThreads = env.jobs.workers() > 1
+  var none = Dictionary.new()
+  r.decoding = .Some(try Decoding.new(env, sets, desc, &known, s.timeUnit, settings, &mut none))
+  return .Ok(r)
+}
+
+/// Writes the best stream of each kind of `input` to `output`.
+// TODO(port): `-map`, and filters between decoder and encoder.
+pub fn transcode(env: &Env, sets: &'static [ComponentSet], j: &Job, input: &mut dyn Input, output: &mut dyn Output) -> Result<Report, Error> {
+  const found = match j.from {
+    .Some(d) => Found { d, 0 }, .None => try findFormat(env.alloc, sets, input, j.inputName),
+  }
+  var none = Dictionary.new()
+  var settings = DemuxSettings.new()
+  settings.isBitexact = j.bitexact.demuxer
+  var file = try Demuxing.new(env, sets, found.demuxer, input, found.start, j.inputName, settings, &mut none)
+  _ = try findStreamInfo(&mut file, env, input)
+
+  var routes = Vec<Route>.new(env.alloc.asAllocRef())
+  const c = chooseStreams(file.file.streams.asSlice(), j.muxer, sets)
+  const chosen: [3]Option<u32> = { c.picture, c.sound, c.text }
+  const targets: [3]Target = { j.picture, j.sound, j.text }
+  for (var i: u32 = 0; i < file.streamCount(); i++) {
+    var isRead = false
+    for (var k: usize = 0; k < 3; k++) if let .Some(at) = chosen[k] { isRead = isRead || at == i && !isOff(targets[k]) }
+    if (!isRead) file.setDiscard(i, Discard.All)
+  }
+  for (var k: usize = 0; k < 3; k++) {
+    if (isOff(targets[k])) continue
+    if let .Some(at) = chosen[k] {
+      _ = try (routes.push(try newRoute(env, sets, j, &file, at, targets[k])) |> Result.mapErr(noMemory))
+    }
+  }
+  // "Output file does not contain any stream".
+  if (routes.len() == 0) return .Err(.InvalidArgument)
+
+  const flags = found.demuxer.flags
+  const hasNoTimes = (flags & DEMUXER_NO_TIMES) != 0
+  var times = InputTimes.new(env.alloc, &file.file, (flags & DEMUXER_TIME_JUMPS) != 0)
+  var muxing: Option<Muxing> = .None
+  var report: Report = {}
+  while (true) {
+    var next: Option<Packet> = .None
+    match file.next(env, input) {
+      .Ok(p) => { next = p },
+      .Err(e) => {
+        if (e.isKind(.OutOfMemory)) return .Err(e)
+        report.failure = .Some(e)
+      },
+    }
+    var p = match next { .Some(x) => x, .None => { break }, }
+    const at = p.stream
+    const guess = try times.packet(&file.file, &mut p, .None)
+    for (var i: usize = 0; i < routes.len(); i++) {
+      const r = &mut routes.asMutSlice()[i]
+      if (r.source != at) continue
+      const unit = file.stream(at).timeUnit
+      if let .None = r.encoder {
+        if (r.times.copied(&mut p, unit, r.kind, guess)) try r.packets.push(p.share())
+      } else try r.decode(env, .Some(&p), hasNoTimes, j.muxer, j.bitexact.encoder, unit)
+    }
+    try write(env, &mut routes, &mut muxing, sets, j, &file.file, output)
+  }
+  for (var i: usize = 0; i < routes.len(); i++) {
+    const r = &mut routes.asMutSlice()[i]
+    if let .Some(_) = r.encoder {
+      try r.decode(env, .None, hasNoTimes, j.muxer, j.bitexact.encoder, file.stream(r.source).timeUnit)
+    }
+    if let .Some(d) = &r.decoding {
+      report.frames += d.frames
+      report.errors += d.errors
+      report.hasTooManyErrors = report.hasTooManyErrors || d.errors * 3 > (d.frames + d.errors) * 2
+    }
+  }
+  try write(env, &mut routes, &mut muxing, sets, j, &file.file, output)
+  if let .Some(m) = &mut muxing { try m.end(env, output) }
+  return .Ok(report)
+}
+
+fn isOff(t: Target) -> bool { return match t { .None => true, _ => false, } }

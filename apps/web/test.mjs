@@ -18,14 +18,14 @@ for (const path of process.argv.length > 2 ? process.argv.slice(2) : ['out/av.wa
     for (const [name, decoded, copied] of index) {
       const files = { in: source(file(name + '.wav')) }
       for (const [options, code, wanted] of [[[], decoded, name + '.decoded'], [['-c', 'copy'], copied, name + '.copied']]) {
-        const r = await m.run(['-i', 'in', ...options, '-f', 'framecrc', '-'], files)
+        const r = await m.run(['-i', 'in', ...options, '-bitexact', '-f', 'framecrc', '-'], files)
         assert.equal(r.code, Number(code), `${name}: ${r.log}`)
         assert.equal(r.text, text(wanted), name)
       }
     }
     // A written file has its sizes, and reads back the same.
     const { files } = await m.run(['-i', 'in', 'out.wav'], { in: source(file('s16_stereo.wav')) })
-    const again = await m.run(['-i', 'in', '-f', 'framecrc', '-'], { in: source(files['out.wav'].slice()) })
+    const again = await m.run(['-i', 'in', '-bitexact', '-f', 'framecrc', '-'], { in: source(files['out.wav'].slice()) })
     assert.equal(again.text, text('s16_stereo.decoded'))
     // The player, and a seek into the middle: 600 frames of stereo at 2 kHz.
     const bytes = file('s16_stereo.wav'), raw = new DataView(bytes.buffer, 44)
