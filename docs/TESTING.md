@@ -96,6 +96,63 @@ The packages were compared with the C functions again after names and types had 
 
 On wasm, both backends: the checksums of the tests of `av_hash` and `av_tx` (with `sin` and `cos` from JavaScript), ten groups of readers and writers of `av_bits`, and calls of `av_dsp` that were recorded natively gave the same.
 
+## Results of FFV1 and FLAC
+
+All were compared with the C functions in programs outside of this repository, on Direct `-O0` and `-O3` and on LLVM `-O3`. Damaged files have changed bytes, each seed others.
+
+| What | Compared, for each of the three | Different |
+| --- | --- | --- |
+| FFV1 decoder: 296 files with all formats, coders and versions 0 to 4 | each as it is and with 60 seeds of damage, 20 of them also with 4 threads | 2 seeds, where C uses a value that it never set |
+| FFV1 decoder: 154 files whose slices begin in the middle of a chroma sample | as they are, 25 seeds with 1 thread and with 4 | 0 |
+| FFV1 encoder: random formats, sizes, options, slices and content; extradata, packets, times, key frames | 5,677 with `-O0`, 21,990 on Direct, 21,994 on LLVM, 5,649 with 4 threads | 0 |
+| FLAC decoder: 57 files | as they are and with 150 seeds | 0 |
+| FLAC encoder | 6,000, 6,000 and 15,000 random inputs | 0 where C does not crash |
+| FLAC demuxer, 35 files with random reads and seeks | 600, 1,000 and 1,000 for each file | only seeks in a pipe, which C computes with a negative size |
+| FLAC muxer, comments, the filter `noise` | 14,000, 20,000 and 20,000 | 0 |
+
+- C reads memory that it did not set in damaged files with `remap`. It was compared with an allocator that fills memory with zeros.
+- About 1 of 100 random settings of the FFV1 encoder crash C, and as many are refused by the port only. `packages/codecs/ffv1/src/lib.silk` says which.
+- Wasm from Direct, without SIMD and from LLVM gave the checksums of the native program for these FFV1 and FLAC files with 6 seeds of damage and for 4,000 random inputs of the FFV1 encoder.
+- FATE has no case for FFV1 that runs yet: they need AVI and the filter `scale`. The encoder's packets are checked in `packages/codecs/ffv1/src/reference_test.silk` instead, with sums from `tools/reference/ffv1.c`.
+
+### Speed of decoding whole files
+
+Milliseconds of CPU time for each picture, one thread, the smallest of 9 runs in turn with the others. Machine: Xeon at 2.3 GHz with 4 cores that other programs used, too. C is the reference build without assembly, by gcc 13.3 `-O3` and by clang 18 `-O3`.
+FFV1 has version 3 with 4 slices and 1920x1080 pixels, except `small`, 854x480.
+
+| File | C, gcc | C, clang | LLVM | Direct | LLVM / gcc | LLVM / clang | Direct / gcc |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 8 bits, 4:2:0, Rice | 42.01 | 38.08 | 28.87 | 34.55 | 0.69 | 0.76 | 0.82 |
+| the same, range coder | 46.36 | 46.37 | 36.96 | 41.68 | 0.80 | 0.80 | 0.90 |
+| the same, large contexts | 49.59 | 49.05 | 42.03 | 46.99 | 0.85 | 0.86 | 0.95 |
+| 10 bits, 4:2:0, range coder | 60.15 | 56.20 | 52.80 | 55.54 | 0.88 | 0.94 | 0.92 |
+| RGB, Rice | 55.29 | 47.62 | 40.05 | 44.56 | 0.72 | 0.84 | 0.81 |
+| RGB, range coder | 76.87 | 77.15 | 64.47 | 70.02 | 0.84 | 0.84 | 0.91 |
+| small, 8 bits, Rice | 11.79 | 9.62 | 7.31 | 8.38 | 0.62 | 0.76 | 0.71 |
+
+The numbers of instructions are closer: LLVM needs 0.87 to 1.04 of those of gcc, Direct 1.00 to 1.15. For the first file a simulation counts 4.9 million wrong guesses of branches with gcc, 1.8 with clang, 1.3 with LLVM and 3.2 with Direct.
+FLAC needs 0.06 to 0.08 ms for a frame in all four, 0.82 to 0.88 of gcc on LLVM and 0.89 to 1.00 on Direct. That is near the resolution of the clock.
+
+Wasm in node 22, milliseconds for each picture:
+
+| File | Direct | Direct, no SIMD | LLVM | Direct wasm / Direct native |
+| --- | --- | --- | --- | --- |
+| 8 bits, 4:2:0, Rice | 50.79 | 50.95 | 58.27 | 1.47 |
+| the same, range coder | 69.78 | 71.39 | 75.09 | 1.67 |
+| 10 bits, 4:2:0, range coder | 83.26 | 84.30 | 87.72 | 1.50 |
+| RGB, Rice | 62.08 | 64.79 | 78.59 | 1.39 |
+| small, 8 bits, Rice | 11.49 | 11.80 | 12.88 | 1.37 |
+
+Slice threads, milliseconds of real time for each picture on LLVM. Other programs used the cores as well, so 4 threads can be faster than this:
+
+| File | 1 thread | 2 | 4 |
+| --- | --- | --- | --- |
+| 8 bits, 4:2:0, Rice | 29.7 | 14.8 | 9.8 |
+| 10 bits, 4:2:0, range coder | 51.5 | 26.9 | 18.9 |
+| small, 8 bits, Rice | 7.1 | 3.8 | 3.4 |
+
+In the small file the two slices of a row share a column of chroma, so only the rows run side by side. C lets its threads write there at the same time.
+
 ## FATE
 
 `make fate-list` of the reference build names 6,020 tests. `tests/fate/cases.json` has 1,670 of them as data: all commands, inputs and expected output, 1,613 for tier 1 and 57 for encoders. All 1,670 pass on the reference build through
