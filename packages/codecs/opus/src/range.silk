@@ -1,0 +1,324 @@
+/*
+ * Opus range coder
+ * Copyright (c) 2012 Andrew D'Addesio
+ * Copyright (c) 2013-2014 Mozilla Corporation
+ * Copyright (c) 2017 Rostislav Pehlivanov <atomnuker@gmail.com>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/opus/rc.c and rc.h (FFmpeg 9.1).
+//
+// The parts of CELT that a decoder and an encoder share call the same method for a value. An encoder writes what it is given, a decoder
+// takes no notice of that, and both return the value that is in the packet. The search of pulses of `RangeEncoder` is in search.silk.
+import av_bits { BigEndian, BitReader }
+import av_core { Error, log2, Padded }
+import std.math
+import tables { CELT_PVQ_U, CELT_PVQ_U_ROW }
+
+const TOP: u32 = 1u32 << 31
+const BOTTOM: u32 = TOP >> 8
+
+/// `OPUS_MAX_FRAME_SIZE`: the most bytes of a frame.
+pub const MOST_BYTES: usize = 1275
+
+/// `opus_ilog`: how many bits a number has.
+[[gnu::always_inline]]
+pub fn bitsOf(v: u32) -> u32 { return v == 0 ? 0 : log2(v) + 1 }
+
+/// `ff_sqrt`, rounded down.
+pub fn root(v: u32) -> u32 { return @cast<u32>(math.sqrt(@cast<f64>(v))) }
+
+pub interface Coder {
+  fn isEncoding(self: &Self) -> bool
+  /// `opus_rc_tell` and `opus_rc_tell_frac`: how many bits are used by now, and the same in eighths.
+  fn tell(self: &Self) -> i32
+  fn tellFine(self: &Self) -> u32
+  /// A value with the probabilities of `model`, whose first number is their sum.
+  fn cdf(self: &mut Self, v: u32, model: &[u16]) -> u32
+  /// One bit that is 1 once in 2^`bits` times.
+  fn log(self: &mut Self, v: u32, bits: u32) -> u32
+  /// One of `size` values with equal probabilities.
+  fn uint(self: &mut Self, v: u32, size: u32) -> u32
+  /// The same up to 2 `half`, where those to `half` are three times as likely as the rest.
+  fn step(self: &mut Self, v: u32, half: u32) -> u32
+  /// The same up to `most`, where the middle is the most likely.
+  fn triangle(self: &mut Self, v: u32, most: u32) -> u32
+  /// Bits as they are, from the end of the frame.
+  fn raw(self: &mut Self, v: u32, bits: u32) -> u32
+  /// A vector `y` of whole numbers with the sum `k` of absolute values: the one next to `x` for an encoder. Returns its square.
+  fn pulses(self: &mut Self, x: &[f32], y: &mut [i32], k: u32) -> f32
+}
+
+fn fine(total: u32, value: u32) -> u32 {
+  var count = log2(value) + 1
+  var range = value >> (count - 16)
+  for (var i = 0; i < 3; i++) {
+    range = range * range >> 15
+    const bit = range >> 16
+    count = count << 1 | bit
+    range >>= bit
+  }
+  return (total << 3) - count
+}
+
+/// The part of `OpusRangeCoder` for decoders. The raw bits of CELT come backwards from the end of `_rest`.
+pub struct RangeDecoder<'a> {
+  _bits: BitReader<'a, BigEndian>,
+  pub range: u32,
+  _value: u32,
+  _total: u32,
+  _rest: &'a [u8],
+  _cache: u32,
+  _cached: u32,
+}
+
+impl<'a> RangeDecoder<'a> {
+  /// `ff_opus_rc_dec_init`
+  pub fn new(data: Padded<'a>) -> Result<Self, Error> {
+    var r: RangeDecoder<'a> = {
+      ._bits = try BitReader<BigEndian>.new(data), .range = 128, ._value = 0, ._total = 9, ._rest = {}, ._cache = 0, ._cached = 0,
+    }
+    r._value = 127 - r._bits.read(7)
+    r.normalize()
+    return .Ok(r)
+  }
+  /// `ff_opus_rc_dec_raw_init`: the raw bits are at the end of `data`.
+  pub fn setRaw(self: &mut Self, data: &'a [u8]) {
+    self._rest = data
+    self._cache = 0
+    self._cached = 0
+  }
+  /// As if `bits` had been read in all.
+  pub fn skipTo(self: &mut Self, bits: i32) { self._total += @cast<u32>(bits - self.tell()) }
+
+  [[gnu::always_inline]]
+  fn normalize(self: &mut Self) {
+    while (self.range <= BOTTOM) {
+      self._value = (self._value << 8 | (self._bits.read(8) ^ 255)) & (TOP - 1)
+      self.range <<= 8
+      self._total += 8
+    }
+  }
+  [[gnu::always_inline]]
+  fn update(self: &mut Self, scale: u32, low: u32, high: u32, total: u32) {
+    self._value -= scale * (total - high)
+    self.range = low != 0 ? scale * (high - low) : self.range - scale * (total - high)
+    self.normalize()
+  }
+  /// Which part of `total` the value is in.
+  [[gnu::always_inline]]
+  fn place(self: &Self, scale: u32, total: u32) -> u32 {
+    const v = self._value / scale + 1
+    return total - (v < total ? v : total)
+  }
+  /// `ff_opus_rc_dec_cdf`
+  pub fn read(self: &mut Self, model: &[u16]) -> u32 {
+    const total: u32 = model[0]
+    const scale = self.range / total
+    const at = self.place(scale, total)
+    var k: usize = 1
+    while (model[k] <= at) k++
+    self.update(scale, k == 1 ? 0u32 : @cast<u32>(model[k - 1]), model[k], total)
+    return @cast<u32>(k - 1)
+  }
+  /// `ff_opus_rc_dec_laplace`: a number whose probability becomes less by `decay` with each step away from 0.
+  pub fn laplace(self: &mut Self, first: u32, decay: i32) -> i32 {
+    var symbol = first
+    var value: i32 = 0
+    var low: u32 = 0
+    const scale = self.range >> 15
+    const center = self.place(scale, 1 << 15)
+    if (center >= symbol) {
+      value++
+      low = symbol
+      symbol = 1 + ((32768 - 32 - symbol) * @cast<u32>(16384 - decay) >> 15)
+      while (symbol > 1 && center >= low + 2 * symbol) {
+        value++
+        symbol *= 2
+        low += symbol
+        symbol = ((symbol - 2) * @cast<u32>(decay) >> 15) + 1
+      }
+      if (symbol <= 1) {
+        const distance = (center - low) >> 1
+        value += @cast<i32>(distance)
+        low += 2 * distance
+      }
+      if (center < low + symbol) value = -value
+      else low += symbol
+    }
+    self.update(scale, low, low + symbol < 32768 ? low + symbol : 32768u32, 32768)
+    return value
+  }
+}
+
+/// `celt_cwrsi`: the vector with the number `index` of those with `y.len` whole numbers and the sum `pulses` of absolute values. Returns its
+/// square.
+fn vectorOf(index: u32, pulses: u32, y: &mut [i32]) -> u64 {
+  var i = index
+  var k: usize = pulses
+  var n = y.len
+  var at: usize = 0
+  var norm: u64 = 0
+  while (n > 2) {
+    var value: i32 = 0
+    if (k >= n) {
+      // Many pulses.
+      const row = CELT_PVQ_U[CELT_PVQ_U_ROW[n]..]
+      const isNegative = i >= row[k + 1]
+      if (isNegative) i -= row[k + 1]
+      const before = k
+      var p: u32 = 0
+      if (row[n] > i) {
+        k = n
+        do {
+          k--
+          p = CELT_PVQ_U[CELT_PVQ_U_ROW[k] + n]
+        } while (p > i)
+      } else {
+        p = row[k]
+        while (p > i) {
+          k--
+          p = row[k]
+        }
+      }
+      i -= p
+      value = @cast<i32>(before - k)
+      if (isNegative) value = -value
+    } else {
+      // Many dimensions.
+      var p = CELT_PVQ_U[CELT_PVQ_U_ROW[k] + n]
+      const q = CELT_PVQ_U[CELT_PVQ_U_ROW[k + 1] + n]
+      if (p <= i && i < q) i -= p
+      else {
+        const isNegative = i >= q
+        if (isNegative) i -= q
+        const before = k
+        do {
+          k--
+          p = CELT_PVQ_U[CELT_PVQ_U_ROW[k] + n]
+        } while (p > i)
+        i -= p
+        value = @cast<i32>(before - k)
+        if (isNegative) value = -value
+      }
+    }
+    norm += @cast<u64>(@cast<i64>(value) * value)
+    y[at] = value
+    at++
+    n--
+  }
+  const p = @cast<u32>(2 * k + 1)
+  const isNegative = i >= p
+  if (isNegative) i -= p
+  const before = k
+  k = @cast<usize>((i + 1) / 2)
+  if (k != 0) i -= @cast<u32>(2 * k - 1)
+  const value = @cast<i32>(before - k)
+  y[at] = isNegative ? -value : value
+  norm += @cast<u64>(@cast<i64>(value) * value)
+  const last = @cast<i32>(k)
+  y[at + 1] = i != 0 ? -last : last
+  return norm + @cast<u64>(@cast<i64>(last) * last)
+}
+
+/// `CELT_PVQ_U` and `CELT_PVQ_V`
+pub fn countBelow(n: u32, k: u32) -> u32 {
+  const low = n < k ? n : k
+  return CELT_PVQ_U[@cast<usize>(CELT_PVQ_U_ROW[low]) + (n < k ? k : n)]
+}
+pub fn countOf(n: u32, k: u32) -> u32 { return countBelow(n, k) + countBelow(n, k + 1) }
+
+impl<'a> Coder for RangeDecoder<'a> {
+  [[gnu::always_inline]]
+  fn isEncoding(self: &Self) -> bool { return false }
+  fn tell(self: &Self) -> i32 { return @cast<i32>(self._total - log2(self.range) - 1) }
+  fn tellFine(self: &Self) -> u32 { return fine(self._total, self.range) }
+  fn cdf(self: &mut Self, v: u32, model: &[u16]) -> u32 { return self.read(model) }
+  /// `ff_opus_rc_dec_log`
+  fn log(self: &mut Self, v: u32, bits: u32) -> u32 {
+    const scale = self.range >> bits
+    const isZero = self._value >= scale
+    if (isZero) {
+      self._value -= scale
+      self.range -= scale
+    } else self.range = scale
+    self.normalize()
+    return isZero ? 0 : 1
+  }
+  /// `ff_opus_rc_dec_uint`
+  fn uint(self: &mut Self, v: u32, size: u32) -> u32 {
+    const bits = bitsOf(size - 1)
+    const more = bits > 8 ? bits - 8 : 0u32
+    const total = ((size - 1) >> more) + 1
+    const scale = self.range / total
+    const k = self.place(scale, total)
+    self.update(scale, k, k + 1, total)
+    if (more == 0) return k
+    const all = k << more | self.raw(0, more)
+    return all < size - 1 ? all : size - 1
+  }
+  /// `ff_opus_rc_dec_uint_step`
+  fn step(self: &mut Self, v: u32, half: u32) -> u32 {
+    const likely = (half + 1) * 3
+    const total = likely + half
+    const scale = self.range / total
+    const at = self.place(scale, total)
+    if (at < likely) {
+      const k = at / 3
+      self.update(scale, 3 * k, 3 * (k + 1), total)
+      return k
+    }
+    self.update(scale, at, at + 1, total)
+    return at - (half + 1) * 2
+  }
+  /// `ff_opus_rc_dec_uint_tri`
+  fn triangle(self: &mut Self, v: u32, most: u32) -> u32 {
+    const half = (most >> 1) + 1
+    const total = half * half
+    const scale = self.range / total
+    const at = self.place(scale, total)
+    if (at < total >> 1) {
+      const k = (root(8 * at + 1) - 1) >> 1
+      const low = k * (k + 1) >> 1
+      self.update(scale, low, low + k + 1, total)
+      return k
+    }
+    const k = (2 * (most + 1) - root(8 * (total - at - 1) + 1)) >> 1
+    const low = total - ((most + 1 - k) * (most + 2 - k) >> 1)
+    self.update(scale, low, low + most + 1 - k, total)
+    return k
+  }
+  /// `ff_opus_rc_get_raw`
+  fn raw(self: &mut Self, v: u32, bits: u32) -> u32 {
+    while (self._rest.len != 0 && self._cached < bits) {
+      const last = self._rest.len - 1
+      self._cache |= @cast<u32>(self._rest[last]) << self._cached
+      self._cached += 8
+      self._rest = self._rest[..last]
+    }
+    const value = self._cache & ((1u32 << bits) - 1)
+    self._cache >>= bits
+    self._cached -= bits
+    self._total += bits
+    return value
+  }
+  /// `celt_decode_pulses`
+  fn pulses(self: &mut Self, x: &[f32], y: &mut [i32], k: u32) -> f32 {
+    return @cast<f32>(vectorOf(self.uint(0, countOf(@cast<u32>(y.len), k)), k, y))
+  }
+}

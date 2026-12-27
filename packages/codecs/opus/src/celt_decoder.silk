@@ -1,0 +1,439 @@
+/*
+ * Opus CELT decoder
+ * Copyright (c) 2012 Andrew D'Addesio
+ * Copyright (c) 2013-2014 Mozilla Corporation
+ * Copyright (c) 2016 Rostislav Pehlivanov <atomnuker@gmail.com>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/opus/dec_celt.c and dsp.c (FFmpeg 9.1).
+import av_core { Error, log2, noMemory }
+import av_dsp { floatDsp, VectorDsp }
+import av_tx { Transform }
+import bands { readBands }
+import celt { BANDS, Celt, COEFFICIENTS, LONG, MOST_FINE_BITS, newCelt, renormalize, SHORT, SILENCE }
+import range { Coder, RangeDecoder }
+import std.collections.vec { Vec }
+import std.math.single
+import std.mem.allocator { SyncAllocRef }
+import tables {
+  CELT_ALPHA_COEF, CELT_BETA_COEF, CELT_COARSE_ENERGY_DIST, CELT_MEAN_ENERGY, CELT_MODEL_TAPSET, CELT_POSTFILTER_TAPS, CELT_TF_SELECT,
+  CELT_WINDOW2, CELT_WINDOW_PADDED
+}
+
+const EPSILON: f32 = 1.1920928955078125e-7
+/// The first of `ff_opus_deemph_weights`.
+pub const EMPHASIS: f32 = 0.8500061035
+/// The least period of the filter for tones.
+pub const LEAST_PERIOD: i32 = 15
+/// Where new samples are in `History.samples`. The filter for tones looks back from there.
+const NOW: usize = 1024
+
+/// `ff_celt_window`
+pub fn celtWindow() -> &'static [f32] { return CELT_WINDOW_PADDED[8..][..SHORT] }
+
+/// The filter for tones: how far back it looks, and three factors.
+struct Pitch { period: i32, gains: [3]f32 }
+
+/// `CeltBlock`: what one channel keeps.
+owned struct History {
+  energy: [21]f32,
+  /// `prev_energy`
+  before: [2][21]f32,
+  samples: Vec<f32>,
+  next: Pitch,
+  now: Pitch,
+  old: Pitch,
+  emphasis: f32,
+}
+
+pub owned struct CeltDecoder {
+  frame: Celt,
+  channels: [2]History,
+  outputs: usize,
+  isFlushed: bool,
+  transforms: [4]Transform<f32>,
+  dsp: VectorDsp<f32>,
+}
+
+fn newHistory(a: SyncAllocRef) -> Result<History, Error> {
+  var samples = Vec<f32>.new(a.asAllocRef())
+  _ = try (samples.pushRepeated(0.0, 2048) |> Result.mapErr(noMemory))
+  return .Ok({
+    .energy = {}, .before = {}, .samples = samples, .next = {}, .now = {}, .old = {}, .emphasis = 0.0
+  })
+}
+
+/// `ff_celt_init`
+pub fn newCeltDecoder(a: SyncAllocRef, outputs: usize, invertsPhase: bool) -> Result<CeltDecoder, Error> {
+  const scale = -1.0 / 32768.0
+  var d: CeltDecoder = {
+    .frame = try newCelt(a, outputs, invertsPhase), .channels = { try newHistory(a), try newHistory(a) }, .outputs = outputs, .isFlushed = false,
+    .transforms = {
+      try Transform<f32>.new(a, .Mdct, true, 120, scale, 0), try Transform<f32>.new(a, .Mdct, true, 240, scale, 0),
+      try Transform<f32>.new(a, .Mdct, true, 480, scale, 0), try Transform<f32>.new(a, .Mdct, true, 960, scale, 0)
+    },
+    .dsp = floatDsp<f32>(),
+  }
+  d.flush()
+  return .Ok(d)
+}
+
+fn larger(a: f32, b: f32) -> f32 { return a > b ? a : b }
+fn smaller(a: f32, b: f32) -> f32 { return a > b ? b : a }
+
+/// `celt_postfilter_apply_transition`: from the filter before to the one of now, within a short block.
+fn crossFilters(data: &mut [f32], at: usize, old: &Pitch, now: &Pitch) {
+  if (now.gains[0] == 0.0f32 && old.gains[0] == 0.0f32) return
+  const t0 = at - @cast<usize>(old.period)
+  const t1 = at - @cast<usize>(now.period)
+  const g00: f64 = old.gains[0]
+  const g01: f64 = old.gains[1]
+  const g02: f64 = old.gains[2]
+  const g10 = now.gains[0]
+  const g11 = now.gains[1]
+  const g12 = now.gains[2]
+  var x1 = data[t1 + 1]
+  var x2 = data[t1]
+  var x3 = data[t1 - 1]
+  var x4 = data[t1 - 2]
+  for (var i: usize = 0; i < SHORT; i++) {
+    const w = CELT_WINDOW2[i]
+    const v = 1.0 - @cast<f64>(w)
+    const x0 = data[t1 + i + 2]
+    const p = t0 + i
+    const sum = v * g00 * @cast<f64>(data[p]) + v * g01 * @cast<f64>(data[p - 1] + data[p + 1]) + v * g02 * @cast<f64>(data[p - 2] + data[p + 2])
+    + @cast<f64>(w * g10 * x2) + @cast<f64>(w * g11 * (x1 + x3)) + @cast<f64>(w * g12 * (x0 + x4))
+    data[at + i] = @cast<f32>(@cast<f64>(data[at + i]) + sum)
+    x4 = x3
+    x3 = x2
+    x2 = x1
+    x1 = x0
+  }
+}
+
+/// `postfilter_c`
+fn filterTones(data: &mut [f32], at: usize, count: usize, f: &Pitch) {
+  const g0 = f.gains[0]
+  const g1 = f.gains[1]
+  const g2 = f.gains[2]
+  const from = at - @cast<usize>(f.period)
+  var x4 = data[from - 2]
+  var x3 = data[from - 1]
+  var x2 = data[from]
+  var x1 = data[from + 1]
+  for (var i: usize = 0; i < count; i++) {
+    const x0 = data[from + i + 2]
+    data[at + i] += g0 * x2 + g1 * (x1 + x3) + g2 * (x0 + x4)
+    x4 = x3
+    x3 = x2
+    x2 = x1
+    x1 = x0
+  }
+}
+
+impl History {
+  /// `celt_postfilter`, with the move of the samples that later ones need.
+  fn filter(self: &mut Self, count: usize) {
+    const data = self.samples.asMutSlice()
+    crossFilters(data, NOW, &self.old, &self.now)
+    self.old = self.now
+    self.now = self.next
+    if (count > SHORT) {
+      crossFilters(data, NOW + SHORT, &self.old, &self.now)
+      if (self.now.gains[0] > EPSILON && count > 2 * SHORT) filterTones(data, NOW + 2 * SHORT, count - 2 * SHORT, &self.now)
+      self.old = self.now
+    }
+    for (var i: usize = 0; i < NOW + SHORT / 2; i++) data[i] = data[count + i]
+  }
+
+  /// `celt_denormalize`
+  fn scale(self: &Self, f: &mut Celt, c: usize) {
+    for (var i = f.start; i < f.end; i++) {
+      const level = self.energy[i] + CELT_MEAN_ENERGY[i]
+      const at = COEFFICIENTS + c * LONG + f.first(i)
+      const count = f.count(i)
+      const norm = single.exp2(smaller(level, 32.0f32))
+      const band = f.memory.asMutSlice()[at..][..count]
+      for (var j: usize = 0; j < band.len; j++) band[j] *= norm
+    }
+  }
+
+  fn silence(self: &mut Self, from: usize, to: usize) {
+    for (var j = from; j < to; j++) {
+      self.before[0][j] = SILENCE
+      self.energy[j] = 0.0
+    }
+  }
+}
+
+/// `celt_decode_tf_changes`
+fn readChanges(f: &mut Celt, rc: &mut RangeDecoder) {
+  var bits: u32 = f.isTransient ? 2 : 4
+  var used = rc.tell()
+  var difference: u32 = 0
+  var isChanged: u32 = 0
+  const choice = f.size != 0 && used + @cast<i32>(bits) + 1 <= f.bits ? 1i32 : 0
+  for (var i = f.start; i < f.end; i++) {
+    if (used + @cast<i32>(bits) + choice <= f.bits) {
+      difference ^= rc.log(0, bits)
+      used = rc.tell()
+      isChanged |= difference
+    }
+    f.changes[i] = @cast<i32>(difference)
+    bits = f.isTransient ? 4 : 5
+  }
+  const sizes = CELT_TF_SELECT[f.size][f.isTransient ? 1 : 0]
+  const row = choice != 0 && sizes[0][isChanged] != sizes[1][isChanged] ? rc.log(0, 1) : 0
+  for (var i = f.start; i < f.end; i++) f.changes[i] = sizes[row][@cast<usize>(f.changes[i])]
+}
+
+impl CeltDecoder {
+  /// `ff_celt_flush`
+  pub fn flush(self: &mut Self) {
+    if (self.isFlushed) return
+    for (var c: usize = 0; c < 2; c++) {
+      const h = &mut self.channels[c]
+      for (var j: usize = 0; j < BANDS; j++) {
+        h.before[0][j] = SILENCE
+        h.before[1][j] = SILENCE
+      }
+      h.energy = {}
+      const s = h.samples.asMutSlice()
+      for (var i: usize = 0; i < s.len; i++) s[i] = 0.0
+      const none: [3]f32 = {}
+      h.next.gains = none
+      h.now.gains = none
+      h.old.gains = none
+      h.emphasis = 0.0
+    }
+    self.frame.seed = 0
+    self.isFlushed = true
+  }
+
+  /// `celt_decode_coarse_energy`: the levels of the bands, from those of the frame before and of the band below.
+  fn readLevels(self: &mut Self, rc: &mut RangeDecoder) {
+    const f = &self.frame
+    var alpha = CELT_ALPHA_COEF[f.size]
+    var beta = CELT_BETA_COEF[f.size]
+    var row: usize = 0
+    if (rc.tell() + 3 <= f.bits && rc.log(0, 3) != 0) {
+      alpha = 0.0
+      beta = 1.0f32 - 4915.0f32 / 32768.0f32
+      row = 1
+    }
+    const model = CELT_COARSE_ENERGY_DIST[f.size][row]
+    var below: [2]f32 = {}
+    for (var i: usize = 0; i < BANDS; i++) {
+      for (var j: usize = 0; j < f.channels; j++) {
+        const h = &mut self.channels[j]
+        if (i < f.start || i >= f.end) {
+          h.energy[i] = 0.0
+          continue
+        }
+        const left = f.bits - rc.tell()
+        var value: f32 = -1.0
+        if (left >= 15) value = @cast<f32>(rc.laplace(@cast<u32>(model[2 * i]) << 7, @cast<i32>(model[2 * i + 1]) << 6))
+        else if (left >= 2) {
+          const x = @cast<i32>(rc.read(CELT_MODEL_TAPSET[..]))
+          value = @cast<f32>((x >> 1) ^ -(x & 1))
+        } else if (left >= 1) value = -@cast<f32>(rc.log(0, 1))
+        h.energy[i] = larger(-9.0f32, h.energy[i]) * alpha + below[j] + value
+        below[j] += beta * value
+      }
+    }
+  }
+
+  /// `celt_decode_fine_energy`
+  fn readFineLevels(self: &mut Self, rc: &mut RangeDecoder) {
+    const f = &self.frame
+    for (var i = f.start; i < f.end; i++) {
+      const bits = f.fine[i]
+      if (bits == 0) continue
+      for (var j: usize = 0; j < f.channels; j++) {
+        const q = @cast<f32>(rc.raw(0, @cast<u32>(bits)))
+        self.channels[j].energy[i] += (q + 0.5f32) * @cast<f32>(1i32 << (14 - bits)) / 16384.0f32 - 0.5f32
+      }
+    }
+  }
+
+  /// `celt_decode_final_energy`: bits that are left make the levels finer.
+  fn readLastLevels(self: &mut Self, rc: &mut RangeDecoder) {
+    const f = &self.frame
+    const channels = @cast<i32>(f.channels)
+    var left = f.bits - rc.tell()
+    for (var priority: i32 = 0; priority < 2; priority++) {
+      for (var i = f.start; i < f.end && left >= channels; i++) {
+        if (f.priority[i] != priority || f.fine[i] >= MOST_FINE_BITS) continue
+        for (var j: usize = 0; j < f.channels; j++) {
+          const q = @cast<f32>(rc.raw(0, 1))
+          self.channels[j].energy[i] += (q - 0.5f32) * @cast<f32>(1i32 << (14 - f.fine[i] - 1)) / 16384.0f32
+          left--
+        }
+      }
+    }
+  }
+
+  /// `parse_postfilter`
+  fn readFilter(self: &mut Self, rc: &mut RangeDecoder, used: i32) -> i32 {
+    var gains: [3]f32 = {}
+    self.channels[0].next.gains = gains
+    self.channels[1].next.gains = gains
+    if (self.frame.start != 0 || used + 16 > self.frame.bits) return used
+    if (rc.log(0, 1) != 0) {
+      const octave = rc.uint(0, 6)
+      const period = @cast<i32>((16u32 << octave) + rc.raw(0, 4 + octave) - 1)
+      const gain: f32 = 0.09375f32 * @cast<f32>(rc.raw(0, 3) + 1)
+      const taps: usize = rc.tell() + 2 <= self.frame.bits ? rc.read(CELT_MODEL_TAPSET[..]) : 0
+      for (var i: usize = 0; i < 3; i++) gains[i] = gain * CELT_POSTFILTER_TAPS[taps][i]
+      const next: Pitch = { .period = period > LEAST_PERIOD ? period : LEAST_PERIOD, .gains = gains }
+      self.channels[0].next = next
+      self.channels[1].next = next
+    }
+    return rc.tell()
+  }
+
+  /// `process_anticollapse`: noise for short blocks that got no bits.
+  fn fillBlocks(self: &mut Self, c: usize) {
+    const f = &mut self.frame
+    const h = &self.channels[c]
+    for (var i = f.start; i < f.end; i++) {
+      const range = f.count(i) >> f.size
+      const depth = (1 + f.pulses[i]) / @cast<i32>(f.count(i))
+      const limit = single.exp2(@cast<f32>(-1.0 - @cast<f64>(0.125f32 * @cast<f32>(depth))))
+      const root = 1.0f32 / single.sqrt(@cast<f32>(@cast<u32>(f.count(i))))
+      var last = h.before[0][i]
+      var older = h.before[1][i]
+      if (f.channels == 1) {
+        last = larger(last, self.channels[1].before[0][i])
+        older = larger(older, self.channels[1].before[1][i])
+      }
+      const fall = larger(0.0f32, h.energy[i] - smaller(last, older))
+      var r = single.exp2(1.0f32 - fall)
+      if (f.size == 3) r = @cast<f32>(@cast<f64>(r) * 1.41421356237309504880)
+      r = smaller(limit, r) * root
+      const at = COEFFICIENTS + c * LONG + f.first(i)
+      var isChanged = false
+      for (var k: usize = 0; k < @cast<usize>(1) << f.size; k++) {
+        if ((f.masks[c][i] & 1u32 << @cast<u32>(k)) != 0) continue
+        for (var j: usize = 0; j < range; j++) {
+          const v = (f.random() & 0x8000) != 0 ? r : -r
+          f.memory.asMutSlice()[at + (j << f.size) + k] = v
+        }
+        isChanged = true
+      }
+      if (isChanged) {
+        const count = f.count(i)
+        renormalize(f.memory.asMutSlice()[at..][..count], 1.0)
+      }
+    }
+  }
+
+  /// `ff_celt_decode_frame`: `count` samples of each channel to a row of `out`, from the bands `start` to `end`. The raw bits of `rc` are
+  /// `size` bytes.
+  pub fn decode(self: &mut Self, rc: &mut RangeDecoder, size: usize, out: &mut [2][960]f32, channels: usize, count: usize, start: usize, end: usize) -> Result<void, Error> {
+    if (count < SHORT || count > LONG) return .Err(.InvalidData)
+    {
+      const f = &mut self.frame
+      f.channels = channels
+      f.start = start
+      f.end = end
+      f.bits = @cast<i32>(size * 8)
+      f.isTransient = false
+      f.size = log2(@cast<u32>(count / SHORT))
+      if (count != SHORT << f.size) return .Err(.InvalidData)
+      const all = f.memory.asMutSlice()[COEFFICIENTS..][..channels * LONG]
+      for (var i: usize = 0; i < all.len; i++) all[i] = 0.0
+      f.masks = {}
+    }
+    self.isFlushed = false
+
+    var used = rc.tell()
+    const isSilent = used >= self.frame.bits || used == 1 && rc.log(0, 15) != 0
+    if (isSilent) {
+      used = self.frame.bits
+      rc.skipTo(used)
+    }
+    used = self.readFilter(rc, used)
+    if (self.frame.size != 0 && used + 3 <= self.frame.bits) self.frame.isTransient = rc.log(0, 3) != 0
+    self.frame.blocks = self.frame.isTransient ? 1u32 << self.frame.size : 1
+    const block = count / self.frame.blocks
+    if (channels == 1) {
+      for (var i: usize = 0; i < BANDS; i++) self.channels[0].energy[i] = larger(self.channels[0].energy[i], self.channels[1].energy[i])
+    }
+
+    self.readLevels(rc)
+    readChanges(&mut self.frame, rc)
+    self.frame.allocate<RangeDecoder>(rc)
+    self.readFineLevels(rc)
+    readBands(&mut self.frame, rc)
+    const fills = self.frame.collapseBits != 0 && rc.raw(0, 1) != 0
+    self.readLastLevels(rc)
+    for (var c: usize = 0; c < channels; c++) {
+      if (fills) self.fillBlocks(c)
+      self.channels[c].scale(&mut self.frame, c)
+    }
+
+    const blocks = self.frame.blocks
+    const m = self.frame.memory.asMutSlice()[COEFFICIENTS..][..2 * LONG]
+    const mixes = self.outputs < channels
+    if (mixes) for (var i: usize = 0; i < count; i++) m[i] += m[LONG + i] * 1.0f32
+    else if (self.outputs > channels) for (var i: usize = 0; i < count; i++) m[LONG + i] = m[i]
+    if (isSilent) {
+      for (var i: usize = 0; i < m.len; i++) m[i] = 0.0
+      for (var c: usize = 0; c < 2; c++) for (var j: usize = 0; j < BANDS; j++) self.channels[c].energy[j] = SILENCE
+    }
+
+    const window = celtWindow()
+    const transform = &mut self.transforms[self.frame.isTransient ? 0u32 : self.frame.size]
+    for (var c: usize = 0; c < self.outputs; c++) {
+      const h = &mut self.channels[c]
+      const s = h.samples.asMutSlice()
+      for (var j: usize = 0; j < blocks; j++) {
+        const to = s[NOW + j * block..]
+        try transform.run(to[SHORT / 2..][..block], m[c * LONG + j..(c + 1) * LONG], blocks)
+        self.dsp.overlapInPlace(to[..SHORT], window)
+      }
+      if (mixes) for (var i: usize = 0; i < count; i++) s[NOW + i] *= 0.5f32
+      h.filter(count)
+      // `deemphasis_c`
+      var last = h.emphasis
+      const from = h.samples.asSlice()[NOW - count..][..count]
+      const to = out[c][..count]
+      for (var i: usize = 0; i < count; i++) {
+        last = from[i] + last * EMPHASIS
+        to[i] = last
+      }
+      const size = single.abs(last)
+      h.emphasis = size >= 0x1p-126f32 && size <= 0x1.fffffep127f32 ? last : 0.0f32
+    }
+
+    if (channels == 1) self.channels[1].energy = self.channels[0].energy
+    for (var c: usize = 0; c < 2; c++) {
+      const h = &mut self.channels[c]
+      if (!self.frame.isTransient) {
+        h.before[1] = h.before[0]
+        h.before[0] = h.energy
+      } else for (var j: usize = 0; j < BANDS; j++) h.before[0][j] = smaller(h.before[0][j], h.energy[j])
+      h.silence(0, start)
+      h.silence(end, BANDS)
+    }
+    self.frame.seed = rc.range
+    return .Ok()
+  }
+}

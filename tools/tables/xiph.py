@@ -32,7 +32,7 @@ def tables(file):
 
 def nest(body):
     """Lists in lists. A name, such as that of another table, stays a string."""
-    s = re.sub(r"(?<=[\d.])[fF]\b", "", body.replace("{", "[").replace("}", "]"))
+    s = re.sub(r"\b(?!0[xX])([\d.]+(?:[eE][-+]?\d+)?)[fF]\b", r"\1", body.replace("{", "[").replace("}", "]"))
     return eval(re.sub(r"(?<![\w.])([A-Za-z_]\w*)", r"'\1'", s))
 
 
@@ -85,3 +85,18 @@ write(
         table("CHANNEL_PLACES", "u8", nest(v["ff_vorbis_channel_layout_offsets"]), "`ff_vorbis_channel_layout_offsets`: which channel of the file one of FFmpeg is."),
     ],
 )
+
+O = "libavcodec/opus/tab.c"
+o = tables(O)
+kinds = {name: kind for kind, name in re.findall(r"const\s+(\w+),?\s+(\w+)\)?\s*\[", text(O))}
+parts = []
+for name, body in o.items():
+    if name in ("celt_pvq_u", "ff_celt_pvq_u_row", "ff_opus_deemph_weights"):
+        continue
+    kind = {"uint8_t": "u8", "int8_t": "i8", "uint16_t": "u16", "int16_t": "i16", "int": "i32", "float": "f32"}[kinds[name]]
+    parts.append(table(name.removeprefix("ff_").upper(), kind, nest(body), f"`{name}`"))
+parts.append(table("OPUS_FRAME_DURATION", "u16", nest(tables("libavcodec/opus/frame_duration_tab.c")["ff_opus_frame_duration"]), "`ff_opus_frame_duration`"))
+parts.append(table("CELT_PVQ_U", "u32", nest(re.sub(r"(?<=\d)[uU]\b", "", o["celt_pvq_u"])), "`celt_pvq_u`"))
+rows = [int(x or 0) for x in re.findall(r"celt_pvq_u(?:\s*\+\s*(\d+))?", o["ff_celt_pvq_u_row"])]
+parts.append(table("CELT_PVQ_U_ROW", "u16", rows, "`ff_celt_pvq_u_row`: where the rows of `CELT_PVQ_U` start."))
+write("opus/src/tables.silk", [O], parts)
