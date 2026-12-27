@@ -1,0 +1,378 @@
+/*
+ * FFV1 decoder
+ *
+ * Copyright (c) 2003-2012 Michael Niedermayer <michaelni@gmx.at>
+ * Copyright (c) 2003-2013 Michael Niedermayer <michaelni@gmx.at>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/ffv1.h, ffv1.c and ffv1dec.c (FFmpeg 9.1): decode_frame and what it calls.
+//! A picture: its header, its slices side by side, and the slices of the picture before in the place of damaged ones.
+import av_bits { MAX_OVERREAD, RangeDecoder }
+import av_core {
+  AnyDecoder, CodecParams, copyBytes, Decoder, DECODER_SKIP_FILLS_PARAMS, DecoderDesc, DecoderOpening, DecodeSettings, Env, Error, Executor, FieldOrder, forEachOf,
+  FramePool, FrameSink, isSome, noMemory, Packet, Padded, PixelFormat, pixelInfo, planeSizes, Sequential, SharedPlane, VideoFrame
+}
+import av_hash { crc, CrcId }
+import context { Rows }
+import header {
+  CODER_RANGE_CUSTOM, CODER_RICE, FRESH, Header, MAX_SLICES, readQuantTable, unsignedSymbol, USUAL_STATES
+}
+import line { RUN_BITS, Source }
+import planes { Canvas, decodeBayer, decodeRgb, decodeYuv, onlyMemory }
+import slice { areApart, bitsBehind, PictureHints, Slice }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { take }
+
+/// `AVDISCARD_ALL`.
+const SKIP_ALL: i8 = 48
+
+/// The rows of one thread.
+owned struct Scratch { narrow: Rows<i16>, wide: Rows<i32> }
+
+/// A slice of the picture that is being decoded: what `FFV1SliceContext` has only for one picture.
+struct Piece<'a> {
+  in: Source<'a>,
+  data: Padded<'a>,
+  isRice: bool,
+  isDamaged: bool,
+  /// There is nothing to decode, since the header is damaged or the contexts are not known.
+  isSkipped: bool,
+  hasFailed: bool,
+}
+
+/// `FFV1Context` of a decoder.
+owned struct Ffv1Decoder {
+  params: CodecParams,
+  skipFrame: i8,
+  header: Header,
+  slices: Vec<Slice>,
+  sliceCount: u32,
+  /// `slice_damaged`: slices whose contexts are wrong until the next key frame.
+  isBroken: Vec<bool>,
+  /// `key_frame_ok`.
+  hasKeyFrame: bool,
+  picture: Option<VideoFrame>,
+  pool: FramePool,
+  scratch: Vec<Scratch>,
+}
+
+/// `decode_init`.
+fn open(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  const h = try Header.new(o.alloc, o.params)
+  const a = o.alloc.asAllocRef()
+  var slices = Vec<Slice>.new(a)
+  for (var i = 0; i < h.slicesX * h.slicesY; i++) _ = try (slices.push(Slice.new(o.alloc, &h, i)) |> Result.mapErr(noMemory))
+  var d: Ffv1Decoder = {
+    .params = o.params.share(), .skipFrame = o.settings.skipFrame, .header = h, .slices = slices, .sliceCount = 0, .isBroken = Vec<bool>.new(a),
+    .hasKeyFrame = false, .picture = .None, .pool = FramePool.new(), .scratch = Vec<Scratch>.new(a),
+  }
+  d.params.bitsPerRawSample = @cast<u32>(d.header.bits)
+  return AnyDecoder.new<Ffv1Decoder>(o.alloc, d)
+}
+
+fn be24(b: &[u8], at: usize) -> usize {
+  return @cast<usize>(b[at]) << 16 | @cast<usize>(b[at + 1]) << 8 | b[at + 2]
+}
+
+impl Ffv1Decoder {
+  /// What follows the data of a slice: its size and a checksum.
+  fn trailer(self: &Self) -> usize { return self.header.hasChecksums ? 8 : 3 }
+
+  /// `read_header`.
+  fn readHeader(self: &mut Self, c: &mut RangeDecoder, data: &[u8]) -> Result<void, Error> {
+    const h = &mut self.header
+    var s = FRESH
+    try h.read(c, &mut s)
+    if (h.isBayer && h.fullVersion <= 0x40002) return .Err(.InvalidData)
+    // C would use contexts that do not exist.
+    if (h.colorSpace != 0 && h.planeCount < 2 + @cast<u32>(h.hasAlpha || h.isBayer)) return .Err(.InvalidData)
+    self.params.pixelFormat = h.format
+    self.params.bitsPerRawSample = @cast<u32>(h.bits)
+    var count: i32 = 0
+    if (h.version < 2) {
+      const t = try readQuantTable(c)
+      h.tables.clear()
+      _ = try (h.tables.push(t) |> Result.mapErr(noMemory))
+      count = @cast<i32>(self.slices.len())
+    } else if (h.version < 3) count = unsignedSymbol(c, &mut s)
+    else {
+      var end = c.end()
+      const trailer: usize = h.hasChecksums ? 8 : 3
+      while (count < MAX_SLICES && trailer < end) {
+        const size = be24(data, end - trailer)
+        if (size + trailer > end) break
+        end -= size + trailer
+        count++
+      }
+    }
+    if (count > MAX_SLICES || count <= 0 || count > self.slices.len()) return .Err(.InvalidData)
+    self.sliceCount = @cast<u32>(count)
+    self.isBroken.clear()
+    _ = try (self.isBroken.pushRepeated(false, @cast<usize>(count)) |> Result.mapErr(noMemory))
+    for (var i: usize = 0; i < count; i++) {
+      const one = &mut self.slices.asMutSlice()[i]
+      if (h.version == 2) try one.readPlace(h, c, &mut s)
+      for (var p: usize = 0; p < 4; p++) one.contexts[p].forget()
+      for (var p: usize = 0; p < h.planeCount; p++) {
+        if (h.version == 2) try one.readTable(h, p, c, &mut s)
+        else if (h.version < 2) try one.setTable(h, p, 0)
+      }
+    }
+    return .Ok()
+  }
+
+  /// `decode_header`. It returns whether this is a key frame.
+  fn begin(self: &mut Self, c: &mut RangeDecoder, data: &[u8]) -> Result<bool, Error> {
+    var state: u8 = 128
+    const isKey = c.read(&mut state) != 0
+    if (isKey) {
+      self.hasKeyFrame = false
+      try self.readHeader(c, data)
+      self.hasKeyFrame = true
+    } else if (!self.hasKeyFrame) return .Err(.InvalidData)
+    const width: usize = self.header.width
+    const height: usize = self.header.height
+    if (self.header.coder != CODER_RICE) {
+      if (data.len < width * height / 1024) return .Err(.InvalidData)
+    } else {
+      const parts = 1 + width / (1 << 23)
+      var left = width / parts
+      var i: usize = 0
+      while (left > 1usize << RUN_BITS[i]) {
+        left -= RUN_BITS[i]
+        i++
+      }
+      if (data.len < (height + i + 6) / 8 * parts) return .Err(.InvalidData)
+    }
+    return .Ok(isKey)
+  }
+
+  /// The first half of `decode_slices`: finds the slices, from the last one on.
+  fn findPieces<'a>(self: &mut Self, a: SyncAllocRef, c: &RangeDecoder<'a>, data: Padded<'a>) -> Result<Vec<Piece<'a>>, Error> {
+    const h = &self.header
+    const none = try bitsBehind(c, Padded.empty(), false)
+    var all = Vec<Piece>.new(a.asAllocRef())
+    const first: Piece = {
+      .in = { .range = *c, .bits = none }, .data = data, .isRice = h.coder == CODER_RICE, .isDamaged = false, .isSkipped = false, .hasFailed = false,
+    }
+    _ = try (all.pushRepeated(first, self.sliceCount) |> Result.mapErr(noMemory))
+    const bytes = data.bytes()
+    const trailer = self.trailer()
+    var end = bytes.len
+    for (var i: usize = self.sliceCount; i > 0;) {
+      i--
+      var size = end
+      if (i != 0 || h.version > 2) {
+        if (trailer > end) return .Err(.InvalidData)
+        size = be24(bytes, end - trailer) + trailer
+        if (size > end) return .Err(.InvalidData)
+      }
+      const from = i != 0 ? end - size : 0
+      end -= size
+      const p = &mut all.asMutSlice()[i]
+      const own = data.first(from + size).after(from)
+      if (h.hasChecksums && crc(CrcId.N32Ieee, h.checksum, own.bytes()) != h.checksum) p.isDamaged = true
+      p.data = own
+      if (i != 0) p.in.range = RangeDecoder.new(own, &USUAL_STATES)
+      else p.in.range.setEnd(size)
+    }
+    return .Ok(all)
+  }
+
+  /// The start of `decode_slice` for each slice, one after the other: what the headers say about the picture must not depend on threads.
+  fn readSlices(self: &mut Self, all: &mut [Piece], isKey: bool, hints: &mut PictureHints) -> Result<void, Error> {
+    const h = &self.header
+    for (var i: usize = 0; i < all.len; i++) {
+      const p = &mut all[i]
+      const s = &mut self.slices.asMutSlice()[i]
+      // As in C, a change of the mode counts only from the next picture on.
+      if (s.isPlain) p.isRice = false
+      if (self.isBroken.asSlice()[i]) p.isDamaged = true
+      s.factorB = 1
+      s.factorR = 1
+      if (h.coder == CODER_RANGE_CUSTOM) {
+        for (var k: usize = 1; k < 256; k++) {
+          p.in.range.states.one[k] = h.transitions[k]
+          p.in.range.states.zero[256 - k] = @cast<u8>(256 - h.transitions[k])
+        }
+      }
+      if (h.version > 2) {
+        if let .Err(e) = s.readHeader(h, &mut p.in.range, hints) {
+          if (e.isKind(.OutOfMemory)) return .Err(e)
+          s.vanish()
+          p.isDamaged = true
+          p.isSkipped = true
+          continue
+        }
+      }
+      if (!isKey && !s.resets && p.isDamaged) p.isSkipped = true
+    }
+    return .Ok()
+  }
+
+  /// `av_image_copy` of the slice from the picture before.
+  fn conceal(self: &Self, s: &Slice, to: &mut VideoFrame, from: &VideoFrame) {
+    const h = &self.header
+    if (to.format != from.format || s.width == 0 || s.height == 0) return
+    const info = match pixelInfo(to.format) { .Some(i) => i, .None => { return }, }
+    const sizes = match planeSizes(to.format, s.width, s.height) { .Ok(z) => z, .Err(_) => { return }, }
+    for (var i: u32 = 0; i < info.componentCount && i < 4; i++) {
+      const isChroma = i == 1 || i == 2
+      // As in C, `x` counts samples here, also for formats that have several of them side by side.
+      const x = @cast<usize>(isChroma ? s.x >> h.chromaShiftX : s.x) << (info.components[i].depth > 8 ? 1u32 : 0u32)
+      const y = isChroma ? s.y >> h.chromaShiftY : s.y
+      const size = sizes.rowBytes[i]
+      if (sizes.rows[i] == 0) continue
+      if let .Some(p) = to.planeMut<u8>(i) {
+        var plane = p
+        for (var k: u32 = 0; k < sizes.rows[i]; k++) copyBytes(plane.row(y + k)[x..][..size], from.row(i, y + k)[x..][..size])
+      }
+    }
+  }
+
+  /// `decode_slices`.
+  fn decodeSlices(self: &mut Self, env: &Env, c: &RangeDecoder, data: Padded, isKey: bool, f: &mut VideoFrame, last: &Option<VideoFrame>) -> Result<void, Error> {
+    var all = try self.findPieces(env.alloc, c, data)
+    var hints: PictureHints = { f.isInterlaced, f.isTopFieldFirst, f.sampleAspect }
+    try self.readSlices(all.asMutSlice(), isKey, &mut hints)
+    f.isInterlaced = hints.isInterlaced
+    f.isTopFieldFirst = hints.isTopFieldFirst
+    f.sampleAspect = hints.aspect
+    while (self.scratch.len() < env.jobs.workers()) {
+      _ = try (self.scratch.push({ Rows<i16>.new(env.alloc), Rows<i32>.new(env.alloc) }) |> Result.mapErr(noMemory))
+    }
+    const h = &self.header
+    if (h.colorSpace == 0 ? h.bits <= 8 : false) try self.run<u8>(env, all.asMutSlice(), isKey, f)
+    else if (h.bits <= 8 || h.bits == 32) try self.run<u32>(env, all.asMutSlice(), isKey, f)
+    else try self.run<u16>(env, all.asMutSlice(), isKey, f)
+    if let .Some(before) = last {
+      for (var i: usize = 0; i < all.len(); i++) {
+        if (!all.asSlice()[i].isDamaged) continue
+        self.conceal(&self.slices.asSlice()[i], f, before)
+        self.isBroken.asMutSlice()[i] = true
+      }
+    }
+    return .Ok()
+  }
+
+  fn run<P>(self: &mut Self, env: &Env, all: &mut [Piece], isKey: bool, f: &mut VideoFrame) -> Result<void, Error> {
+    const slices = self.slices.asMutSlice()[..all.len]
+    const inPlace: Sequential = {}
+    var jobs: &dyn Executor = &inPlace
+    if (areApart(&self.header, slices)) jobs = env.jobs
+    var planes = match f.planesMut<P>() { .Some(p) => p, .None => { return .Err(.InvalidData) }, }
+    const canvas: Canvas<P> = {
+      {
+        planes.take(0).intoShared(), planes.take(1).intoShared(), planes.take(2).intoShared(), planes.take(3).intoShared()
+      }
+    }
+    const w: Shared<P> = {
+      &self.header, &canvas, isKey, slices.ptr, all.ptr, self.scratch.asMutSlice().ptr
+    }
+    forEachOf(jobs, @cast<u32>(all.len), &w, decodeOne<P>)
+    for (var i: usize = 0; i < all.len; i++) if (all[i].hasFailed) return .Err(.OutOfMemory)
+    return .Ok()
+  }
+}
+
+/// What the threads of one picture share.
+struct Shared<'a, P> {
+  header: &'a Header, canvas: &'a Canvas<'a, P>, isKey: bool, slices: *Slice, pieces: *Piece<'a>, scratch: *Scratch
+}
+// SAFETY: a job takes only the slice and the piece with its own number, and the scratch of its thread.
+unsafe impl<'a, P> Sync for Shared<'a, P> {}
+
+fn decodeOne<P>(w: &Shared<P>, i: u32, worker: u32) {
+  // SAFETY: as above.
+  const s = unsafe { &mut w.slices[i] }
+  const p = unsafe { &mut w.pieces[i] }
+  const rows = unsafe { &mut w.scratch[worker] }
+  if (p.isSkipped) return
+  match decodePiece<P>(w.header, w.canvas, w.isKey, s, p, rows) {
+    .Ok(_) => {},
+    .Err(e) => {
+      p.hasFailed = e.isKind(.OutOfMemory)
+      p.isDamaged = true
+    },
+  }
+}
+
+/// `decode_slice`, behind its header.
+fn decodePiece<P>(h: &Header, to: &Canvas<P>, isKey: bool, s: &mut Slice, p: &mut Piece, rows: &mut Scratch) -> Result<void, Error> {
+  // C has no contexts for the range coder here, or no reader of bits.
+  if (h.coder == CODER_RICE && !p.isRice && !s.isPlain) return .Err(.InvalidData)
+  if (isKey || s.resets) for (var i: usize = 0; i < h.planeCount; i++) s.contexts[i].reset(h)
+  if (s.remap != 0) try s.readRemap(h, &mut p.in.range)
+  var state: u8 = 129
+  if (p.isRice) {
+    if (h.fullVersion >= 0x30002) _ = p.in.range.read(&mut state)
+    p.in.bits = try bitsBehind(&p.in.range, p.data, h.version > 2 || s.x == 0 && s.y == 0)
+  }
+  // Damage of samples leaves the rest of the plane as it was, and only the end of the data tells. That is so in C, too.
+  static if (Type.same<P, u8>()) { try decodeYuv<P>(h, s, &mut p.in, &mut rows.narrow, to, p.isRice) }
+  else {
+    static if (Type.same<P, u16>()) {
+      if (h.colorSpace == 0) try decodeYuv<P>(h, s, &mut p.in, &mut rows.narrow, to, p.isRice)
+      if (h.isBayer) try onlyMemory(decodeBayer<P>(h, s, &mut p.in, &mut rows.wide, to, p.isRice))
+    }
+    if (h.colorSpace == 1 && h.isWide) try onlyMemory(decodeRgb<i32, P>(h, s, &mut p.in, &mut rows.wide, to, p.isRice))
+    if (h.colorSpace == 1 && !h.isWide) try onlyMemory(decodeRgb<i16, P>(h, s, &mut p.in, &mut rows.narrow, to, p.isRice))
+  }
+  if (!p.isRice && h.version > 2) {
+    state = 129
+    _ = p.in.range.read(&mut state)
+    if (p.in.range.end() != p.in.range.position() + (h.hasChecksums ? 7 : 2)) p.isDamaged = true
+  }
+  return .Ok()
+}
+
+impl Decoder for Ffv1Decoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+
+  /// `decode_frame`.
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    // After a header that is damaged there is no picture before the next one.
+    const last = take(&mut self.picture)
+    var c = RangeDecoder.new(data, &USUAL_STATES)
+    const isKey = try self.begin(&mut c, data.bytes())
+    if (self.skipFrame >= SKIP_ALL) return .Ok(data.len())
+    const h = &self.header
+    var f = try self.pool.get(env.alloc, h.format, h.width, h.height)
+    f.kind = .I
+    f.isKey = isKey
+    const order = @cast<u8>(self.params.fieldOrder)
+    if (h.version < 3 && order > @cast<u8>(FieldOrder.Progressive)) {
+      f.isInterlaced = true
+      f.isTopFieldFirst = self.params.fieldOrder == FieldOrder.TopTop || self.params.fieldOrder == FieldOrder.TopBottom
+    }
+    const r = self.decodeSlices(env, &c, data, isKey, &mut f, &last)
+    self.picture = .Some(f.share())
+    try r
+    try out.frame(.Video(f))
+    return .Ok(data.len())
+  }
+
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn flush(self: &mut Self) {}
+}
+
+pub const FFV1_DECODER: DecoderDesc = {
+  .name = "ffv1", .codec = .Ffv1, .license = 0, .flags = DECODER_SKIP_FILLS_PARAMS, .options = {}, .filters = "", .open = open,
+}

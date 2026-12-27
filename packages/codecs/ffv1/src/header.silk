@@ -1,0 +1,353 @@
+/*
+ * FFV1 codec for libavcodec
+ *
+ * Copyright (c) 2003-2012 Michael Niedermayer <michaelni@gmx.at>
+ * Copyright (c) 2003-2013 Michael Niedermayer <michaelni@gmx.at>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/ffv1.h, ffv1.c and ffv1_parse.c (FFmpeg 9.1).
+//! What the decoder, the encoder and the parser share: numbers of the range coder, the headers, and where slices are.
+import av_bits { RangeDecoder, RangeReader, RangeStates, rangeStates }
+import av_core { CodecParams, Error, noMemory, Padded, PixelFormat }
+import av_hash { crc, CrcId }
+import std.collections.vec { Vec }
+import std.encoding.endian { readU32Be }
+import std.mem.allocator { SyncAllocRef }
+
+pub const MAX_PLANES: usize = 4
+pub const CONTEXT_SIZE: usize = 32
+const MAX_QUANT_TABLES: i32 = 8
+pub const MAX_SLICES: i32 = 1024
+
+// `ac`. Every other number is a range coder with the usual tables, too.
+pub const CODER_RICE: i32 = 0
+pub const CODER_RANGE: i32 = 1
+pub const CODER_RANGE_CUSTOM: i32 = 2
+
+/// `ff_build_rac_states(c, 0.05 * (1LL << 32), 256 - 8)`.
+pub const USUAL_STATES: RangeStates = rangeStates(214748364, 248)
+
+/// The states of the bits of a number. TODO(silk array_element): a list of plain arrays does not compile.
+[[zeroable]]
+pub struct SymbolStates { pub at: [CONTEXT_SIZE]u8 }
+const fn freshStates() -> SymbolStates {
+  var s: SymbolStates = {}
+  for (var i: usize = 0; i < CONTEXT_SIZE; i++) s.at[i] = 128
+  return s
+}
+pub const FRESH: SymbolStates = freshStates()
+
+/// What `readSymbol` gives for a number with more than 32 bits. It is the number of C, where not every caller looks for it.
+pub const BAD_SYMBOL: i32 = -0x41444E49
+
+/// `get_symbol_inline`.
+[[gnu::always_inline]]
+pub fn readSymbol(r: &mut RangeReader, t: &RangeStates, s: &mut SymbolStates, isSigned: bool) -> i32 {
+  if (r.read(t, &mut s.at[0]) != 0) return 0
+  var e: usize = 0
+  while (r.read(t, &mut s.at[1 + (e < 9 ? e : 9)]) != 0) {
+    e++
+    if (e > 31) return BAD_SYMBOL
+  }
+  var a: u32 = 1
+  for (var i = e; i > 0;) {
+    i--
+    a = a + a + r.read(t, &mut s.at[22 + (i < 9 ? i : 9)])
+  }
+  if (isSigned && r.read(t, &mut s.at[11 + (e < 10 ? e : 10)]) != 0) a = 0 - a
+  return @cast<i32>(a)
+}
+
+/// The same outside of loops: `ff_ffv1_get_symbol`.
+pub fn unsignedSymbol(c: &mut RangeDecoder, s: &mut SymbolStates) -> i32 { return readSymbol(&mut c.reader, &c.states, s, false) }
+pub fn signedSymbol(c: &mut RangeDecoder, s: &mut SymbolStates) -> i32 { return readSymbol(&mut c.reader, &c.states, s, true) }
+
+/// `quant_tables` and `context_count`: what the differences between the samples around a sample say about it.
+pub struct QuantTable { pub levels: [5][256]i16, pub count: u32 }
+
+/// `read_quant_table`. It returns the number of levels.
+fn readLevels(c: &mut RangeDecoder, out: &mut [256]i16, scale: i32) -> Result<i32, Error> {
+  var state = FRESH
+  var i: u32 = 0
+  var v: i32 = 0
+  for (; i < 128; v++) {
+    const len = @cast<u32>(unsignedSymbol(c, &mut state)) + 1
+    if (len > 128 - i || len == 0) return .Err(.InvalidData)
+    for (var k: u32 = 0; k < len; k++) out[i + k] = @cast<i16>(scale * v)
+    i += len
+  }
+  for (i = 1; i < 128; i++) out[256 - i] = -out[i]
+  out[128] = -out[127]
+  return .Ok(2 * v - 1)
+}
+
+/// `ff_ffv1_read_quant_tables`.
+pub fn readQuantTable(c: &mut RangeDecoder) -> Result<QuantTable, Error> {
+  var t: QuantTable = { {}, 0 }
+  var count: i32 = 1
+  for (var i: usize = 0; i < 5; i++) {
+    count *= try readLevels(c, &mut t.levels[i], count)
+    if (@cast<u32>(count) > 32768) return .Err(.InvalidData)
+  }
+  t.count = @cast<u32>(count + 1) / 2
+  return .Ok(t)
+}
+
+/// The part of `FFV1Context` that comes from the headers. The numbers are as they are in the file, so most of them can be anything.
+pub owned struct Header {
+  pub version: i32,
+  /// `combined_version`: the version, and the micro version in the lowest 16 bits.
+  pub fullVersion: i32,
+  /// The size of a picture, from the container.
+  pub width: u32,
+  pub height: u32,
+  /// `ac`.
+  pub coder: i32,
+  pub transitions: [256]u8,
+  pub colorSpace: i32,
+  /// `avctx->bits_per_raw_sample`. Version 0 has it from the container.
+  pub bits: i32,
+  pub hasChroma: bool,
+  pub hasAlpha: bool,
+  pub isBayer: bool,
+  pub chromaShiftX: u32,
+  pub chromaShiftY: u32,
+  /// `plane_count`: how many sets of contexts there are, not of planes. 0 until a header was read.
+  pub planeCount: u32,
+  pub slicesX: i32,
+  pub slicesY: i32,
+  pub tables: Vec<QuantTable>,
+  /// `initial_states`, for each table. An empty one is `FRESH` for all.
+  pub starts: Vec<Vec<SymbolStates>>,
+  /// `ec`, and the number that the checksum of a sound slice gives.
+  pub hasChecksums: bool,
+  pub checksum: u32,
+  pub isIntra: bool,
+  /// `flt`.
+  pub isFloat: bool,
+  pub format: PixelFormat,
+  /// `packed_at_lsb`: 9 to 15 bits are the lower ones of a sample.
+  pub isLow: bool,
+  /// `use32bit`: differences do not fit into 16 bits.
+  pub isWide: bool,
+}
+
+/// The formats of YUV with more than 8 bits.
+struct DeepFormats { bits: i32, hasAlpha: bool, at444: PixelFormat, at422: PixelFormat, at420: PixelFormat }
+const DEEP: [9]DeepFormats = {
+  { 9, false, .Yuv444p9le, .Yuv422p9le, .Yuv420p9le }, { 10, false, .Yuv444p10le, .Yuv422p10le, .Yuv420p10le },
+  { 12, false, .Yuv444p12le, .Yuv422p12le, .Yuv420p12le }, { 14, false, .Yuv444p14le, .Yuv422p14le, .Yuv420p14le },
+  { 16, false, .Yuv444p16le, .Yuv422p16le, .Yuv420p16le }, { 9, true, .Yuva444p9le, .Yuva422p9le, .Yuva420p9le },
+  { 10, true, .Yuva444p10le, .Yuva422p10le, .Yuva420p10le }, { 12, true, .Yuva444p12le, .Yuva422p12le, .None },
+  { 16, true, .Yuva444p16le, .Yuva422p16le, .Yuva420p16le },
+}
+
+impl Header {
+  /// `ff_ffv1_common_init` and `ff_ffv1_read_extra_header`.
+  pub fn new(a: SyncAllocRef, p: &CodecParams) -> Result<Self, Error> {
+    if (p.width == 0 || p.height == 0 || p.width > 0x7FFFFFFF || p.height > 0x7FFFFFFF) return .Err(.InvalidData)
+    var h: Self = {
+      .version = 0, .fullVersion = 0, .width = p.width, .height = p.height, .coder = 0, .transitions = {}, .colorSpace = 0,
+      .bits = @cast<i32>(p.bitsPerRawSample), .hasChroma = false, .hasAlpha = false, .isBayer = false, .chromaShiftX = 0, .chromaShiftY = 0,
+      .planeCount = 0, .slicesX = 1, .slicesY = 1, .tables = Vec<QuantTable>.new(a.asAllocRef()), .starts = Vec<Vec<SymbolStates>>.new(a.asAllocRef()),
+      .hasChecksums = false, .checksum = 0, .isIntra = false, .isFloat = false, .format = .Yuv420p, .isLow = false, .isWide = false,
+    }
+    const extra = p.extra()
+    if (extra.len() != 0) try h.readGlobal(a, extra)
+    return .Ok(h)
+  }
+
+  fn readTransitions(self: &mut Self, c: &mut RangeDecoder, s: &mut SymbolStates, isChecked: bool) -> Result<void, Error> {
+    for (var i: usize = 1; i < 256; i++) {
+      if (self.coder != CODER_RANGE_CUSTOM) {
+        self.transitions[i] = USUAL_STATES.one[i]
+        continue
+      }
+      const next = signedSymbol(c, s) + c.states.one[i]
+      if (isChecked && (next < 1 || next > 255)) return .Err(.InvalidData)
+      self.transitions[i] = @cast<u8>(next)
+    }
+    return .Ok()
+  }
+
+  /// `ff_ffv1_read_extra_header`, of version 2 and later.
+  fn readGlobal(self: &mut Self, a: SyncAllocRef, extra: Padded) -> Result<void, Error> {
+    var c = RangeDecoder.new(extra, &USUAL_STATES)
+    var s = FRESH
+    self.version = unsignedSymbol(&mut c, &mut s)
+    if (self.version < 2) return .Err(.InvalidData)
+    if (self.version > 4) return .Err(.PatchWelcome)
+    self.fullVersion = self.version << 16
+    if (self.version > 2) {
+      // The checksum. With less than 4 bytes C goes on in front of the data; here nothing is left.
+      c.setEnd(c.end() < 4 ? 0 : c.end() - 4)
+      const micro = unsignedSymbol(&mut c, &mut s)
+      if (micro < 0 || micro > 65535) return .Err(.InvalidData)
+      self.fullVersion += micro
+    }
+    self.coder = unsignedSymbol(&mut c, &mut s)
+    try self.readTransitions(&mut c, &mut s, false)
+    self.colorSpace = unsignedSymbol(&mut c, &mut s)
+    self.bits = unsignedSymbol(&mut c, &mut s)
+    self.hasChroma = c.read(&mut s.at[0]) != 0
+    self.chromaShiftX = @cast<u32>(unsignedSymbol(&mut c, &mut s))
+    self.chromaShiftY = @cast<u32>(unsignedSymbol(&mut c, &mut s))
+    self.hasAlpha = c.read(&mut s.at[0]) != 0
+    self.isBayer = self.colorSpace == 2
+    if (self.isBayer && unsignedSymbol(&mut c, &mut s) != 0) return .Err(.PatchWelcome)
+    self.planeCount = 1 + @cast<u32>(self.hasChroma || self.version < 4) + @cast<u32>(self.hasAlpha) + @cast<u32>(self.isBayer)
+    self.slicesX = 1 + unsignedSymbol(&mut c, &mut s)
+    self.slicesY = 1 + unsignedSymbol(&mut c, &mut s)
+    if (self.chromaShiftX > 4 || self.chromaShiftY > 4) return .Err(.InvalidData)
+    if (@cast<u32>(self.slicesX) > self.width || self.slicesX == 0 || @cast<u32>(self.slicesY) > self.height || self.slicesY == 0) return .Err(.InvalidData)
+    if (self.slicesX > MAX_SLICES / self.slicesY) return .Err(.PatchWelcome)
+
+    const count = unsignedSymbol(&mut c, &mut s)
+    if (count <= 0 || count > MAX_QUANT_TABLES) return .Err(.InvalidData)
+    for (var i = 0; i < count; i++) _ = try (self.tables.push(try readQuantTable(&mut c)) |> Result.mapErr(noMemory))
+    var deep: [CONTEXT_SIZE]SymbolStates = {}
+    for (var k: usize = 0; k < CONTEXT_SIZE; k++) deep[k] = FRESH
+    for (var i: usize = 0; i < count; i++) {
+      var starts = Vec<SymbolStates>.new(a.asAllocRef())
+      if (c.read(&mut s.at[0]) != 0) {
+        var last = FRESH
+        for (var j: u32 = 0; j < self.tables.asSlice()[i].count; j++) {
+          for (var k: usize = 0; k < CONTEXT_SIZE; k++) last.at[k] = @cast<u8>(last.at[k] + signedSymbol(&mut c, &mut deep[k]))
+          _ = try (starts.push(last) |> Result.mapErr(noMemory))
+        }
+      }
+      _ = try (self.starts.push(starts) |> Result.mapErr(noMemory))
+    }
+    if (self.version > 2) {
+      const ec = unsignedSymbol(&mut c, &mut s)
+      self.hasChecksums = ec != 0
+      if (ec >= 2) self.checksum = 0x7A8C4079
+      if (self.fullVersion >= 0x30003) self.isIntra = unsignedSymbol(&mut c, &mut s) != 0
+      if (self.fullVersion >= 0x40004) self.isFloat = unsignedSymbol(&mut c, &mut s) != 0
+      if (crc(CrcId.N32Ieee, self.checksum, extra.bytes()) != self.checksum || extra.len() < 4) return .Err(.InvalidData)
+    }
+    return .Ok()
+  }
+
+  /// `ff_ffv1_parse_header`: what follows the first bit of a key frame.
+  pub fn read(self: &mut Self, c: &mut RangeDecoder, s: &mut SymbolStates) -> Result<void, Error> {
+    if (self.version < 2) {
+      const version = @cast<u32>(unsignedSymbol(c, s))
+      if (version >= 2) return .Err(.InvalidData)
+      self.version = @cast<i32>(version)
+      self.coder = unsignedSymbol(c, s)
+      try self.readTransitions(c, s, true)
+      const colorSpace = unsignedSymbol(c, s)
+      const bits = version > 0 ? unsignedSymbol(c, s) : self.bits
+      const hasChroma = c.read(&mut s.at[0]) != 0
+      const shiftX = @cast<u32>(unsignedSymbol(c, s))
+      const shiftY = @cast<u32>(unsignedSymbol(c, s))
+      const hasAlpha = c.read(&mut s.at[0]) != 0
+      if (self.planeCount != 0 && (colorSpace != self.colorSpace || bits != self.bits || hasChroma != self.hasChroma || shiftX != self.chromaShiftX ||
+        shiftY != self.chromaShiftY || hasAlpha != self.hasAlpha)) return .Err(.InvalidData)
+      if (shiftX > 4 || shiftY > 4) return .Err(.InvalidData)
+      self.colorSpace = colorSpace
+      self.bits = bits
+      self.hasChroma = hasChroma
+      self.chromaShiftX = shiftX
+      self.chromaShiftY = shiftY
+      self.hasAlpha = hasAlpha
+      self.planeCount = 2 + @cast<u32>(hasAlpha)
+    }
+    // `ENOSYS`, which is not `PatchWelcome` in C.
+    const unknown = Error.Io(38)
+    if (self.colorSpace < 0 || self.colorSpace > 2 || self.colorSpace == 1 && (self.chromaShiftX != 0 || self.chromaShiftY != 0)) return .Err(unknown)
+    if (self.colorSpace == 0) {
+      const isUsual = self.bits == 9 || self.bits == 10 || self.bits == 12 || self.bits == 14 || self.bits == 16
+      if (isUsual && (self.hasChroma || !self.hasAlpha)) self.isLow = true
+      if (!self.hasChroma && (self.hasAlpha ? !(self.bits <= 8 && !self.isFloat || self.bits == 16 && self.isFloat) : self.bits > 16)) return .Err(unknown)
+    } else if (self.bits == 16 || self.bits == 32 && self.colorSpace == 1) self.isWide = true
+    const f = self.formatOf()
+    if (f != PixelFormat.None) self.format = f
+    if (self.format == PixelFormat.None) return .Err(unknown)
+    return .Ok()
+  }
+
+  /// `.None` for what C leaves as it was.
+  fn formatOf(self: &Self) -> PixelFormat {
+    const b = self.bits
+    if (self.colorSpace == 2) return b == 16 ? .BayerRggb16le : .None
+    if (self.colorSpace == 1) {
+      if (b <= 8) return self.hasAlpha ? .Bgra : .Bgr0
+      return match b {
+        9 => self.hasAlpha ? .None : .Gbrp9le,
+        10 => self.hasAlpha ? .Gbrap10le : .Gbrp10le,
+        12 => self.hasAlpha ? .Gbrap12le : .Gbrp12le,
+        14 => self.hasAlpha ? .Gbrap14le : .Gbrp14le,
+        16 => self.isFloat ? (self.hasAlpha ? .Gbrapf16le : .Gbrpf16le) : self.hasAlpha ? .Gbrap16le : .Gbrp16le,
+        32 => !self.isFloat ? .None : self.hasAlpha ? .Gbrapf32le : .Gbrpf32le,
+        _ => .None,
+      }
+    }
+    if (!self.hasChroma && self.hasAlpha) return b <= 8 ? .Ya8 : .Yaf16le
+    if (!self.hasChroma) {
+      return b <= 8 ? .Gray : match b {
+        9 => .Gray9le,
+        10 => .Gray10le,
+        12 => .Gray12le,
+        14 => .Gray14le,
+        _ => b == 16 && self.isFloat ? .Grayf16le : .Gray16le,
+      }
+    }
+    const shape = 16 * self.chromaShiftX + self.chromaShiftY
+    if (b <= 8) {
+      if (self.hasAlpha) return match shape { 0 => .Yuva444p, 0x10 => .Yuva422p, 0x11 => .Yuva420p, _ => .None, }
+      return match shape {
+        0 => .Yuv444p,
+        1 => .Yuv440p,
+        0x10 => .Yuv422p,
+        0x11 => .Yuv420p,
+        0x20 => .Yuv411p,
+        0x22 => .Yuv410p,
+        _ => .None,
+      }
+    }
+    if (shape == 1) return self.hasAlpha ? .None : b == 10 ? .Yuv440p10le : b == 12 ? .Yuv440p12le : .None
+    for (var i: usize = 0; i < DEEP[..].len; i++) {
+      const d = &DEEP[i]
+      if (d.bits != b || d.hasAlpha != self.hasAlpha) continue
+      return shape == 0 ? d.at444 : shape == 0x10 ? d.at422 : shape == 0x11 ? d.at420 : .None
+    }
+    return .None
+  }
+
+  /// `ff_slice_coord`, for a width or a height: where slice `i` of `count` starts.
+  pub fn sliceStart(self: &Self, size: u32, i: i32, count: i32, chromaShift: u32) -> i32 {
+    const n = @cast<i64>(size)
+    if (self.fullVersion <= 0x40002) return @cast<i32>(n * i / count)
+    var unit = 1i64 << chromaShift
+    if (self.isBayer && unit < 2) unit = 2
+    const all = (n + unit - 1) & ~(unit - 1)
+    const at = (2 * all * i + count * unit) / (2 * count * unit) * unit
+    return @cast<i32>(at == all ? n : at)
+  }
+  pub fn sliceX(self: &Self, i: i32) -> i32 { return self.sliceStart(self.width, i, self.slicesX, self.chromaShiftX) }
+  pub fn sliceY(self: &Self, i: i32) -> i32 { return self.sliceStart(self.height, i, self.slicesY, self.chromaShiftY) }
+}
+
+/// `av_ceil_log2`: how many bits the numbers below `n` need.
+pub fn ceilLog2(n: i32) -> u32 {
+  const v = @cast<u32>(n - 1) << 1
+  return 31 - @cast<u32>(@clz(v | 1))
+}
