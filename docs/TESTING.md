@@ -96,6 +96,18 @@ The packages were compared with the C functions again after names and types had 
 
 On wasm, both backends: the checksums of the tests of `av_hash` and `av_tx` (with `sin` and `cos` from JavaScript), ten groups of readers and writers of `av_bits`, and calls of `av_dsp` that were recorded natively gave the same.
 
+## Results of the first filters, the seek program and ffprobe
+
+Compiler and machine as above. `silk test`: 36 in `av_all_gpl`, 38 in `av_native`, 69 in `conformance`, with the same options. FATE: `{'pass': 38}`, native and wasm. The 75 cases of tier `0f` and the ten that came with them
+pass on the reference build; those that also need a component which is not ported do not run on the port yet.
+
+Random command lines were given to the programs of both sides, outside of this repository. Compared are the exit code and all of the output:
+
+| Program | Compared | Different |
+| --- | --- | --- |
+| `ffmpeg`, up to three inputs, `-vf`, `-af`, `-filter_complex`, `-c copy`, `-ss`, `-t`, `-to`, `-r`, `-itsoffset`, `-shortest`, `-fps_mode` | 3,800 command lines, about 2,855 of them good in C | none. For 24 the result of C changes from run to run, and the port has one of its results |
+| `ffmpeg` with damaged WAV files | 1,500 | 10 by floats that do not fit, one by the parser of AAC. Files of codecs that are not ported are not counted |
+
 ## FATE
 
 `make fate-list` of the reference build names 6,020 tests. `tests/fate/cases.json` has 1,755 of them as data: all commands, inputs and expected output, 75 for the first filters (tier `0f`), 1,623 for tier 1 and 57 for encoders. All 1,755 pass on the reference build through
@@ -114,8 +126,7 @@ sh tools/oracle/run.sh --wasm apps/web/out/av.wasm  # wasm
 - **Samples are never committed.** All of tier 1 needs 1,041 files with 581 MB. The lock file has the size and SHA-256 of each.
 - `tests/fate/fast.json` orders the cases by how much new code they reach for each millisecond: `--fast tests/fate/fast.json` picks a set that runs in seconds.
 - `tools/oracle/bisect_case.py` finds where a decoder goes wrong: packets, headers, key frames, without loop filter, all. It names the frame, plane and block.
-- Cases that call FFmpeg's seek program are skipped until the port has one (milestone 1). Seeking in WAV is tested in `tests/conformance/src/seek_test.silk` instead, against the
-  output of `tools/reference/seek.c`.
+- Cases that call FFmpeg's seek program run `apps/seek`, and those with ffprobe run `apps/ffprobe`. With `--wasm` only the steps of `ffmpeg` run in the module, the others use the native programs.
 
 ## Known differences
 
@@ -125,7 +136,10 @@ Those that belong to one package will stand in its `src/lib.silk`. These are of 
 | --- | --- | --- | --- |
 | Float samples to integers that do not fit | `lrintf` gives the smallest number or 0 | the largest or smallest number | Undefined in C. The port checks the range first, so it is the same on all targets. The smallest value that differed was 65,569.3 for 16 bits, where the limit is 65,536 |
 | `-c copy` of a codec that is not PCM to WAV | written | refused | The header of such a file is not ported. To `framecrc` it is copied, with other packets where C has a parser |
-| Metadata: INFO, `bext`, ID3, cue points | read, and written to WAV | checked as in C, otherwise ignored | Not ported |
+| Metadata of WAV: a chunk with ID3 | read | ignored | Needs `av_tags` |
+| Graph with several inputs, one of which has no frame behind `-ss` | mostly an empty stream, sometimes 234, from run to run | mostly 234 | Threads: it depends on which input ends first |
+| 69, too many packets that cannot be decoded | stops somewhere | may have written more before it stops | Threads |
+| An output of a chained graph (`concat`) that gets no frame | says a time base of 1/1000000 | that of the filter in front | |
 | More than 64 channels in a file of which no frame can be decoded | refused, 234 | an output without frames | FFmpeg sets up the conversion from the header; the port sees it with the first frame. With frames both refuse it |
 | WAV output of a codec that WAV cannot hold | leaves 20 bytes or an empty file, 218 | leaves nothing, 218 | |
 | Output that is the input under another name, `./a.wav` for `a.wav` | replaces it while it is read | refused | The input would be lost |
