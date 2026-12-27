@@ -50,3 +50,5 @@ python3 -I "$here/h264.py" "$1" "$here/../../packages/codecs/h264/src"
 silk fmt "$here"/../../packages/codecs/h264/src/{cabac_init,cavlc_codes,data_tables}.silk
 python3 -I "$here/h274.py" "$1" "$here/../../packages/core/headers/src/film_grain_tables.silk"
 silk fmt "$here/../../packages/core/headers/src/film_grain_tables.silk"
+python3 -I "$here/vpx.py" "$1" "$here/../../packages"
+silk fmt "$here"/../../packages/codecs/{vp9/src/tables,vp8_webp/src/vp8_tables}.silk "$here/../../packages/cbs/av1_vpx/src/vp8_update_probs.silk"
