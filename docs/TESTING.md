@@ -81,7 +81,7 @@ all that they do for any format.
 ## Results of core after its packages were merged
 
 Same compiler and machine. `silk test`: 36 in `av_all_gpl`, 38 in `av_native`, 63 in `conformance`, with `-O0`, with `-O3 --no-cache`, with `--backend=llvm --leak-check --no-cache` and with `--backend=llvm -O3 --no-cache`. FATE is as above
-for the native program with `-O0` and `-O3`, and for the wasm module from Direct `-O0` and `-O3`, without SIMD, and from LLVM. `test.mjs` passed for these four. `tools/facades.py`: 13 packages, no error.
+for the native program with `-O0` and `-O3`, and for the wasm module from Direct `-O0` and `-O3`, without SIMD, and from LLVM. `test.mjs` passed for these four. `tools/facades.py`: 13 packages, no error. `browser_test.mjs`: 4 of 4 in a worker and 4 of 4 with JSPI.
 
 The packages were compared with the C functions again after names and types had changed, in programs outside of this repository. Nothing was different, on Direct `-O0` and `-O3` and on LLVM `-O3`:
 
@@ -126,7 +126,6 @@ Those that belong to one package will stand in its `src/lib.silk`. These are of 
 | Float samples to integers that do not fit | `lrintf` gives the smallest number or 0 | the largest or smallest number | Undefined in C. The port checks the range first, so it is the same on all targets. The smallest value that differed was 65,569.3 for 16 bits, where the limit is 65,536 |
 | `-c copy` of a codec that is not PCM to WAV | written | refused | The header of such a file is not ported. To `framecrc` it is copied, with other packets where C has a parser |
 | Metadata: INFO, `bext`, ID3, cue points | read, and written to WAV | checked as in C, otherwise ignored | Not ported |
-| `encoder` tag in WAV, `#software:` in text | without `-bitexact` | never | The output is the same with and without the option |
 | More than 64 channels in a file of which no frame can be decoded | refused, 234 | an output without frames | FFmpeg sets up the conversion from the header; the port sees it with the first frame. With frames both refuse it |
 | WAV output of a codec that WAV cannot hold | leaves 20 bytes or an empty file, 218 | leaves nothing, 218 | |
 | Output that is the input under another name, `./a.wav` for `a.wav` | replaces it while it is read | refused | The input would be lost |

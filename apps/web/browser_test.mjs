@@ -14,7 +14,7 @@ const check = `
     let same = 0
     const names = ['s24_5.1_ext', 'rf64', 'rate_high', 'id3']
     for (const name of names) {
-      const r = await m.run(['-i', 'in', '-f', 'framecrc', '-'], { in: await source('/tests/samples/' + name + '.wav') })
+      const r = await m.run(['-i', 'in', '-bitexact', '-f', 'framecrc', '-'], { in: await source('/tests/samples/' + name + '.wav') })
       same += r.text === await (await fetch('/tests/samples/' + name + '.decoded')).text()
     }
     return same + ' of ' + names.length + ' the same'
