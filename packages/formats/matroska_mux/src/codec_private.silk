@@ -1,0 +1,304 @@
+/*
+ * Matroska muxer
+ * Copyright (c) 2007 David Conrad
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of the parts of libavformat/matroskaenc.c (FFmpeg 9.1) that depend on the codec, and of avpriv_split_xiph_headers of libavcodec/xiph.c.
+//! What Matroska keeps of a codec beside its name, and how the data of packets changes.
+import av_core { CodecId, CodecParams, Dictionary, Error, Line, Padded, startsWith, tagOf, Writer }
+import av_headers { Mpeg4Audio, PCE_SIZE }
+import av_matroska_demux { CodecName, ID_CODECPRIVATE, MATROSKA_CODECS, WEBM_CODECS }
+import av_mux { MUXER_IDENT }
+import av_mux_headers {
+  MemoryWriter, writeAv1Config, writeAvcConfig, writeHevcConfig, writeNals, writeObus, writeVvcConfig
+}
+import av_ogg { isFlacLayout, vorbisComments, writeFlacHeader }
+import av_riff { BITMAP_UPWARD, bitmapHeader, WAV_WITH_SIZE, wavHeader, wavTags }
+import av_tags { codecOfTag, MOV_VIDEO_TAGS, RIFF_VIDEO_TAGS }
+import std.mem.allocator { SyncAllocRef }
+import ebml { lengthSize, putId, putLength, putVoid, putXiphSize, putZeros }
+
+/// `AV1_SANE_SEQUENCE_HEADER_MAX_BITS` in bytes, and room for other OBUs.
+const AV1_ROOM: u32 = 493
+
+/// How the codec is written: under its own name, as QuickTime does, or as Windows does.
+pub enum Naming { Native, QuickTime, Windows }
+
+/// How the data of a packet changes on its way into a block.
+pub enum Reshape { None, NalUnits, Wavpack, Obus, Cue }
+
+/// What only one of the two formats needs. It goes through pointers, so that a program that writes WebM has nothing of H.264 or AVI.
+pub struct Format {
+  pub isWebm: bool,
+  pub codecs: &'static [CodecName],
+  /// `mkv_assemble_codecprivate`: puts it in the writer, and returns how much more room to leave.
+  pub putPrivate: *fn(SyncAllocRef, &mut MemoryWriter, &CodecParams, Padded, Naming, &PrivateOptions) -> Result<u32, Error>,
+  /// The name of a codec that `codecs` does not have.
+  pub naming: *fn(CodecId) -> Naming,
+  pub reshapeOf: *fn(&CodecParams) -> Reshape,
+  pub reshape: *fn(Reshape, Padded, &mut Writer) -> Result<void, Error>,
+  pub aacRates: *fn(Padded, u32, bool) -> Result<AacRates, Error>,
+}
+pub struct PrivateOptions { pub isUpward: bool, pub isBitexact: bool }
+
+pub const MATROSKA: Format = {
+  .isWebm = false, .codecs = MATROSKA_CODECS[..], .putPrivate = putPrivate, .naming = namingOf, .reshapeOf = reshapeOf, .reshape = reshape,
+  .aacRates = aacRates,
+}
+pub const WEBM: Format = {
+  .isWebm = true, .codecs = WEBM_CODECS[..], .putPrivate = putWebmPrivate, .naming = webmNamingOf, .reshapeOf = webmReshapeOf, .reshape = webmReshape,
+  .aacRates = webmAacRates,
+}
+
+fn namingOf(codec: CodecId) -> Naming {
+  if let .None = tagOf({ MOV_VIDEO_TAGS[..] }, codec) { return .Windows }
+  if (codec == .Svq1 || codec == .Svq3 || codec == .Cinepak) return .QuickTime
+  if (codec == .Rawvideo) return .Windows
+  return match tagOf({ RIFF_VIDEO_TAGS[..] }, codec) { .Some(_) => .Windows, .None => .QuickTime, }
+}
+fn webmNamingOf(codec: CodecId) -> Naming { return .Windows }
+
+/// The choice of `mkv_init`.
+fn reshapeOf(p: &CodecParams) -> Reshape {
+  const b = p.extra().bytes()
+  const least: usize = match p.codec {
+    .Wavpack => { return .Wavpack }, .H264 => 1, .Hevc => 7, .Vvc => 6, _ => { return webmReshapeOf(p) },
+  }
+  if (b.len < least) return .None
+  const c = p.extra().withPadding()
+  return c[0] == 0 && c[1] == 0 && (c[2] == 1 || c[2] == 0 && c[3] == 1) ? .NalUnits : .None
+}
+fn webmReshapeOf(p: &CodecParams) -> Reshape { return match p.codec { .Av1 => .Obus, .Webvtt => .Cue, _ => .None, } }
+
+fn reshape(how: Reshape, data: Padded, out: &mut Writer) -> Result<void, Error> {
+  if (how == .Wavpack) return putWavpack(data.bytes(), out)
+  if (how != .NalUnits) return webmReshape(how, data, out)
+  _ = writeNals(out, data.bytes())
+  return .Ok()
+}
+fn webmReshape(how: Reshape, data: Padded, out: &mut Writer) -> Result<void, Error> {
+  _ = try writeObus(out, data)
+  return .Ok()
+}
+
+fn le32(b: &[u8], at: usize) -> u32 {
+  return b[at] | @cast<u32>(b[at + 1]) << 8 | @cast<u32>(b[at + 2]) << 16 | @cast<u32>(b[at + 3]) << 24
+}
+
+/// `mkv_reformat_wavpack` and `ff_wv_parse_header`: blocks without what the container says already.
+fn putWavpack(data: &[u8], out: &mut Writer) -> Result<void, Error> {
+  var rest = data
+  while (rest.len >= 32) {
+    const size = le32(rest, 4)
+    if (!startsWith(rest, "wvpk") || size < 24 || size > 1048576) return .Err(.InvalidData)
+    const flags = le32(rest, 24)
+    const n: usize = size - 24
+    if (rest.len - 32 < n) return .Err(.InvalidData)
+    const isFirst = (flags & 1 << 11) != 0
+    const isLast = (flags & 1 << 12) != 0
+    if (isFirst) out.le32(le32(rest, 20))
+    out.le32(flags)
+    out.le32(le32(rest, 28))
+    if (!(isFirst && isLast)) out.le32(@cast<u32>(n))
+    out.write(rest[32..][..n])
+    rest = rest[32 + n..]
+  }
+  return .Ok()
+}
+
+/// `avpriv_split_xiph_headers`: the three headers of Vorbis or Theora.
+fn splitXiph(data: Padded, first: usize) -> Result<[3]&[u8], Error> {
+  const b = data.bytes()
+  var out: [3]&[u8] = { {}, {}, {} }
+  if (b.len >= 6 && (@cast<usize>(b[0]) << 8 | b[1]) == first) {
+    var at: usize = 0
+    for (var i: usize = 0; i < 3; i++) {
+      if (b.len < at + 2) return .Err(.InvalidData)
+      const n = @cast<usize>(b[at]) << 8 | b[at + 1]
+      at += 2
+      if (b.len - at < n) return .Err(.InvalidData)
+      out[i] = b[at..][..n]
+      at += n
+    }
+    return .Ok(out)
+  }
+  // `EPERM` for the -1 of C.
+  if (b.len < 3 || b[0] != 2) return .Err(.Io(1))
+  const all = data.withPadding()
+  var at: usize = 1
+  var sum: usize = 3
+  var sizes: [2]usize = {}
+  for (var i: usize = 0; i < 2; i++) {
+    while (sum < b.len && all[at] == 0xFF) {
+      sizes[i] += 0xFF
+      sum += 0x100
+      at++
+    }
+    sizes[i] += all[at]
+    sum += all[at]
+    if (sum > b.len) return .Err(.InvalidData)
+    at++
+  }
+  out[0] = b[at..][..sizes[0]]
+  out[1] = b[at + sizes[0]..][..sizes[1]]
+  out[2] = b[at + sizes[0] + sizes[1]..]
+  return .Ok(out)
+}
+
+/// `put_flac_codecpriv`. A layout that FLAC has no number for goes in a comment.
+fn putFlac(a: SyncAllocRef, out: &mut Writer, p: &CodecParams, data: &[u8], isBitexact: bool) -> Result<void, Error> {
+  const hasComment = p.layout.order == .Native && (p.layout.mask & ~0x3FFFFu64) == 0 && !isFlacLayout(p.layout.mask)
+  try writeFlacHeader(out, data, !hasComment)
+  if (!hasComment) return .Ok()
+  var mask = Line.new()
+  mask.text("0x")
+  mask.hex(p.layout.mask, 0)
+  var m = Dictionary.new()
+  try m.set(a, "WAVEFORMATEXTENSIBLE_CHANNEL_MASK", mask.asBytes(), 0)
+  const comments = try vorbisComments(a, &m, isBitexact ? "Lavf" : MUXER_IDENT, {})
+  out.byte(0x84)
+  out.be24(@cast<u32>(comments.len()))
+  out.write(comments.asSlice())
+  return .Ok()
+}
+
+/// What `get_aac_sample_rates` finds: the rate of the stream, and the one that comes out when there is a band above. 0 is none.
+pub struct AacRates { pub rate: u32, pub output: u32 }
+/// `get_aac_sample_rates`. A file that can go back may get the extradata later.
+fn aacRates(data: Padded, given: u32, canWait: bool) -> Result<AacRates, Error> {
+  match Mpeg4Audio.of(data, true) {
+    .Ok(c) => { return .Ok({ c.sampleRate, c.extSampleRate }) },
+    .Err(_) => { return data.isEmpty() && canWait ? .Ok({ given, given }) : .Err(.InvalidArgument) },
+  }
+}
+
+fn webmAacRates(data: Padded, given: u32, canWait: bool) -> Result<AacRates, Error> { return .Err(.InvalidArgument) }
+
+/// `mkv_assemble_native_codecprivate`. It returns how much room is left for a codec that can say it later.
+fn putNative(a: SyncAllocRef, out: &mut Writer, p: &CodecParams, data: Padded, isBitexact: bool) -> Result<u32, Error> {
+  const b = data.bytes()
+  const m = a.asAllocRef()
+  match p.codec {
+    .Flac => { try putFlac(a, out, p, b, isBitexact) },
+    .Wavpack => {
+      if (b.len == 2) out.write(b)
+      else out.le16(0x410)
+    },
+    .H264 => { try writeAvcConfig(m, out, b) },
+    .Hevc => { try writeHevcConfig(m, out, data, false) },
+    .Vvc => { try writeVvcConfig(m, out, b, false) },
+    .Alac => {
+      if (b.len < 36) return .Err(.InvalidData)
+      out.write(b[12..])
+    },
+    .Aac => {
+      if (data.isEmpty()) return .Ok(@cast<u32>(PCE_SIZE))
+      out.write(b)
+    },
+    .AribCaption => {
+      const profile = p.profile |> Option.unwrapOr(-99i32)
+      if (profile != 0 && profile != 1) return .Err(.InvalidData)
+      out.byte(profile == 0 ? 0x30 : 0x87)
+      out.be16(profile == 0 ? 8 : 0x12)
+    },
+    .Prores => {
+      if (codecOfTag(MOV_VIDEO_TAGS[..], p.tag) == .Prores) out.le32(p.tag)
+      else out.write(b)
+    },
+    .Tta => {},
+    _ => { return putCommon(out, p, data) },
+  }
+  return .Ok(0)
+}
+/// The codecs that WebM has, too.
+fn putCommon(out: &mut Writer, p: &CodecParams, data: Padded) -> Result<u32, Error> {
+  match p.codec {
+    .Vorbis | .Theora => {
+      const parts = try splitXiph(data, p.codec == .Vorbis ? 30 : 42)
+      out.byte(2)
+      putXiphSize(out, parts[0].len)
+      putXiphSize(out, parts[1].len)
+      for (var i: usize = 0; i < 3; i++) out.write(parts[i])
+    },
+    .Av1 => {
+      if (data.isEmpty()) return .Ok(AV1_ROOM)
+      try writeAv1Config(out, data, true)
+    },
+    _ => { out.write(data.bytes()) },
+  }
+  return .Ok(0)
+}
+fn putWebmPrivate(
+  a: SyncAllocRef, out: &mut MemoryWriter, p: &CodecParams, data: Padded, naming: Naming, o: &PrivateOptions
+) -> Result<u32, Error> {
+  var w = out.writer()
+  return putCommon(&mut w, p, data)
+}
+
+fn putPrivate(
+  a: SyncAllocRef, out: &mut MemoryWriter, given: &CodecParams, data: Padded, naming: Naming, o: &PrivateOptions
+) -> Result<u32, Error> {
+  var writer = out.writer()
+  const w = &mut writer
+  if (naming == .Native) return putNative(a, w, given, data, o.isBitexact)
+  var p = given.share()
+  if (naming == .QuickTime) {
+    if (p.tag == 0) p.tag = tagOf({ MOV_VIDEO_TAGS[..] }, p.codec) |> Option.unwrapOr(0u32)
+    const b = data.withPadding()
+    const inside = le32(b, 4)
+    if (codecOfTag(MOV_VIDEO_TAGS[..], p.tag) == p.codec && (data.isEmpty() || codecOfTag(MOV_VIDEO_TAGS[..], inside) != p.codec)) {
+      w.be32(@cast<u32>(0x5A + data.len()))
+      w.le32(p.tag)
+      putZeros(w, 0x5A - 8)
+    }
+    w.write(data.bytes())
+  } else if (p.kind == .Video) {
+    if (p.tag == 0) p.tag = tagOf({ RIFF_VIDEO_TAGS[..] }, p.codec) |> Option.unwrapOr(0u32)
+    if (p.tag == 0 && p.codec != .Rawvideo) return .Err(.InvalidArgument)
+    const header = try bitmapHeader(a, &p, o.isUpward ? BITMAP_UPWARD : 0)
+    w.write(header.asSlice())
+  } else if (p.kind == .Audio) {
+    const usual = tagOf({ wavTags() }, p.codec) |> Option.unwrapOr(0u32)
+    if (usual == 0) return .Err(.InvalidArgument)
+    if (p.tag == 0) p.tag = usual
+    const header = try wavHeader(a, &p, WAV_WITH_SIZE)
+    w.write(header.asSlice())
+  }
+  return .Ok(0)
+}
+
+/// `mkv_put_codecprivate`: the element, and an empty one behind it when there is more room than data.
+pub fn putPrivateElement(out: &mut Writer, room: u32, data: &[u8]) {
+  if (room == 0) return
+  const total = 2 + lengthSize(room) + room
+  var used: u32 = 0
+  if (data.len != 0) {
+    var bytes = lengthSize(data.len)
+    used = 2 + bytes + @cast<u32>(data.len)
+    if (used + 1 == total) {
+      // An empty element has at least two bytes.
+      bytes++
+      used++
+    }
+    putId(out, ID_CODECPRIVATE)
+    putLength(out, data.len, bytes)
+    out.write(data)
+  }
+  if (used < total) putVoid(out, total - used)
+}
