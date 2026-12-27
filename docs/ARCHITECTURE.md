@@ -395,7 +395,7 @@ pub fn readSe(r: &mut BitReader<BigEndian>) -> i32
 pub fn fromLengths(a: SyncAllocRef, bits: u32, lengths: Column, symbols: Column, offset: i32, flags: u32) -> Result<Self, Error>
 pub fn table(self) -> &[VlcEntry]
 
-// CabacDecoder<'a>, RangeDecoder<'a>
+// CabacDecoder<'a>, RangeDecoder<'a> (RangeReader<'a> is one without its tables, for hot loops)
 pub fn new(data: Padded<'a>) -> Result<Self, Error>
 pub fn read(self, state: &mut u8) -> u32
 pub fn readBypass(self) -> u32
