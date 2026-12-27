@@ -1,0 +1,507 @@
+/*
+ * Dolby Vision RPU encoder
+ *
+ * Copyright (C) 2024 Niklas Haas
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/dovi_rpuenc.c (FFmpeg 9.1): `ff_dovi_configure_from_codedpar` and `ff_dovi_rpu_generate`.
+import dolby_vision {
+  _BLOCK, _BLOCKS, _COLOR, _COLOR_SIZE, _CURVE, _CURVE_SIZE, _defaultColor, _FIXED, _FLOAT, _get, _Header, _HEADER, _HEADER_SIZE, _isStatic,
+  _MAPPING, _MAPPING_SIZE, _METHODS, _MMR, _MMR_CONSTANT, _MMR_ORDER, _MOST_BLOCKS, _MOST_DYNAMIC, _MOST_STATIC, _NLQ, _NLQ_METHOD, _NLQ_PIVOTS,
+  _POLY, _POLY_ORDER, DOLBY_VISION_SIZE, DolbyVision
+}
+import dynamic_hdr { T35_DOLBY, T35_UNITED_STATES }
+import av_bits { BigEndian, BitWriter, putSe, putUe }
+import av_core {
+  CodecParams, copyBytes, DolbyVisionConfig, Error, multiply, noMemory, Rational, rawTime, rescale, sameText
+}
+import av_hash { crc }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.num { f32ToBits }
+
+/// The most samples in a second and the largest width of the levels from 1 on.
+struct Level { rate: u64, width: i32 }
+const LEVELS: [13]Level = {
+  { 22118400, 1280 }, { 27648000, 1280 }, { 49766400, 1920 }, { 62208000, 2560 }, { 124416000, 3840 }, { 199065600, 3840 }, { 248832000, 3840 },
+  { 398131200, 3840 }, { 497664000, 3840 }, { 995328000, 3840 }, { 995328000, 7680 }, { 1990656000, 7680 }, { 3981312000, 7680 },
+}
+
+/// `AVDOVICompression`: none, only what the last picture had, 2 is reserved, and what any picture had.
+const NONE: u32 = 0
+const LIMITED: u32 = 1
+const RESERVED: u32 = 2
+const EXTENDED: u32 = 3
+
+type Bits = BitWriter<BigEndian>
+
+/// `ff_dovi_configure_from_codedpar` without metadata, for a stream that has to have Dolby Vision: the configuration for HEVC or AV1, which goes
+/// to the side data of `p` too. `strictness` is that of `strict_std_compliance`.
+pub fn configureDolbyVision(self: &mut DolbyVision, a: SyncAllocRef, p: &mut CodecParams, compression: u32, strictness: i32) -> Result<void, Error> {
+  if (compression == RESERVED || compression > EXTENDED) return .Err(.InvalidArgument)
+  var profile: u8 = 10
+  if (p.codec == .Hevc) profile = p.color.space == .IptC2 || p.color.space == .Unspecified && p.color.transfer == .Unspecified ? 5 : 8
+  // -1 allows what is not official.
+  if (strictness > -1 && p.pixelFormat != .Yuv420p10le) profile = 0
+  var compatibility: Option<u8> = .None
+  if (profile == 5) compatibility = .Some(0)
+  if (profile >= 8) {
+    const isWide = p.color.space == .Bt2020Ncl && p.color.primaries == .Bt2020
+    if (isWide && p.color.transfer == .Smpte2084) {
+      compatibility = .Some(1)
+    } else if (isWide && p.color.transfer == .AribStdB67) {
+      compatibility = .Some(4)
+    } else if (p.color.space == .Bt709 && p.color.primaries == .Bt709 && p.color.transfer == .Bt709) {
+      compatibility = .Some(2)
+    }
+  }
+  const compatible = match compatibility { .Some(c) => c, .None => { return .Err(.InvalidArgument) }, }
+  if (compression != NONE && (profile < 8 && strictness > -1 || compression == EXTENDED && strictness > -2)) return .Err(.InvalidArgument)
+  const standard: Rational = { 25, 1 }
+  var rate = match p.frameRate { .Some(r) => r, .None => standard }
+  if (rate.num <= 0 || rate.den <= 0) rate = standard
+  const samples = @cast<u64>(rawTime(rescale(@cast<i64>(p.width) * p.height, rate.num, rate.den, .Down)))
+  var level: usize = 0
+  while (level < LEVELS[..].len && (samples > LEVELS[level].rate || p.width > LEVELS[level].width)) level++
+  if (level == LEVELS[..].len) {
+    if (strictness >= 1) return .Err(.InvalidArgument)
+    level--
+  }
+  const config: DolbyVisionConfig = {
+    1, 0, profile, @cast<u8>(level + 1), true, false, true, compatible, @cast<u8>(compression)
+  }
+  const bytes = config.toBytes()
+  try p.side.setBytes(a, .DoviConf, bytes.asBytes())
+  self.config = config
+  return .Ok()
+}
+
+/// `ff_dovi_rpu_generate`: the message for an `AVDOVIMetadata`, as `metadata` gives it. With `isPacked` it may leave out what the messages before
+/// it had, if the configuration allows that. With `isT35` it is in the container that AV1 has around it, from the country code on. Without, it
+/// has to follow the byte 25 in a NAL unit.
+pub fn writeDolbyVision(self: &mut DolbyVision, a: SyncAllocRef, metadata: &[u8], isPacked: bool, isT35: bool) -> Result<Vec<u8>, Error> {
+  if (metadata.len < DOLBY_VISION_SIZE) return .Err(.InvalidArgument)
+  const h = _Header.fromBytes(metadata[_HEADER..][.._HEADER_SIZE])
+  const mapping = metadata[_MAPPING..][.._MAPPING_SIZE]
+  const color = metadata[_COLOR..][.._COLOR_SIZE]
+  const count: usize = _get(metadata, 40, 4)
+  if (count > _MOST_BLOCKS) return .Err(.InvalidData)
+  const blocks = metadata[_BLOCKS..][..count * _BLOCK]
+  const packing: u32 = isPacked ? self.config.compression : NONE
+  if (packing == RESERVED) return .Err(.InvalidArgument)
+  if (h.kind != 2 || !isWritable(mapping, &h)) return .Err(.InvalidData)
+  const id: usize = mapping[0]
+  if (id > 15) return .Err(.InvalidData)
+  try self._needMappings(id)
+  const usesPrevious = (packing == EXTENDED || packing == LIMITED && id == 0) && sameText(self._mappings.at(id).asSlice(), mapping)
+  if (self.config.compression != EXTENDED) {
+    const all = self._mappings.asMutSlice()
+    for (var i: usize = 0; i < all.len; i++) {
+      if (i != id) all[i].clear()
+    }
+  }
+  if (count != 0) try self._needBlocks()
+  const standard = _defaultColor()
+  const hasColors = count != 0 || !sameText(color, standard[..])
+  const reusesColors = hasColors && packing != NONE && hasSameColors(self._colors[..], color) && reusesBlocks(self, blocks)
+
+  // Blocks of the first and the second version, and those that stay or do not.
+  var first: u32 = 0
+  var second: u32 = 0
+  var fixed: usize = 0
+  for (var i: usize = 0; i < count; i++) {
+    const level = blocks[i * _BLOCK]
+    if (_isStatic(level)) {
+      fixed++
+      if (reusesColors) continue
+    }
+    match level {
+      1u8 | 2u8 | 4u8 | 5u8 | 6u8 | 255u8 => { first++ },
+      3u8 | 8u8 | 9u8 | 10u8 | 11u8 | 254u8 => { second++ },
+      _ => { return .Err(.InvalidData) },
+    }
+  }
+  if (fixed > _MOST_STATIC || count - fixed > _MOST_DYNAMIC) return .Err(.InvalidData)
+
+  // The largest message has 3 curves with 8 pieces of 177 bytes.
+  var out = try (Vec<u8>.zeroed(a.asAllocRef(), 256 + 24 * 177 + 67 + count * 28 + 16) |> Result.mapErr(noMemory))
+  var w = Bits.new(out.asMutSlice())
+  putHeader(&mut w, &h, reusesColors)
+  self._header = h
+  w.put(1, hasColors ? 1 : 0)
+  w.put(1, usesPrevious ? 1 : 0)
+  putUe(&mut w, @cast<u32>(id))
+  self._mapping = .Some(id)
+  if (!usesPrevious) {
+    putMapping(&mut w, mapping, &h)
+    copyBytes(self._mappings.asMutSlice()[id].asMutSlice(), mapping)
+  }
+  if (hasColors) {
+    putUe(&mut w, color[0])
+    putUe(&mut w, color[0])
+    putUe(&mut w, color[1])
+    if (!reusesColors) putColors(&mut w, color, self.config.profile)
+    copyBytes(self._colors[..], color)
+    self._hasColors = true
+    self._color = .Read
+    putUe(&mut w, first)
+    w.align()
+    for (var i: usize = 0; i < count; i++) {
+      const b = blocks[i * _BLOCK..][.._BLOCK]
+      if (!(reusesColors && _isStatic(b[0]))) putBlock1(&mut w, b)
+    }
+    if (second != 0) {
+      putUe(&mut w, second)
+      w.align()
+      for (var i: usize = 0; i < count; i++) {
+        const b = blocks[i * _BLOCK..][.._BLOCK]
+        if (!(reusesColors && _isStatic(b[0]))) putBlock2(&mut w, b)
+      }
+    }
+    self._dynamicCount = 0
+    if (!reusesColors) self._staticCount = 0
+    for (var i: usize = 0; i < count; i++) {
+      const b = blocks[i * _BLOCK..][.._BLOCK]
+      const isFixed = _isStatic(b[0])
+      if (isFixed && reusesColors) continue
+      const at = isFixed ? self._staticCount++ : _MOST_STATIC + self._dynamicCount++
+      copyBytes(self._blocks.asMutSlice()[at * _BLOCK..][.._BLOCK], b)
+    }
+  } else {
+    self._color = .Default
+    self._dropBlocks()
+  }
+  w.flush()
+  // The checksum of C has its first byte in the lowest bits.
+  const sum = crc(.N32Ieee, 0xFFFFFFFF, w.written())
+  for (var i: u32 = 0; i < 4; i++) w.put(8, sum >> (8 * i) & 255)
+  w.put(8, 0x80)
+  w.flush()
+  const size = w.written().len
+  out.truncate(size)
+  return isT35 ? wrapped(a, out.asSlice()) : .Ok(out)
+}
+
+/// `try_reuse_ext`: whether the blocks that stay are those that are there. Changes their order.
+fn reusesBlocks(self: &mut DolbyVision, blocks: &[u8]) -> bool {
+  var found: usize = 0
+  for (var i: usize = 0; i * _BLOCK < blocks.len; i++) {
+    const b = blocks[i * _BLOCK..][.._BLOCK]
+    if (!_isStatic(b[0])) continue
+    const mine = self._blocks.asMutSlice()
+    var j = found
+    while (j < self._staticCount && !sameText(mine[j * _BLOCK..][.._BLOCK], b)) j++
+    if (j == self._staticCount) return false
+    if (j != found) {
+      copyWithin(mine, j, found)
+      copyBytes(mine[found * _BLOCK..][.._BLOCK], b)
+    }
+    found++
+  }
+  return found == self._staticCount
+}
+
+/// Block `to` becomes block `from`.
+fn copyWithin(all: &mut [u8], to: usize, from: usize) {
+  for (var i: usize = 0; i < _BLOCK; i++) all[to * _BLOCK + i] = all[from * _BLOCK + i]
+}
+
+/// The container of AC-4 around a message, and the codes of ITU-T T.35 in front.
+fn wrapped(a: SyncAllocRef, message: &[u8]) -> Result<Vec<u8>, Error> {
+  var out = try (Vec<u8>.zeroed(a.asAllocRef(), message.len + 16) |> Result.mapErr(noMemory))
+  var w = Bits.new(out.asMutSlice())
+  const size: u64 = message.len
+  w.put(8, T35_UNITED_STATES)
+  w.put(16, T35_DOLBY)
+  w.put(32, 0x800)
+  w.put(27, 0x01be6841)
+  if (size > 255) w.put(9, (size >> 8) - 1 << 1 | 1)
+  w.put(9, (size & 255) << 1)
+  w.copyBits(message, message.len * 8)
+  w.put(17, 0x400)
+  const more = @cast<u32>(8 - w.count() % 8) & 7
+  w.put(more, (1u64 << more) - 1)
+  w.flush()
+  const length = w.written().len
+  out.truncate(length)
+  return .Ok(out)
+}
+
+fn ratioAt(b: &[u8], at: usize) -> Rational {
+  return {
+    @cast<i32>(@cast<u32>(_get(b, at, 4))), @cast<i32>(@cast<u32>(_get(b, at + 4, 4)))
+  }
+}
+
+/// Whether `av_cmp_q` is 0.
+fn isSame(a: Rational, b: Rational) -> bool {
+  return @cast<i64>(a.num) * b.den == @cast<i64>(b.num) * a.den && (a.den != 0 && b.den != 0 || a.num != 0 && b.num != 0 && a.num < 0 == b.num < 0)
+}
+/// `cmp_dm_level0` is 0: all but the number and the flag for a new scene.
+fn hasSameColors(a: &[u8], b: &[u8]) -> bool {
+  for (var i: usize = 0; i < 21; i++) {
+    if (!isSame(ratioAt(a, 4 + i * 8), ratioAt(b, 4 + i * 8))) return false
+  }
+  return sameText(a[172.._COLOR_SIZE], b[172.._COLOR_SIZE])
+}
+
+/// `av_q2den`.
+fn overDen(b: &[u8], at: usize, den: i32) -> i32 {
+  const q = ratioAt(b, at)
+  if (q.den == 0 || q.den == den) return q.num
+  const m = multiply(q, { den, 1 })
+  return (m.num + (m.den >> 1)) / m.den
+}
+
+/// `validate_mapping_for_generation`: whether all numbers fit their codes.
+fn isWritable(m: &[u8], h: &_Header) -> bool {
+  if (h.shift >= 63) return false
+  const across = _get(m, _NLQ_METHOD + 4, 4)
+  const down = _get(m, _NLQ_METHOD + 8, 4)
+  if (across < 1 || across > 0xFFFF || down < 1 || down > 0xFFFF) return false
+  for (var c: usize = 0; c < 3; c++) {
+    const at = _CURVE + c * _CURVE_SIZE
+    const pivots: usize = m[at]
+    if (pivots < 2 || pivots > 9) return false
+    for (var i: usize = 1; i < pivots; i++) {
+      if (_get(m, at + 2 + i * 2, 2) < _get(m, at + i * 2, 2)) return false
+    }
+    for (var i: usize = 0; i < pivots - 1; i++) {
+      const method = _get(m, at + _METHODS + i * 4, 4)
+      if (method > 1) return false
+      const order: usize = m[at + (method == 0 ? _POLY_ORDER : _MMR_ORDER) + i]
+      if (order < 1 || order > (method == 0 ? 2 : 3)) return false
+      if (method == 1 && !fits(_get(m, at + _MMR_CONSTANT + i * 8, 8), h.shift)) return false
+      const count = method == 0 ? order + 1 : order * 7
+      const from = method == 0 ? at + _POLY + i * 24 : at + _MMR + i * 168
+      for (var k: usize = 0; k < count; k++) {
+        if (!fits(_get(m, from + k * 8, 8), h.shift)) return false
+      }
+    }
+  }
+  const method = _get(m, _NLQ_METHOD, 4)
+  if (method == 0xFFFFFFFF) return true
+  if (method != 0) return false
+  for (var c: usize = 0; c < 3; c++) {
+    for (var i: usize = 1; i < 4; i++) {
+      if (_get(m, _NLQ + c * 32 + i * 8, 8) >> h.shift > 0xFFFE) return false
+    }
+  }
+  return true
+}
+fn fits(v: u64, shift: u8) -> bool {
+  const whole = @cast<i64>(v) >> shift
+  return whole >= -0x7FFF && whole <= 0x7FFF
+}
+
+/// What is behind the whole number of a coefficient, or a `float`.
+fn putRest(w: &mut Bits, h: &_Header, v: u64) {
+  if (h.numbers == _FLOAT) {
+    w.put(h.shift, f32ToBits(@cast<f32>(v) / @cast<f32>(1u64 << h.shift)))
+  } else if (h.numbers == _FIXED) {
+    w.put(h.shift, v & ((1u64 << h.shift) - 1))
+  }
+}
+fn putUnsigned(w: &mut Bits, h: &_Header, v: u64) {
+  if (h.numbers == _FIXED) putUe(w, @cast<u32>(v >> h.shift))
+  putRest(w, h, v)
+}
+fn putSigned(w: &mut Bits, h: &_Header, v: u64) {
+  if (h.numbers == _FIXED) putSe(w, @cast<i32>(@cast<i64>(v) >> h.shift))
+  putRest(w, h, v)
+}
+
+fn putHeader(w: &mut Bits, h: &_Header, reusesColors: bool) {
+  w.put(6, h.kind)
+  w.put(11, h.format)
+  w.put(4, h.profile)
+  w.put(4, h.level)
+  w.put(1, 1)
+  w.put(1, h.filter)
+  w.put(2, h.numbers)
+  if (h.numbers == _FIXED) putUe(w, h.shift)
+  w.put(2, h.normalized)
+  w.put(1, h.isFullRange)
+  if ((h.format & 0x700) != 0) return
+  const mapping = @cast<u32>(h.mappingHigh) << 5 | h.mappingLow
+  putUe(w, @cast<u32>(h.baseDepth) - 8)
+  putUe(w, mapping << 8 | (@cast<u32>(h.layerDepth) - 8))
+  putUe(w, @cast<u32>(h.depth) - 8)
+  w.put(1, h.isResampled)
+  w.put(3, reusesColors ? 1 : 0)
+  w.put(1, h.isLayerResampled)
+  w.put(1, h.hasNoResidual)
+}
+
+/// The pivots can have more bits than the depth when they are those of an older message. They change the bits before them then, as in C.
+fn putMapping(w: &mut Bits, m: &[u8], h: &_Header) {
+  putUe(w, m[1])
+  putUe(w, m[2])
+  for (var c: usize = 0; c < 3; c++) {
+    const at = _CURVE + c * _CURVE_SIZE
+    putUe(w, @cast<u32>(m[at]) - 2)
+    var before: i64 = 0
+    for (var i: usize = 0; i < m[at]; i++) {
+      const pivot = @cast<i64>(_get(m, at + 2 + i * 2, 2))
+      w.put(h.baseDepth, @cast<u64>(pivot - before))
+      before = pivot
+    }
+  }
+  const hasNlq = _get(m, _NLQ_METHOD, 4) == 0
+  if (hasNlq) {
+    const pivot = @cast<i64>(_get(m, _NLQ_PIVOTS, 2))
+    w.put(3, 0)
+    w.put(h.baseDepth, @cast<u64>(pivot))
+    w.put(h.baseDepth, @cast<u64>(@cast<i64>(_get(m, _NLQ_PIVOTS + 2, 2)) - pivot))
+  }
+  putUe(w, @cast<u32>(_get(m, _NLQ_METHOD + 4, 4)) - 1)
+  putUe(w, @cast<u32>(_get(m, _NLQ_METHOD + 8, 4)) - 1)
+  for (var c: usize = 0; c < 3; c++) {
+    const at = _CURVE + c * _CURVE_SIZE
+    for (var i: usize = 0; i < m[at] - 1; i++) {
+      const method = @cast<u32>(_get(m, at + _METHODS + i * 4, 4))
+      putUe(w, method)
+      if (method == 0) {
+        const order: usize = m[at + _POLY_ORDER + i]
+        putUe(w, @cast<u32>(order) - 1)
+        if (order == 1) w.put(1, 0)
+        for (var k: usize = 0; k <= order; k++) putSigned(w, h, _get(m, at + _POLY + (i * 3 + k) * 8, 8))
+      } else {
+        const order: usize = m[at + _MMR_ORDER + i]
+        w.put(2, order - 1)
+        putSigned(w, h, _get(m, at + _MMR_CONSTANT + i * 8, 8))
+        for (var k: usize = 0; k < order * 7; k++) putSigned(w, h, _get(m, at + _MMR + (i * 21 + k) * 8, 8))
+      }
+    }
+  }
+  if (!hasNlq) return
+  for (var c: usize = 0; c < 3; c++) {
+    const at = _NLQ + c * 32
+    w.put(h.layerDepth, _get(m, at, 2))
+    for (var i: usize = 1; i < 4; i++) putUnsigned(w, h, _get(m, at + i * 8, 8))
+  }
+}
+
+fn put16s(w: &mut Bits, b: &[u8], at: usize, count: usize, bits: u32) {
+  for (var i: usize = 0; i < count; i++) w.put(bits, _get(b, at + i * 2, 2))
+}
+fn put8s(w: &mut Bits, b: &[u8], at: usize, count: usize) {
+  for (var i: usize = 0; i < count; i++) w.put(8, b[at + i])
+}
+
+fn putColors(w: &mut Bits, b: &[u8], profile: u8) {
+  for (var i: usize = 0; i < 9; i++) w.putSigned(16, overDen(b, 4 + i * 8, 1 << 13))
+  for (var i: usize = 0; i < 3; i++) w.putSigned(32, overDen(b, 76 + i * 8, profile == 4 ? 1 << 30 : 1 << 28))
+  for (var i: usize = 0; i < 9; i++) w.putSigned(16, overDen(b, 100 + i * 8, 1 << 14))
+  put16s(w, b, 172, 3, 16)
+  w.put(32, _get(b, 180, 4))
+  w.put(5, b[184])
+  for (var i: usize = 0; i < 3; i++) w.put(2, b[185 + i])
+  put16s(w, b, 188, 2, 12)
+  put16s(w, b, 192, 1, 10)
+}
+
+/// The length and the level of a block. Gives the bit where it ends.
+fn startBlock(w: &mut Bits, level: u8, size: u32) -> usize {
+  putUe(w, size)
+  w.put(8, level)
+  return w.count() + size * 8
+}
+
+/// `generate_ext_v1`. Leaves out the blocks of version 2.
+fn putBlock1(w: &mut Bits, b: &[u8]) {
+  const size: u32 = match b[0] {
+    1u8 => 5, 2u8 => 11, 4u8 => 3, 5u8 => 7, 6u8 => 8, 255u8 => 6,
+    _ => { return },
+  }
+  const end = startBlock(w, b[0], size)
+  match b[0] {
+    1u8 => { put16s(w, b, 4, 3, 12) },
+    2u8 => {
+      put16s(w, b, 4, 6, 12)
+      w.put(13, _get(b, 16, 2) & 0x1FFF)
+    },
+    4u8 => { put16s(w, b, 4, 2, 12) },
+    5u8 => { put16s(w, b, 4, 4, 13) },
+    6u8 => { put16s(w, b, 4, 4, 16) },
+    _ => { put8s(w, b, 4, 6) },
+  }
+  w.put(@cast<u32>(end - w.count()), 0)
+}
+
+fn hasAny(b: &[u8]) -> bool {
+  for (var i: usize = 0; i < b.len; i++) {
+    if (b[i] != 0) return true
+  }
+  return false
+}
+/// Whether an `AVColorPrimariesDesc` has a number that is not 0.
+fn hasPrimaries(b: &[u8], at: usize) -> bool {
+  for (var i: usize = 0; i < 8; i++) {
+    if (_get(b, at + i * 8, 4) != 0) return true
+  }
+  return false
+}
+fn putPrimaries(w: &mut Bits, b: &[u8], at: usize) {
+  for (var i: usize = 0; i < 4; i++) {
+    const from = at + (i + 1) % 4 * 16
+    w.putSigned(16, overDen(b, from, 32767))
+    w.putSigned(16, overDen(b, from + 8, 32767))
+  }
+}
+
+/// `generate_ext_v2`. Leaves out the blocks of version 1.
+fn putBlock2(w: &mut Bits, b: &[u8]) {
+  const size: u32 = match b[0] {
+    3u8 => 5,
+    8u8 => hasAny(b[28..34]) ? 25 : hasAny(b[22..28]) ? 19 : _get(b, 20, 2) != 0 ? 13 : _get(b, 18, 2) != 0 ? 12 : 10,
+    9u8 => hasPrimaries(b, 8) ? 17 : 1,
+    10u8 => hasPrimaries(b, 12) ? 21 : 5,
+    11u8 => 4,
+    254u8 => 2,
+    _ => { return },
+  }
+  const end = startBlock(w, b[0], size)
+  match b[0] {
+    3u8 => { put16s(w, b, 4, 3, 12) },
+    8u8 => {
+      w.put(8, b[4])
+      put16s(w, b, 6, size < 12 ? 6 : size < 13 ? 7 : 8, 12)
+      if (size >= 19) put8s(w, b, 22, size < 25 ? 6 : 12)
+    },
+    9u8 => {
+      w.put(8, b[4])
+      if (size == 17) putPrimaries(w, b, 8)
+    },
+    10u8 => {
+      w.put(8, b[4])
+      put16s(w, b, 6, 2, 12)
+      w.put(8, b[10])
+      if (size == 21) putPrimaries(w, b, 12)
+    },
+    11u8 => {
+      w.put(8, b[4])
+      w.put(4, b[5])
+      w.put(1, b[6])
+      w.put(19, 0)
+    },
+    _ => { put8s(w, b, 4, 2) },
+  }
+  w.put(@cast<u32>(end - w.count()), 0)
+}
