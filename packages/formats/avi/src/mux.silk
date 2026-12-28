@@ -1,0 +1,789 @@
+/*
+ * AVI muxer
+ * Copyright (c) 2000 Fabrice Bellard
+ * copyright (c) 2001 Fabrice Bellard
+ *
+ * RIFF muxing functions
+ * Copyright (c) 2000 Fabrice Bellard
+ *
+ * MPEG-2 transport stream muxer
+ * Copyright (c) 2003 Fabrice Bellard
+ *
+ * Copyright (c) 2002-2003 Fabrice Bellard
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/avienc.c and avi.h, ff_parse_specific_params of libavformat/riffenc.c, and ff_check_h264_startcode of
+// libavformat/mpegtsenc.c (FFmpeg 9.1).
+import av_core {
+  AnyMuxer, CodecId, CodecParams, CodecTag, Container, Env, Error, gcd, Line, MediaKind, multiply, Muxer, MuxerDesc, MuxerOpening, noMemory,
+  OptionDesc, Packet, PixelFormat, Rational, reduce, scaledTime, setOptions, soundDuration, Stream, tag, Writer
+}
+import av_mux { packetPalette, reshapeRows }
+import av_riff { BITMAP_UPWARD, bitmapHeader, WAV_WITHOUT_SPEAKERS, wavHeader, wavTags, writeRiffInfo }
+import av_tags { convertLanguage, LanguageCodes, RIFF_VIDEO_TAGS }
+import std.collections.vec { Vec }
+import std.encoding.endian { readU32Be }
+import std.math { ceil }
+import std.mem.allocator { SyncAllocRef }
+
+// `libavformat/avi.h`
+const AVIF_HASINDEX: u32 = 0x00000010
+const AVIF_ISINTERLEAVED: u32 = 0x00000100
+const AVIF_TRUSTCKTYPE: u32 = 0x00000800
+const AVI_MAX_RIFF_SIZE: u64 = 0x40000000
+const AVI_MAX_STREAM_COUNT: usize = 100
+const AVISF_VIDEO_PALCHANGES: u32 = 0x00010000
+const AVIIF_INDEX: u32 = 0x00000010
+const AVIIF_NO_TIME: u32 = 0x00000100
+
+const MASTER_INDEX_PREFIX_SIZE: i64 = 8 + 2 + 1 + 1 + 4 + 8 + 4 + 4
+const MASTER_INDEX_ENTRY_SIZE: i64 = 16
+const MASTER_INDEX_SIZE_DEFAULT: i32 = 256
+
+const TAGS: [2]&'static [CodecTag] = { RIFF_VIDEO_TAGS[..], wavTags() }
+
+[[zeroable]]
+struct AviMuxOptions {
+  reserveIndexSpace: i32,
+  writeChannelMask: bool,
+  flippedRawRgb: bool,
+}
+
+const OPTIONS: [3]OptionDesc = {
+  {
+    .name = "reserve_index_space", .kind = .Int, .min = 0.0, .max = 2147483647.0, .usual = .Number(0), .field = "reserveIndexSpace",
+    .help = "reserve space (in bytes) at the beginning of the file for each stream index"
+  },
+  {
+    .name = "write_channel_mask", .kind = .Bool, .min = 0.0, .max = 1.0, .usual = .Number(1), .field = "writeChannelMask",
+    .help = "write channel mask into wave format header"
+  },
+  {
+    .name = "flipped_raw_rgb", .kind = .Bool, .min = 0.0, .max = 1.0, .usual = .Number(0), .field = "flippedRawRgb",
+    .help = "Raw RGB bitmaps are stored bottom-up"
+  },
+}
+
+/// `AVIIentry`.
+struct IndexEntry {
+  tag: [4]u8,
+  flags: u32,
+  pos: u32,
+  len: u32,
+}
+
+/// `AVIStream` for muxing.
+owned struct AviMuxStream {
+  framesHdrStrm: u64,
+  audioStrmLength: i64,
+  packetCount: i32,
+  entry: usize,
+  maxSize: u32,
+  lastDts: i64,
+  hasLastDts: bool,
+  indxStart: u64,
+  audioStrmOffset: i64,
+  masterOdmlRiffIdBase: i32,
+  entries: Vec<IndexEntry>,
+  strhFlagsOffset: u64,
+  palette: [256]u32,
+  oldPalette: [256]u32,
+  palOffset: u64,
+  origTimeUnit: Rational,
+  auScale: u32,
+  auRate: u32,
+  auSsize: u32,
+}
+
+owned struct AviMuxer {
+  options: AviMuxOptions,
+  riffStart: u64,
+  moviList: u64,
+  odmlList: u64,
+  framesHdrAll: u64,
+  riffId: i32,
+  masterIndexMaxSize: i32,
+  headerPadding: u32,
+  streams: Vec<AviMuxStream>,
+}
+
+/// `ff_start_tag`.
+fn startTag(out: &mut Writer, name: &[u8]) -> u64 {
+  out.write(name)
+  out.le32(0xFFFFFFFF)
+  return out.position()
+}
+
+/// `ff_end_tag`.
+fn endTag(out: &mut Writer, start: u64) {
+  const pos = out.position()
+  if ((pos & 1) != 0) out.byte(0)
+  const end = out.position()
+  if (pos >= start && pos - start <= 0xFFFFFFFF) {
+    out.seek(start - 4)
+    out.le32(@cast<u32>(pos - start))
+    out.seek(end)
+  }
+}
+
+/// `ffio_fill` with zero bytes.
+fn fillZero(out: &mut Writer, count: u64) {
+  var zeros: [256]u8 = {}
+  var left = count
+  while (left > 0) {
+    const n: usize = left < 256 ? @cast<usize>(left) : 256
+    out.write(zeros[..n])
+    left -= n
+  }
+}
+
+/// `avi_stream2fourcc`.
+fn streamFourcc(index: usize, kind: MediaKind) -> [4]u8 {
+  const a = @cast<u8>('0' + index / 10)
+  const b = @cast<u8>('0' + index % 10)
+  const c: u8 = match kind {
+    .Video => 'd',
+    .Subtitle => 's',
+    _ => 'w',
+  }
+  const d: u8 = match kind {
+    .Video => 'c',
+    _ => 'b',
+  }
+  return { a, b, c, d }
+}
+
+/// `ff_parse_specific_params`.
+struct SpecificParams { scale: u32, rate: u32, ssize: u32 }
+
+fn specificParams(s: &Stream) -> SpecificParams {
+  const p = &s.params
+  var audioFrameSize = soundDuration(p, 0)
+  if (audioFrameSize == 0) audioFrameSize = p.frameSize
+  const ssize = p.blockAlign
+  var scale: i64 = 0
+  var rate: i64 = 0
+  if (audioFrameSize != 0 && p.sampleRate != 0) {
+    scale = audioFrameSize
+    rate = p.sampleRate
+  } else if (p.kind == MediaKind.Video || p.kind == MediaKind.Data || p.kind == MediaKind.Subtitle) {
+    scale = s.timeUnit.num
+    rate = s.timeUnit.den
+  } else {
+    scale = p.blockAlign != 0 ? @cast<i64>(p.blockAlign) * 8 : 8
+    rate = p.bitRate != 0 ? p.bitRate : 8i64 * p.sampleRate
+  }
+  const g = @cast<i64>(gcd(scale, rate))
+  if (g > 0) {
+    scale /= g
+    rate /= g
+  }
+  return { .scale = @cast<u32>(scale), .rate = @cast<u32>(rate), .ssize = ssize }
+}
+
+/// `ff_check_h264_startcode`.
+fn checkH264Startcode(packetCount: i32, b: &[u8]) -> Result<void, Error> {
+  if (b.len < 5 || readU32Be(b, 0) != 1 && (readU32Be(b, 0) >> 8) != 1) {
+    if (packetCount == 0) return .Err(.InvalidData)
+  }
+  return .Ok()
+}
+
+/// `avi_init` + the stream mutations of `avi_write_header`.
+fn open(o: &mut MuxerOpening) -> Result<AnyMuxer, Error> {
+  const a = o.alloc
+  var options: AviMuxOptions = {}
+  try setOptions(a, &mut options, OPTIONS[..], o.options)
+  if (o.file.streams.len() > AVI_MAX_STREAM_COUNT) return .Err(.InvalidArgument)
+
+  var masterMax = MASTER_INDEX_SIZE_DEFAULT
+  if (options.reserveIndexSpace > 0) {
+    masterMax = @cast<i32>((@cast<i64>(options.reserveIndexSpace) - MASTER_INDEX_PREFIX_SIZE) / MASTER_INDEX_ENTRY_SIZE)
+    if (masterMax < 16) masterMax = 16
+  }
+
+  var streams = Vec<AviMuxStream>.new(a.asAllocRef())
+  const list = o.file.streams.asMutSlice()
+  for (var i: usize = 0; i < list.len; i++) {
+    const s = &mut list[i]
+    const origUnit = s.timeUnit
+    var sp = specificParams(s)
+    const p = &mut s.params
+    match p.kind {
+      .Subtitle => { if (p.codec != CodecId.Xsub) return .Err(.PatchWelcome) },
+      .Video | .Audio | .Data => {},
+      _ => { return .Err(.InvalidArgument) },
+    }
+    if (p.width > 65535 || p.height > 65535) return .Err(.InvalidArgument)
+    if (p.kind == MediaKind.Video || p.codec == CodecId.Xsub) {
+      if (p.tag == 0 && p.codec == CodecId.Rawvideo && p.pixelFormat == PixelFormat.Rgb555le && p.bitsPerCodedSample == 15) {
+        p.bitsPerCodedSample = 16
+      }
+      if (p.pixelFormat == PixelFormat.Pal8 && p.bitsPerCodedSample > 8) return .Err(.InvalidArgument)
+    }
+    if (p.kind == MediaKind.Video && p.codec != CodecId.Xsub && @cast<i64>(sp.rate) > 1000i64 * sp.scale) {
+      sp.rate = 600
+      sp.scale = 1
+    }
+    if (p.codec == CodecId.Xsub) {
+      sp.scale = 0
+      sp.rate = 0
+    }
+    const unit = reduce(sp.scale, sp.rate, 0x7FFFFFFF).value
+    if (unit.num > 0 && unit.den > 0) {
+      s.timeUnit = unit
+      s.wrapBits = 64
+    }
+    const st: AviMuxStream = {
+      .framesHdrStrm = 0, .audioStrmLength = 0, .packetCount = 0, .entry = 0, .maxSize = 0, .lastDts = 0, .hasLastDts = false,
+      .indxStart = 0, .audioStrmOffset = 0, .masterOdmlRiffIdBase = 0, .entries = Vec<IndexEntry>.new(a.asAllocRef()),
+      .strhFlagsOffset = 0, .palette = {}, .oldPalette = {}, .palOffset = 0,
+      .origTimeUnit = origUnit, .auScale = sp.scale, .auRate = sp.rate, .auSsize = sp.ssize,
+    }
+    _ = try (streams.push(st) |> Result.mapErr(noMemory))
+  }
+
+  // `metadata_header_padding < 0` maps to 1016.
+  const padding: u32 = o.headerPadding |> Option.unwrapOr(1016u32)
+  return AnyMuxer.new<AviMuxer>(a, {
+    .options = options, .riffStart = 0, .moviList = 0, .odmlList = 0, .framesHdrAll = 0, .riffId = 0,
+    .masterIndexMaxSize = masterMax, .headerPadding = padding, .streams = streams,
+  })
+}
+
+impl AviMuxer {
+  fn addIentry(self: &mut Self, streamIndex: usize, tagOverride: Option<[4]u8>, flags: u32, size: u32, out: &Writer) -> Result<void, Error> {
+    const st = &mut self.streams.asMutSlice()[streamIndex]
+    const entryTag = match tagOverride { .Some(t) => t, .None => [4]u8 { 0, 0, 0, 0 }, }
+    const e: IndexEntry = {
+      .tag = entryTag, .flags = flags, .pos = @cast<u32>(out.position() - self.moviList), .len = size,
+    }
+    _ = try (st.entries.push(e) |> Result.mapErr(noMemory))
+    if (size > st.maxSize) st.maxSize = size
+    return .Ok()
+  }
+
+  /// `avi_start_new_riff`.
+  fn startNewRiff(self: &mut Self, out: &mut Writer, riffTag: &[u8], listTag: &[u8]) -> u64 {
+    self.riffId++
+    const list = self.streams.asMutSlice()
+    for (var i: usize = 0; i < list.len; i++) {
+      list[i].audioStrmOffset = list[i].audioStrmLength
+      list[i].entries.clear()
+    }
+    self.riffStart = startTag(out, "RIFF")
+    out.write(riffTag)
+    const loff = startTag(out, "LIST")
+    out.write(listTag)
+    return loff
+  }
+
+  /// `avi_write_counters`.
+  fn writeCounters(self: &Self, file: &Container, out: &mut Writer, riffId: i32) {
+    const fileSize = out.position()
+    const all = file.streams.asSlice()
+    const mine = self.streams.asSlice()
+    var nbFrames: i32 = 0
+    for (var n: usize = 0; n < all.len; n++) {
+      const ast = &mine[n]
+      out.seek(ast.framesHdrStrm)
+      if (ast.auSsize == 0) out.le32(@cast<u32>(ast.packetCount))
+      else out.le32(@cast<u32>(ast.audioStrmLength / @cast<i64>(ast.auSsize)))
+      if (all[n].params.kind == MediaKind.Video && ast.packetCount > nbFrames) nbFrames = ast.packetCount
+    }
+    if (riffId == 1) {
+      out.seek(self.framesHdrAll)
+      out.le32(@cast<u32>(nbFrames))
+    }
+    out.seek(fileSize)
+  }
+
+  /// `write_odml_master`.
+  fn writeOdmlMaster(self: &mut Self, file: &Container, streamIndex: usize, out: &mut Writer) {
+    const kind = file.streams.asSlice()[streamIndex].params.kind
+    const fourcc = streamFourcc(streamIndex, kind)
+    const start = startTag(out, "JUNK")
+    self.streams.asMutSlice()[streamIndex].indxStart = start
+    out.le16(4)
+    out.byte(0)
+    out.byte(0)
+    out.le32(0)
+    out.write(fourcc[..])
+    fillZero(out, 12 + 16u64 * @cast<u64>(self.masterIndexMaxSize))
+    endTag(out, start)
+  }
+
+  /// `update_odml_entry`.
+  fn updateOdmlEntry(self: &Self, file: &Container, streamIndex: usize, ix: u64, size: u32, out: &mut Writer) {
+    const pos = out.position()
+    const ast = &self.streams.asSlice()[streamIndex]
+    const kind = file.streams.asSlice()[streamIndex].params.kind
+    const used = self.riffId - ast.masterOdmlRiffIdBase
+    out.seek(ast.indxStart - 8)
+    out.write("indx")
+    out.seek(out.position() + 8)
+    out.le32(@cast<u32>(used))
+    out.seek(out.position() + 16u64 * @cast<u64>(used))
+    out.le64(ix)
+    out.le32(size)
+    if (kind == MediaKind.Audio && ast.auSsize > 0) {
+      const segm = @cast<u32>(ast.audioStrmLength - ast.audioStrmOffset)
+      out.le32(segm / ast.auSsize)
+    } else {
+      out.le32(@cast<u32>(ast.entries.len()))
+    }
+    out.seek(pos)
+  }
+
+  /// `avi_write_ix`.
+  fn writeIx(self: &mut Self, file: &Container, out: &mut Writer) {
+    const count = file.streams.len()
+    for (var i: usize = 0; i < count; i++) {
+      const used = self.riffId - self.streams.asSlice()[i].masterOdmlRiffIdBase
+      if (used == self.masterIndexMaxSize) {
+        const size = @cast<u32>(MASTER_INDEX_PREFIX_SIZE + MASTER_INDEX_ENTRY_SIZE * self.masterIndexMaxSize)
+        const pos = out.position()
+        self.updateOdmlEntry(file, i, pos, size, out)
+        self.writeOdmlMaster(file, i, out)
+        self.streams.asMutSlice()[i].masterOdmlRiffIdBase = self.riffId - 1
+      }
+    }
+    for (var i: usize = 0; i < count; i++) {
+      const kind = file.streams.asSlice()[i].params.kind
+      const fourcc = streamFourcc(i, kind)
+      const ixTag: [4]u8 = { 'i', 'x', @cast<u8>('0' + i / 10), @cast<u8>('0' + i % 10) }
+      const entries = self.streams.asSlice()[i].entries.asSlice()
+      const ix = out.position()
+      out.write(ixTag[..])
+      out.le32(@cast<u32>(entries.len * 8 + 24))
+      out.le16(2)
+      out.byte(0)
+      out.byte(1)
+      out.le32(@cast<u32>(entries.len))
+      out.write(fourcc[..])
+      out.le64(self.moviList)
+      out.le32(0)
+      for (var j: usize = 0; j < entries.len; j++) {
+        const ie = &entries[j]
+        out.le32(ie.pos + 8)
+        out.le32((ie.len & 0x7FFFFFFF) | ((ie.flags & AVIIF_INDEX) != 0 ? 0u32 : 0x80000000u32))
+      }
+      self.updateOdmlEntry(file, i, ix, @cast<u32>(out.position() - ix), out)
+    }
+  }
+
+  /// `avi_write_idx1`.
+  fn writeIdx1(self: &mut Self, file: &Container, out: &mut Writer) {
+    if (!out.isSeekable()) return
+    const idxChunk = startTag(out, "idx1")
+    const count = file.streams.len()
+    for (var i: usize = 0; i < count; i++) self.streams.asMutSlice()[i].entry = 0
+    while (true) {
+      var isEmpty = true
+      var bestStream: usize = 0
+      var bestPos: u32 = 0
+      for (var i: usize = 0; i < count; i++) {
+        const ast = &self.streams.asSlice()[i]
+        if (ast.entries.len() <= ast.entry) continue
+        const tie = ast.entries.asSlice()[ast.entry]
+        if (isEmpty || tie.pos < bestPos) {
+          bestPos = tie.pos
+          bestStream = i
+        }
+        isEmpty = false
+      }
+      if (isEmpty) break
+      const ast = &mut self.streams.asMutSlice()[bestStream]
+      const ie = ast.entries.asSlice()[ast.entry]
+      if (ie.tag[0] != 0) out.write(ie.tag[..])
+      else {
+        const fourcc = streamFourcc(bestStream, file.streams.asSlice()[bestStream].params.kind)
+        out.write(fourcc[..])
+      }
+      out.le32(ie.flags)
+      out.le32(ie.pos)
+      out.le32(ie.len)
+      ast.entry++
+    }
+    endTag(out, idxChunk)
+    self.writeCounters(file, out, self.riffId)
+  }
+
+  /// `avi_write_packet_internal`.
+  fn writePacketInternal(
+    self: &mut Self, file: &Container, streamIndex: usize, data: &[u8], flags: u32, dts: Option<i64>, duration: i64, out: &mut Writer
+  ) -> Result<void, Error> {
+    const size = @cast<u32>(data.len)
+    if let .Some(t) = dts {
+      self.streams.asMutSlice()[streamIndex].lastDts = t + duration
+      self.streams.asMutSlice()[streamIndex].hasLastDts = true
+    }
+    self.streams.asMutSlice()[streamIndex].packetCount++
+
+    if (out.isSeekable() && out.position() - self.riffStart > AVI_MAX_RIFF_SIZE) {
+      self.writeIx(file, out)
+      endTag(out, self.moviList)
+      if (self.riffId == 1) self.writeIdx1(file, out)
+      endTag(out, self.riffStart)
+      self.moviList = self.startNewRiff(out, "AVIX", "movi")
+    }
+
+    const kind = file.streams.asSlice()[streamIndex].params.kind
+    const fourcc = streamFourcc(streamIndex, kind)
+    const idxFlags: u32 = (flags & 1) != 0 ? AVIIF_INDEX : 0
+    if (kind == MediaKind.Audio) self.streams.asMutSlice()[streamIndex].audioStrmLength += @cast<i64>(size)
+    if (out.isSeekable()) try self.addIentry(streamIndex, .None, idxFlags, size, out)
+    out.write(fourcc[..])
+    out.le32(size)
+    out.write(data)
+    if ((size & 1) != 0) out.byte(0)
+    return .Ok()
+  }
+
+  /// `write_skip_frames`.
+  fn writeSkipFrames(self: &mut Self, file: &Container, streamIndex: usize, dts: Option<i64>, out: &mut Writer) -> Result<void, Error> {
+    const st = &file.streams.asSlice()[streamIndex]
+    const target = match dts { .Some(t) => t, .None => { return .Ok() }, }
+    while (st.params.blockAlign == 0 && st.params.codec != CodecId.Xsub) {
+      const count = self.streams.asSlice()[streamIndex].packetCount
+      if (count == 0 || target <= count) break
+      if (target - count > 60000) return .Err(.InvalidArgument)
+      try self.writePacketInternal(file, streamIndex, "", 0, .None, 0, out)
+    }
+    return .Ok()
+  }
+}
+
+/// `ff_riff_write_info_tag`.
+fn writeInfoTag(out: &mut Writer, name: &[u8], value: &[u8]) {
+  if (value.len == 0 || value.len >= 0xFFFFFFFF) return
+  const len = value.len + 1
+  out.write(name)
+  out.le32(@cast<u32>(len))
+  out.write(value)
+  out.byte(0)
+  if ((len & 1) != 0) out.byte(0)
+}
+
+impl Muxer for AviMuxer {
+  /// `avi_write_header`.
+  fn begin(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    const a = env.alloc
+    const all = file.streams.asSlice()
+    self.riffId = 0
+    const list1 = self.startNewRiff(out, "AVI ", "hdrl")
+
+    out.write("avih")
+    out.le32(14 * 4)
+    var bitrate: i64 = 0
+    var maxStreamDuration: i64 = 0
+    var videoStream: Option<usize> = .None
+    for (var n: usize = 0; n < all.len; n++) {
+      const st = &all[n]
+      bitrate += st.params.bitRate
+      if (bitrate > 0x7FFFFFFF) bitrate = 0x7FFFFFFF
+      if let .Some(dur) = st.duration {
+        if (dur > 0) {
+          const sd = scaledTime(dur, st.timeUnit, { 1, 1000000 })
+          if (sd > maxStreamDuration) maxStreamDuration = sd
+        }
+      }
+      if (st.params.kind == MediaKind.Video) videoStream = .Some(n)
+    }
+
+    if (self.options.reserveIndexSpace == 0) {
+      const totalDur = file.duration |> Option.unwrapOr(0i64)
+      const durEst: f64 = totalDur > 0 ? @cast<f64>(totalDur) / 1000000.0
+        : maxStreamDuration > 0 ? @cast<f64>(maxStreamDuration) / 1000000.0 : 10.0 * 60.0 * 60.0
+      const sizeEst: f64 = durEst * @cast<f64>(bitrate / 8) * 1.10
+      const need = @cast<i32>(ceil(sizeEst / @cast<f64>(AVI_MAX_RIFF_SIZE))) + 1
+      if (need > self.masterIndexMaxSize) self.masterIndexMaxSize = need
+    }
+
+    if let .Some(vi) = videoStream {
+      const u = self.streams.asSlice()[vi].origTimeUnit
+      out.le32(@cast<u32>(1000000i64 * u.num / u.den))
+    } else {
+      out.le32(0)
+    }
+    out.le32(@cast<u32>(bitrate / 8))
+    out.le32(0)
+    out.le32(out.isSeekable() ? AVIF_TRUSTCKTYPE | AVIF_HASINDEX | AVIF_ISINTERLEAVED : AVIF_TRUSTCKTYPE | AVIF_ISINTERLEAVED)
+    self.framesHdrAll = out.position()
+    out.le32(0)
+    out.le32(0)
+    out.le32(@cast<u32>(all.len))
+    out.le32(1024 * 1024)
+    if let .Some(vi) = videoStream {
+      out.le32(all[vi].params.width)
+      out.le32(all[vi].params.height)
+    } else {
+      out.le32(0)
+      out.le32(0)
+    }
+    fillZero(out, 16)
+
+    for (var i: usize = 0; i < all.len; i++) {
+      const st = &all[i]
+      const p = &st.params
+      const list2 = startTag(out, "LIST")
+      out.write("strl")
+
+      const strh = startTag(out, "strh")
+      match p.kind {
+        .Subtitle | .Video => { out.write("vids") },
+        .Audio => { out.write("auds") },
+        _ => { out.write("dats") },
+      }
+      if (p.kind == MediaKind.Video || p.codec == CodecId.Xsub) out.le32(p.tag)
+      else out.le32(1)
+      self.streams.asMutSlice()[i].strhFlagsOffset = out.position()
+      out.le32(0)
+      out.le16(0)
+      out.le16(0)
+      out.le32(0)
+
+      const auScale = self.streams.asSlice()[i].auScale
+      const auRate = self.streams.asSlice()[i].auRate
+      const auSsize = self.streams.asSlice()[i].auSsize
+      out.le32(auScale)
+      out.le32(auRate)
+      out.le32(0)
+      self.streams.asMutSlice()[i].framesHdrStrm = out.position()
+      out.le32(out.isSeekable() ? 0u32 : @cast<u32>(AVI_MAX_RIFF_SIZE))
+      if (p.kind == MediaKind.Video) out.le32(1024 * 1024)
+      else if (p.kind == MediaKind.Audio) out.le32(12 * 1024)
+      else out.le32(0)
+      out.le32(0xFFFFFFFF)
+      out.le32(auSsize)
+      out.le32(0)
+      out.le16(p.width)
+      out.le16(p.height)
+      endTag(out, strh)
+
+      if (p.kind != MediaKind.Data) {
+        const strf = startTag(out, "strf")
+        match p.kind {
+          .Subtitle | .Video => {
+            self.streams.asMutSlice()[i].palOffset = out.position() + 40
+            const bmp = try bitmapHeader(a, p, self.options.flippedRawRgb ? BITMAP_UPWARD : 0)
+            out.write(bmp.asSlice())
+          },
+          .Audio => {
+            const wav = try wavHeader(a, p, self.options.writeChannelMask ? 0u32 : WAV_WITHOUT_SPEAKERS)
+            out.write(wav.asSlice())
+          },
+          _ => {},
+        }
+        endTag(out, strf)
+        if let .Some(title) = st.metadata.get("title") { writeInfoTag(out, "strn", title) }
+        if (p.codec == CodecId.Xsub) {
+          if let .Some(lang) = st.metadata.get("language") {
+            if let .Some(iso) = convertLanguage(lang, LanguageCodes.Short) {
+              var l = Line.new()
+              l.text("Subtitle - ")
+              l.text(iso)
+              l.text("-xx;02")
+              writeInfoTag(out, "strn", l.asBytes())
+            }
+          }
+        }
+      }
+
+      if (out.isSeekable()) self.writeOdmlMaster(file, i, out)
+
+      if (p.kind == MediaKind.Video && st.sampleAspect.num > 0 && st.sampleAspect.den > 0) {
+        const vprp = startTag(out, "vprp")
+        const dar = multiply(st.sampleAspect, { @cast<i32>(p.width), @cast<i32>(p.height) })
+        const rd = reduce(dar.num, dar.den, 0xFFFF).value
+        const fields: u32 = match p.fieldOrder { .TopTop | .BottomBottom | .TopBottom | .BottomTop => 2, _ => 1, }
+        out.le32(0)
+        out.le32(0)
+        out.le32(@cast<u32>((2i64 * st.timeUnit.den + st.timeUnit.num - 1) / (2i64 * st.timeUnit.num)))
+        out.le32(p.width)
+        out.le32(p.height)
+        out.le16(@cast<u32>(rd.den))
+        out.le16(@cast<u32>(rd.num))
+        out.le32(p.width)
+        out.le32(p.height)
+        out.le32(fields)
+        for (var fi: u32 = 0; fi < fields; fi++) {
+          const startLine: u32 = match p.fieldOrder {
+            .TopTop | .TopBottom => fi == 0 ? 0u32 : 1u32,
+            .BottomBottom | .BottomTop => fi == 0 ? 1u32 : 0u32,
+            _ => 0u32,
+          }
+          out.le32(p.height / fields)
+          out.le32(p.width)
+          out.le32(p.height / fields)
+          out.le32(p.width)
+          out.le32(0)
+          out.le32(0)
+          out.le32(0)
+          out.le32(startLine)
+        }
+        endTag(out, vprp)
+      }
+      endTag(out, list2)
+    }
+
+    if (out.isSeekable()) {
+      self.odmlList = startTag(out, "JUNK")
+      out.write("odml")
+      out.write("dmlh")
+      out.le32(248)
+      fillZero(out, 248)
+      endTag(out, self.odmlList)
+    }
+    endTag(out, list1)
+
+    try writeRiffInfo(a, &file.metadata, out)
+    if (self.headerPadding != 0) {
+      const padTag = startTag(out, "JUNK")
+      fillZero(out, (@cast<u64>(self.headerPadding) + 3) & ~3u64)
+      endTag(out, padTag)
+    }
+    self.moviList = startTag(out, "LIST")
+    out.write("movi")
+    return .Ok()
+  }
+
+  /// `avi_write_packet`.
+  fn packet(self: &mut Self, env: &Env, file: &Container, p: &Packet, out: &mut Writer) -> Result<void, Error> {
+    const streamIndex: usize = p.stream
+    const st = &file.streams.asSlice()[streamIndex]
+    const par = &st.params
+    const bytes = p.bytes()
+    if (par.codec == CodecId.H264 && par.tag == tag("H264") && bytes.len != 0) {
+      try checkH264Startcode(self.streams.asSlice()[streamIndex].packetCount, bytes)
+    }
+    try self.writeSkipFrames(file, streamIndex, p.dts, out)
+    if (bytes.len == 0) return self.writePacketInternal(file, streamIndex, bytes, p.flags, p.dts, p.duration, out)
+
+    if (par.kind == MediaKind.Video) {
+      var reshaped: Option<Packet> = .None
+      var hasPalette = false
+      if (par.codec == CodecId.Rawvideo && par.tag == 0) {
+        const bpc: i64 = par.bitsPerCodedSample != 15 ? par.bitsPerCodedSample : 16
+        const expectedStride = ((@cast<i64>(par.width) * bpc + 31) >> 5) * 4
+        const r = try reshapeRows(env.alloc, p, par, expectedStride)
+        reshaped = r.packet
+        hasPalette = r.hasPalette
+      }
+      if (par.pixelFormat == PixelFormat.Pal8) {
+        if let .Some(pal) = try packetPalette(p, hasPalette) {
+          const palSize: usize = 1usize << par.bitsPerCodedSample
+          const ast = &mut self.streams.asMutSlice()[streamIndex]
+          for (var i: usize = 0; i < 256; i++) ast.palette[i] = pal[i]
+          if (out.isSeekable() && ast.palOffset != 0) {
+            const cur = out.position()
+            out.seek(ast.palOffset)
+            for (var i: usize = 0; i < palSize; i++) out.le32(ast.palette[i] & 0xFFFFFF)
+            out.seek(cur)
+            for (var i: usize = 0; i < palSize; i++) ast.oldPalette[i] = ast.palette[i]
+            ast.palOffset = 0
+          }
+          var changed = false
+          for (var i: usize = 0; i < palSize; i++) {
+            if (ast.palette[i] != ast.oldPalette[i]) {
+              changed = true
+              break
+            }
+          }
+          if (changed) {
+            var pcTag = streamFourcc(streamIndex, par.kind)
+            pcTag[2] = 'p'
+            pcTag[3] = 'c'
+            if (out.isSeekable()) {
+              if (ast.strhFlagsOffset != 0) {
+                const cur = out.position()
+                out.seek(ast.strhFlagsOffset)
+                out.le32(AVISF_VIDEO_PALCHANGES)
+                out.seek(cur)
+                ast.strhFlagsOffset = 0
+              }
+              try self.addIentry(streamIndex, .Some(pcTag), AVIIF_NO_TIME, @cast<u32>(palSize * 4 + 4), out)
+            }
+            const tagStart = startTag(out, pcTag[..])
+            out.byte(0)
+            out.byte(@cast<u32>(palSize & 0xFF))
+            out.le16(0)
+            const cur = &self.streams.asSlice()[streamIndex]
+            for (var i: usize = 0; i < palSize; i++) out.be32(cur.palette[i] << 8)
+            endTag(out, tagStart)
+            const upd = &mut self.streams.asMutSlice()[streamIndex]
+            for (var i: usize = 0; i < palSize; i++) upd.oldPalette[i] = upd.palette[i]
+          }
+        }
+      }
+      if let .Some(rp) = reshaped {
+        return self.writePacketInternal(file, streamIndex, rp.bytes(), p.flags, p.dts, p.duration, out)
+      }
+    }
+    return self.writePacketInternal(file, streamIndex, bytes, p.flags, p.dts, p.duration, out)
+  }
+
+  /// `avi_write_trailer`.
+  fn end(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    const all = file.streams.asSlice()
+    for (var i: usize = 0; i < all.len; i++) {
+      const hasLast = self.streams.asSlice()[i].hasLastDts
+      const last = self.streams.asSlice()[i].lastDts
+      if (hasLast) try self.writeSkipFrames(file, i, .Some(last), out)
+    }
+    if (out.isSeekable()) {
+      if (self.riffId == 1) {
+        endTag(out, self.moviList)
+        self.writeIdx1(file, out)
+        endTag(out, self.riffStart)
+      } else {
+        self.writeIx(file, out)
+        endTag(out, self.moviList)
+        endTag(out, self.riffStart)
+        const fileSize = out.position()
+        out.seek(self.odmlList - 8)
+        out.write("LIST")
+        out.seek(out.position() + 16)
+        var nbFrames: i32 = 0
+        for (var n: usize = 0; n < all.len; n++) {
+          const ast = &self.streams.asSlice()[n]
+          if (all[n].params.kind == MediaKind.Video) {
+            if (nbFrames < ast.packetCount) nbFrames = ast.packetCount
+          } else if (all[n].params.codec == CodecId.Mp2 || all[n].params.codec == CodecId.Mp3) {
+            nbFrames += ast.packetCount
+          }
+        }
+        out.le32(@cast<u32>(nbFrames))
+        out.seek(fileSize)
+        self.writeCounters(file, out, self.riffId)
+      }
+      for (var i: usize = 0; i < all.len; i++) {
+        const ast = &self.streams.asSlice()[i]
+        out.seek(ast.framesHdrStrm + 4)
+        out.le32(ast.maxSize)
+      }
+    }
+    return .Ok()
+  }
+}
+
+pub const AVI_MUXER: MuxerDesc = {
+  .name = "avi", .license = 0, .flags = 0, .options = OPTIONS[..], .extensions = "avi",
+  .audioCodec = .Ac3, .videoCodec = .Mpeg4, .subtitleCodec = .None, .tags = TAGS[..], .open = open,
+}
