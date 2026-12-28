@@ -1,0 +1,500 @@
+/*
+ * Copyright (c) 2012 Pavel Koshevoy <pkoshevoy at gmail dot com>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavfilter/af_atempo.c (FFmpeg 9.1).
+//! `atempo`: sound that is faster or slower and keeps its pitch.
+//!
+//! Overlapping pieces of the input are blended. Each one is moved to where it fits best to the one before, which a correlation tells.
+//!
+//! In C a frame of more than three windows with a tempo above 2 can end the program (`av_assert0`), and so can an end of the sound in the wrong
+//! place. Here that is an error.
+import av_core {
+  AnyFilter, AudioFrame, bytesPerSample, Commands, copyBytes, Env, Error, FilterCreation, FilterDesc, FilterSetup, FormatQuery, Frame, FrameFilter, Link, noMemory, NO_TIME, OptionDesc, Pads, rawTime,
+  SampleFormat, scaledTime, setOptions, setRuntimeOption, someTime
+}
+import av_graph { intFrom, newSound, ONE_AUDIO }
+import av_tx { Transform }
+import common { soundLike }
+import std.collections.vec { Vec }
+import std.math
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { replace }
+
+struct Options { tempo: f64 }
+const OPTIONS: [1]OptionDesc = {
+  {
+    .name = "tempo", .kind = .Double, .usual = .Real(1.0), .min = 0.5, .max = 100.0, .isRuntime = true, .help = "set tempo scale factor"
+  },
+}
+/// Planar sound does not fit into the ring of samples.
+const FORMATS: [5]i32 = {
+  @cast<i32>(SampleFormat.U8), @cast<i32>(SampleFormat.S16), @cast<i32>(SampleFormat.S32), @cast<i32>(SampleFormat.Flt), @cast<i32>(SampleFormat.Dbl)
+}
+
+pub const ATEMPO_FILTER: FilterDesc = {
+  .name = "atempo", .license = 0, .flags = 0, .inputs = ONE_AUDIO[..], .outputs = ONE_AUDIO[..], .options = OPTIONS[..], .inOrder = {}, .open = open
+}
+fn open(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
+  var o: Options = { 1.0 }
+  try setOptions(c.alloc, &mut o, OPTIONS[..], c.options)
+  return AnyFilter.withCommands<Tempo>(c.alloc, { o, .None })
+}
+
+/// `AudioFragment`: a window of the input. Positions are in samples, that of the input first and then that of the output.
+owned struct Fragment {
+  from: i64, to: i64, sound: AudioFrame, count: i64, mono: Vec<f32>, spectrum: Vec<f32>
+}
+
+enum State { Load, Adjust, Reload, Overlap, Flush }
+
+/// `ATempoContext` once the format is known.
+owned struct Stretching {
+  tempo: f64,
+  window: i64,
+  hann: Vec<f32>,
+  /// The last input, three windows of it. C calls the oldest sample `head` and the place behind the newest `tail`.
+  ring: AudioFrame,
+  most: i64, held: i64, head: i64, tail: i64,
+  read: i64, written: i64,
+  startPts: i64,
+  originFrom: i64, originTo: i64,
+  parts: [2]Fragment,
+  number: u64,
+  state: State,
+  forward: Transform<f32>,
+  back: Transform<f32>,
+  product: Vec<f32>,
+  correlation: Vec<f32>,
+  given: u64,
+  out: Option<AudioFrame>,
+  /// `dst` and `dst_end`.
+  at: i64, room: i64,
+}
+
+owned struct Tempo { o: Options, stretching: Option<Stretching> }
+
+fn floats(a: SyncAllocRef, count: i64) -> Result<Vec<f32>, Error> {
+  var v = Vec<f32>.new(a.asAllocRef())
+  _ = try (v.pushRepeated(0.0, @cast<usize>(count)) |> Result.mapErr(noMemory))
+  return .Ok(v)
+}
+fn fragmentOf(a: SyncAllocRef, l: &Link, window: i64, at: i64) -> Result<Fragment, Error> {
+  return .Ok({
+    .from = at, .to = at, .sound = try newSound(a, l, @cast<u32>(window)), .count = 0, .mono = try floats(a, 2 * (window + 1)), .spectrum = try floats(a, 2 * (window + 1))
+  })
+}
+/// The bytes of a sample in all channels.
+fn strideOf(f: &AudioFrame) -> i64 { return @cast<i64>(bytesPerSample(f.format)) * f.layout.channels }
+fn least(a: i64, b: i64) -> i64 { return a < b ? a : b }
+fn most(a: i64, b: i64) -> i64 { return a > b ? a : b }
+
+impl Stretching {
+  /// `yae_reset`.
+  fn new(a: SyncAllocRef, l: &Link, tempo: f64) -> Result<Self, Error> {
+    var window: i64 = l.sampleRate / 24
+    if (window == 0) return .Err(.InvalidArgument)
+    var power: i64 = 1
+    while (power < window) power *= 2
+    window = power
+    var hann = try floats(a, window)
+    const w = hann.asMutSlice()
+    for (var i: i64 = 0; i < window; i++) {
+      const t = @cast<f64>(i) / @cast<f64>(window - 1)
+      w[@cast<usize>(i)] = @cast<f32>(0.5 * (1.0 - math.cos(2.0 * math.PI * t)))
+    }
+    const length = @cast<usize>(2 * window)
+    return .Ok({
+      .tempo = tempo, .window = window, .hann = hann, .ring = try newSound(a, l, @cast<u32>(3 * window)), .most = 3 * window, .held = 0, .head = 0, .tail = 0, .read = 0,
+      .written = 0, .startPts = NO_TIME, .originFrom = 0, .originTo = 0,
+      // Half a window earlier, so that the left half of the first one needs no other weights.
+      .parts = { try fragmentOf(a, l, window, -(window / 2)), try fragmentOf(a, l, window, 0) }, .number = 0, .state = .Load,
+      .forward = try Transform<f32>.new(a, .Rdft, false, length, 1.0, 0), .back = try Transform<f32>.new(a, .Rdft, true, length, 1.0, 0),
+      .product = try floats(a, 2 * (window + 1)), .correlation = try floats(a, 2 * window), .given = 0, .out = .None, .at = 0, .room = 0,
+    })
+  }
+
+  fn current(self: &Self) -> usize { return @cast<usize>(self.number % 2) }
+
+  /// `yae_load_data`: input up to `stop` goes into the ring. False when there is not enough yet.
+  fn loadData(self: &mut Self, f: &AudioFrame, from: &mut i64, stop: i64) -> Result<bool, Error> {
+    if (stop <= self.read) return .Ok(true)
+    const wanted = stop - self.read
+    const size: i64 = f.samples
+    const stride = strideOf(f)
+    const src = f.plane(0)
+    while (self.read < stop && *from < size) {
+      const count = least(least(wanted, size - *from), self.most)
+      const first = least(count, self.most - self.tail)
+      const pieces: [2]i64 = { first, count - first }
+      for (var i: usize = 0; i < 2; i++) {
+        const n = pieces[i]
+        if (n == 0) continue
+        if let .Some(to) = self.ring.planeMut(0) {
+          copyBytes(to[@cast<usize>(self.tail * stride)..][..@cast<usize>(n * stride)], src[@cast<usize>(*from * stride)..][..@cast<usize>(n * stride)])
+        }
+        *from = *from + n
+        self.read += n
+        self.held = least(self.held + n, self.most)
+        self.tail = (self.tail + n) % self.most
+        self.head = self.held < self.most ? self.tail - self.held : self.tail
+      }
+    }
+    if (self.read > stop) return .Err(.InvalidArgument)
+    return .Ok(self.read == stop)
+  }
+
+  /// `yae_load_frag`: fills the current window. False when that needs more input.
+  fn loadFragment(self: &mut Self, given: Option<&AudioFrame>, from: &mut i64) -> Result<bool, Error> {
+    const k = self.current()
+    const stop = self.parts[k].from + self.window
+    if let .Some(f) = given {
+      const isThere = try self.loadData(f, from, stop)
+      if (!isThere) return .Ok(false)
+    }
+    const missing = stop > self.read ? stop - self.read : 0i64
+    const count = missing < self.window ? self.window - missing : 0i64
+    const p = &mut self.parts[k]
+    p.count = count
+    const start = self.read - self.held
+    const zeros = p.from < start ? least(start - p.from, count) : 0i64
+    if (zeros == count) return .Ok(true)
+    const stride = strideOf(&self.ring)
+    const to = match p.sound.planeMut(0) { .Some(b) => b, .None => { return .Err(.InvalidArgument) }, }
+    for (var i: usize = 0; i < zeros * stride; i++) to[i] = 0
+    const na = self.head < self.tail ? self.tail - self.head : self.most - self.head
+    const nb = self.head < self.tail ? 0i64 : self.tail
+    if (count > zeros + na + nb) return .Err(.InvalidArgument)
+    const ring = self.ring.plane(0)
+    const low = p.from + zeros - start
+    const high = low < na ? 0i64 : low - na
+    const firstCount = low < na ? least(na - low, count - zeros) : 0i64
+    const restCount = count - zeros - firstCount
+    if (firstCount != 0) copyBytes(to[@cast<usize>(zeros * stride)..][..@cast<usize>(firstCount * stride)], ring[@cast<usize>((self.head + low) * stride)..][..@cast<usize>(firstCount * stride)])
+    if (restCount != 0) copyBytes(to[@cast<usize>((zeros + firstCount) * stride)..][..@cast<usize>(restCount * stride)], ring[@cast<usize>(high * stride)..][..@cast<usize>(restCount * stride)])
+    return .Ok(true)
+  }
+
+  /// `yae_advance_to_next_frag`.
+  fn next(self: &mut Self) {
+    const step = @cast<i64>(self.tempo * @cast<f64>(self.window / 2))
+    const old = self.current()
+    self.number++
+    const k = self.current()
+    self.parts[k].from = self.parts[old].from + step
+    self.parts[k].to = self.parts[old].to + self.window / 2
+    self.parts[k].count = 0
+  }
+
+  /// `yae_downmix`, and the spectrum of what it gives.
+  fn analyse(self: &mut Self) -> Result<void, Error> {
+    const p = &mut self.parts[self.current()]
+    const count = @cast<usize>(p.count)
+    const mono = p.mono.asMutSlice()
+    for (var i: usize = 0; i < mono.len; i++) mono[i] = 0.0
+    match p.sound.format {
+      .U8 => { downmix<u8>(mono, &p.sound, count, 127.0) },
+      .S16 => { downmix<i16>(mono, &p.sound, count, 32767.0) },
+      .S32 => { downmix<i32>(mono, &p.sound, count, 2147483648.0) },
+      .Flt => { downmix<f32>(mono, &p.sound, count, 1.0) },
+      _ => { downmix<f64>(mono, &p.sound, count, 1.0) },
+    }
+    return self.forward.run(p.spectrum.asMutSlice(), mono, 1)
+  }
+
+  /// `yae_align`: how far the current window has to move.
+  fn align(self: &mut Self, drift: i64) -> Result<i64, Error> {
+    const k = self.current()
+    const window = self.window
+    const xa = self.parts[k ^ 1].spectrum.asSlice()
+    const xb = self.parts[k].spectrum.asSlice()
+    const xc = self.product.asMutSlice()
+    for (var i: usize = 0; i <= window; i++) {
+      const ar = xa[2 * i]
+      const ai = xa[2 * i + 1]
+      const br = xb[2 * i]
+      const bi = xb[2 * i + 1]
+      xc[2 * i] = ar * br + ai * bi
+      xc[2 * i + 1] = ai * br - ar * bi
+    }
+    try self.back.runOver(self.correlation.asMutSlice(), xc, 1)
+    const low = least(most(0 - drift, 0), window)
+    const high = most(least(window - drift, window - window / 16), 0)
+    var best = -drift
+    var highest: f32 = -3.40282346638528859812e38f32
+    const all = self.correlation.asSlice()
+    for (var i = low; i < high; i++) {
+      var metric = all[@cast<usize>(i)]
+      metric *= @cast<f32>(drift + i) * @cast<f32>(i - low) * @cast<f32>(high - i)
+      if (metric > highest) {
+        highest = metric
+        best = i - window / 2
+      }
+    }
+    return .Ok(best)
+  }
+
+  /// `yae_adjust_position`. Whether the window has moved.
+  fn adjust(self: &mut Self) -> Result<bool, Error> {
+    const k = self.current()
+    const p = &self.parts[k ^ 1]
+    const is = @cast<f64>(p.to - self.originTo + self.window / 2) * self.tempo
+    const ideal = @cast<f64>(p.from - self.originFrom + self.window / 2)
+    const by = try self.align(intFrom(is - ideal))
+    if (by == 0) return .Ok(false)
+    self.parts[k].from -= by
+    self.parts[k].count = 0
+    return .Ok(true)
+  }
+
+  /// `yae_overlap_add`: false when there is no more room.
+  fn blend(self: &mut Self) -> Result<bool, Error> {
+    const k = self.current()
+    const p = &self.parts[k ^ 1]
+    const f = &self.parts[k]
+    const start = most(self.written, f.to)
+    const stop = least(p.to + p.count, f.to + f.count)
+    const overlap = stop - start
+    if (overlap < 0 || overlap > f.count) return .Err(.InvalidArgument)
+    const count = least(overlap, self.room - self.at)
+    if let .Some(o) = &mut self.out {
+      const b: Blend = { start - p.to, start - f.to, count, self.at, f.from }
+      const w = self.hann.asSlice()
+      match o.format {
+        .U8 => { blendAll<u8>(o, &p.sound, &f.sound, w, &b) },
+        .S16 => { blendAll<i16>(o, &p.sound, &f.sound, w, &b) },
+        .S32 => { blendAll<i32>(o, &p.sound, &f.sound, w, &b) },
+        .Flt => { blendAll<f32>(o, &p.sound, &f.sound, w, &b) },
+        _ => { blendAll<f64>(o, &p.sound, &f.sound, w, &b) },
+      }
+    }
+    self.at += count
+    self.written += count
+    return .Ok(self.written == stop)
+  }
+
+  /// `yae_apply`: as much as the input has and the output takes.
+  fn apply(self: &mut Self, f: &AudioFrame, from: &mut i64) -> Result<void, Error> {
+    while (true) {
+      if (self.state == State.Load) {
+        const isLoaded = try self.loadFragment(.Some(f), from)
+        if (!isLoaded) return .Ok()
+        try self.analyse()
+        // There must be two before one can move.
+        if (self.number == 0) {
+          self.next()
+          continue
+        }
+        self.state = .Adjust
+      }
+      if (self.state == State.Adjust) {
+        const hasMoved = try self.adjust()
+        self.state = hasMoved ? .Reload : .Overlap
+      }
+      if (self.state == State.Reload) {
+        const isLoaded = try self.loadFragment(.Some(f), from)
+        if (!isLoaded) return .Ok()
+        try self.analyse()
+        self.state = .Overlap
+      }
+      if (self.state == State.Overlap) {
+        const isDone = try self.blend()
+        if (!isDone) return .Ok()
+        self.next()
+        self.state = .Load
+      }
+    }
+  }
+
+  /// `yae_flush`: false when more comes.
+  fn flush(self: &mut Self) -> Result<bool, Error> {
+    self.state = .Flush
+    if (self.number == 0) return .Ok(true)
+    const k = self.current()
+    if (self.read == self.parts[k].from + self.parts[k].count && self.written == self.parts[k].to + self.parts[k].count) return .Ok(true)
+    var none: i64 = 0
+    if (self.parts[k].from + self.parts[k].count < self.read) {
+      _ = try self.loadFragment(.None, &mut none)
+      try self.analyse()
+      const hasMoved = try self.adjust()
+      if (hasMoved) _ = try self.loadFragment(.None, &mut none)
+    }
+    const p = &self.parts[k]
+    const end = p.to + least(self.window / 2, p.count)
+    while (self.written < end) {
+      const isDone = try self.blend()
+      if (!isDone) return .Ok(false)
+      // C would stay here for ever.
+      if (self.written < end && self.at == self.room) return .Ok(false)
+    }
+    if (self.parts[k].from + self.parts[k].count < self.read) {
+      self.next()
+      return .Ok(false)
+    }
+    // The rest of the last window has nothing to blend with.
+    const start = most(self.written, end)
+    const stop = self.parts[k].to + self.parts[k].count
+    if (start > stop || self.parts[k].to > start) return .Err(.InvalidArgument)
+    const count = least(stop - start, self.room - self.at)
+    if let .Some(o) = &mut self.out {
+      const stride = strideOf(&self.ring)
+      if let .Some(to) = o.planeMut(0) {
+        const from = self.parts[k].sound.plane(0)
+        copyBytes(to[@cast<usize>(self.at * stride)..][..@cast<usize>(count * stride)], from[@cast<usize>((start - self.parts[k].to) * stride)..][..@cast<usize>(count * stride)])
+      }
+    }
+    self.at += count
+    self.written += count
+    return .Ok(self.written == stop)
+  }
+
+  /// `push_samples`.
+  fn give(self: &mut Self, pads: &mut dyn Pads) -> Result<void, Error> {
+    const held: Option<AudioFrame> = replace(&mut self.out, .None)
+    var f = match held { .Some(f) => f, .None => { return .Ok() }, }
+    const l = pads.output(0)
+    const count = @cast<u32>(self.at)
+    if (count != f.samples) {
+      f.planeSize = @cast<usize>(strideOf(&f) * count)
+      f.samples = count
+    }
+    f.pts = someTime(self.startPts + scaledTime(@cast<i64>(self.given), { 1, @cast<i32>(l.sampleRate) }, l.timeUnit))
+    self.given += count
+    return pads.give(0, .Audio(f))
+  }
+}
+
+/// `yae_init_xdat`: of each sample the channel that is the loudest.
+fn downmix<S>(out: &mut [f32], f: &AudioFrame, count: usize, limit: f32) {
+  const channels: usize = f.layout.channels
+  const p = match f.samplePlanes<S>() { .Some(p) => p, .None => { return }, }
+  const src = p.row(0)
+  for (var i: usize = 0; i < count; i++) {
+    var loudest = @cast<f32>(src[i * channels])
+    var s = limited(loudest, limit)
+    for (var c: usize = 1; c < channels; c++) {
+      const t = @cast<f32>(src[i * channels + c])
+      const v = limited(t, limit)
+      if (s < v) {
+        s = v
+        loudest = t
+      }
+    }
+    out[i] = loudest
+  }
+}
+/// `FFMIN(limit, fabsf(v))`.
+fn limited(v: f32, limit: f32) -> f32 {
+  const m = v < 0.0 ? -v : v
+  return limit > m ? m : limit
+}
+
+struct Blend { a: i64, b: i64, count: i64, at: i64, from: i64 }
+/// `yae_blend`.
+fn blendAll<S>(out: &mut AudioFrame, old: &AudioFrame, new: &AudioFrame, hann: &[f32], g: &Blend) {
+  const channels: usize = out.layout.channels
+  const p = match old.samplePlanes<S>() { .Some(p) => p, .None => { return }, }
+  const q = match new.samplePlanes<S>() { .Some(p) => p, .None => { return }, }
+  var all = match out.samplePlanesMut<S>() { .Some(p) => p, .None => { return }, }
+  const to = all.row(0)
+  const a = p.row(0)
+  const b = q.row(0)
+  for (var i: i64 = 0; i < g.count; i++) {
+    const w0 = hann[@cast<usize>(g.a + i)]
+    const w1 = hann[@cast<usize>(g.b + i)]
+    const x = @cast<usize>(g.a + i) * channels
+    const y = @cast<usize>(g.b + i) * channels
+    const z = @cast<usize>(g.at + i) * channels
+    for (var c: usize = 0; c < channels; c++) {
+      to[z + c] = g.from + i < 0 ? a[x + c] : fromFloat<S>(@cast<f32>(a[x + c]) * w0 + @cast<f32>(b[y + c]) * w1)
+    }
+  }
+}
+[[gnu::always_inline]]
+fn fromFloat<S>(v: f32) -> S {
+  static if (Type.same<S, u8>()) { return @cast<u8>(intFrom(v) & 255) }
+  else static if (Type.same<S, i16>()) { return @cast<i16>(intFrom(v)) }
+  else static if (Type.same<S, i32>()) { return intFrom(v) }
+  else { return @cast<S>(v) }
+}
+
+impl Commands for Tempo {
+  /// `process_command` and `yae_update`.
+  fn command(self: &mut Self, env: &Env, name: &[u8], value: &[u8], links: &mut dyn FilterSetup) -> Result<void, Error> {
+    try setRuntimeOption(env.alloc, &mut self.o, OPTIONS[..], name, value)
+    if let .Some(s) = &mut self.stretching {
+      s.tempo = self.o.tempo
+      const p = &s.parts[s.current() ^ 1]
+      s.originFrom = p.from + s.window / 2
+      s.originTo = p.to + s.window / 2
+    }
+    return .Ok()
+  }
+}
+impl FrameFilter for Tempo {
+  fn formats(self: &mut Self, q: &mut dyn FormatQuery) -> Result<bool, Error> {
+    try q.allow(.Common, .Samples, FORMATS[..])
+    return .Ok(true)
+  }
+  fn configure(self: &mut Self, env: &Env, i: u32, links: &mut dyn FilterSetup) -> Result<void, Error> {
+    self.stretching = .Some(try Stretching.new(env.alloc, links.input(0), self.o.tempo))
+    return .Ok()
+  }
+
+  /// `filter_frame`.
+  fn frame(self: &mut Self, env: &Env, input: u32, f: Frame, pads: &mut dyn Pads) -> Result<void, Error> {
+    const s = match &mut self.stretching { .Some(s) => s, .None => { return .Err(.InvalidArgument) }, }
+    if let .Audio(x) = &f {
+      const room: i64 = intFrom(0.5 + @cast<f64>(x.samples) / s.tempo)
+      if (s.startPts == NO_TIME) s.startPts = scaledTime(rawTime(x.pts), pads.input(0).timeUnit, pads.output(0).timeUnit)
+      var from: i64 = 0
+      while (from < x.samples) {
+        if let .None = s.out {
+          // C cannot make a frame of no samples and says that it has no memory.
+          if (room == 0) return .Err(.OutOfMemory)
+          s.out = .Some(try soundLike(env.alloc, pads.output(0), @cast<u32>(room), x))
+          s.at = 0
+          s.room = room
+        }
+        try s.apply(x, &mut from)
+        if (s.at == s.room) try s.give(pads)
+      }
+    }
+    return .Ok()
+  }
+
+  /// The end of `request_frame`.
+  fn finish(self: &mut Self, env: &Env, pads: &mut dyn Pads) -> Result<void, Error> {
+    if let .Some(s) = &mut self.stretching {
+      if (s.state == State.Flush) return .Ok()
+      var isDone = false
+      while (!isDone) {
+        if let .None = s.out {
+          s.out = .Some(try newSound(env.alloc, pads.output(0), @cast<u32>(s.most)))
+          s.at = 0
+          s.room = s.most
+        }
+        isDone = try s.flush()
+        if (s.at != 0) try s.give(pads)
+      }
+      s.out = .None
+    }
+    return .Ok()
+  }
+}

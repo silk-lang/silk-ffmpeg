@@ -14,8 +14,8 @@ What works gives what FFmpeg gives, bit for bit; [docs/TESTING.md](docs/TESTING.
 | Muxers | MP4, MOV and their relatives with fragments, Matroska and WebM, ADTS, LATM, FLAC, WAV, pictures and sequences, APNG, GIF, Y4M, IVF, 54 raw streams; `framecrc`, `crc`, `md5`, `framemd5` |
 | Decoders | H.264, AAC with HE-AAC, xHE-AAC and LATM, JPEG, JPEG-LS, PNG, APNG, GIF, FFV1, FLAC, raw video, 33 PCM formats |
 | Encoders | AAC, JPEG, lossless JPEG, JPEG-LS, PNG, APNG, GIF, FFV1, FLAC, raw video, 29 PCM formats. **None for H.264**, as in FFmpeg without x264 |
-| Parsers, bitstream filters | 8 parsers and 27 filters, among them `h264_mp4toannexb`, `h264_metadata`, `aac_adtstoasc`, `trace_headers`, `setts` |
-| Filters | 43: `scale`, `aresample`, `rotate`, `transpose`, cutting and joining, times and rates, `crop`, `pad`, `overlay`, flips, `split`, `concat`, `pan`, `amix`, `volume`, test sources |
+| Parsers, bitstream filters | 8 parsers and 40 filters, among them `h264_mp4toannexb`, `h264_metadata`, `aac_adtstoasc`, `trace_headers`, `setts`, `trim`, `dts2pts` |
+| Filters | 92: `scale`, `aresample`, `rotate`, `transpose`, cutting and joining, times and rates, `crop`, `pad`, `overlay`, `blend`, stacks and tiles, boxes and fades, flips, `split`, `concat`, `select`, `loop`, `pan`, `amix`, `volume`, `atempo`, `movie`, commands, test sources |
 | Programs | `ffmpeg` and `ffprobe` with a part of their options, a module for browsers and node, a player as a small module |
 
 45 of 150 packages have code: 21 with components, and 24 with shared parts and programs. The others are stubs: they have a name, their dependencies and nothing else. [docs/PACKAGES.md](docs/PACKAGES.md) lists all, and

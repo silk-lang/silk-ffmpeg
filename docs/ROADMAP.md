@@ -19,8 +19,8 @@ From [inventory/work.json](inventory/work.json), which splits all of FFmpeg 9.1 
 One more item, `compat/`, is not ported. Lines are without comments and blank lines. They say what is large, not how long it takes.
 
 **These work items have all their components**, but for those of tier 4, with the differences that the `lib.silk` of each package lists: `h264-dec`, `h264-parse`, `cbs-core`, `cbs-h264`, `aac-dec-core`, `aac-enc`, `mjpeg`, `mjpeg-enc`,
-`png-gif`, `ffv1`, `matroska-demux`, `matroska-mux`, `mov-demux-1` and `-2`, and the scaler and the resampler. Parts of these are done: `mov-mux-1` and `-2` (no TTML), `bsf-annexb-extradata` (no `trim`, no `dts2pts`), `bsf-other`,
-`raw-image-formats`, `format-mux-core`, `audio-es-formats`, `pcm`, `wav-aiff-caf`, `flac-alac-tta`, `pnm-dpx-bmp-raw`, the first filters and the command line. `python3 -I tools/scaffold/scaffold.py --status` lists the packages that have code.
+`png-gif`, `ffv1`, `matroska-demux`, `matroska-mux`, `mov-demux-1` and `-2`, `filter-essential-video-1` to `-3`, `filter-essential-audio-1` and `-2`, and the scaler and the resampler. Parts of these are done: `mov-mux-1` and `-2` (no TTML), `bsf-annexb-extradata` (no `dts2pts` for HEVC), `bsf-other`,
+`raw-image-formats`, `format-mux-core`, `audio-es-formats`, `pcm`, `wav-aiff-caf`, `flac-alac-tta`, `pnm-dpx-bmp-raw`, and the command line. `python3 -I tools/scaffold/scaffold.py --status` lists the packages that have code.
 
 **Legacy is last also inside of a work item.** An item follows the C files, and some files have old and new components side by side: 183 of the 506 components of tier 4 are in 38 items of
 earlier tiers, such as 69 ADPCM decoders for games, VP7 beside VP8, and AMV beside JPEG. The column `tier` of `components.tsv` decides, not the tier of the item: these 183 are ported in milestone 7.

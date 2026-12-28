@@ -1,0 +1,268 @@
+/*
+ * FFV1 encoder
+ *
+ * Copyright (c) 2003-2013 Michael Niedermayer <michaelni@gmx.at>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of the two passes of libavcodec/ffv1enc.c (FFmpeg 9.1).
+//! The two passes of the encoder: the first one counts how often a bit was 1 in each state, and the second one starts with what is best for that.
+import av_bits { RangeEncoder }
+import av_core { Error, log2, noMemory, parseInteger }
+import context { Contexts }
+import header { CODER_RANGE_CUSTOM, CONTEXT_SIZE, FRESH, Header, SymbolStates }
+import std.collections.vec { Vec }
+import std.math as libm
+import std.mem.allocator { SyncAllocRef }
+
+/// `rc_stat` and one of `rc_stat2`: for a state or a place in a context, how many zeros and ones. All slices use the same table.
+const STATES: usize = 512
+const PER_CONTEXT: usize = 2 * CONTEXT_SIZE
+
+/// Room for the counts of a set of contexts.
+pub fn startCounts(c: &mut Contexts) -> Result<void, Error> {
+  _ = try (c.counts.pushRepeated(0u64, STATES + PER_CONTEXT * c.count) |> Result.mapErr(noMemory))
+  return .Ok()
+}
+
+/// `put_rac` with `rc_stat`.
+[[gnu::always_inline]]
+fn put(c: &mut RangeEncoder, s: &mut SymbolStates, n: &mut [u64], own: usize, i: usize, bit: bool) {
+  const b: usize = bit ? 1 : 0
+  n[2 * @cast<usize>(s.at[i]) + b]++
+  n[own + 2 * i + b]++
+  c.put(&mut s.at[i], bit)
+}
+
+/// `put_symbol_inline` with a sign, for a difference in a context, with counts.
+pub fn putCounted(c: &mut RangeEncoder, contexts: &mut Contexts, context: usize, v: i32) {
+  const s = &mut contexts.states.asMutSlice()[context]
+  const n = contexts.counts.asMutSlice()
+  const own = STATES + PER_CONTEXT * context
+  if (v == 0) {
+    put(c, s, n, own, 0, true)
+    return
+  }
+  const a = @cast<u32>(v < 0 ? -v : v)
+  const e: usize = log2(a)
+  put(c, s, n, own, 0, false)
+  for (var i: usize = 0; i < e; i++) put(c, s, n, own, 1 + (i < 9 ? i : 9), true)
+  put(c, s, n, own, 1 + (e < 9 ? e : 9), false)
+  for (var i = e; i > 0;) {
+    i--
+    put(c, s, n, own, 22 + (i < 9 ? i : 9), ((a >> i) & 1) != 0)
+  }
+  put(c, s, n, own, 11 + (e < 10 ? e : 10), v < 0)
+}
+
+fn writeNumber(out: &mut Vec<u8>, v: u64) -> Result<void, Error> {
+  var digits: [21]u8 = {}
+  var at: usize = 20
+  digits[at] = ' '
+  var left = v
+  while (true) {
+    at--
+    digits[at] = @cast<u8>('0' + left % 10)
+    left /= 10
+    if (left == 0) break
+  }
+  _ = try (out.pushSlice(digits[at..]) |> Result.mapErr(noMemory))
+  return .Ok()
+}
+
+/// What the first pass says at its end. `sum` are the counts of all slices, `table` is the table that they are for, and `groups` is `gob_count`.
+pub fn writeCounts(a: SyncAllocRef, h: &Header, sum: &[u64], table: usize, groups: u32) -> Result<Vec<u8>, Error> {
+  var out = Vec<u8>.new(a.asAllocRef())
+  for (var i: usize = 0; i < STATES; i++) try writeNumber(&mut out, sum[i])
+  for (var t: usize = 0; t < h.tables.len(); t++) {
+    const count = PER_CONTEXT * @cast<usize>(h.tables.asSlice()[t].count)
+    for (var i: usize = 0; i < count; i++) try writeNumber(&mut out, t == table ? sum[STATES + i] : 0u64)
+  }
+  try writeNumber(&mut out, groups)
+  const n = out.len()
+  out.asMutSlice()[n - 1] = '\n'
+  return .Ok(out)
+}
+
+fn cost(n: &[u64], old: usize, new: usize) -> f64 {
+  return @cast<f64>(n[2 * old]) * -libm.log2(@cast<f64>(256 - new) / 256.0) + @cast<f64>(n[2 * old + 1]) * -libm.log2(@cast<f64>(new) / 256.0)
+}
+fn bothCosts(n: &[u64], old: usize, new: usize) -> f64 { return cost(n, old, new) + cost(n, 256 - old, 256 - new) }
+
+/// `FFSWAP(int, …)`: one of the two goes through 32 bits.
+fn swap(n: &mut [u64], a: usize, b: usize) {
+  const kept = @cast<u64>(@cast<i64>(@cast<i32>(@cast<u32>(n[b] & 0xFFFFFFFF))))
+  n[b] = n[a]
+  n[a] = kept
+}
+fn swapStates(t: &mut [256]u8, a: usize, b: usize) {
+  const kept = t[a]
+  t[a] = t[b]
+  t[b] = kept
+}
+
+/// `sort_stt`: states change places as long as the bits that were counted get shorter by it.
+fn sortStates(n: &mut [u64], t: &mut [256]u8) {
+  var isChanged = true
+  while (isChanged) {
+    isChanged = false
+    for (var i: usize = 12; i < 244; i++) {
+      for (var k = i + 1; k < 245 && k < i + 4; k++) {
+        const now = bothCosts(n, i, i) + bothCosts(n, k, k)
+        const other = bothCosts(n, i, k) + bothCosts(n, k, i)
+        if (!(now - other > now * 1e-14 && i != 128 && k != 128)) continue
+        swapStates(t, i, k)
+        swap(n, 2 * i, 2 * k)
+        swap(n, 2 * i + 1, 2 * k + 1)
+        const isPair = i == 256 - k
+        if (!isPair) {
+          swapStates(t, 256 - i, 256 - k)
+          swap(n, 2 * (256 - i), 2 * (256 - k))
+          swap(n, 2 * (256 - i) + 1, 2 * (256 - k) + 1)
+        }
+        for (var j: usize = 1; j < 256; j++) {
+          if (t[j] == i) t[j] = @cast<u8>(k)
+          else if (t[j] == k) t[j] = @cast<u8>(i)
+          if (isPair) continue
+          const x = t[256 - j]
+          if (x == 256 - i) t[256 - j] = @cast<u8>(256 - k)
+          else if (x == 256 - k) t[256 - j] = @cast<u8>(256 - i)
+        }
+        isChanged = true
+      }
+    }
+  }
+}
+
+/// `find_best_state`: for a chance out of 256 and a number of bits, the state to start with. The number of bits is the second index.
+fn findBest(a: SyncAllocRef, one: &[256]u8) -> Result<Vec<u8>, Error> {
+  var best = Vec<u8>.new(a.asAllocRef())
+  _ = try (best.pushRepeated(0u8, 256 * 256) |> Result.mapErr(noMemory))
+  const to = best.asMutSlice()
+  var bits: [256]u64 = {}
+  for (var i: usize = 1; i < 256; i++) bits[i] = @cast<u32>(-libm.log2(@cast<f64>(i) / 256.0) * 268435456.0)
+  for (var i: usize = 0; i < 256; i++) {
+    var least: [256]u64 = {}
+    for (var k: usize = 0; k < 256; k++) least[k] = 0xFFFFFFFFFFFFFFFF
+    const chance: u64 = i
+    for (var j: usize = i > 10 ? i - 10 : 1; j < 256 && j < i + 11; j++) {
+      if (one[j] == 0) continue
+      var now: [256]u32 = {}
+      now[j] = 0xFFFFFFFF
+      var length: u64 = 0
+      for (var k: usize = 0; k < 256; k++) {
+        var next: [256]u32 = {}
+        for (var m: usize = 1; m < 256; m++) {
+          if (now[m] == 0) continue
+          const n: u64 = now[m]
+          length += (n * ((chance * bits[m] + (256 - chance) * bits[256 - m]) >> 8)) >> 8
+          const up = &mut next[one[m]]
+          *up = @cast<u32>((*up + (n * chance >> 8)) & 0xFFFFFFFF)
+          const down = &mut next[(256 - @cast<usize>(one[256 - m])) & 255]
+          *down = @cast<u32>((*down + (n * (256 - chance) >> 8)) & 0xFFFFFFFF)
+        }
+        if (length < least[k]) {
+          least[k] = length
+          to[256 * i + k] = @cast<u8>(j)
+        }
+        now = next
+      }
+    }
+  }
+  return .Ok(best)
+}
+
+struct Reader<'a> { text: &'a [u8], at: usize }
+impl<'a> Reader<'a> {
+  fn next(self: &mut Self) -> Result<i64, Error> {
+    const n = parseInteger(self.text[self.at..], 0)
+    if (n.used == 0) return .Err(.InvalidData)
+    self.at += n.used
+    return .Ok(n.value)
+  }
+}
+
+/// `av_clip(round(p), 1, 255)` and `av_clip_uint8(n)`, where a number that is too large for C is its lowest one.
+fn rowOf(p: f64) -> usize {
+  return !(p >= 1.0) || p >= 0x1p31 ? 1 : p > 255.0 ? 255 : @cast<usize>(libm.round(p))
+}
+fn columnOf(n: f64) -> usize { return !(n > 0.0) || n >= 0x1p31 ? 0 : n > 255.0 ? 255 : @cast<usize>(n) }
+
+/// The part of `ff_ffv1_encode_init` for `stats_in`: the states to start with, and how the states of the coder follow each other.
+pub fn readCounts(a: SyncAllocRef, h: &mut Header, text: &[u8]) -> Result<void, Error> {
+  var states = Vec<u64>.new(a.asAllocRef())
+  _ = try (states.pushRepeated(0u64, STATES) |> Result.mapErr(noMemory))
+  var tables = Vec<Vec<u64>>.new(a.asAllocRef())
+  for (var t: usize = 0; t < h.tables.len(); t++) {
+    var n = Vec<u64>.new(a.asAllocRef())
+    _ = try (n.pushRepeated(0u64, PER_CONTEXT * h.tables.asSlice()[t].count) |> Result.mapErr(noMemory))
+    _ = try (tables.push(n) |> Result.mapErr(noMemory))
+  }
+  var r: Reader = { text, 0 }
+  var groups: f64 = 0.0
+  while (true) {
+    for (var i: usize = 0; i < STATES; i++) states.asMutSlice()[i] = @cast<u64>(try r.next())
+    for (var t: usize = 0; t < tables.len(); t++) {
+      const n = tables.asMutSlice()[t].asMutSlice()
+      for (var i: usize = 0; i < n.len; i++) n[i] = @cast<u64>(try r.next())
+    }
+    const count = @cast<i32>(@cast<u32>(@cast<u64>(try r.next()) & 0xFFFFFFFF))
+    if (count <= 0) return .Err(.InvalidData)
+    groups = @cast<f64>(count)
+    while (r.at < text.len && (text[r.at] == '\n' || text[r.at] == ' ')) r.at++
+    if (r.at >= text.len || text[r.at] == 0) break
+  }
+  if (h.coder == CODER_RANGE_CUSTOM) sortStates(states.asMutSlice(), &mut h.transitions)
+  const all = try findBest(a, &h.transitions)
+  const best = all.asSlice()
+  for (var t: usize = 0; t < tables.len(); t++) {
+    const n = tables.asSlice()[t].asSlice()
+    const count = n.len / PER_CONTEXT
+    var starts = Vec<SymbolStates>.new(a.asAllocRef())
+    _ = try (starts.pushRepeated(FRESH, count) |> Result.mapErr(noMemory))
+    const to = starts.asMutSlice()
+    for (var k: usize = 0; k < CONTEXT_SIZE; k++) {
+      // Contexts with few bits count together with those behind them.
+      var zeros: f64 = 0.0
+      var ones: f64 = 0.0
+      var from: usize = 0
+      for (var j: usize = 0; j < count; j++) {
+        const zero = n[PER_CONTEXT * j + 2 * k]
+        const one = n[PER_CONTEXT * j + 2 * k + 1]
+        var p: f64 = 128.0
+        if (zero + one > 200 && j != 0 || zeros + ones > 200.0) {
+          if (zeros + ones != 0.0) p = 256.0 * ones / (zeros + ones)
+          to[from].at[k] = best[256 * rowOf(p) + columnOf((zeros + ones) / groups)]
+          for (from++; from < j; from++) to[from].at[k] = to[from - 1].at[k]
+          zeros = 0.0
+          ones = 0.0
+        }
+        zeros += @cast<f64>(zero)
+        ones += @cast<f64>(one)
+        if (zeros + ones != 0.0) p = 256.0 * ones / (zeros + ones)
+        to[j].at[k] = best[256 * rowOf(p) + columnOf((zeros + ones) / groups)]
+      }
+    }
+    // `contains_non_128`.
+    var isFresh = true
+    for (var j: usize = 0; j < count && isFresh; j++) for (var k: usize = 0; k < CONTEXT_SIZE; k++) isFresh = isFresh && to[j].at[k] == 128
+    if (isFresh) starts.clear()
+    _ = try (h.starts.push(starts) |> Result.mapErr(noMemory))
+  }
+  return .Ok()
+}

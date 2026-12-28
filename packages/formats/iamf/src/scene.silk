@@ -1,0 +1,254 @@
+/*
+ * Immersive Audio Model and Formats demuxing utils
+ * Copyright (c) 2001 Fabrice Bellard
+ * Copyright (c) 2009 Baptiste Coudurier <baptiste dot coudurier at gmail dot com>
+ * Copyright (c) 2023 James Almer <jamrial@gmail.com>
+ * Copyright (c) 2024 James Almer <jamrial@gmail.com>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/iamf_reader.c, and of what iamfdec.c and mov.c do with the groups (FFmpeg 9.1).
+//! Takes the packets of the streams out of an IAMF sequence.
+import av_core {
+  Dictionary, IamfMixPresentation, IamfSubmix, Buffer, CodecParams, Container, DISPOSITION_DEFAULT, Error, GroupEntry, IamfAnimation, IamfDemixing, IamfMixGain, IamfParameters, IamfReconGain, noMemory, Packet, PACKET_DISCARD,
+  rawTime, Reader, rescale, StreamGroup
+}
+import parse { Bytes, readHead, Scene }
+import tables {
+  append,
+  configOf, definitionOf, DEMIXING, FRAME, FRAME_0, FRAME_17, HEAD_SIZE, MIX_GAIN, noSubblocks, PARAMETER_BLOCK, parametersToBytes, RECON_GAIN,
+  TEMPORAL_DELIMITER
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { replace }
+
+/// How far a call came, and the packet at its end when there was one.
+pub owned struct Part { pub used: i64, pub packet: Option<Packet> }
+
+/// `IAMFDemuxContext`.
+pub owned struct SceneReader {
+  pub scene: Scene,
+  /// `mix`, `demix` and `recon`: what counts for the frames of now, as side data.
+  parameters: [3]Option<Buffer>,
+}
+impl SceneReader {
+  pub fn new(a: SyncAllocRef) -> Self { return { .scene = Scene.new(a), .parameters = { .None, .None, .None } } }
+
+  /// How many streams the audio element `i` has, the number of one of them, and what it is.
+  pub fn elements(self: &Self) -> usize { return self.scene.elements.len() }
+  pub fn streams(self: &Self, i: usize) -> usize { return self.scene.elements.asSlice()[i].streams.len() }
+  pub fn stream(self: &Self, i: usize, k: usize) -> i32 {
+    return @cast<i32>(self.scene.elements.asSlice()[i].streams.asSlice()[k])
+  }
+  pub fn params(self: &Self, i: usize, k: usize) -> CodecParams { return self.scene.elements.asSlice()[i].params.asSlice()[k].share() }
+  pub fn layers(self: &Self, i: usize) -> usize { return self.scene.elements.asSlice()[i].layers.len() }
+  /// How many streams the first layer has.
+  pub fn firstLayer(self: &Self, i: usize) -> u32 { return self.scene.elements.asSlice()[i].layers.asSlice()[0].count }
+
+  /// The group of an audio element, still without streams. It takes the description out of here.
+  pub fn takeGroup(self: &mut Self, a: SyncAllocRef, i: usize) -> StreamGroup {
+    const e = &mut self.scene.elements.asMutSlice()[i]
+    const own = replace(&mut e.own, .None)
+    return StreamGroup.new(a, e.id, match own { .Some(v) => .AudioElement(v), .None => .Unknown, })
+  }
+
+  /// Adds the groups of the mixes to the file, each with the streams of its elements. The groups of those are there from `from` on.
+  pub fn addMixes(self: &mut Self, a: SyncAllocRef, file: &mut Container) -> Result<void, Error> {
+    for (var i: usize = 0; i < self.scene.mixes.len(); i++) {
+      const m = &mut self.scene.mixes.asMutSlice()[i]
+      const own = replace(&mut m.own, IamfMixPresentation {
+        .submixes = Vec<IamfSubmix>.new(a.asAllocRef()), .annotations = Dictionary.new()
+      })
+      var streams = Vec<GroupEntry>.new(a.asAllocRef())
+      const all = own.submixes.asSlice()
+      for (var j: usize = 0; j < all.len; j++) for (var k: usize = 0; k < all[j].elements.len(); k++) {
+        const id = all[j].elements.asSlice()[k].audioElement
+        const groups = file.groups.asSlice()
+        for (var g: usize = 0; g < groups.len; g++) {
+          const isElement = match &groups[g].kind { .AudioElement(_) => true, _ => false, }
+          if (!isElement || groups[g].id != id) continue
+          for (var n: usize = 0; n < groups[g].entries.len(); n++) try addOnce(&mut streams, groups[g].entries.asSlice()[n])
+          break
+        }
+      }
+      var to = StreamGroup.new(a, m.id, .MixPresentation(own))
+      to.entries = streams
+      try append(&mut file.groups, to)
+    }
+    return .Ok()
+  }
+
+  /// `ff_iamf_read_packet`: goes on to the next frame, at most `most` bytes. `added` is what the numbers of the streams have more than in
+  /// the sequence.
+  pub fn next(self: &mut Self, a: SyncAllocRef, file: &Container, io: &mut Reader, most: i64, added: i32) -> Result<Part, Error> {
+    var left = most
+    var used: i64 = 0
+    while (true) {
+      const want: usize = left < HEAD_SIZE ? @cast<usize>(left) : HEAD_SIZE
+      try io.keepBack(@cast<u32>(want))
+      const at = io.position()
+      var head: [HEAD_SIZE]u8 = {}
+      const n = io.read(head[..want])
+      if (n == 0) {
+        try io.check()
+        return .Err(.EndOfFile)
+      }
+      if (n != want) return .Err(.InvalidData)
+      const h = try readHead(head[..])
+      if (h.size > left || h.whole > 0x7FFFFFFF - used) return .Err(.InvalidData)
+      if (!io.trySeek(at + h.start)) return .Err(.InvalidData)
+      used += h.whole
+      if (h.kind >= FRAME && h.kind <= FRAME_17) {
+        var id = h.kind - FRAME_0
+        var size: i64 = h.size
+        if (h.kind == FRAME) {
+          const from = io.position()
+          id = readLeb(io)
+          size -= @cast<i64>(io.position() - from)
+        }
+        const p = try self.frame(a, file, io, @cast<i32>(id) + added, size, h.skip, h.discard)
+        return .Ok({ used, .Some(p) })
+      }
+      if (h.kind == PARAMETER_BLOCK) try self.readBlock(a, io, h.size)
+      else if (h.kind == TEMPORAL_DELIMITER) {
+        for (var i: usize = 0; i < 3; i++) self.parameters[i] = .None
+      } else io.skip(h.size)
+      left -= h.whole
+      if (left < 0) return .Err(.InvalidData)
+      if (left == 0) return .Ok({ used, .None })
+    }
+    return .Err(.InvalidData)
+  }
+
+  /// `audio_frame_obu`.
+  fn frame(self: &Self, a: SyncAllocRef, file: &Container, io: &mut Reader, id: i32, size: i64, skip: u32, discard: u32) -> Result<Packet, Error> {
+    const all = file.streams.asSlice()
+    var at: usize = 0
+    while (at < all.len && all[at].id != id) at++
+    if (at == all.len || size < 0) return .Err(.InvalidData)
+    var p = try io.packet(a, @cast<usize>(size))
+    if (p.data.len() != size) return .Err(.InvalidData)
+    if (skip != 0 || discard != 0) {
+      var b: [10]u8 = {}
+      for (var i: u32 = 0; i < 4; i++) {
+        b[i] = @cast<u8>(skip >> (8 * i))
+        b[i + 4] = @cast<u8>(discard >> (8 * i))
+      }
+      try p.side.setBytes(a, .SkipSamples, b[..])
+    }
+    if let .Some(b) = &self.parameters[0] { try p.side.set(a, .IamfMixGainParam, b.share()) }
+    if let .Some(b) = &self.parameters[1] { try p.side.set(a, .IamfDemixingInfoParam, b.share()) }
+    if let .Some(b) = &self.parameters[2] { try p.side.set(a, .IamfReconGainInfoParam, b.share()) }
+    if (all[at].discard == .All) p.flags |= PACKET_DISCARD
+    p.stream = @cast<u32>(at)
+    return .Ok(p)
+  }
+
+  /// `parameter_block_obu`.
+  fn readBlock(self: &mut Self, a: SyncAllocRef, io: &mut Reader, size: u32) -> Result<void, Error> {
+    const held = try io.packet(a, size)
+    const b = held.bytes()
+    if (b.len != size) return .Err(.InvalidData)
+    var r = Bytes.new(b)
+    const id = r.leb()
+    const at = match definitionOf(self.scene.definitions.asSlice(), id) { .Some(i) => i, .None => { return .Ok() }, }
+    const d = &self.scene.definitions.asSlice()[at]
+    var duration = d.duration
+    var constant = d.constant
+    var count = @cast<u32>(d.durations.len())
+    var total: u32 = 0
+    if (!d.isFixed) {
+      duration = r.leb()
+      if (duration == 0) return .Err(.InvalidData)
+      if let .Some(e) = d.element {
+        if let .Some(c) = configOf(self.scene.configs.asSlice(), self.scene.elements.asSlice()[e].config) {
+          const codec = &self.scene.configs.asSlice()[c]
+          if (duration > rawTime(rescale(codec.samples, codec.rate, d.rate, .NearInf))) return .Err(.InvalidData)
+        }
+      }
+      constant = r.leb()
+      if (constant == 0) count = r.leb()
+      else {
+        if (constant > duration) return .Err(.InvalidData)
+        count = duration / constant
+        total = duration
+      }
+    }
+    if (count > duration || count > size) return .Err(.InvalidData)
+    var p: IamfParameters = {
+      .subblocks = try noSubblocks(a, d.kind), .id = id, .rate = d.rate, .duration = duration, .constantDuration = constant
+    }
+    for (var i: u32 = 0; i < count; i++) {
+      var each = constant
+      if (!d.isFixed && constant == 0) {
+        each = r.leb()
+        if (each > duration - total) return .Err(.InvalidData)
+        total += each
+      } else if (i == count - 1) each = duration - i * constant
+      match &mut p.subblocks {
+        .MixGain(v) => {
+          const kind = r.leb()
+          // The block does not count then.
+          if (kind > 2) return .Ok()
+          const animation: IamfAnimation = kind == 0 ? .Step : kind == 1 ? .Linear : .Bezier
+          const start = r.ratio(256)
+          try append<IamfMixGain>(v, {
+            .duration = each, .animation = animation, .start = start, .end = kind >= 1 ? r.ratio(256) : { 0, 1 }, .control = kind == 2 ? r.ratio(256) : { 0, 1 },
+            .controlTime = kind == 2 ? { @cast<i32>(r.byte()), 256 } : { 0, 1 },
+          })
+        },
+        .Demixing(v) => try append<IamfDemixing>(v, { each, r.byte() >> 5 }),
+        .ReconGain(v) => {
+          const e = &self.scene.elements.asSlice()[match d.element { .Some(n) => n, .None => { return .Err(.InvalidData) }, }]
+          var g: IamfReconGain = { .duration = each, .gain = {} }
+          for (var j: usize = 0; j < 6; j++) {
+            if ((e.reconLayers >> j & 1) == 0) continue
+            const given = r.leb()
+            const flags = given & 0x7F | (given & 0xFF00) >> 1
+            const bits: u32 = (given & 0x80) != 0 ? 12 : 7
+            for (var k: u32 = 0; k < bits; k++) if ((flags >> k & 1) != 0) g.gain[j][k] = @cast<u8>(r.byte())
+          }
+          try append<IamfReconGain>(v, g)
+        },
+      }
+    }
+    if (!d.isFixed && constant == 0 && total != duration) return .Err(.InvalidData)
+    self.parameters[d.kind] = .Some(try parametersToBytes(a, &p))
+    return .Ok()
+  }
+}
+
+/// `ffio_read_leb`.
+pub fn readLeb(io: &mut Reader) -> u32 {
+  var v: u32 = 0
+  for (var i: u32 = 0; i < 8; i++) {
+    const b = io.byte()
+    if (i <= 4) v |= (b & 0x7F) << (i * 7)
+    if ((b & 0x80) == 0) break
+  }
+  return v
+}
+
+/// `avformat_stream_group_add_stream`, for which a stream that is there already is fine.
+fn addOnce(to: &mut Vec<GroupEntry>, e: GroupEntry) -> Result<void, Error> {
+  const want = match e { .Stream(s) => s, .Group(_) => { return .Ok() }, }
+  const all = to.asSlice()
+  for (var i: usize = 0; i < all.len; i++) if let .Stream(s) = all[i] { if (s == want) return .Ok() }
+  return append<GroupEntry>(to, e)
+}

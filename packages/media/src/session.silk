@@ -23,21 +23,26 @@
 //! A run of the command line that is set up: it reads what the output that is furthest behind needs.
 import av_codec { Decoding, Encoding, FilterChain }
 import av_core {
+  Size, Subtitle,
   bytesPerSample, CodecId, CodecParams, compareTimes, ComponentSet, Container, DEMUXER_NO_TIMES, DICT_DONT_OVERWRITE, Dictionary, EncoderDesc, ENCODER_VARIABLE_FRAME_SIZE,
   EncodeSettings, Env, describeStream, Error, Fifo, Frame, FrameSides, FrameSink, Input, isSome, Link, MediaKind, MICROSECONDS, MUXER_GLOBAL_HEADER, MuxerDesc, NO_TIME, noMemory, Output,
-  Packet, PacketSink, pixelInfo, plus, Rational, rawTime, scaledTime, Stream
+  Packet, PACKET_CORRUPT, PacketSink, pixelInfo, plus, multiply, Rational, rawTime, sameText, scaledTime, Stereo3d, Stream, StreamGroup
 }
 import av_demux { Demuxing, seekWithin }
 import av_graph { OpenPads }
 import av_mux { Muxing, MuxSettings }
 import choice { copyChapters, copyFileMetadata, nameEncoder }
 import decoded_times { DecodedTimes }
+import frame_stats { PassLog, Stat, StatsFiles, StatsLine }
+import key_forcing { KeyForcing }
 import filtering { Filtering, Made, Need, Product }
-import input_times { InputTimes, Moment }
+import input_times { Clock, InputTimes, Moment }
 import labels { Labels }
 import output_times { Fate, OutputTimes }
 import std.collections.vec { Vec }
 import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { replace }
+import subtitles { encodeEvent, Shortening }
 import sync_queue { SyncQueue, Timed, Turn }
 
 /// The files that a run reads. The program owns them.
@@ -45,10 +50,15 @@ pub interface Inputs {
   fn input(self: &mut Self, i: u32) -> &mut dyn Input
 }
 
+/// The files that a run writes.
+pub interface Outputs {
+  fn output(self: &mut Self, i: u32) -> &mut dyn Output
+}
+
 /// What a run works with.
-pub struct Work<'a> { pub env: &'a Env<'a>, pub inputs: &'a mut dyn Inputs, pub output: &'a mut dyn Output }
+pub struct Work<'a> { pub env: &'a Env<'a>, pub inputs: &'a mut dyn Inputs, pub outputs: &'a mut dyn Outputs }
 impl<'a> Work<'a> {
-  pub fn new(env: &'a Env<'a>, inputs: &'a mut dyn Inputs, output: &'a mut dyn Output) -> Self { return { env, inputs, output } }
+  pub fn new(env: &'a Env<'a>, inputs: &'a mut dyn Inputs, outputs: &'a mut dyn Outputs) -> Self { return { env, inputs, outputs } }
 }
 
 /// Where the frames of a graph's input come from.
@@ -59,18 +69,20 @@ pub enum Taker { Nobody, Route(u32), Graph(u32, u32) }
 /// `DecoderPriv`, or nothing for a stream that is only copied.
 pub owned struct Track {
   pub decoding: Option<Decoding>,
+  /// `-discard all`: nobody may use it.
+  pub isOff: bool,
+
   pub times: DecodedTimes,
   /// `-r` in front of the input, or 0/0.
   pub forced: Rational,
   pub filters: Option<InputFilters>,
+  pub shortening: Shortening,
 }
 
 /// `-bsf` in front of an input: `DemuxStream.bsf`. The rest of the program sees `stream`, which is what comes out of the filters.
 pub owned struct InputFilters {
   pub chain: FilterChain,
   pub stream: Stream,
-  /// Where the last packet in front of them is, for a copy: `FrameData.dts_est`.
-  pub guess: i64,
 }
 impl Track {
   /// `InputStream.par`, with what the file says about the stream.
@@ -83,6 +95,9 @@ impl Track {
 pub owned struct Source {
   pub file: Demuxing,
   pub times: InputTimes,
+  /// The clock for this input, and `-itsoffset`.
+  pub clock: Clock,
+  pub shift: i64,
   /// `-ss` of the input.
   pub begin: Option<i64>,
   /// `-t`: a copy of a stream ends here, in microseconds.
@@ -104,6 +119,10 @@ pub owned struct Part {
 /// `OutputStream` with what is in front of it.
 pub owned struct Route {
   pub kind: MediaKind,
+  /// The output, and which of its streams this is.
+  pub target: u32,
+  pub place: u32,
+
   /// `-tag` and `-streamid`.
   pub tag: Option<u32>,
   pub number: Option<i32>,
@@ -115,8 +134,28 @@ pub owned struct Route {
   pub options: Dictionary,
   pub settings: EncodeSettings,
   pub bitRate: i64,
+  /// `-bits_per_raw_sample`, in the place of what the decoder says.
+  pub sampleBits: Option<u32>,
+  /// `-frame_size`, or 0.
+  pub frameSize: u32,
   /// `-frames`.
   pub most: Option<u64>,
+  /// `-aspect`: the shape of the whole picture, or 0/0.
+  pub aspect: Rational,
+  /// `-stereo3d`, a number of `AVStereo3DType`.
+  pub stereo: Option<u32>,
+  /// `-time_base`, or 0/0.
+  pub wantedUnit: Rational,
+  /// `-apad`.
+  pub pad: Option<Vec<u8>>,
+  pub forcing: Option<KeyForcing>,
+  /// `-pass`: what the first pass said, and where this one writes.
+  pub log: PassLog,
+  /// `-stats_enc_pre`, `-stats_enc_post` and `-stats_mux_pre`, with what they count.
+  pub ofFrames: Option<StatsLine>,
+  pub ofPackets: Option<StatsLine>,
+  pub ofMuxer: Option<StatsLine>,
+  pub count: Counts,
   pub encoding: Option<Encoding>,
   pub times: OutputTimes,
   /// The stream for the muxer, when it is known.
@@ -142,18 +181,49 @@ pub owned struct Route {
   pub hasEnded: bool,
 }
 
+/// `frames_encoded`, `samples_encoded`, `packets_encoded`, `data_size` and `packets_written`.
+[[zeroable]]
+pub struct Counts { pub frames: u64, pub samples: u64, pub packets: u64, pub bytes: u64, pub written: u64 }
+
+/// `av_mul_q` with the shape of a point in it: `width` and `height` are those of a picture that is shown as `whole`.
+pub fn pointAspect(whole: Rational, width: u32, height: u32) -> Rational {
+  return multiply(whole, { @cast<i32>(height), @cast<i32>(width) })
+}
+
 pub owned struct Session {
+  pub stats: StatsFiles,
   pub sources: Vec<Source>,
   pub parts: Vec<Part>,
+  /// The streams of the first output, then those of the second.
   pub routes: Vec<Route>,
+  pub targets: Vec<Target>,
+  pub sets: &'static [ComponentSet],
+  /// Why reading stopped before the end of an input.
+  pub failure: Option<Error>,
+  pub strict: Strictness,
+}
+
+/// `-xerror` and `-abort_on`.
+[[zeroable]]
+pub struct Strictness {
+  /// Every damage ends the run.
+  pub xerror: bool,
+  /// `ABORT_ON_FLAG_EMPTY_OUTPUT` and `ABORT_ON_FLAG_EMPTY_OUTPUT_STREAM`: an output, or a stream of it, that nothing was written to is an error.
+  pub refusesEmptyOutput: bool, pub refusesEmptyStream: bool,
+}
+
+/// `OutputFile` and `Muxer`.
+pub owned struct Target {
   pub muxer: &'static MuxerDesc,
   /// `url`.
   pub output: Vec<u8>,
-  pub sets: &'static [ComponentSet],
+
   pub muxerOptions: Dictionary,
   pub isBitexact: bool,
   /// What the options say about metadata and dispositions.
   pub labels: Labels,
+  /// `-stream_group`, until the output has them.
+  pub groups: Vec<StreamGroup>,
   /// `-map_chapters`: the input with the chapters, -1 for none.
   pub chapterSource: Option<i64>,
   /// The options of `AVFormatContext`.
@@ -166,8 +236,8 @@ pub owned struct Session {
   /// `-ss` and `-t` of the output.
   pub start: Option<i64>,
   pub length: Option<i64>,
-  /// Why reading stopped before the end of an input.
-  pub failure: Option<Error>,
+  /// `-fs`: the output ends when it has so many bytes.
+  pub mostBytes: Option<u64>,
 }
 
 struct Frames<'a> { all: &'a mut Fifo<Frame> }
@@ -188,6 +258,30 @@ fn note(p: &Packet, unit: Rational, last: &mut i64) {
 }
 
 impl Route {
+  /// Whether it takes what its source gives, without a graph.
+  fn isDirect(self: &Self) -> bool { return !isSome(&self.encoder) || self.kind == MediaKind.Subtitle }
+
+  /// `enc_open` of an encoder of subtitles, which needs no frame to begin. `from` are the parameters of the decoder.
+  pub fn openText(self: &mut Self, env: &Env, from: &CodecParams, size: Size) -> Result<void, Error> {
+    const d = match self.encoder { .Some(e) => e, .None => { return .Err(.InvalidArgument) }, }
+    var p = CodecParams.new(d.codec)
+    p.bitRate = self.bitRate
+    p.width = @cast<u32>(size.width)
+    p.height = @cast<u32>(size.height)
+    if (p.width == 0) {
+      p.width = from.width
+      p.height = from.height
+    }
+    if let .Some(h) = &from.scriptHeader { p.scriptHeader = .Some(h.share()) }
+    self.settings.timeUnit = MICROSECONDS
+    var options = self.options.share()
+    var e = try Encoding.new(env.alloc, d, &p, self.settings, true, &mut options)
+    self.stream = .Some(Stream.new(e.params().share(), MICROSECONDS))
+    self.unit = MICROSECONDS
+    self.encoding = .Some(e)
+    return .Ok()
+  }
+
   /// `enc_open` with the first frame, or with what the graph knows when there was none.
   fn open(self: &mut Self, env: &Env, shape: &Link, sides: &FrameSides, f: Option<&Frame>, rawBits: u32, unit: Rational, rate: Rational) -> Result<void, Error> {
     const d = match self.encoder { .Some(e) => e, .None => { return .Err(.InvalidArgument) }, }
@@ -199,16 +293,21 @@ impl Route {
       p.sampleRate = shape.sampleRate
       p.layout = shape.layout
       if let .Some(any) = f {
-        if let .Audio(s) = any { if ((d.flags & ENCODER_VARIABLE_FRAME_SIZE) == 0) p.frameSize = s.samples }
+        if let .Audio(s) = any {
+          if ((d.flags & ENCODER_VARIABLE_FRAME_SIZE) == 0 || self.settings.hasEqualFrames) p.frameSize = s.samples
+        }
       }
+      if (self.frameSize != 0) p.frameSize = self.frameSize
       const most = bytesPerSample(p.sampleFormat) * 8
       if (p.bitsPerRawSample > most) p.bitsPerRawSample = most
     } else {
       p.width = shape.width
       p.height = shape.height
       p.pixelFormat = shape.pixelFormat
-      p.color = shape.color
-      p.sampleAspect = .Some(shape.sampleAspect)
+      // The frame that `close_output` makes when none came says nothing about colors.
+      if let .Some(_) = f { p.color = shape.color }
+
+      p.sampleAspect = .Some(self.aspect.num != 0 ? pointAspect(self.aspect, p.width, p.height) : shape.sampleAspect)
       p.frameRate = .Some(rate)
       p.fieldOrder = .Progressive
       if let .Some(any) = f {
@@ -223,15 +322,17 @@ impl Route {
         if (p.bitsPerRawSample > i.components[0].depth) p.bitsPerRawSample = i.components[0].depth
       }
     }
+    if let .Some(n) = self.sampleBits { p.bitsPerRawSample = n }
     self.settings.timeUnit = unit
     var options = self.options.share()
-    var e = try Encoding.new(env.alloc, d, &p, self.settings, true, &mut options)
+    var e = try Encoding.after(env.alloc, d, &p, self.settings, true, &mut options, self.log.given.asSlice())
     var s = Stream.new(e.params().share(), unit)
     try describeStream(&mut s.params.side, env.alloc, sides)
     if (self.kind == MediaKind.Video) {
       s.averageRate = rate
       s.sampleAspect = s.params.sampleAspect |> Option.unwrapOr(Rational { 0, 1 })
     }
+    if (self.wantedUnit.num != 0) s.timeUnit = self.wantedUnit
     self.stream = .Some(s)
     self.unit = unit
     self.encoding = .Some(e)
@@ -253,8 +354,9 @@ impl Route {
     return .Ok()
   }
 
-  /// One packet through the filters, or without one the end. As in C, a packet that a filter refuses is lost and the others go on.
-  fn filter(self: &mut Self, env: &Env, given: Option<Packet>, out: &mut Filtered) -> Result<void, Error> {
+  /// One packet through the filters, or without one the end. As in C, a packet that a filter refuses is lost and the others go on. True when a filter
+  /// ends the stream.
+  fn filter(self: &mut Self, env: &Env, given: Option<Packet>, isStrict: bool, out: &mut Filtered) -> Result<bool, Error> {
     if let .Some(c) = &mut self.filters {
       var done: Result<void, Error> = .Ok()
       if let .Some(x) = given {
@@ -262,11 +364,15 @@ impl Route {
         p.changeUnit(self.unit, self.filterUnit)
         done = c.filter(env, p, out)
       } else done = c.drain(env, out)
-      if let .Err(e) = done { if (e.isKind(.OutOfMemory)) return .Err(e) }
+      if let .Err(e) = done {
+        const isEnd = e.isKind(.EndOfFile)
+        if (e.isKind(.OutOfMemory) || isStrict && !isEnd) return .Err(e)
+        return .Ok(isEnd)
+      }
     } else if let .Some(p) = given {
       try out.packet(p)
     }
-    return .Ok()
+    return .Ok(false)
   }
 }
 
@@ -297,9 +403,6 @@ fn shapeOf(f: &Frame) -> Link {
   return l
 }
 
-fn unitOf(f: &Frame, picture: Rational) -> Rational {
-  return match f { .Audio(a) => Rational { 1, @cast<i32>(a.sampleRate) }, _ => picture, }
-}
 fn timeOf(f: &Frame) -> i64 {
   return match f {
     .Video(v) => rawTime(v.pts),
@@ -312,7 +415,11 @@ impl Session {
   /// Runs until the output has all that it takes. As in C, a file that has its header is ended also after an error.
   pub fn run(self: &mut Self, w: &mut Work) -> Result<void, Error> {
     const e = match self.runAll(w) { .Ok(_) => { return .Ok() }, .Err(e) => e, }
-    if (!e.isKind(.OutOfMemory) && !self.isEnding) if let .Some(m) = &mut self.muxing { _ = m.end(w.env, w.output) }
+    if (e.isKind(.OutOfMemory)) return .Err(e)
+    for (var i: u32 = 0; i < self.targets.len(); i++) {
+      const t = &mut self.targets.asMutSlice()[i]
+      if (!t.isEnding) if let .Some(m) = &mut t.muxing { _ = m.end(w.env, w.outputs.output(i)) }
+    }
     return .Err(e)
   }
 
@@ -337,7 +444,7 @@ impl Session {
       }
       const at = match next { .Some(i) => i, .None => { break }, }
       const graph = self.routes.asSlice()[at].graph
-      if (isSome(&self.routes.asSlice()[at].encoder)) {
+      if (!self.routes.asSlice()[at].isDirect()) {
         try self.stepGraph(w, graph, 0)
         continue
       }
@@ -345,14 +452,36 @@ impl Session {
       if let .Some(o) = source { if let .Stream(f, _) = o { try self.read(w, f) } }
     }
     // What still waits for a stream that has ended.
-    if let .Some(q) = &mut self.encodeQueue { q.finishAll() }
-    try self.encodeWaiting(w)
+    for (var i: u32 = 0; i < self.targets.len(); i++) {
+      if let .Some(q) = &mut self.targets.asMutSlice()[i].encodeQueue { q.finishAll() }
+      try self.encodeWaiting(w, i)
+    }
     for (var i: u32 = 0; i < self.routes.len(); i++) self.routes.asMutSlice()[i].isDrained = true
     try self.write(w)
-    self.isEnding = true
-    if let .Some(m) = &mut self.muxing { return m.end(w.env, w.output) }
-    // "Could not open encoder before EOF".
-    return .Err(.InvalidArgument)
+    var done: Result<void, Error> = .Ok()
+    for (var i: u32 = 0; i < self.targets.len(); i++) {
+      const t = &mut self.targets.asMutSlice()[i]
+      t.isEnding = true
+      // "Could not open encoder before EOF".
+      var own: Result<void, Error> = .Err(.InvalidArgument)
+      if let .Some(m) = &mut t.muxing { own = m.end(w.env, w.outputs.output(i)) }
+      if let .Ok(_) = own { own = self.checkWritten(i) }
+      if let .Err(e) = own { if let .Ok(_) = done { done = .Err(e) } }
+    }
+    return done
+  }
+
+  /// `mux_final_stats`: what `-abort_on` says about an output.
+  fn checkWritten(self: &Self, target: u32) -> Result<void, Error> {
+    var all: u64 = 0
+    var isMissing = false
+    for (var i: u32 = 0; i < self.routes.len(); i++) {
+      const r = &self.routes.asSlice()[i]
+      if (r.target != target) continue
+      all += r.count.written
+      if (r.count.written == 0) isMissing = true
+    }
+    return isMissing && self.strict.refusesEmptyStream || all == 0 && self.strict.refusesEmptyOutput ? .Err(.InvalidArgument) : .Ok()
   }
 
   /// Lets a graph work once, and gets it what it needs.
@@ -376,7 +505,7 @@ impl Session {
     while let .Some(m) = self.parts.asMutSlice()[at].made.pop() {
       const output = m.output
       const f = &self.parts.asSlice()[at].filtering
-      const videoUnit = f.unitOf(output)
+      const ownUnit = f.unitOf(output)
       const rate = f.rateOf(output)
       var isWanted = true
       var isEnd = false
@@ -385,12 +514,11 @@ impl Session {
         .Route(r) => {
           match m.what {
             .Frame(x, bits) => {
-              const unit = unitOf(&x, videoUnit)
-              isWanted = try self.toEncoder(w, at, output, r, x, bits, unit, rate)
+              isWanted = try self.toEncoder(w, at, output, r, x, bits, ownUnit, rate)
             },
             .Shape(l) => {
               const route = &mut self.routes.asMutSlice()[r]
-              if (!isSome(&route.encoding)) try route.open(w.env, &l, self.parts.asSlice()[at].filtering.sidesOf(output), .None, 0, l.kind == MediaKind.Audio ? l.timeUnit : videoUnit, rate)
+              if (!isSome(&route.encoding)) try route.open(w.env, &l, self.parts.asSlice()[at].filtering.sidesOf(output), .None, 0, l.kind == MediaKind.Audio ? l.timeUnit : ownUnit, rate)
             },
             .End => {
               isEnd = true
@@ -403,14 +531,13 @@ impl Session {
           const next = &mut self.parts.asMutSlice()[g]
           match m.what {
             .Frame(x, bits) => {
-              const unit = unitOf(&x, videoUnit)
               if (said.len() != 0) try next.filtering.takeSides(input, &said)
-              isWanted = try next.filtering.frame(w.env, input, x, unit, bits, &mut next.made)
+              isWanted = try next.filtering.frame(w.env, input, x, ownUnit, bits, &mut next.made)
             },
             .Shape(l) => { next.filtering.expect(input, &l) },
             .End => {
               isEnd = true
-              try next.filtering.end(w.env, input, .None, videoUnit, &mut next.made)
+              try next.filtering.end(w.env, input, .None, ownUnit, &mut next.made)
             },
           }
           try self.deliver(w, g)
@@ -431,15 +558,17 @@ impl Session {
       var size: u32 = 0
       if let .Some(e) = &mut r.encoding { if (r.kind == MediaKind.Audio) size = e.params().frameSize }
       if let .Some(line) = r.encodeLine {
-        if let .Some(q) = &mut self.encodeQueue { if (size != 0) q.setFrameSize(line, size) }
+        if let .Some(q) = &mut self.targets.asMutSlice()[r.target].encodeQueue { if (size != 0) q.setFrameSize(line, size) }
       }
     }
     const lineOf = self.routes.asSlice()[at].encodeLine
+    const target = self.routes.asSlice()[at].target
+
     if let .Some(line) = lineOf {
       var isWanted = false
-      if let .Some(q) = &mut self.encodeQueue { isWanted = try q.send(line, .Frame(f), unit) }
+      if let .Some(q) = &mut self.targets.asMutSlice()[target].encodeQueue { isWanted = try q.send(line, .Frame(f), unit) }
       if (!isWanted) self.routes.asMutSlice()[at].isFed = false
-      else try self.encodeWaiting(w)
+      else try self.encodeWaiting(w, target)
       return .Ok(isWanted)
     }
     return self.encode(w, at, &f)
@@ -449,18 +578,55 @@ impl Session {
   fn encode(self: &mut Self, w: &mut Work, at: u32, f: &Frame) -> Result<bool, Error> {
     const r = &mut self.routes.asMutSlice()[at]
     if (r.isDrained) return .Ok(false)
-    if let .Some(t) = self.length {
+    if let .Some(t) = self.targets.asSlice()[r.target].length {
       if (compareTimes(timeOf(f), r.unit, t, MICROSECONDS) >= 0) {
         try self.drainEncoder(w, at)
         return .Ok(false)
       }
     }
+    // `frame_encode`: the encoder decides what a picture is, but for those that have to be key frames.
+    var given = f.share()
+    var samples: u32 = 0
+    match &mut given {
+      .Video(v) => {
+        v.kind = .None
+        if let .Some(k) = &mut r.forcing { if (k.applies(v, r.unit)) v.kind = .I }
+      },
+      .Audio(s) => { samples = s.samples },
+      .Subtitle(_) => {},
+    }
+    if let .Some(l) = &r.ofFrames {
+      try self.stats.write(w.env.alloc, l, &Stat {
+        .packet = .None, .pts = timeOf(f), .unit = r.unit, .number = r.count.frames, .samples = samples, .allSamples = r.count.samples, .allBytes = 0
+      })
+    }
+    r.count.frames++
+    r.count.samples += samples
+    const before = r.packets.len()
     if let .Some(e) = &mut r.encoding {
       var out: Packets = { &mut r.packets, r.unit, &mut r.last }
-      try e.frame(w.env, f, &mut out)
+      try e.frame(w.env, &given, &mut out)
+      try r.log.add(e.statistics())
     }
+    try self.countPackets(w, at, before)
     try self.write(w)
     return .Ok(true)
+  }
+
+  /// What `encode_frame` does with the packets that came, those from `from` on.
+  fn countPackets(self: &mut Self, w: &mut Work, at: u32, from: usize) -> Result<void, Error> {
+    const r = &mut self.routes.asMutSlice()[at]
+    for (var i = from; i < r.packets.len(); i++) {
+      const p = match r.packets.at(i) { .Some(p) => p, .None => { break }, }
+      if let .Some(l) = &r.ofPackets {
+        try self.stats.write(w.env.alloc, l, &Stat {
+          .packet = .Some(p), .pts = rawTime(p.pts), .unit = r.unit, .number = r.count.packets, .samples = 0, .allSamples = 0, .allBytes = r.count.bytes
+        })
+      }
+      r.count.packets++
+      r.count.bytes += p.data.len()
+    }
+    return .Ok()
   }
 
   fn drainEncoder(self: &mut Self, w: &mut Work, at: u32) -> Result<void, Error> {
@@ -468,47 +634,52 @@ impl Session {
     r.isFed = false
     if (r.isDrained) return .Ok()
     r.isDrained = true
+    const before = r.packets.len()
     if let .Some(e) = &mut r.encoding {
       var out: Packets = { &mut r.packets, r.unit, &mut r.last }
       try e.drain(w.env, &mut out)
+      try r.log.add(e.statistics())
     } else return .Err(.InvalidArgument)
+    try self.countPackets(w, at, before)
     return self.write(w)
   }
 
   fn endEncoder(self: &mut Self, w: &mut Work, at: u32) -> Result<void, Error> {
     self.routes.asMutSlice()[at].isFed = false
     if let .Some(line) = self.routes.asSlice()[at].encodeLine {
-      if let .Some(q) = &mut self.encodeQueue { q.finish(line) }
-      return self.encodeWaiting(w)
+      const target = self.routes.asSlice()[at].target
+      if let .Some(q) = &mut self.targets.asMutSlice()[target].encodeQueue { q.finish(line) }
+      return self.encodeWaiting(w, target)
     }
     return self.drainEncoder(w, at)
   }
 
   /// The loop of `send_to_enc_sq`: what the queue lets go.
-  fn encodeWaiting(self: &mut Self, w: &mut Work) -> Result<void, Error> {
+  fn encodeWaiting(self: &mut Self, w: &mut Work, target: u32) -> Result<void, Error> {
     while (true) {
       var turn: Turn = .Later
-      if let .Some(q) = &mut self.encodeQueue { turn = try q.take() }
+      if let .Some(q) = &mut self.targets.asMutSlice()[target].encodeQueue { turn = try q.take() }
       match turn {
         .Out(line, t) => {
-          const at = self.routeOf(line, false)
+          const at = self.routeOf(target, line, false)
           if let .Frame(f) = t {
             const isWanted = try self.encode(w, at, &f)
-            if (!isWanted) if let .Some(q) = &mut self.encodeQueue { q.finish(line) }
+            if (!isWanted) if let .Some(q) = &mut self.targets.asMutSlice()[target].encodeQueue { q.finish(line) }
           }
         },
         .Later => { return .Ok() },
         .End => {
-          for (var i: u32 = 0; i < self.routes.len(); i++) if (isSome(&self.routes.asSlice()[i].encodeLine)) try self.drainEncoder(w, i)
+          for (var i: u32 = 0; i < self.routes.len(); i++) if (self.routes.asSlice()[i].target == target && isSome(&self.routes.asSlice()[i].encodeLine)) try self.drainEncoder(w, i)
           return .Ok()
         },
       }
     }
   }
 
-  fn routeOf(self: &Self, line: u32, isMux: bool) -> u32 {
+  fn routeOf(self: &Self, target: u32, line: u32, isMux: bool) -> u32 {
     for (var i: u32 = 0; i < self.routes.len(); i++) {
       const r = &self.routes.asSlice()[i]
+      if (r.target != target) continue
       if let .Some(l) = isMux ? r.muxLine : r.encodeLine { if (l == line) return i }
     }
     return 0
@@ -523,7 +694,7 @@ impl Session {
     match s.file.next(w.env, w.inputs.input(at)) {
       .Ok(p) => { next = p },
       .Err(e) => {
-        if (e.isKind(.OutOfMemory)) return .Err(e)
+        if (e.isKind(.OutOfMemory) || self.strict.xerror) return .Err(e)
         self.failure = .Some(e)
       },
     }
@@ -532,19 +703,22 @@ impl Session {
       .None => { return self.endPass(w, at) },
     }
     const stream = p.stream
+    // A stream that only starts here was not there for anybody to choose.
+    if (stream >= s.tracks.len()) return .Ok()
+    if (self.strict.xerror && (p.flags & PACKET_CORRUPT) != 0) return .Err(.InvalidData)
     const unit = s.file.stream(stream).timeUnit
     const guess = try s.times.packet(&s.file.file, &mut p, .None, s.tracks.asSlice()[stream].forced)
     const isLate = match s.length { .Some(t) => guess >= plus(t, s.times.origin(s.begin)), .None => false, }
     if (!isSome(&s.tracks.asSlice()[stream].filters)) return self.send(w, at, p, unit, guess, isLate)
-    // As in C, a copy does not end at `-t` behind filters.
+    // As in C, a copy does not end at `-t` behind filters. `FrameData.dts_est` goes with the packet.
+    p.mark = .Some(guess)
     var out = Filtered { .packets = Fifo<Packet>.new(w.env.alloc) }
     const done = self.filterInput(w, at, stream, .Some(p), &mut out)
-    if let .Some(f) = &mut self.sources.asMutSlice()[at].tracks.asMutSlice()[stream].filters { f.guess = guess }
     try self.sendFiltered(w, at, stream, &mut out)
     if let .Err(e) = done {
-      // An error of these filters ends the input.
+      // An error of these filters ends the input, and so does the end of one stream.
       if (e.isKind(.OutOfMemory)) return .Err(e)
-      self.failure = .Some(e)
+      if (!e.isKind(.EndOfFile)) self.failure = .Some(e)
       return self.endSource(w, at)
     }
     return .Ok()
@@ -561,10 +735,10 @@ impl Session {
   fn sendFiltered(self: &mut Self, w: &mut Work, at: u32, stream: u32, out: &mut Filtered) -> Result<void, Error> {
     const f = match &self.sources.asSlice()[at].tracks.asSlice()[stream].filters { .Some(x) => x, .None => { return .Ok() }, }
     const unit = f.chain.timeUnit()
-    const guess = f.guess
     while let .Some(x) = out.packets.pop() {
       var p: Packet = x
       p.stream = stream
+      const guess = match p.mark { .Some(t) => t, .None => NO_TIME, }
       try self.send(w, at, p, unit, guess, false)
     }
     return .Ok()
@@ -580,7 +754,7 @@ impl Session {
       try self.sendFiltered(w, at, i, &mut out)
       if let .Err(e) = done {
         if (e.isKind(.OutOfMemory)) return .Err(e)
-        self.failure = .Some(e)
+        if (!e.isKind(.EndOfFile)) self.failure = .Some(e)
       }
     }
     if (self.sources.asSlice()[at].loops == 0) return self.endSource(w, at)
@@ -614,11 +788,14 @@ impl Session {
   /// What a decoder still has goes to the graphs.
   fn drainDecoder(self: &mut Self, w: &mut Work, at: u32, stream: u32) -> Result<void, Error> {
     var got = Fifo<Frame>.new(w.env.alloc)
+    var hurt: Option<Error> = .None
     if let .Some(d) = &mut self.sources.asMutSlice()[at].tracks.asMutSlice()[stream].decoding {
       var sink: Frames = { &mut got }
+      const before = d.errors
       try d.drain(w.env, &mut sink)
+      if (d.errors != before) hurt = d.lastError
     }
-    return self.decoded(w, at, stream, &mut got)
+    return self.takeDecoded(w, at, stream, hurt, &mut got)
   }
 
   /// `sch_demux_send`: to the copies and to the decoder. The times of the packet are in `from`.
@@ -630,7 +807,8 @@ impl Session {
       if (!r.isFed || isSome(&r.encoder) || !comesFrom(r.source, at, stream)) continue
       var fate: Fate = .End
       var q = p.share()
-      if (!isLate) fate = r.times.copied(&mut q, from, r.kind, guess, self.start, self.length)
+      const t = &self.targets.asSlice()[r.target]
+      if (!isLate) fate = r.times.copied(&mut q, from, r.kind, guess, t.start, t.length)
       match fate {
         .Keep => {
           note(&q, from, &mut r.last)
@@ -646,6 +824,7 @@ impl Session {
     try self.write(w)
 
     var got = Fifo<Frame>.new(w.env.alloc)
+    var hurt: Option<Error> = .None
     if (p.data.len() == 0 || !self.isDecoded(at, stream)) return .Ok()
     const track = &mut self.sources.asMutSlice()[at]
     const hasNoTimes = (track.file.desc.flags & DEMUXER_NO_TIMES) != 0
@@ -655,9 +834,11 @@ impl Session {
         p.dts = .None
       }
       var sink: Frames = { &mut got }
+      const before = d.errors
       try d.packet(w.env, &p, &mut sink)
+      if (d.errors != before) hurt = d.lastError
     }
-    return self.decoded(w, at, stream, &mut got)
+    return self.takeDecoded(w, at, stream, hurt, &mut got)
   }
 
   fn endSource(self: &mut Self, w: &mut Work, at: u32) -> Result<void, Error> {
@@ -679,6 +860,7 @@ impl Session {
       if (!self.isDecoded(at, i)) continue
       if (!isSome(&self.sources.asSlice()[at].tracks.asSlice()[i].decoding)) continue
       try self.drainDecoder(w, at, i)
+      for (var k: u32 = 0; k < self.routes.len(); k++) if (self.takesText(k, at, i)) try self.drainEncoder(w, k)
       const t = &self.sources.asSlice()[at].tracks.asSlice()[i].times
       const end = t.end()
       const unit = t.endUnit()
@@ -702,7 +884,37 @@ impl Session {
         if (comesFrom(.Some(p.origins.asSlice()[k]), file, stream) && !p.filtering.isClosed(k)) return true
       }
     }
+    for (var i: u32 = 0; i < self.routes.len(); i++) if (self.takesText(i, file, stream)) return true
     return false
+  }
+
+  /// Whether a route encodes the subtitles of this stream and still wants them.
+  fn takesText(self: &Self, route: u32, file: u32, stream: u32) -> bool {
+    const r = &self.routes.asSlice()[route]
+    return r.isFed && r.kind == MediaKind.Subtitle && isSome(&r.encoder) && comesFrom(r.source, file, stream)
+  }
+
+  /// `process_subtitle`.
+  fn giveText(self: &mut Self, w: &mut Work, file: u32, stream: u32, given: Subtitle) -> Result<void, Error> {
+    const s = match self.sources.asMutSlice()[file].tracks.asMutSlice()[stream].shortening.next(given) { .Some(x) => x, .None => { return .Ok() }, }
+    for (var i: u32 = 0; i < self.routes.len(); i++) {
+      if (!self.takesText(i, file, stream)) continue
+      const r = &mut self.routes.asMutSlice()[i]
+      const codec = match r.encoder { .Some(d) => d.codec, .None => CodecId.None, }
+      const t = &self.targets.asSlice()[r.target]
+      if let .Some(e) = &mut r.encoding {
+        var out: Packets = { &mut r.packets, r.unit, &mut r.last }
+        if (!try encodeEvent(w.env, e, codec, &s, t.start, t.length, &mut out)) try self.drainEncoder(w, i)
+      }
+    }
+    return self.write(w)
+  }
+
+  /// The frames of a decoder, and then its error when each of them ends the run.
+  fn takeDecoded(self: &mut Self, w: &mut Work, file: u32, stream: u32, hurt: Option<Error>, got: &mut Fifo<Frame>) -> Result<void, Error> {
+    try self.decoded(w, file, stream, got)
+    if (self.strict.xerror) if let .Some(e) = hurt { return .Err(e) }
+    return .Ok()
   }
 
   /// Frames of a decoder get their times and go to the graphs.
@@ -715,15 +927,20 @@ impl Session {
       var unit: Rational = { 0, 1 }
       match &mut frame {
         .Audio(s) => {
+          if (self.strict.xerror && s.isCorrupt) return .Err(.InvalidData)
           track.times.sound(s)
           unit = { 1, @cast<i32>(s.sampleRate) }
         },
         .Video(v) => {
+          if (self.strict.xerror && v.isCorrupt) return .Err(.InvalidData)
           track.times.picture(v, d.params())
           unit = track.times.unit()
         },
-        // TODO(port): `process_subtitle` and `do_subtitle_out`.
-        .Subtitle(_) => { return .Err(.PatchWelcome) },
+        .Subtitle(s) => {
+          const text = s.share()
+          try self.giveText(w, file, stream, text)
+          continue
+        },
       }
       for (var g: u32 = 0; g < self.parts.len(); g++) {
         for (var k: u32 = 0; k < self.parts.asSlice()[g].origins.len(); k++) {
@@ -739,13 +956,18 @@ impl Session {
 
   /// Packets go to the muxer as soon as all streams are known: `mux_check_init`. Those that waited go by their times.
   fn write(self: &mut Self, w: &mut Work) -> Result<void, Error> {
-    if (!try self.begin(w)) return .Ok()
+    for (var t: u32 = 0; t < self.targets.len(); t++) try self.writeTo(w, t)
+    return .Ok()
+  }
+  fn writeTo(self: &mut Self, w: &mut Work, target: u32) -> Result<void, Error> {
+    if (!try self.begin(w, target)) return .Ok()
+
     while (true) {
       var next: Option<u32> = .None
       var least: i64 = 0
       for (var i: u32 = 0; i < self.routes.len(); i++) {
         const r = &self.routes.asSlice()[i]
-        if (r.hasEnded || r.packets.isEmpty() && !r.isDrained) continue
+        if (r.target != target || r.hasEnded || r.packets.isEmpty() && !r.isDrained) continue
         var time = NO_TIME
         if let .Some(p) = r.packets.at(0) { if let .Some(t) = p.dts { time = scaledTime(t, r.unit, MICROSECONDS) } }
         if (!isSome(&next) || time < least) {
@@ -757,25 +979,25 @@ impl Session {
       const r = &mut self.routes.asMutSlice()[at]
       const line = r.muxLine
       const given = r.packets.pop()
-      const isEnd = !isSome(&given)
+      var isEnd = !isSome(&given)
       var ready = Filtered { .packets = Fifo<Packet>.new(w.env.alloc) }
-      try r.filter(w.env, given, &mut ready)
+      if (try r.filter(w.env, given, self.strict.xerror, &mut ready)) isEnd = true
       const unit = r.filteredUnit
       while let .Some(p) = ready.packets.pop() {
         if let .Some(l) = line {
           var isWanted = false
-          if let .Some(q) = &mut self.muxQueue { isWanted = try q.send(l, .Packet(p), unit) }
+          if let .Some(q) = &mut self.targets.asMutSlice()[target].muxQueue { isWanted = try q.send(l, .Packet(p), unit) }
           if (!isWanted) {
             self.endRoute(at)
             break
           }
-          try self.writeWaiting(w)
+          try self.writeWaiting(w, target)
         } else try self.writePacket(w, at, p)
       }
       if (isEnd && !self.routes.asSlice()[at].hasEnded) {
         if let .Some(l) = line {
-          if let .Some(q) = &mut self.muxQueue { q.finish(l) }
-          try self.writeWaiting(w)
+          if let .Some(q) = &mut self.targets.asMutSlice()[target].muxQueue { q.finish(l) }
+          try self.writeWaiting(w, target)
         }
         self.endRoute(at)
       }
@@ -790,16 +1012,18 @@ impl Session {
   }
 
   /// `mux_packet_filter` with the queue in front of the muxer.
-  fn writeWaiting(self: &mut Self, w: &mut Work) -> Result<void, Error> {
+  fn writeWaiting(self: &mut Self, w: &mut Work, target: u32) -> Result<void, Error> {
     while (true) {
       var turn: Turn = .Later
-      if let .Some(q) = &mut self.muxQueue { turn = try q.take() }
+      if let .Some(q) = &mut self.targets.asMutSlice()[target].muxQueue { turn = try q.take() }
       match turn {
-        .Out(line, t) => { if let .Packet(p) = t { try self.writePacket(w, self.routeOf(line, true), p) } },
+        .Out(line, t) => {
+          if let .Packet(p) = t { try self.writePacket(w, self.routeOf(target, line, true), p) }
+        },
         .Later => { return .Ok() },
         .End => {
           // The output takes nothing more, whatever still comes.
-          for (var i: u32 = 0; i < self.routes.len(); i++) self.endRoute(i)
+          for (var i: u32 = 0; i < self.routes.len(); i++) if (self.routes.asSlice()[i].target == target) self.endRoute(i)
           return .Ok()
         },
       }
@@ -808,24 +1032,47 @@ impl Session {
 
   fn writePacket(self: &mut Self, w: &mut Work, at: u32, given: Packet) -> Result<void, Error> {
     const r = &mut self.routes.asMutSlice()[at]
-    if let .Some(m) = &mut self.muxing {
+    const t = &mut self.targets.asMutSlice()[r.target]
+    var isFull = false
+    if let .Some(m) = &mut t.muxing {
+      // C asks the file, which gets its bytes in pieces of 256 KiB, and a pipe what went into it.
+      if let .Some(n) = t.mostBytes {
+        isFull = (w.outputs.output(r.target).isSeekable() ? m.written() & ~0x3FFFFu64 : m.written()) >= n
+      }
+    }
+    if (isFull) {
+      const target = r.target
+      for (var i: u32 = 0; i < self.routes.len(); i++) if (self.routes.asSlice()[i].target == target) self.endRoute(i)
+      return .Ok()
+    }
+    if let .Some(m) = &mut t.muxing {
       var p = given
-      p.stream = at
-      const s = &m.file.streams.asSlice()[at]
-      r.times.fix(&mut p, &s.params, r.filteredUnit, s.timeUnit, self.muxer.flags, !isSome(&r.encoder))
-      try m.packet(w.env, w.output, p)
+      p.stream = r.place
+      const s = &m.file.streams.asSlice()[r.place]
+      const isInOrder = r.times.fix(&mut p, &s.params, r.filteredUnit, s.timeUnit, t.muxer.flags, !isSome(&r.encoder))
+      if (!isInOrder && self.strict.xerror) return .Err(.InvalidArgument)
+      if let .Some(l) = &r.ofMuxer {
+        try self.stats.write(w.env.alloc, l, &Stat {
+          .packet = .Some(&p), .pts = rawTime(p.pts), .unit = s.timeUnit, .number = r.count.written, .samples = 0, .allSamples = 0, .allBytes = r.count.bytes
+        })
+      }
+      r.count.written++
+
+      try m.packet(w.env, w.outputs.output(r.target), p)
     }
     return .Ok()
   }
 
   /// False when a stream is not known yet.
-  fn begin(self: &mut Self, w: &mut Work) -> Result<bool, Error> {
-    if (isSome(&self.muxing)) return .Ok(true)
+  fn begin(self: &mut Self, w: &mut Work, target: u32) -> Result<bool, Error> {
+    if (isSome(&self.targets.asSlice()[target].muxing)) return .Ok(true)
     const a = w.env.alloc
     var to = Container.new(a)
     var isEncoded = Vec<bool>.new(a.asAllocRef())
-    for (var i: usize = 0; i < self.routes.len(); i++) if (!isSome(&self.routes.asSlice()[i].stream)) return .Ok(false)
+    for (var i: usize = 0; i < self.routes.len(); i++) if (self.routes.asSlice()[i].target == target && !isSome(&self.routes.asSlice()[i].stream)) return .Ok(false)
+    const t = &mut self.targets.asMutSlice()[target]
     for (var i: usize = 0; i < self.routes.len(); i++) {
+      if (self.routes.asSlice()[i].target != target) continue
       try self.routes.asMutSlice()[i].openFilters(a, self.sets)
       const r = &self.routes.asSlice()[i]
       var s = match &r.stream { .Some(x) => x.share(), .None => { return .Ok(false) }, }
@@ -835,38 +1082,57 @@ impl Session {
       }
       if let .Some(t) = r.tag { if (t != 0) s.params.tag = t }
       if let .Some(n) = r.number { s.id = n }
-      try nameEncoder(a, name, self.isBitexact, &mut s)
+      if let .Some(k) = r.stereo {
+        try s.params.side.setBytes(a, .Stereo3d, Stereo3d.new(k).toBytes().asBytes())
+      }
+
+      try nameEncoder(a, name, t.isBitexact, &mut s)
       _ = try (to.streams.push(s) |> Result.mapErr(noMemory))
       _ = try (isEncoded.push(isSome(&r.encoder)) |> Result.mapErr(noMemory))
     }
     var inputs = Vec<&Container>.new(a.asAllocRef())
     for (var i: usize = 0; i < self.sources.len(); i++) _ = try (inputs.push(&self.sources.asSlice()[i].file.file) |> Result.mapErr(noMemory))
-    const isByHand = try self.labels.map(a, inputs.asSlice(), &mut to)
+    const isByHand = try t.labels.map(a, inputs.asSlice(), &mut to)
     for (var i: usize = 0; i < self.sources.len(); i++) {
       const s = &self.sources.asSlice()[i]
-      if let .Some(n) = self.chapterSource { if (n != @cast<i64>(i)) continue } else if (s.file.file.chapters.len() == 0) continue
-      try copyChapters(&s.file.file, s.times.usualOffset(), self.start |> Option.unwrapOr(0i64), self.length, !isByHand.chapters, &mut to)
+      if let .Some(n) = t.chapterSource { if (n != @cast<i64>(i)) continue } else if (s.file.file.chapters.len() == 0) continue
+      try copyChapters(&s.file.file, s.times.usualOffset(), t.start |> Option.unwrapOr(0i64), t.length, !isByHand.chapters, &mut to)
       break
     }
-    if (!isByHand.file && inputs.len() != 0) try copyFileMetadata(a, inputs.asSlice()[0], isSome(&self.length), &mut to)
+    if (!isByHand.file && inputs.len() != 0) try copyFileMetadata(a, inputs.asSlice()[0], isSome(&t.length), &mut to)
     for (var i: usize = 0; i < self.routes.len() && !isByHand.streams; i++) {
+      if (self.routes.asSlice()[i].target != target) continue
+      const place = self.routes.asSlice()[i].place
       if let .Some(o) = self.routes.asSlice()[i].source {
         if let .Stream(f, k) = o {
-          try to.streams.asMutSlice()[i].metadata.addAll(a, &self.sources.asSlice()[f].file.stream(k).metadata, DICT_DONT_OVERWRITE)
+          try to.streams.asMutSlice()[place].metadata.addAll(a, &self.sources.asSlice()[f].file.stream(k).metadata, DICT_DONT_OVERWRITE)
         }
       }
     }
-    try self.labels.finish(a, isEncoded.asSlice(), &mut to)
-    try self.labels.dispose(a, &mut to)
-    to.duration = self.length
+    try t.labels.addPrograms(a, &mut to)
+    try t.labels.finish(a, isEncoded.asSlice(), &mut to)
+    // `mux_stream_init`: the tag of Matroska counts more than what the stream says of itself.
+    if (sameText(t.muxer.name, "matroska") || sameText(t.muxer.name, "webm")) {
+      for (var i: usize = 0; i < self.routes.len(); i++) {
+        const r = &self.routes.asSlice()[i]
+        if (r.target != target) continue
+        if let .Some(k) = r.stereo {
+          try to.streams.asMutSlice()[r.place].metadata.set(a, "stereo_mode", k == 0 ? "mono" : k == 1 ? "left_right" : "top_bottom", 0)
+        }
+      }
+    }
+
+    try t.labels.dispose(a, &mut to)
+    to.groups = replace(&mut t.groups, Vec<StreamGroup>.new(a.asAllocRef()))
+    to.duration = t.length
     // What `AVFormatContext` has.
-    if let .Err(_) = to.name.pushSlice(self.output.asSlice()) { return .Err(.OutOfMemory) }
-    var settings = self.settings
-    settings.isBitexact = self.isBitexact
-    var options = self.muxerOptions.share()
-    var m = try Muxing.new(w.env, self.sets, self.muxer, to, settings, &mut options)
-    try m.begin(w.env, w.output)
-    self.muxing = .Some(m)
+    if let .Err(_) = to.name.pushSlice(t.output.asSlice()) { return .Err(.OutOfMemory) }
+    var settings = t.settings
+    settings.isBitexact = t.isBitexact
+    var options = t.muxerOptions.share()
+    var m = try Muxing.new(w.env, self.sets, t.muxer, to, settings, &mut options)
+    try m.begin(w.env, w.outputs.output(target))
+    t.muxing = .Some(m)
     return .Ok(true)
   }
 }

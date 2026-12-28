@@ -1,0 +1,612 @@
+/*
+ * Immersive Audio Model and Formats muxing helpers and structs
+ * Copyright (c) 2023 James Almer <jamrial@gmail.com>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/iamf_writer.c (FFmpeg 9.1).
+//! Writes the descriptions of an IAMF sequence, which say what its streams are together, and the parts with their packets.
+import av_core {
+  ChannelLayout, CodecId, CodecParams, Container, Error, GroupKind, IAMF_RECON_GAIN, IamfLayer, IamfParameters, IamfSubmix, noMemory, NO_TIME, Packet, Rational,
+  rawTime, rescale, StreamGroup, tag, Writer
+}
+import av_mux_headers { MemoryWriter }
+import tables {
+  append,
+  AUDIO_ELEMENT, CODEC_CONFIG, CodecConfig, configOf, Definition, definitionOf, DEMIXING, Element, EXPANDED, FRAME, FRAME_0, kindOf, MIX_PRESENTATION,
+  PARAMETER_BLOCK, parametersFromBytes, SCALABLE, SEQUENCE_HEADER, SOUND_SYSTEMS, LayerStreams
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+
+/// `IAMFMixPresentation`.
+struct Mix { id: u32, group: usize }
+
+/// `IAMFContext` of a muxer.
+pub owned struct SceneWriter {
+  a: SyncAllocRef,
+  configs: Vec<CodecConfig>,
+  elements: Vec<Element>,
+  mixes: Vec<Mix>,
+  definitions: Vec<Definition>,
+}
+
+/// `ffio_write_leb`.
+pub fn putLeb(out: &mut Writer, value: u32) {
+  var v = value
+  while (v >= 0x80) {
+    out.byte(v & 0x7F | 0x80)
+    v >>= 7
+  }
+  out.byte(v)
+}
+/// `avio_put_str`.
+fn putText(out: &mut Writer, s: &[u8]) {
+  out.write(s)
+  out.byte(0)
+}
+fn putRatio(out: &mut Writer, q: Rational, unit: i32) { out.be16(rescaled(q, unit) & 0xFFFF) }
+/// `rescale_rational`.
+fn rescaled(q: Rational, unit: i32) -> u32 {
+  const v = @cast<i32>(rawTime(rescale(q.num, unit, q.den, .NearInf)))
+  return @cast<u32>(v < -32768 ? -32768 : v > 32767 ? 32767 : v)
+}
+/// Puts what was written apart behind its head.
+fn putUnit(kind: u32, from: &mut MemoryWriter, out: &mut Writer) -> Result<void, Error> {
+  const b = try from.bytes()
+  out.byte(kind << 3)
+  putLeb(out, @cast<u32>(b.len))
+  out.write(b)
+  return .Ok()
+}
+
+/// `update_extradata`: the extradata as they are in the description, which says stereo for every stream.
+fn describe(codec: CodecId, b: &[u8], out: &mut Vec<u8>) -> Result<void, Error> {
+  if (codec == .Opus) {
+    if (b.len != 19) return .Err(.InvalidData)
+    const all: [11]u8 = { b[8], 2, b[11], b[10], b[15], b[14], b[13], b[12], 0, 0, b[18] }
+    _ = try (out.pushSlice(all[..]) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+  try (out.pushSlice(b) |> Result.mapErr(noMemory))
+  if (codec == .Flac) {
+    if (b.len == 0) return .Err(.InvalidData)
+    if (b.len > 12) out.asMutSlice()[12] = b[12] & 0xF1 | 2
+  }
+  return .Ok()
+}
+/// `populate_audio_roll_distance`.
+fn rollOf(codec: CodecId, samples: u32) -> i32 {
+  return match codec {
+    .Opus => samples == 0 ? 0 : -(1 + 3839 / @cast<i32>(samples)),
+    .Aac => -1,
+    _ => 0,
+  }
+}
+fn isSameBytes(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) return false
+  for (var i: usize = 0; i < a.len; i++) if (a[i] != b[i]) return false
+  return true
+}
+
+/// `get_loudspeaker_layout`: the number of a layout, or 15 and the number of the part that it is.
+struct Speakers { layout: u32, expanded: Option<u32> }
+fn speakersOf(l: ChannelLayout) -> Option<Speakers> {
+  if let .Some(i) = placeOf(l, SCALABLE[..]) { return .Some({ i, .None }) }
+  if let .Some(i) = placeOf(l, EXPANDED[..]) { return .Some({ 15, .Some(i) }) }
+  return .None
+}
+fn placeOf(l: ChannelLayout, all: &[ChannelLayout]) -> Option<u32> {
+  for (var i: u32 = 0; i < all.len; i++) if (l.isSame(all[i])) return .Some(i)
+  for (var i: u32 = 0; i < all.len; i++) if (l.speakers() == all[i].speakers()) return .Some(i)
+  return .None
+}
+
+/// The streams of a group, as their places in the file.
+fn streamAt(g: &StreamGroup, i: usize) -> Result<usize, Error> {
+  return match g.entries.asSlice()[i] { .Stream(s) => .Ok(s), .Group(_) => .Err(.InvalidArgument), }
+}
+
+impl SceneWriter {
+  pub fn new(a: SyncAllocRef) -> Self {
+    const r = a.asAllocRef()
+    return {
+      .a = a, .configs = Vec<CodecConfig>.new(r), .elements = Vec<Element>.new(r), .mixes = Vec<Mix>.new(r), .definitions = Vec<Definition>.new(r)
+    }
+  }
+
+  /// `fill_codec_config`: the number of the description for the codec of a stream. C compares a new one, whose number is still 0, with those
+  /// that are there and with their numbers, so only the first one ever counts for a second element.
+  fn addConfig(self: &mut Self, file: &Container, stream: usize) -> Result<u32, Error> {
+    const p = &file.streams.asSlice()[stream].params
+    if (p.frameSize == 0) return .Err(.InvalidArgument)
+    var c: CodecConfig = {
+      .id = 0, .codec = p.codec, .tag = p.tag, .samples = p.frameSize, .roll = 0, .rate = @cast<i32>(p.sampleRate), .extra = Vec<u8>.new(self.a.asAllocRef())
+    }
+    if (p.codec == .Opus) {
+      c.rate = 48000
+      c.samples = @cast<u32>(rawTime(rescale(p.frameSize, 48000, p.sampleRate, .NearInf)))
+    }
+    c.roll = rollOf(c.codec, c.samples)
+    const extra = p.extra()
+    if (extra.len() != 0) try describe(c.codec, extra.bytes(), &mut c.extra)
+    if (self.configs.len() != 0) {
+      const o = &self.configs.asSlice()[0]
+      if (o.codec == c.codec && o.tag == c.tag && o.samples == c.samples && o.roll == c.roll && o.rate == c.rate && isSameBytes(o.extra.asSlice(), c.extra.asSlice())) return .Ok(0)
+    }
+    c.id = @cast<u32>(self.configs.len())
+    const id = c.id
+    try append(&mut self.configs, c)
+    return .Ok(id)
+  }
+
+  /// `add_param_definition`, unless there is one with this number.
+  fn define(self: &mut Self, p: &IamfParameters, element: Option<usize>, config: Option<u32>) -> Result<void, Error> {
+    if let .Some(_) = definitionOf(self.definitions.asSlice(), p.id) { return .Ok() }
+    var d = try Definition.of(self.a, p, element)
+    if let .Some(c) = config {
+      const codec = &self.configs.asSlice()[c]
+      if (d.rate == 0) d.rate = @cast<u32>(codec.rate)
+      const usual = @cast<u32>(rawTime(rescale(codec.samples, d.rate, codec.rate, .NearInf)))
+      if (d.duration == 0) d.duration = usual
+      if (d.constant == 0) d.constant = usual
+    }
+    if (d.rate == 0) return .Err(.InvalidArgument)
+    d.isFixed = d.duration != 0
+    return append(&mut self.definitions, d)
+  }
+
+  /// `ff_iamf_add_audio_element` for the group `at` of the file.
+  pub fn addElement(self: &mut Self, file: &Container, at: usize) -> Result<void, Error> {
+    const g = &file.groups.asSlice()[at]
+    const own = match &g.kind { .AudioElement(e) => e, _ => { return .Err(.InvalidArgument) }, }
+    const streams = file.streams.asSlice()
+    const count = g.entries.len()
+    if (count == 0) return .Err(.InvalidArgument)
+    for (var i: usize = 0; i < count; i++) _ = try streamAt(g, i)
+    const layers = own.layers.asSlice()
+    if (own.kind == .Scene) {
+      if (layers.len != 1) return .Err(.InvalidArgument)
+      const order = layers[0].layout.order
+      if (order != .Custom && order != .Ambisonic) return .Err(.InvalidArgument)
+      for (var i: usize = 0; i < count; i++) if (streams[try streamAt(g, i)].params.layout.channels > 1) return .Err(.InvalidArgument)
+    } else {
+      if (layers.len < 1) return .Err(.InvalidArgument)
+      for (var i: usize = 0; i < layers.len; i++) {
+        const l = layers[i].layout
+        if let .None = speakersOf(l) { return .Err(.InvalidArgument) }
+        if (i == 0) continue
+        const before = layers[i - 1].layout
+        const mask = before.speakers()
+        if ((l.speakers() & mask) != mask || l.channels <= before.channels) return .Err(.InvalidArgument)
+      }
+    }
+    const id = @cast<u32>(g.id)
+    for (var i: usize = 0; i < self.elements.len(); i++) if (self.elements.asSlice()[i].id == id) return .Err(.InvalidArgument)
+    const config = try self.addConfig(file, try streamAt(g, 0))
+    const r = self.a.asAllocRef()
+    var e: Element = {
+      .id = id, .config = config, .streams = Vec<u32>.new(r), .params = Vec<CodecParams>.new(r), .layers = Vec<LayerStreams>.new(r), .reconLayers = 0, .own = .None, .group = at
+    }
+    var j: usize = 0
+    for (var i: usize = 0; i < layers.len; i++) {
+      var left = @cast<i64>(layers[i].layout.channels) - (i == 0 ? 0i64 : @cast<i64>(layers[i - 1].layout.channels))
+      var n: LayerStreams = { 0, 0 }
+      while (left > 0 && j < count) {
+        const s = &streams[try streamAt(g, j)]
+        try append(&mut e.streams, @cast<u32>(s.id))
+        n.count++
+        if (s.params.layout.channels == 2) n.coupled++
+        left -= s.params.layout.channels
+        j++
+      }
+      if (left != 0) return .Err(.InvalidArgument)
+      try append(&mut e.layers, n)
+      if ((layers[i].flags & IAMF_RECON_GAIN) != 0 && i < 6) e.reconLayers |= 1u32 << i
+    }
+    // Streams that no layer has count as 0 in C.
+    while (e.streams.len() < count) try append(&mut e.streams, 0)
+    const ids = e.streams.asSlice()
+    for (var i: usize = 0; i < ids.len; i++) for (var k = i + 1; k < ids.len; k++) if (ids[i] == ids[k]) return .Err(.InvalidArgument)
+    const place = self.elements.len()
+    for (var k: usize = 0; k < 2; k++) {
+      const info = k == 0 ? &own.demixing : &own.reconGain
+      if let .Some(p) = info {
+        if (p.subblocks.len() != 1) return .Err(.InvalidArgument)
+        try self.define(p, .Some(place), .Some(config))
+      }
+    }
+    return append(&mut self.elements, e)
+  }
+
+  /// `ff_iamf_add_mix_presentation`.
+  pub fn addMix(self: &mut Self, file: &Container, at: usize) -> Result<void, Error> {
+    const g = &file.groups.asSlice()[at]
+    const own = match &g.kind { .MixPresentation(m) => m, _ => { return .Err(.InvalidArgument) }, }
+    if (g.entries.len() == 0) return .Err(.InvalidArgument)
+    for (var i: usize = 0; i < g.entries.len(); i++) _ = try streamAt(g, i)
+    const id = @cast<u32>(g.id)
+    for (var i: usize = 0; i < self.mixes.len(); i++) if (self.mixes.asSlice()[i].id == id) return .Err(.InvalidArgument)
+    const all = own.submixes.asSlice()
+    for (var i: usize = 0; i < all.len; i++) {
+      match &all[i].mix {
+        .Some(p) => try self.define(p, .None, .None), .None => { return .Err(.InvalidArgument) },
+      }
+      const elements = all[i].elements.asSlice()
+      for (var k: usize = 0; k < elements.len; k++) {
+        match &elements[k].mix {
+          .Some(p) => try self.define(p, .None, .None), .None => { return .Err(.InvalidArgument) },
+        }
+      }
+    }
+    return append<Mix>(&mut self.mixes, { id, at })
+  }
+
+  /// All groups of a file: one or two audio elements and at least one mix, the elements first.
+  pub fn addGroups(self: &mut Self, file: &Container) -> Result<void, Error> {
+    var elements: u32 = 0
+    var mixes: u32 = 0
+    for (var pass: u32 = 0; pass < 2; pass++) {
+      for (var i: usize = 0; i < file.groups.len(); i++) {
+        match &file.groups.asSlice()[i].kind {
+          .AudioElement(_) => {
+            elements++
+            if (pass == 0) try self.addElement(file, i)
+          },
+          .MixPresentation(_) => {
+            mixes++
+            if (pass == 1) try self.addMix(file, i)
+          },
+          _ => {},
+        }
+      }
+      if (elements < 1 || elements > 2 || mixes < 1) return .Err(.InvalidArgument)
+      elements = 0
+      mixes = 0
+    }
+    return .Ok()
+  }
+
+  /// `iamf_write_codec_config`.
+  fn putConfig(self: &Self, c: &CodecConfig, out: &mut Writer) -> Result<void, Error> {
+    var held = MemoryWriter.new(self.a.asAllocRef())
+    var w = held.writer()
+    putLeb(&mut w, c.id)
+    w.le32(c.tag)
+    putLeb(&mut w, c.samples)
+    w.be16(@cast<u32>(c.roll) & 0xFFFF)
+    const extra = c.extra.asSlice()
+    match c.codec {
+      .Opus => w.write(extra),
+      .Aac => { return .Err(.PatchWelcome) },
+      .Flac => {
+        w.byte(0x80)
+        w.be24(@cast<u32>(extra.len))
+        w.write(extra)
+      },
+      .PcmS16le | .PcmS24le | .PcmS32le | .PcmS16be | .PcmS24be | .PcmS32be => {
+        w.byte(c.codec == .PcmS16le || c.codec == .PcmS24le || c.codec == .PcmS32le ? 1 : 0)
+        w.byte(c.codec == .PcmS16le || c.codec == .PcmS16be ? 16 : c.codec == .PcmS24le || c.codec == .PcmS24be ? 24 : 32)
+        w.be32(@cast<u32>(c.rate))
+      },
+      _ => {},
+    }
+    return putUnit(CODEC_CONFIG, &mut held, out)
+  }
+
+  /// `param_definition` for the one with this number.
+  fn putDefinition(self: &Self, id: u32, out: &mut Writer) {
+    const at = match definitionOf(self.definitions.asSlice(), id) { .Some(i) => i, .None => { return }, }
+    const d = &self.definitions.asSlice()[at]
+    putLeb(out, d.id)
+    putLeb(out, d.rate)
+    out.byte(d.duration != 0 ? 0 : 0x80)
+    if (d.duration == 0) return
+    putLeb(out, d.duration)
+    putLeb(out, d.constant)
+    if (d.constant != 0) return
+    const all = d.durations.asSlice()
+    putLeb(out, @cast<u32>(all.len))
+    for (var i: usize = 0; i < all.len; i++) putLeb(out, all[i])
+  }
+
+  /// `iamf_write_audio_element`.
+  fn putElement(self: &Self, file: &Container, e: &Element, out: &mut Writer) -> Result<void, Error> {
+    const own = match &file.groups.asSlice()[e.group].kind { .AudioElement(v) => v, _ => { return .Err(.InvalidArgument) }, }
+    const layers = own.layers.asSlice()
+    var held = MemoryWriter.new(self.a.asAllocRef())
+    var w = held.writer()
+    putLeb(&mut w, e.id)
+    w.byte(@cast<u32>(own.kind) << 5)
+    putLeb(&mut w, e.config)
+    putLeb(&mut w, @cast<u32>(e.streams.len()))
+    for (var i: usize = 0; i < e.streams.len(); i++) putLeb(&mut w, e.streams.asSlice()[i])
+    var hasDemixing = own.kind == .Channel
+    var hasRecon = false
+    if (own.kind == .Channel) {
+      const first = layoutNumber(&layers[0])
+      if (first == 15) {
+        hasDemixing = false
+        if (layers.len > 1) return .Err(.InvalidArgument)
+      } else if (layers.len == 1 && (first == 0 || first == 1 || first == 8)) hasDemixing = false
+      const tagOfCodec = self.configs.asSlice()[e.config].tag
+      hasRecon = layers.len > 1 && tagOfCodec != tag("fLaC") && tagOfCodec != tag("ipcm")
+      if (hasDemixing) if let .None = &own.demixing {
+        if (layers.len > 1) {
+          const last = layoutNumber(&layers[layers.len - 1])
+          if (last == 3 || last == 4 || last == 6 || last == 7) return .Err(.InvalidArgument)
+        }
+        hasDemixing = false
+      }
+    }
+    putLeb(&mut w, @cast<u32>(hasDemixing) + @cast<u32>(hasRecon))
+    if (hasDemixing) if let .Some(p) = &own.demixing {
+      putLeb(&mut w, DEMIXING)
+      self.putDefinition(p.id, &mut w)
+      if let .Demixing(v) = &p.subblocks { w.byte(v.asSlice()[0].mode << 5 & 0xFF) }
+      w.byte(own.defaultWeight << 4 & 0xFF)
+    }
+    if (hasRecon) {
+      match &own.reconGain {
+        .Some(p) => {
+          putLeb(&mut w, 2)
+          self.putDefinition(p.id, &mut w)
+        },
+        .None => { return .Err(.InvalidArgument) },
+      }
+    }
+    if (own.kind == .Channel) {
+      // `scalable_channel_layout_config`.
+      w.byte(@cast<u32>(layers.len) << 5 & 0xFF)
+      for (var i: usize = 0; i < layers.len; i++) {
+        const l = &layers[i]
+        const s = speakersOf(l.layout) |> Option.unwrapOr(Speakers { 15, .None })
+        const hasGain = l.outputGainFlags != 0
+        w.byte(s.layout << 4 | @cast<u32>(hasGain) << 3 | (l.flags & IAMF_RECON_GAIN) << 2)
+        w.byte(e.layers.asSlice()[i].count & 0xFF)
+        w.byte(e.layers.asSlice()[i].coupled & 0xFF)
+        if (hasGain) {
+          w.byte(l.outputGainFlags << 2 & 0xFF)
+          putRatio(&mut w, l.outputGain, 256)
+        }
+        if let .Some(n) = s.expanded { w.byte(n) }
+      }
+    } else try putAmbisonics(e, &layers[0], &mut w)
+    return putUnit(AUDIO_ELEMENT, &mut held, out)
+  }
+
+  /// `iamf_write_mixing_presentation`.
+  fn putMix(self: &Self, file: &Container, m: &Mix, out: &mut Writer) -> Result<void, Error> {
+    const own = match &file.groups.asSlice()[m.group].kind { .MixPresentation(v) => v, _ => { return .Err(.InvalidArgument) }, }
+    var held = MemoryWriter.new(self.a.asAllocRef())
+    var w = held.writer()
+    putLeb(&mut w, m.id)
+    const labels = own.annotations.len()
+    putLeb(&mut w, @cast<u32>(labels))
+    for (var i: usize = 0; i < labels; i++) putText(&mut w, own.annotations.at(i).key)
+    for (var i: usize = 0; i < labels; i++) putText(&mut w, own.annotations.at(i).value)
+    const all = own.submixes.asSlice()
+    putLeb(&mut w, @cast<u32>(all.len))
+    for (var i: usize = 0; i < all.len; i++) try self.putSubmix(&all[i], labels, &mut w)
+    return putUnit(MIX_PRESENTATION, &mut held, out)
+  }
+  fn putSubmix(self: &Self, s: &IamfSubmix, labels: usize, w: &mut Writer) -> Result<void, Error> {
+    const elements = s.elements.asSlice()
+    putLeb(w, @cast<u32>(elements.len))
+    for (var k: usize = 0; k < elements.len; k++) {
+      const e = &elements[k]
+      putLeb(w, e.audioElement)
+      if (e.annotations.len() != labels) return .Err(.InvalidArgument)
+      for (var i: usize = 0; i < labels; i++) putText(w, e.annotations.at(i).value)
+      w.byte(@cast<u32>(e.headphones) << 6)
+      putLeb(w, 0)
+      if let .Some(p) = &e.mix { self.putDefinition(p.id, w) }
+      putRatio(w, e.defaultGain, 256)
+    }
+    if let .Some(p) = &s.mix { self.putDefinition(p.id, w) }
+    putRatio(w, s.defaultGain, 256)
+    const layouts = s.layouts.asSlice()
+    putLeb(w, @cast<u32>(layouts.len))
+    for (var k: usize = 0; k < layouts.len; k++) {
+      const l = &layouts[k]
+      var system: u32 = 0
+      if (l.kind == .Loudspeakers) {
+        while (system < 14 && !l.soundSystem.isSame(SOUND_SYSTEMS[system])) system++
+        if (system == 14) return .Err(.InvalidArgument)
+      }
+      w.byte(@cast<u32>(l.kind) << 6 | system << 2)
+      const hasDialogue = l.dialogueLoudness.num != 0 && l.dialogueLoudness.den != 0
+      const hasAlbum = l.albumLoudness.num != 0 && l.albumLoudness.den != 0
+      const hasPeak = l.truePeak.num != 0 && l.truePeak.den != 0
+      w.byte(@cast<u32>(hasPeak) | @cast<u32>(hasDialogue || hasAlbum) << 1)
+      putRatio(w, l.integratedLoudness, 256)
+      putRatio(w, l.digitalPeak, 256)
+      if (hasPeak) putRatio(w, l.truePeak, 256)
+      if (hasDialogue || hasAlbum) w.byte(@cast<u32>(hasDialogue) + @cast<u32>(hasAlbum))
+      if (hasDialogue) {
+        w.byte(1)
+        putRatio(w, l.dialogueLoudness, 256)
+      }
+      if (hasAlbum) {
+        w.byte(2)
+        putRatio(w, l.albumLoudness, 256)
+      }
+    }
+    return .Ok()
+  }
+
+  /// `ff_iamf_write_descriptors`.
+  pub fn putDescriptors(self: &Self, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    out.byte(SEQUENCE_HEADER << 3)
+    putLeb(out, 6)
+    out.write("iamf")
+    // The profile: base for two elements and simple for one.
+    const profile: u32 = self.elements.len() > 1 ? 1 : 0
+    out.byte(profile)
+    out.byte(profile)
+    for (var i: usize = 0; i < self.configs.len(); i++) try self.putConfig(&self.configs.asSlice()[i], out)
+    for (var i: usize = 0; i < self.elements.len(); i++) try self.putElement(file, &self.elements.asSlice()[i], out)
+    for (var i: usize = 0; i < self.mixes.len(); i++) try self.putMix(file, &self.mixes.asSlice()[i], out)
+    return .Ok()
+  }
+
+  /// `write_parameter_block`.
+  fn putParameterBlock(self: &Self, file: &Container, p: &IamfParameters, out: &mut Writer) -> Result<void, Error> {
+    const at = match definitionOf(self.definitions.asSlice(), p.id) { .Some(i) => i, .None => { return .Err(.InvalidArgument) }, }
+    const d = &self.definitions.asSlice()[at]
+    if (d.kind != kindOf(p)) return .Err(.InvalidArgument)
+    var held = MemoryWriter.new(self.a.asAllocRef())
+    var w = held.writer()
+    putLeb(&mut w, p.id)
+    const hasDurations = !d.isFixed && p.constantDuration == 0
+    if (!d.isFixed) {
+      putLeb(&mut w, p.duration)
+      putLeb(&mut w, p.constantDuration)
+      if (p.constantDuration == 0) putLeb(&mut w, @cast<u32>(p.subblocks.len()))
+    }
+    match &p.subblocks {
+      .MixGain(v) => {
+        for (var i: usize = 0; i < v.len(); i++) {
+          const g = &v.asSlice()[i]
+          if (hasDurations) putLeb(&mut w, g.duration)
+          putLeb(&mut w, @cast<u32>(g.animation))
+          putRatio(&mut w, g.start, 256)
+          if (g.animation != .Step) putRatio(&mut w, g.end, 256)
+          if (g.animation == .Bezier) {
+            putRatio(&mut w, g.control, 256)
+            const t = @cast<i32>(rawTime(rescale(g.controlTime.num, 256, g.controlTime.den, .NearInf)))
+            w.byte(@cast<u32>(t < 0 ? 0 : t > 255 ? 255 : t))
+          }
+        }
+      },
+      .Demixing(v) => {
+        for (var i: usize = 0; i < v.len(); i++) {
+          if (hasDurations) putLeb(&mut w, v.asSlice()[i].duration)
+          w.byte(v.asSlice()[i].mode << 5 & 0xFF)
+        }
+      },
+      .ReconGain(v) => {
+        const e = &self.elements.asSlice()[match d.element { .Some(n) => n, .None => { return .Err(.InvalidArgument) }, }]
+        for (var i: usize = 0; i < v.len(); i++) {
+          const g = &v.asSlice()[i]
+          if (hasDurations) putLeb(&mut w, g.duration)
+          for (var j: usize = 0; j < 6; j++) {
+            if ((e.reconLayers >> j & 1) == 0) continue
+            var flags: u32 = 0
+            for (var k: u32 = 0; k < 12; k++) if (g.gain[j][k] != 0) flags |= (k < 7 ? 1u32 : 2u32) << k
+            if (flags >> 8 != 0) flags |= 1u32 << 12
+            putLeb(&mut w, flags)
+            for (var k: usize = 0; k < 12; k++) if (g.gain[j][k] != 0) w.byte(g.gain[j][k])
+          }
+        }
+      },
+    }
+    return putUnit(PARAMETER_BLOCK, &mut held, out)
+  }
+
+  /// `ff_iamf_write_parameter_blocks`: what the side data of a packet say about the moment that starts with it.
+  pub fn putParameters(self: &Self, file: &Container, p: &Packet, out: &mut Writer) -> Result<void, Error> {
+    for (var i: u32 = 0; i < 3; i++) {
+      const b = match i {
+        0 => p.side.get(.IamfMixGainParam),
+        1 => p.side.get(.IamfDemixingInfoParam),
+        _ => p.side.get(.IamfReconGainInfoParam),
+      }
+      if let .Some(v) = b {
+        const parameters = try parametersFromBytes(self.a, v)
+        try self.putParameterBlock(file, &parameters, out)
+      }
+    }
+    return .Ok()
+  }
+
+  /// `ff_iamf_write_audio_frame` for a packet of the stream with the number `id` and the unit `unit`. A packet without data has new
+  /// extradata, for descriptions that are written later.
+  pub fn putFrame(self: &mut Self, id: u32, p: &Packet, unit: Rational, out: &mut Writer) -> Result<void, Error> {
+    var config: Option<u32> = .None
+    const all = self.elements.asSlice()
+    for (var i = all.len; i > 0; i--) {
+      const ids = all[i - 1].streams.asSlice()
+      for (var k: usize = 0; k < ids.len; k++) if (ids[k] == id) config = .Some(all[i - 1].config)
+    }
+    const at = match config {
+      .Some(c) => match configOf(self.configs.asSlice(), c) { .Some(n) => n, .None => { return .Err(.InvalidArgument) }, }, .None => { return .Err(.InvalidArgument) },
+    }
+    const c = &mut self.configs.asMutSlice()[at]
+    const data = p.bytes()
+    if (data.len == 0) {
+      const b = match p.side.get(.NewExtradata) { .Some(b) => b, .None => { return .Err(.InvalidData) }, }
+      c.extra.clear()
+      return describe(c.codec, b, &mut c.extra)
+    }
+    var skip: u32 = 0
+    var discard: u32 = 0
+    if let .Some(b) = p.side.get(.SkipSamples) {
+      if (b.len >= 10) {
+        for (var i: u32 = 0; i < 4; i++) {
+          skip |= @cast<u32>(b[i]) << (8 * i)
+          discard |= @cast<u32>(b[i + 4]) << (8 * i)
+        }
+      }
+    }
+    if (c.codec == .Opus) {
+      // What to leave out at the start is the time in front of 0.
+      const dts = rawTime(p.dts)
+      if (skip == 0 && dts < 0) skip = @cast<u32>(rawTime(rescale(-dts, 48000, unit.den, .NearInf)))
+      discard = @cast<u32>(rawTime(rescale(discard, 48000, unit.den, .NearInf)))
+    }
+    const isTrimmed = skip != 0 || discard != 0
+    out.byte((id <= 17 ? id + FRAME_0 : FRAME) << 3 | @cast<u32>(isTrimmed) << 1)
+    var size = @cast<u32>(data.len)
+    if (isTrimmed) size += lebSize(discard) + lebSize(skip)
+    if (id > 17) size += lebSize(id)
+    putLeb(out, size)
+    if (isTrimmed) {
+      putLeb(out, discard)
+      putLeb(out, skip)
+    }
+    if (id > 17) putLeb(out, id)
+    out.write(data)
+    return .Ok()
+  }
+}
+fn lebSize(v: u32) -> u32 {
+  var n: u32 = 1
+  while (n < 5 && v >> (7 * n) != 0) n++
+  return n
+}
+fn layoutNumber(l: &IamfLayer) -> u32 { return match speakersOf(l.layout) { .Some(s) => s.layout, .None => 15u32, } }
+
+/// `ambisonics_config`.
+fn putAmbisonics(e: &Element, l: &IamfLayer, w: &mut Writer) -> Result<void, Error> {
+  const own = e.layers.asSlice()[0]
+  if (e.streams.len() != own.count) return .Err(.InvalidArgument)
+  const channels = l.layout.channels
+  putLeb(w, @cast<u32>(l.ambisonics))
+  w.byte(channels & 0xFF)
+  w.byte(own.count & 0xFF)
+  if (l.ambisonics == .Mono) {
+    for (var i: u32 = 0; i < channels; i++) w.byte(l.layout.order == .Ambisonic ? i & 0xFF : @cast<u32>(l.layout.channelAt(i)) & 0xFF)
+    return .Ok()
+  }
+  const matrix = l.demixingMatrix.asSlice()
+  if (matrix.len != @cast<u64>(own.coupled + own.count) * channels) return .Err(.InvalidArgument)
+  w.byte(own.coupled & 0xFF)
+  for (var i: usize = 0; i < matrix.len; i++) putRatio(w, matrix[i], 32768)
+  return .Ok()
+}

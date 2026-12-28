@@ -211,6 +211,28 @@ Neither side has vector code of its own, but GCC turns simple loops into it, whi
 
 In WebAssembly, the resampler in double precision (`tsf=dblp`) differs from glibc in the last bit of some samples, since `sin` does: 832 of 28,800 in one case, by 1.1e-16. All other kinds of samples and all pictures were the same.
 
+## Results of the filters and the command line of milestone 3
+
+Compiler 13080-67ce11dc902f, x86-64 Linux. The reference is all of FFmpeg 9.1 in plain C, and for the whole files one with only the components of the port.
+
+| Check | Cases | Not equal |
+| --- | --- | --- |
+| Random graphs with the new filters, their options and `enable`: 7 generators over small sizes, pixel and sample formats, and several inputs | 3,320 | 23, of which 14 are crashes of C: `rgbtestsrc` in formats with 4 and 5 bits, and `enable` with a text that is no expression |
+| `sendcmd`, `asendcmd` and commands between filters | 250 | 7 |
+| `atempo`: formats, rates, layouts, tempos from 0.5 to 100, commands | 239 | none where C succeeds. It stops at assertions, and leaves an empty file when it fails |
+| `movie`, `amovie` | 39 | 1, a HEIC file without the decoder of HEVC |
+| Ten bitstream filters against the C functions, on random and damaged packets | 16,000 | 0 |
+| `trim`, `side_data`, `dts2pts` for H.264: 188 files of the conformance suite, 26 in MP4 and Matroska, 450 damaged | 724 | 13 damaged ones, and 2 with HEVC |
+| IAMF: demuxer, muxer, and the track in MP4, also damaged | 855 | 1 |
+| Groups of streams and stream specifiers | 515 | 1 |
+| Random command lines: several outputs, `-t`, `-to`, `-ss`, `-shortest`, `-aspect`, `-force_key_frames`, `-fpsmax`, `-apad`, `-disposition` and 40 others | 118 | 0, after the mistakes that 420 others found were corrected |
+| Two passes with FFV1, attachments, `-stats_enc_*` | 28 | 4, where C leaves an empty file when it fails |
+| Pictures of several streams from HEIF and AVIF: 32 files of FATE and 221 made ones, with the decoders of HEVC and AV1 of other branches | 253 | 0 |
+| Whole files: 1,114 samples of FATE below 6 MB, each decoded, copied, seeked with filters, through a graph with `-shortest`, and to two outputs | 5,570 | 183: 175 are the copy of raw HEVC, whose parser only the reference had, 4 a damaged MP4 file that also changes in C with threads, 3 a file with a cover, see [below](#known-differences), and 1 a defect of the frame threads of H.264 that is corrected now |
+| H.264 with 2 to 4 threads against one thread: 188 files, 10 runs each | 1,880 | 0 |
+| Damaged files through the new filters, bitstream filters, muxers and outputs, and random graphs, with `-O3 -fbounds-checks` | 16,004 | no panic, crash or endless loop |
+| FATE, native and in `av.wasm` | 1,147 | 2 in both: `ffmpeg-print-graphs-compact` needs `-print_graphs_file`, and `ffmpeg-bsf-input` the parser of HEVC |
+
 ## Results of milestone 1
 
 The packages of the sections above and Matroska, merged. Compiler 12510-3a453827c733, x86-64 Linux, node 22.24, Chrome 159.
@@ -471,6 +493,7 @@ Those that belong to one package stand in its `src/lib.silk`. These are of the d
 | An ID3 tag in front of a FLAC file | its metadata is read | skipped | ID3 is not ported |
 | `ffprobe` of a stream with the private data of HEVC, VP9, AV1, AC-3 or MPEG-4 | shows it | an error | Their headers are not ported |
 | `pad`, `overlay` and `nullsrc` | depends on memory and threads | does not | `packages/filters/video/src/lib.silk` |
+| A cover beside sound, with `-frames:v`, `-shortest` or a copy to `framecrc` | the number of sound packets and the place of the cover change from run to run | the cover comes first, and the sound ends soon after it | Threads: it depends on how far the sound is when the cover ends |
 | Graph with several inputs, one of which has no frame behind `-ss` | mostly an empty stream, sometimes 234, from run to run | mostly 234 | Threads: it depends on which input ends first |
 | 69, too many packets that cannot be decoded | stops somewhere | may have written more before it stops | Threads |
 | An output of a chained graph (`concat`) that gets no frame | says a time base of 1/1000000 | that of the filter in front | |
@@ -478,6 +501,12 @@ Those that belong to one package stand in its `src/lib.silk`. These are of the d
 | WAV output of a codec that WAV cannot hold | leaves 20 bytes or an empty file, 218 | leaves nothing, 218 | |
 | Output that is the input under another name, `./a.wav` for `a.wav` | replaces it while it is read | refused | The input would be lost |
 | Damaged files that another demuxer of FFmpeg takes | H.263, VVC, JPEG XL and others | `InvalidData` | Not ported |
+| An option that fails after the output was opened | leaves an empty file | leaves none | |
+| "Last message repeated 5 times", and reasons of a command that failed | printed | each message is printed, and only the kind of an error | |
+| `-xerror` with damage that the decoder of H.264 conceals | ends with an error | goes on | A frame does not say yet that a part of it was concealed |
+| `-stats_enc_*` of two streams into one file | the order of lines depends on threads | by time | |
+| Channel layouts with more than 72 channels, or with names for channels, `FL@left` | kept | only the number of channels, or an error | |
+| `-print_graphs` and its relatives, `-stats`, `-profile`, `-muxpreload`, `-drop_changed`, `-discard` with other words than `none`, `default` and `all` | do what they say | an error | Not ported |
 | Options | many | an error for each that is not ported | See rule 2 in [AGENTS.md](../AGENTS.md) |
 
 ## Mathematics
