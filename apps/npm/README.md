@@ -51,16 +51,22 @@ WebCodecs also decodes HEVC, VP8, VP9 and AV1 in MP4, where the browser can.
 
 ## Another module
 
-`mp4.wasm` knows MP4, H.264 and AAC. A module with other formats is built from the
+`mp4.wasm` (default) knows MP4, H.264 and AAC. `webm.wasm` (856 KB, 332 KB with gzip) knows Matroska/WebM, VP9 and Opus:
+
+```js
+const media = await open('https://example.com/film.webm', { module: 'webm' })
+```
+
+It is also exported as `silk-ffmpeg/webm.wasm` and built with `silk build --target webm`. A module with other formats is built from the
 [source](https://github.com/silk-lang/silk-ffmpeg/tree/main/apps/npm): change `LINKED` in `src/main.silk` and the dependencies in `silk.toml`, and run `silk build`. Give it with
 `open(source, { module: new URL('./other.wasm', import.meta.url) })`. `apps/web` of the repository builds one with everything that is ported.
 
 ## Bundlers and servers
 
-The package finds its worker and its module with `new URL('./worker.js', import.meta.url)` and `new URL('./mp4.wasm', import.meta.url)`, which Vite, webpack, Parcel and Rollup with its
+The package finds its worker and its modules with `new URL('./worker.js', import.meta.url)`, `new URL('./mp4.wasm', import.meta.url)` and `new URL('./webm.wasm', import.meta.url)`, which Vite, webpack, Parcel and Rollup with its
 asset plugins understand. Without a bundler it works from any server, best one that sends `.wasm` as `application/wasm`.
 
 ## Licence
 
-LGPL 2.1 or later, as FFmpeg: see COPYING.LGPLv2.1 and NOTICE. Not made or endorsed by the FFmpeg project. The source of `mp4.wasm` is at
+LGPL 2.1 or later, as FFmpeg: see COPYING.LGPLv2.1 and NOTICE. Not made or endorsed by the FFmpeg project. The source of `mp4.wasm` and `webm.wasm` is at
 <https://github.com/silk-lang/silk-ffmpeg>. H.264 and AAC can be under patents where you are.

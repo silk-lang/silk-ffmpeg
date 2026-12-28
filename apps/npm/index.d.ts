@@ -28,8 +28,8 @@ export type Source = string | URL | UrlSource | Blob | ArrayBuffer | SharedArray
 export type DecoderChoice = 'auto' | 'webcodecs' | 'own'
 
 export interface OpenOptions {
-  /** Another module than `mp4.wasm`: its address, its bytes, or what `WebAssembly.compile` gives. A module holds what it was built with. */
-  module?: string | URL | WebAssembly.Module | ArrayBuffer | ArrayBufferView
+  /** `'mp4'` (the default, `mp4.wasm`), `'webm'` (`webm.wasm`: Matroska/WebM, VP9, Opus), or another module: its address, its bytes, or what `WebAssembly.compile` gives. A module holds what it was built with. */
+  module?: 'mp4' | 'webm' | string | URL | WebAssembly.Module | ArrayBuffer | ArrayBufferView
   decoder?: DecoderChoice | { picture?: DecoderChoice; sound?: DecoderChoice }
   /** The tracks to read, by their `index`, or false for none. Otherwise the ones that a person most likely wants. */
   tracks?: { picture?: number | false; sound?: number | false }
