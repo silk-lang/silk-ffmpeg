@@ -213,7 +213,7 @@ In WebAssembly, the resampler in double precision (`tsf=dblp`) differs from glib
 
 ## Results of the filters and the command line of milestone 3
 
-Compiler 13080-67ce11dc902f, x86-64 Linux. The reference is all of FFmpeg 9.1 in plain C, and for the last row one with only the components of the port.
+Compiler 13080-67ce11dc902f, x86-64 Linux. The reference is all of FFmpeg 9.1 in plain C, and for the whole files one with only the components of the port.
 
 | Check | Cases | Not equal |
 | --- | --- | --- |
@@ -228,6 +228,9 @@ Compiler 13080-67ce11dc902f, x86-64 Linux. The reference is all of FFmpeg 9.1 in
 | Random command lines: several outputs, `-t`, `-to`, `-ss`, `-shortest`, `-aspect`, `-force_key_frames`, `-fpsmax`, `-apad`, `-disposition` and 40 others | 118 | 0, after the mistakes that 420 others found were corrected |
 | Two passes with FFV1, attachments, `-stats_enc_*` | 28 | 4, where C leaves an empty file when it fails |
 | Pictures of several streams from HEIF and AVIF: 32 files of FATE and 221 made ones, with the decoders of HEVC and AV1 of other branches | 253 | 0 |
+| Whole files: 1,114 samples of FATE below 6 MB, each decoded, copied, seeked with filters, through a graph with `-shortest`, and to two outputs | 5,570 | 183: 175 are the copy of raw HEVC, whose parser only the reference had, 4 a damaged MP4 file that also changes in C with threads, 3 a file with a cover, see [below](#known-differences), and 1 a defect of the frame threads of H.264 that is corrected now |
+| H.264 with 2 to 4 threads against one thread: 188 files, 10 runs each | 1,880 | 0 |
+| Damaged files through the new filters, bitstream filters, muxers and outputs, and random graphs, with `-O3 -fbounds-checks` | 16,004 | no panic, crash or endless loop |
 | FATE, native and in `av.wasm` | 1,147 | 2 in both: `ffmpeg-print-graphs-compact` needs `-print_graphs_file`, and `ffmpeg-bsf-input` the parser of HEVC |
 
 ## Results of milestone 1
@@ -490,6 +493,7 @@ Those that belong to one package stand in its `src/lib.silk`. These are of the d
 | An ID3 tag in front of a FLAC file | its metadata is read | skipped | ID3 is not ported |
 | `ffprobe` of a stream with the private data of HEVC, VP9, AV1, AC-3 or MPEG-4 | shows it | an error | Their headers are not ported |
 | `pad`, `overlay` and `nullsrc` | depends on memory and threads | does not | `packages/filters/video/src/lib.silk` |
+| A cover beside sound, with `-frames:v`, `-shortest` or a copy to `framecrc` | the number of sound packets and the place of the cover change from run to run | the cover comes first, and the sound ends soon after it | Threads: it depends on how far the sound is when the cover ends |
 | Graph with several inputs, one of which has no frame behind `-ss` | mostly an empty stream, sometimes 234, from run to run | mostly 234 | Threads: it depends on which input ends first |
 | 69, too many packets that cannot be decoded | stops somewhere | may have written more before it stops | Threads |
 | An output of a chained graph (`concat`) that gets no frame | says a time base of 1/1000000 | that of the filter in front | |
