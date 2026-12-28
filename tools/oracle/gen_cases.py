@@ -526,6 +526,9 @@ GENERATOR_SAMPLES = {
 EXTRA_REQUIRES = [
     (r"heif-merge|still-image-(alpha-grid|gainmap|grid|iovl)", ["XSTACK_FILTER"]),
     (r"mov-mp4-iamf", ["CHANNELMAP_FILTER"]),
+    (r"binsub-mksenc", ["MD5_PROTOCOL"]),
+    (r"dsf-dst", ["IFF_DEMUXER"]),
+    (r"overlay-dvdsub-2397", ["DCA_DECODER"]),
 ]
 
 
