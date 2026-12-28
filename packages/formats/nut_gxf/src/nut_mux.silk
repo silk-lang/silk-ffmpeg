@@ -1,0 +1,1015 @@
+/*
+ * nut muxer
+ * Copyright (c) 2004-2007 Michael Niedermayer
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/nutenc.c (FFmpeg 9.1).
+import av_core {
+  AnyMuxer, bitsPerSample, CodecId, CodecParams, compareTimes, Container, Env, Error, log2, MICROSECONDS,
+  Muxer, MUXER_GLOBAL_HEADER, MUXER_VARIABLE_RATE, MuxerDesc, MuxerOpening, noMemory, OptionDesc, Packet,
+  PACKET_KEY, Rational, rescaleTime, setOptions, standardizeCreationTime, Stream, Writer
+}
+import av_tags { toNativeKeys }
+import nut {
+  crcUpdate, DISPOSITIONS, FLAG_CHECKSUM, FLAG_CODED, FLAG_CODED_PTS, FLAG_HEADER_IDX, FLAG_INVALID,
+  FLAG_KEY, FLAG_SIZE_MSB, FLAG_SM_DATA, FLAG_STREAM_ID, FrameCode, ID_STRING, INDEX_STARTCODE,
+  INFO_STARTCODE, lsb2full, MAIN_STARTCODE, MAX_DISTANCE, METADATA_CONV, NUT_BROADCAST, NUT_CODEC_TAGS,
+  NUT_PIPE, NUT_STABLE_VERSION, rescaleDown, STREAM_STARTCODE, Syncpoint, SYNCPOINT_STARTCODE, varlenLen
+}
+import nut_tables { MPA_BITRATE_TAB, MPA_FREQ_TAB }
+import std.collections.vec { Vec }
+import std.encoding.endian { readU32Le, readU64Be, writeU32Be, writeU32Le }
+import std.mem.allocator { SyncAllocRef }
+
+struct NutOptions {
+  flags: u32,
+  writeIndex: bool,
+}
+
+const OPTIONS: [5]OptionDesc = {
+  {
+    .name = "syncpoints", .help = "NUT syncpoint behaviour", .kind = .Flags, .usual = .Number(0), .min = -2147483648.0, .max = 2147483647.0, .unit = "syncpoints", .field = "flags"
+  },
+  { .name = "default", .kind = .Constant, .usual = .Number(0), .unit = "syncpoints" },
+  {
+    .name = "none", .help = "Disable syncpoints, low overhead and unseekable", .kind = .Constant, .usual = .Number(@cast<i64>(NUT_PIPE)), .unit = "syncpoints"
+  },
+  {
+    .name = "timestamped", .help = "Extend syncpoints with a wallclock timestamp", .kind = .Constant, .usual = .Number(@cast<i64>(NUT_BROADCAST)), .unit = "syncpoints"
+  },
+  {
+    .name = "write_index", .help = "Write index", .kind = .Bool, .usual = .Number(1), .min = 0.0, .max = 1.0, .field = "writeIndex"
+  },
+}
+
+const ELISION_HEADERS: [6][5]u8 = {
+  { 3, 0x00, 0x00, 0x01, 0x00 },
+  { 4, 0x00, 0x00, 0x01, 0xB6 },
+  { 2, 0xFF, 0xFA, 0x00, 0x00 },
+  { 2, 0xFF, 0xFB, 0x00, 0x00 },
+  { 2, 0xFF, 0xFC, 0x00, 0x00 },
+  { 2, 0xFF, 0xFD, 0x00, 0x00 },
+}
+
+struct EncStreamCtx {
+  lastFlags: u32,
+  lastPts: i64,
+  hasLastPts: bool,
+  timeBaseId: usize,
+  msbPtsShift: u32,
+  maxPtsDistance: u64,
+  keyframePts: Vec<Option<i64>>,
+  idxPos: Vec<u64>,
+  idxTs: Vec<i64>,
+}
+
+owned struct NutMuxer {
+  version: u32,
+  minorVersion: u32,
+  flags: u32,
+  writeIndex: bool,
+  isBitexact: bool,
+  now: Option<i64>,
+  maxDistance: u32,
+  frameCode: [256]FrameCode,
+  headerCount: usize,
+  timeBases: Vec<Rational>,
+  streams: Vec<EncStreamCtx>,
+  chapterTbIds: Vec<usize>,
+  syncpoints: Vec<Syncpoint>,
+  lastSyncpointPos: i64,
+  maxPts: i64,
+  maxPtsTbId: Option<usize>,
+}
+
+fn putV(buf: &mut Vec<u8>, val: u64) -> Result<void, Error> {
+  var i: usize = varlenLen(val)
+  while (i > 1) {
+    i--
+    _ = try (buf.push(@cast<u8>(128 | ((val >> @cast<u32>(7 * i)) & 127))) |> Result.mapErr(noMemory))
+  }
+  _ = try (buf.push(@cast<u8>(val & 127)) |> Result.mapErr(noMemory))
+  return .Ok()
+}
+
+fn putS(buf: &mut Vec<u8>, val: i64) -> Result<void, Error> {
+  const absV: u64 = val < 0 ? (0u64 - @cast<u64>(val)) : @cast<u64>(val)
+  const enc: u64 = 2 * absV - (val > 0 ? 1u64 : 0u64)
+  return putV(buf, enc)
+}
+
+fn putBytes(buf: &mut Vec<u8>, s: &[u8]) -> Result<void, Error> {
+  for (var i: usize = 0; i < s.len; i++) {
+    _ = try (buf.push(s[i]) |> Result.mapErr(noMemory))
+  }
+  return .Ok()
+}
+
+fn putStr(buf: &mut Vec<u8>, s: &[u8]) -> Result<void, Error> {
+  try putV(buf, s.len)
+  return putBytes(buf, s)
+}
+
+fn putLe32(buf: &mut Vec<u8>, v: u32) -> Result<void, Error> {
+  var b: [4]u8 = {}
+  writeU32Le(b[..], 0, v)
+  return putBytes(buf, b[..])
+}
+
+fn putIntStr(out: &mut [u8], pos: &mut usize, val: i64) {
+  var v = val
+  if (v < 0) {
+    out[*pos] = '-'
+    *pos += 1
+    v = -v
+  }
+  var tmp: [24]u8 = {}
+  var n: usize = 0
+  if (v == 0) {
+    tmp[0] = '0'
+    n = 1
+  } else {
+    while (v > 0) {
+      tmp[n] = @cast<u8>('0' + (v % 10))
+      v /= 10
+      n++
+    }
+  }
+  while (n > 0) {
+    n--
+    out[*pos] = tmp[n]
+    *pos += 1
+  }
+}
+
+fn chooseTimebase(tbIn: Rational, minPrec: i64) -> Rational {
+  var q = tbIn
+  if (q.num <= 0 || q.den <= 0) return { 1, 90000 }
+  var j: i32 = 2
+  while (j < 14) {
+    while (q.den / q.num < minPrec && (q.num % j) == 0) q.num /= j
+    j += 1 + (j > 2 ? 1 : 0)
+  }
+  while (q.den / q.num < minPrec && q.den < (1 << 24)) q.den <<= 1
+  return q
+}
+
+fn findExpectedHeader(p: &CodecParams, size: i32, keyFrame: bool, out: &mut [64]u8) -> i32 {
+  if (size > 4096) return 0
+  out[0] = 0
+  out[1] = 0
+  out[2] = 1
+  if (p.codec == .Mpeg4) {
+    if (keyFrame) return 3
+    out[3] = 0xB6
+    return 4
+  }
+  if (p.codec == .Mpeg1video || p.codec == .Mpeg2video || p.codec == .H264) return 3
+  if (p.codec == .Mp3 || p.codec == .Mp2) {
+    var sr: i32 = @cast<i32>(p.sampleRate)
+    const layer: usize = p.codec == .Mp3 ? 3 : 2
+    const lsf: i32 = sr < (24000 + 32000) / 2 ? 1 : 0
+    const mpeg25: i32 = sr < (12000 + 16000) / 2 ? 1 : 0
+    sr <<= @cast<u32>(lsf + mpeg25)
+    var srIdx: usize = 1
+    if (sr < (32000 + 44100) / 2) srIdx = 2
+    else if (sr < (44100 + 48000) / 2) srIdx = 0
+    sr = MPA_FREQ_TAB[srIdx] >> @cast<u32>(lsf + mpeg25)
+    var brIdx: usize = 2
+    while (brIdx < 30) {
+      var fs: i32 = MPA_BITRATE_TAB[@cast<usize>(lsf)][layer - 1][brIdx >> 1]
+      fs = (fs * 144000) / (sr << @cast<u32>(lsf)) + @cast<i32>(brIdx & 1)
+      if (fs == size) break
+      brIdx++
+    }
+    var hdr: u32 = 0xFFF00000u32
+    hdr |= @cast<u32>(lsf == 0 ? 1 : 0) << 19
+    hdr |= @cast<u32>(4 - layer) << 17
+    hdr |= 1u32 << 16
+    writeU32Be(out[..], 0, hdr)
+    if (size <= 0) return 2
+    if (brIdx == 30) return -1
+    return 2
+  }
+  return 0
+}
+
+fn findHeaderIdx(p: &CodecParams, size: i32, keyFrame: bool) -> u8 {
+  var out: [64]u8 = {}
+  const len = findExpectedHeader(p, size, keyFrame, &mut out)
+  if (len <= 0) return 0
+  for (var i: usize = 0; i < 6; i++) {
+    if (@cast<i32>(ELISION_HEADERS[i][0]) == len) {
+      var ok = true
+      for (var k: usize = 0; k < @cast<usize>(len); k++) {
+        if (out[k] != ELISION_HEADERS[i][1 + k]) {
+          ok = false
+          break
+        }
+      }
+      if (ok) return @cast<u8>(i + 1)
+    }
+  }
+  return 0
+}
+
+fn audioFrameDuration(p: &CodecParams) -> i32 {
+  if (p.frameSize > 0) return @cast<i32>(p.frameSize)
+  const sr: i64 = @cast<i64>(p.sampleRate)
+  if (sr <= 0) return 0
+  const bps: i32 = @cast<i32>(bitsPerSample(p.codec))
+  if (bps > 0 && p.blockAlign > 0) {
+    const d = @cast<i64>(p.blockAlign) * 8 / @cast<i64>(bps) / @cast<i64>(p.layout.channels > 0 ? p.layout.channels : 1)
+    return @cast<i32>(d)
+  }
+  if (p.codec == .Mp2 || p.codec == .Mp3) return sr >= 32000 ? 1152 : 576
+  if (p.codec == .Ac3 || p.codec == .Eac3) return 1536
+  if (p.codec == .Aac) return 1024
+  return 0
+}
+
+fn bytesMatchPrefix(data: &[u8], hdrIdx: usize) -> bool {
+  if (hdrIdx == 0 || hdrIdx > 6) return true
+  const hLen: usize = ELISION_HEADERS[hdrIdx - 1][0]
+  if (data.len < hLen) return false
+  for (var k: usize = 0; k < hLen; k++) {
+    if (data[k] != ELISION_HEADERS[hdrIdx - 1][1 + k]) return false
+  }
+  return true
+}
+
+fn open(o: &mut MuxerOpening) -> Result<AnyMuxer, Error> {
+  var opts: NutOptions = { .flags = 0, .writeIndex = true }
+  try setOptions<NutOptions>(o.alloc, &mut opts, OPTIONS[..], o.options)
+  const version: u32 = opts.flags != 0 ? 4 : NUT_STABLE_VERSION
+  if (version > 3 && o.compliance > -1) return .Err(.Experimental)
+  const ar = o.alloc.asAllocRef()
+  var self: NutMuxer = {
+    .version = version, .minorVersion = version > 3 ? 1 : 0, .flags = opts.flags,
+    .writeIndex = opts.writeIndex, .isBitexact = o.isBitexact, .now = o.now,
+    .maxDistance = MAX_DISTANCE, .frameCode = {}, .headerCount = 7,
+    .timeBases = Vec<Rational>.new(ar), .streams = Vec<EncStreamCtx>.new(ar),
+    .chapterTbIds = Vec<usize>.new(ar), .syncpoints = Vec<Syncpoint>.new(ar),
+    .lastSyncpointPos = -0x80000000, .maxPts = 0, .maxPtsTbId = .None,
+  }
+  for (var i: usize = 0; i < o.file.streams.len(); i++) {
+    const st = o.file.stream(@cast<u32>(i))
+    var tb: Rational = st.timeUnit
+    if (st.params.kind == .Audio && st.params.sampleRate > 0) {
+      tb = { 1, @cast<i32>(st.params.sampleRate) }
+    } else {
+      tb = chooseTimebase(tb, 48000)
+    }
+    st.timeUnit = tb
+    var tbIdx: usize = self.timeBases.len()
+    for (var j: usize = 0; j < self.timeBases.len(); j++) {
+      if (self.timeBases.asSlice()[j].num == tb.num && self.timeBases.asSlice()[j].den == tb.den) {
+        tbIdx = j
+        break
+      }
+    }
+    if (tbIdx == self.timeBases.len()) _ = try (self.timeBases.push(tb) |> Result.mapErr(noMemory))
+    const msbShift: u32 = @cast<i64>(1000) * @cast<i64>(tb.num) >= @cast<i64>(tb.den) ? 7 : 14
+    const maxDist: u64 = @cast<u64>((tb.den > tb.num ? tb.den : tb.num) / tb.num)
+    _ = try (self.streams.push({
+      .lastFlags = 0, .lastPts = 0, .hasLastPts = false, .timeBaseId = tbIdx,
+      .msbPtsShift = msbShift, .maxPtsDistance = maxDist,
+      .keyframePts = Vec<Option<i64>>.new(ar), .idxPos = Vec<u64>.new(ar), .idxTs = Vec<i64>.new(ar),
+    }) |> Result.mapErr(noMemory))
+  }
+  for (var i: usize = 0; i < o.file.chapters.len(); i++) {
+    const tb = o.file.chapters.asSlice()[i].timeUnit
+    var tbIdx: usize = self.timeBases.len()
+    for (var j: usize = 0; j < self.timeBases.len(); j++) {
+      if (self.timeBases.asSlice()[j].num == tb.num && self.timeBases.asSlice()[j].den == tb.den) {
+        tbIdx = j
+        break
+      }
+    }
+    if (tbIdx == self.timeBases.len()) _ = try (self.timeBases.push(tb) |> Result.mapErr(noMemory))
+    _ = try (self.chapterTbIds.push(tbIdx) |> Result.mapErr(noMemory))
+  }
+  self.buildFrameCode(o.file)
+  if (match *o.startTime { .Auto => true, _ => false, }) *o.startTime = .NotNegative
+  return AnyMuxer.new<NutMuxer>(o.alloc, self)
+}
+
+impl NutMuxer {
+  fn buildFrameCode(self: &mut Self, file: &Container) {
+    var start: usize = 1
+    const end: usize = 254
+    const nb = file.streams.len()
+    const keyframe0Esc = nb > 2
+    self.frameCode[start] = {
+      .flags = @cast<u16>(FLAG_CODED), .streamId = 0, .sizeMul = 1, .sizeLsb = 0, .ptsDelta = 1, .reservedCount = 0, .headerIdx = 0
+    }
+    start++
+    if (keyframe0Esc) {
+      self.frameCode[start] = {
+        .flags = @cast<u16>(FLAG_STREAM_ID | FLAG_SIZE_MSB | FLAG_CODED_PTS),
+        .streamId = 0, .sizeMul = 1, .sizeLsb = 0, .ptsDelta = 0, .reservedCount = 0, .headerIdx = 0,
+      }
+      start++
+    }
+    const maxFcStreams = (end - start) / 6
+    const nbFc = nb < maxFcStreams ? nb : maxFcStreams
+    for (var sid: usize = 0; sid < nbFc; sid++) {
+      var start2 = start + (end - start) * sid / nbFc
+      const end2 = start + (end - start) * (sid + 1) / nbFc
+      const st = &file.streams.asSlice()[sid]
+      const par = &st.params
+      const isAudio = par.kind == .Audio
+      const intraOnly = isAudio
+      var frameSize: i32 = 0
+      if (isAudio) {
+        frameSize = audioFrameDuration(par)
+        if (par.codec == .Vorbis && frameSize == 0) frameSize = 64
+      } else if (st.averageRate.num > 0 && st.averageRate.den > 0) {
+        const tb = self.timeBases.asSlice()[self.streams.asSlice()[sid].timeBaseId]
+        const n: i64 = @cast<i64>(st.averageRate.den) * @cast<i64>(tb.den)
+        const d: i64 = @cast<i64>(st.averageRate.num) * @cast<i64>(tb.num)
+        if (d > 0 && (n % d) == 0 && n / d > 0) frameSize = @cast<i32>(n / d)
+      }
+      if (frameSize == 0) frameSize = 1
+
+      for (var kf: u32 = 0; kf < 2; kf++) {
+        if (!intraOnly || !keyframe0Esc || kf != 0) {
+          self.frameCode[start2] = {
+            .flags = @cast<u16>((FLAG_KEY * kf) | FLAG_SIZE_MSB | FLAG_CODED_PTS),
+            .streamId = @cast<i32>(sid), .sizeMul = 1, .sizeLsb = 0, .ptsDelta = 0, .reservedCount = 0,
+            .headerIdx = isAudio ? findHeaderIdx(par, -1, kf != 0) : 0,
+          }
+          start2++
+        }
+      }
+      const keyF: u32 = intraOnly ? 1 : 0
+      if (isAudio) {
+        var frameBytes: i32 = 0
+        if (par.blockAlign > 0) frameBytes = @cast<i32>(par.blockAlign)
+        else if (par.sampleRate > 0) {
+          frameBytes = @cast<i32>(@cast<i64>(audioFrameDuration(par)) * par.bitRate / (8 * @cast<i64>(par.sampleRate)))
+        }
+        for (var pts: i32 = 0; pts < 2; pts++) {
+          for (var pred: i32 = 0; pred < 2; pred++) {
+            self.frameCode[start2] = {
+              .flags = @cast<u16>(FLAG_KEY * keyF),
+              .streamId = @cast<i32>(sid), .sizeMul = @cast<u16>(frameBytes + 2),
+              .sizeLsb = @cast<u16>(frameBytes + pred), .ptsDelta = @cast<i16>(pts * frameSize),
+              .reservedCount = 0, .headerIdx = findHeaderIdx(par, frameBytes + pred, keyF != 0),
+            }
+            start2++
+          }
+        }
+      } else {
+        self.frameCode[start2] = {
+          .flags = @cast<u16>(FLAG_KEY | FLAG_SIZE_MSB),
+          .streamId = @cast<i32>(sid), .sizeMul = 1, .sizeLsb = 0,
+          .ptsDelta = @cast<i16>(frameSize), .reservedCount = 0, .headerIdx = 0,
+        }
+        start2++
+      }
+
+      var predCount: usize = 1
+      var predTable: [5]i32 = { 1, 0, 0, 0, 0 }
+      if (par.videoDelay != 0) {
+        predCount = 5
+        predTable = { -2, -1, 1, 3, 4 }
+      } else if (par.codec == .Vorbis) {
+        predCount = 3
+        predTable = { 2, 9, 16, 0, 0 }
+      }
+      for (var pred: usize = 0; pred < predCount; pred++) {
+        const start3 = start2 + (end2 - start2) * pred / predCount
+        const end3 = start2 + (end2 - start2) * (pred + 1) / predCount
+        const pd: i16 = @cast<i16>(predTable[pred] * frameSize)
+        for (var idx = start3; idx < end3; idx++) {
+          self.frameCode[idx] = {
+            .flags = @cast<u16>((FLAG_KEY * keyF) | FLAG_SIZE_MSB),
+            .streamId = @cast<i32>(sid), .sizeMul = @cast<u16>(end3 - start3),
+            .sizeLsb = @cast<u16>(idx - start3), .ptsDelta = pd, .reservedCount = 0,
+            .headerIdx = isAudio ? findHeaderIdx(par, -1, keyF != 0) : 0,
+          }
+        }
+      }
+    }
+    var k: usize = 255
+    while (k > 'N') {
+      self.frameCode[k] = self.frameCode[k - 1]
+      k--
+    }
+    self.frameCode[0].flags = @cast<u16>(FLAG_INVALID)
+    self.frameCode[255].flags = @cast<u16>(FLAG_INVALID)
+    self.frameCode['N'].flags = @cast<u16>(FLAG_INVALID)
+  }
+
+  fn putPacket(out: &mut Writer, startcode: u64, payload: &[u8]) {
+    const forwPtr: u64 = @cast<u64>(payload.len + 4)
+    var hcrc: u32 = 0
+    var sc8: [8]u8 = {}
+    sc8[0] = @cast<u8>((startcode >> 56) & 0xFF)
+    sc8[1] = @cast<u8>((startcode >> 48) & 0xFF)
+    sc8[2] = @cast<u8>((startcode >> 40) & 0xFF)
+    sc8[3] = @cast<u8>((startcode >> 32) & 0xFF)
+    sc8[4] = @cast<u8>((startcode >> 24) & 0xFF)
+    sc8[5] = @cast<u8>((startcode >> 16) & 0xFF)
+    sc8[6] = @cast<u8>((startcode >> 8) & 0xFF)
+    sc8[7] = @cast<u8>(startcode & 0xFF)
+    out.write(sc8[..])
+    if (forwPtr > 4096) hcrc = crcUpdate(hcrc, sc8[..])
+    var vb: [10]u8 = {}
+    var vi: usize = varlenLen(forwPtr)
+    var vn: usize = 0
+    while (vi > 1) {
+      vi--
+      vb[vn] = @cast<u8>(128 | ((forwPtr >> @cast<u32>(7 * vi)) & 127))
+      vn++
+    }
+    vb[vn] = @cast<u8>(forwPtr & 127)
+    vn++
+    out.write(vb[..vn])
+    if (forwPtr > 4096) {
+      hcrc = crcUpdate(hcrc, vb[..vn])
+      out.le32(hcrc)
+    }
+    const pcrc = crcUpdate(0, payload)
+    out.write(payload)
+    out.le32(pcrc)
+  }
+
+  fn writeHeaders(self: &mut Self, a: SyncAllocRef, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    var dbuf = Vec<u8>.new(a.asAllocRef())
+    // Main header
+    try putV(&mut dbuf, self.version)
+    if (self.version > 3) {
+      self.minorVersion = 1
+      try putV(&mut dbuf, 1)
+    }
+    try putV(&mut dbuf, file.streams.len())
+    try putV(&mut dbuf, self.maxDistance)
+    try putV(&mut dbuf, self.timeBases.len())
+    for (var i: usize = 0; i < self.timeBases.len(); i++) {
+      try putV(&mut dbuf, @cast<u64>(self.timeBases.asSlice()[i].num))
+      try putV(&mut dbuf, @cast<u64>(self.timeBases.asSlice()[i].den))
+    }
+    var tmpPts: i32 = 0
+    var tmpMul: i32 = 1
+    var tmpStream: i32 = 0
+    const tmpMatch: u64 = @cast<u64>(1i64 - (1i64 << 62))
+    var tmpHeadIdx: u8 = 0
+    var i: usize = 0
+    while (i < 256) {
+      var tmpFields: u32 = 0
+      var tmpSize: i32 = 0
+      const fc0 = self.frameCode[i]
+      if (tmpPts != @cast<i32>(fc0.ptsDelta)) tmpFields = 1
+      if (tmpMul != @cast<i32>(fc0.sizeMul)) tmpFields = 2
+      if (tmpStream != fc0.streamId) tmpFields = 3
+      if (tmpSize != @cast<i32>(fc0.sizeLsb)) tmpFields = 4
+      if (tmpHeadIdx != fc0.headerIdx) tmpFields = 8
+      tmpPts = fc0.ptsDelta
+      const tmpFlags: u16 = fc0.flags
+      tmpStream = fc0.streamId
+      tmpMul = fc0.sizeMul
+      tmpSize = fc0.sizeLsb
+      tmpHeadIdx = fc0.headerIdx
+      var j: i32 = 0
+      while (i < 256) {
+        if (i == 'N') {
+          i++
+          continue
+        }
+        const fci = self.frameCode[i]
+        if (fci.ptsDelta != tmpPts || fci.flags != tmpFlags || fci.streamId != tmpStream ||
+          fci.sizeMul != tmpMul || @cast<i32>(fci.sizeLsb) != tmpSize + j || fci.headerIdx != tmpHeadIdx) break
+        j++
+        i++
+      }
+      if (j != tmpMul - tmpSize) tmpFields = 6
+      try putV(&mut dbuf, tmpFlags)
+      try putV(&mut dbuf, tmpFields)
+      if (tmpFields > 0) try putS(&mut dbuf, tmpPts)
+      if (tmpFields > 1) try putV(&mut dbuf, @cast<u64>(tmpMul))
+      if (tmpFields > 2) try putV(&mut dbuf, @cast<u64>(tmpStream))
+      if (tmpFields > 3) try putV(&mut dbuf, @cast<u64>(tmpSize))
+      if (tmpFields > 4) try putV(&mut dbuf, 0)
+      if (tmpFields > 5) try putV(&mut dbuf, @cast<u64>(j))
+      if (tmpFields > 6) try putV(&mut dbuf, tmpMatch)
+      if (tmpFields > 7) try putV(&mut dbuf, tmpHeadIdx)
+    }
+    try putV(&mut dbuf, 6)
+    for (var k: usize = 0; k < 6; k++) {
+      const hl: usize = ELISION_HEADERS[k][0]
+      try putV(&mut dbuf, hl)
+      try putBytes(&mut dbuf, ELISION_HEADERS[k][1..1 + hl])
+    }
+    if (self.version > 3) try putV(&mut dbuf, self.flags)
+    Self.putPacket(out, MAIN_STARTCODE, dbuf.asSlice())
+
+    // Stream headers
+    for (var s: usize = 0; s < file.streams.len(); s++) {
+      dbuf.clear()
+      const st = &file.streams.asSlice()[s]
+      const par = &st.params
+      if (par.tag == 0) return .Err(.InvalidArgument)
+      try putV(&mut dbuf, s)
+      const cls: u64 = par.kind == .Video ? 0 : (par.kind == .Audio ? 1 : (par.kind == .Subtitle ? 2 : 3))
+      try putV(&mut dbuf, cls)
+      try putV(&mut dbuf, 4)
+      try putLe32(&mut dbuf, par.tag)
+      const sc = &self.streams.asSlice()[s]
+      try putV(&mut dbuf, sc.timeBaseId)
+      try putV(&mut dbuf, sc.msbPtsShift)
+      try putV(&mut dbuf, sc.maxPtsDistance)
+      try putV(&mut dbuf, par.videoDelay)
+      _ = try (dbuf.push(0) |> Result.mapErr(noMemory))
+      if let .Some(ed) = &par.extradata {
+        try putV(&mut dbuf, ed.len())
+        try putBytes(&mut dbuf, ed.bytes())
+      } else {
+        try putV(&mut dbuf, 0)
+      }
+      if (par.kind == .Audio) {
+        try putV(&mut dbuf, par.sampleRate)
+        try putV(&mut dbuf, 1)
+        try putV(&mut dbuf, par.layout.channels)
+      } else if (par.kind == .Video) {
+        try putV(&mut dbuf, par.width)
+        try putV(&mut dbuf, par.height)
+        if (st.sampleAspect.num <= 0 || st.sampleAspect.den <= 0) {
+          try putV(&mut dbuf, 0)
+          try putV(&mut dbuf, 0)
+        } else {
+          try putV(&mut dbuf, @cast<u64>(st.sampleAspect.num))
+          try putV(&mut dbuf, @cast<u64>(st.sampleAspect.den))
+        }
+        try putV(&mut dbuf, 0)
+      }
+      Self.putPacket(out, STREAM_STARTCODE, dbuf.asSlice())
+    }
+
+    // Global info
+    var gmeta = file.metadata.share()
+    try toNativeKeys(a, &mut gmeta, METADATA_CONV[..])
+    try standardizeCreationTime(a, &mut gmeta, self.now)
+    var infoItems = Vec<u8>.new(a.asAllocRef())
+    var gcnt: u64 = 0
+    for (var m: usize = 0; m < gmeta.len(); m++) {
+      const kv = gmeta.at(m)
+      try putStr(&mut infoItems, kv.key)
+      try putS(&mut infoItems, -1)
+      try putStr(&mut infoItems, kv.value)
+      gcnt++
+    }
+    dbuf.clear()
+    try putV(&mut dbuf, 0)
+    try putV(&mut dbuf, 0)
+    try putV(&mut dbuf, 0)
+    try putV(&mut dbuf, 0)
+    try putV(&mut dbuf, gcnt)
+    try putBytes(&mut dbuf, infoItems.asSlice())
+    Self.putPacket(out, INFO_STARTCODE, dbuf.asSlice())
+
+    // Stream info
+    for (var s: usize = 0; s < file.streams.len(); s++) {
+      const st = &file.streams.asSlice()[s]
+      var smeta = st.metadata.share()
+      try toNativeKeys(a, &mut smeta, METADATA_CONV[..])
+      infoItems.clear()
+      var scnt: u64 = 0
+      for (var m: usize = 0; m < smeta.len(); m++) {
+        const kv = smeta.at(m)
+        try putStr(&mut infoItems, kv.key)
+        try putS(&mut infoItems, -1)
+        try putStr(&mut infoItems, kv.value)
+        scnt++
+      }
+      for (var d: usize = 0; d < DISPOSITIONS[..].len; d++) {
+        if ((st.disposition & DISPOSITIONS[d].flag) != 0) {
+          try putStr(&mut infoItems, "Disposition")
+          try putS(&mut infoItems, -1)
+          try putStr(&mut infoItems, DISPOSITIONS[d].name)
+          scnt++
+        }
+      }
+      if (st.params.kind == .Video) {
+        const r = (st.realRate.num > 0 && st.realRate.den > 0) ? st.realRate : st.averageRate
+        var rb: [48]u8 = {}
+        var rp: usize = 0
+        putIntStr(&mut rb, &mut rp, r.num)
+        rb[rp] = '/'
+        rp++
+        putIntStr(&mut rb, &mut rp, r.den)
+        try putStr(&mut infoItems, "r_frame_rate")
+        try putS(&mut infoItems, -1)
+        try putStr(&mut infoItems, rb[..rp])
+        scnt++
+      }
+      if (scnt > 0) {
+        dbuf.clear()
+        try putV(&mut dbuf, s + 1)
+        try putV(&mut dbuf, 0)
+        try putV(&mut dbuf, 0)
+        try putV(&mut dbuf, 0)
+        try putV(&mut dbuf, scnt)
+        try putBytes(&mut dbuf, infoItems.asSlice())
+        Self.putPacket(out, INFO_STARTCODE, dbuf.asSlice())
+      }
+    }
+
+    // Chapter info
+    for (var ci: usize = 0; ci < file.chapters.len(); ci++) {
+      const ch = &file.chapters.asSlice()[ci]
+      var cmeta = ch.metadata.share()
+      try toNativeKeys(a, &mut cmeta, METADATA_CONV[..])
+      infoItems.clear()
+      var ccnt: u64 = 0
+      for (var m: usize = 0; m < cmeta.len(); m++) {
+        const kv = cmeta.at(m)
+        try putStr(&mut infoItems, kv.key)
+        try putS(&mut infoItems, -1)
+        try putStr(&mut infoItems, kv.value)
+        ccnt++
+      }
+      dbuf.clear()
+      try putV(&mut dbuf, 0)
+      try putS(&mut dbuf, @cast<i64>(ci) + 1)
+      const ctbId = self.chapterTbIds.asSlice()[ci]
+      try putV(&mut dbuf, @cast<u64>(ch.start) * self.timeBases.len() + ctbId)
+      const chEnd: i64 = match ch.end { .Some(e) => e, .None => ch.start, }
+      try putV(&mut dbuf, @cast<u64>(chEnd - ch.start))
+      try putV(&mut dbuf, ccnt)
+      try putBytes(&mut dbuf, infoItems.asSlice())
+      Self.putPacket(out, INFO_STARTCODE, dbuf.asSlice())
+    }
+    self.lastSyncpointPos = -0x80000000
+    self.headerCount++
+    return .Ok()
+  }
+
+  fn getNeededFlags(self: &Self, nus: &EncStreamCtx, fc: &FrameCode, p: &Packet, dataSize: usize) -> u32 {
+    const pts = p.pts |> Option.unwrapOr(0)
+    var flags: u32 = 0
+    if ((p.flags & PACKET_KEY) != 0) flags |= FLAG_KEY
+    if (@cast<i32>(p.stream) != fc.streamId) flags |= FLAG_STREAM_ID
+    if ((dataSize / @cast<usize>(fc.sizeMul)) != 0) flags |= FLAG_SIZE_MSB
+    if (pts - nus.lastPts != @cast<i64>(fc.ptsDelta)) flags |= FLAG_CODED_PTS
+    if (p.side.len() != 0 && self.version > 3) flags |= FLAG_SM_DATA
+    if (dataSize > 2 * @cast<usize>(self.maxDistance)) flags |= FLAG_CHECKSUM
+    const diff = pts >= nus.lastPts ? (pts - nus.lastPts) : (nus.lastPts - pts)
+    if (@cast<u64>(diff) > nus.maxPtsDistance) flags |= FLAG_CHECKSUM
+    if (fc.headerIdx != 0) {
+      if (dataSize > 4096 || !bytesMatchPrefix(p.data.bytes(), fc.headerIdx)) flags |= FLAG_HEADER_IDX
+    }
+    return flags | (@cast<u32>(fc.flags) & FLAG_CODED)
+  }
+
+  fn findBestHeaderIdx(p: &Packet) -> usize {
+    const b = p.data.bytes()
+    if (b.len > 4096) return 0
+    var bestI: usize = 0
+    var bestLen: usize = 0
+    for (var i: usize = 0; i < 6; i++) {
+      const hl: usize = ELISION_HEADERS[i][0]
+      if (hl > bestLen && bytesMatchPrefix(b, i + 1)) {
+        bestI = i + 1
+        bestLen = hl
+      }
+    }
+    return bestI
+  }
+
+  fn writeSmData(self: &Self, buf: &mut Vec<u8>, a: SyncAllocRef, p: &Packet, isMeta: bool) -> Result<void, Error> {
+    var items = Vec<u8>.new(a.asAllocRef())
+    var count: u64 = 0
+    for (var i: usize = 0; i < p.side.len(); i++) {
+      const sd = &p.side.asSlice()[i]
+      const data = sd.data.bytes()
+      if (isMeta) {
+        if (sd.kind == .MetadataUpdate || sd.kind == .StringsMetadata) {
+          if (data.len == 0 || data[data.len - 1] != 0) return .Err(.InvalidArgument)
+          var off: usize = 0
+          while (off < data.len) {
+            var ke = off
+            while (ke < data.len && data[ke] != 0) ke++
+            if (ke + 1 >= data.len) return .Err(.InvalidArgument)
+            var ve = ke + 1
+            while (ve < data.len && data[ve] != 0) ve++
+            try putStr(&mut items, data[off..ke])
+            try putS(&mut items, -1)
+            try putStr(&mut items, data[ke + 1..ve])
+            off = ve + 1
+            count++
+          }
+        }
+      } else if (sd.kind == .ParamChange) {
+        if (data.len >= 4) {
+          const flags = readU32Le(data, 0)
+          var dp: usize = 4
+          if ((flags & 4) != 0 && dp + 4 <= data.len) {
+            try putStr(&mut items, "SampleRate")
+            try putS(&mut items, readU32Le(data, dp))
+            dp += 4
+            count++
+          }
+          if ((flags & 8) != 0 && dp + 8 <= data.len) {
+            try putStr(&mut items, "Width")
+            try putS(&mut items, readU32Le(data, dp))
+            try putStr(&mut items, "Height")
+            try putS(&mut items, readU32Le(data, dp + 4))
+            count += 2
+          }
+        }
+      } else if (sd.kind == .SkipSamples) {
+        if (data.len >= 8) {
+          const s0 = readU32Le(data, 0)
+          const s1 = readU32Le(data, 4)
+          if (s0 != 0) {
+            try putStr(&mut items, "SkipStart")
+            try putS(&mut items, s0)
+            count++
+          }
+          if (s1 != 0) {
+            try putStr(&mut items, "SkipEnd")
+            try putS(&mut items, s1)
+            count++
+          }
+        }
+      } else if (sd.kind == .Palette || sd.kind == .NewExtradata || sd.kind == .MatroskaBlockadditional) {
+        var payload = data
+        if (sd.kind == .Palette) try putStr(&mut items, "Palette")
+        else if (sd.kind == .NewExtradata) try putStr(&mut items, "Extradata")
+        else if (data.len >= 8) {
+          var nb: [48]u8 = {}
+          var np: usize = 0
+          const pref = "CodecSpecificSide"
+          for (var k: usize = 0; k < pref.len; k++) {
+            nb[np] = pref[k]
+            np++
+          }
+          putIntStr(&mut nb, &mut np, @cast<i64>(readU64Be(data, 0)))
+          try putStr(&mut items, nb[..np])
+          payload = data[8..]
+        }
+        try putS(&mut items, -2)
+        try putStr(&mut items, "bin")
+        try putV(&mut items, payload.len)
+        try putBytes(&mut items, payload)
+        count++
+      }
+    }
+    try putV(buf, count)
+    return putBytes(buf, items.asSlice())
+  }
+
+  fn writeIndex(self: &Self, a: SyncAllocRef, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    var dbuf = Vec<u8>.new(a.asAllocRef())
+    const maxTbId = self.maxPtsTbId |> Option.unwrapOr(0)
+    try putV(&mut dbuf, @cast<u64>(self.maxPts) * self.timeBases.len() + maxTbId)
+    const spCnt = self.syncpoints.len()
+    try putV(&mut dbuf, spCnt)
+    var lastPos: u64 = 0
+    for (var i: usize = 0; i < spCnt; i++) {
+      const p = self.syncpoints.asSlice()[i].pos
+      try putV(&mut dbuf, (p >> 4) - (lastPos >> 4))
+      lastPos = p
+    }
+    for (var s: usize = 0; s < file.streams.len(); s++) {
+      const kf = self.streams.asSlice()[s].keyframePts.asSlice()
+      var lastPts: i64 = -1
+      var j: usize = 0
+      while (j < spCnt) {
+        var cur: Option<i64> = j < kf.len ? kf[j] : .None
+        if (j > 0 && j < kf.len && match kf[j - 1] {
+          .Some(prev) => match cur { .Some(cv) => prev == cv, .None => false, }, .None => false,
+        }) {
+          cur = .None
+        }
+        const curSome = match cur { .Some(_) => true, .None => false, }
+        const flag: u64 = (curSome != (j + 1 == spCnt)) ? 1 : 0
+        var n: usize = 0
+        var startJ = j
+        while (j < spCnt) {
+          var v: Option<i64> = j < kf.len ? kf[j] : .None
+          if (j > startJ && j < kf.len && match kf[j - 1] {
+            .Some(prev) => match v { .Some(cv) => prev == cv, .None => false, }, .None => false,
+          }) {
+            v = .None
+          }
+          const vSome: u64 = match v { .Some(_) => 1, .None => 0, }
+          if (vSome != flag) break
+          n++
+          j++
+        }
+        try putV(&mut dbuf, 1 + 2 * flag + 4 * @cast<u64>(n))
+        var k = startJ
+        while (k <= j && k < spCnt) {
+          var v: Option<i64> = k < kf.len ? kf[k] : .None
+          if (k > 0 && k < kf.len && match kf[k - 1] {
+            .Some(prev) => match v { .Some(cv) => prev == cv, .None => false, }, .None => false,
+          }) {
+            v = .None
+          }
+          if let .Some(kv) = v {
+            try putV(&mut dbuf, @cast<u64>(kv - lastPts))
+            lastPts = kv
+          }
+          k++
+        }
+        j++
+      }
+    }
+    const payloadSz: u64 = @cast<u64>(dbuf.len() + 8 + 4)
+    const idxPtr: u64 = 8 + payloadSz + @cast<u64>(log2(@cast<u32>(payloadSz)) / 7) + 1 + (payloadSz > 4096 ? 4u64 : 0u64)
+    var p8: [8]u8 = {}
+    p8[0] = @cast<u8>((idxPtr >> 56) & 0xFF)
+    p8[1] = @cast<u8>((idxPtr >> 48) & 0xFF)
+    p8[2] = @cast<u8>((idxPtr >> 40) & 0xFF)
+    p8[3] = @cast<u8>((idxPtr >> 32) & 0xFF)
+    p8[4] = @cast<u8>((idxPtr >> 24) & 0xFF)
+    p8[5] = @cast<u8>((idxPtr >> 16) & 0xFF)
+    p8[6] = @cast<u8>((idxPtr >> 8) & 0xFF)
+    p8[7] = @cast<u8>(idxPtr & 0xFF)
+    try putBytes(&mut dbuf, p8[..])
+    Self.putPacket(out, INDEX_STARTCODE, dbuf.asSlice())
+    return .Ok()
+  }
+}
+
+impl Muxer for NutMuxer {
+  fn begin(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    out.write(ID_STRING)
+    out.byte(0)
+    return self.writeHeaders(env.alloc, file, out)
+  }
+
+  fn packet(self: &mut Self, env: &Env, file: &Container, p: &Packet, out: &mut Writer) -> Result<void, Error> {
+    const si: usize = @cast<usize>(p.stream)
+    const pts = match p.pts { .Some(v) => v, .None => { return .Err(.InvalidArgument) }, }
+    const dts = p.dts |> Option.unwrapOr(pts)
+    if (pts < 0) return .Err(.InvalidArgument)
+    var smBuf = Vec<u8>.new(env.alloc.asAllocRef())
+    if (p.side.len() != 0 && self.version > 3) {
+      try self.writeSmData(&mut smBuf, env.alloc, p, false)
+      try self.writeSmData(&mut smBuf, env.alloc, p, true)
+    }
+    var dataSize = p.data.bytes().len + smBuf.len()
+    if ((1u64 << @cast<u32>(20 + 3 * self.headerCount)) <= out.position()) {
+      try self.writeHeaders(env.alloc, file, out)
+    }
+    const keyFrame = (p.flags & PACKET_KEY) != 0
+    var storeSp = keyFrame && (self.streams.asSlice()[si].lastFlags & FLAG_KEY) == 0
+    if (@cast<i64>(dataSize + 30) + @cast<i64>(out.position()) >= self.lastSyncpointPos + @cast<i64>(self.maxDistance)) {
+      storeSp = true
+    }
+    if (storeSp && ((self.flags & NUT_PIPE) == 0 || self.lastSyncpointPos == -0x80000000)) {
+      var spPos: u64 = 0xFFFFFFFFFFFFFFFFu64
+      const nusTb = self.timeBases.asSlice()[self.streams.asSlice()[si].timeBaseId]
+      for (var i: usize = 0; i < file.streams.len(); i++) {
+        const sc = &mut self.streams.asMutSlice()[i]
+        const dstTb = self.timeBases.asSlice()[sc.timeBaseId]
+        const dtsTb = rescaleDown(dts, nusTb, dstTb)
+        sc.lastPts = dtsTb
+        sc.hasLastPts = true
+        var found: Option<u64> = .None
+        for (var k: usize = 0; k < sc.idxTs.len(); k++) {
+          if (sc.idxTs.asSlice()[k] <= dtsTb) found = .Some(sc.idxPos.asSlice()[k])
+        }
+        if let .Some(fp) = found { if (fp < spPos) spPos = fp }
+      }
+      const curPos = out.position()
+      self.lastSyncpointPos = @cast<i64>(curPos)
+      var spDyn = Vec<u8>.new(env.alloc.asAllocRef())
+      try putV(&mut spDyn, @cast<u64>(dts) * self.timeBases.len() + self.streams.asSlice()[si].timeBaseId)
+      try putV(&mut spDyn, spPos != 0xFFFFFFFFFFFFFFFFu64 ? ((curPos - spPos) >> 4) : 0)
+      if ((self.flags & NUT_BROADCAST) != 0) {
+        const wall = self.now |> Option.unwrapOr(0)
+        const wt = rescaleTime(wall, MICROSECONDS, nusTb, .NearInf) |> Option.unwrapOr(0)
+        try putV(&mut spDyn, @cast<u64>(wt) * self.timeBases.len() + self.streams.asSlice()[si].timeBaseId)
+      }
+      Self.putPacket(out, SYNCPOINT_STARTCODE, spDyn.asSlice())
+      if (self.writeIndex) {
+        _ = try (self.syncpoints.push({ .pos = curPos, .backPtr = 0, .ts = dts }) |> Result.mapErr(noMemory))
+        const spCnt = self.syncpoints.len()
+        for (var i: usize = 0; i < self.streams.len(); i++) {
+          const kf = &mut self.streams.asMutSlice()[i].keyframePts
+          while (kf.len() <= spCnt) _ = try (kf.push(.None) |> Result.mapErr(noMemory))
+        }
+      }
+    }
+    const msbShift = self.streams.asSlice()[si].msbPtsShift
+    const lastPts = self.streams.asSlice()[si].lastPts
+    var codedPts: i64 = pts & ((1i64 << msbShift) - 1)
+    if (lsb2full(lastPts, msbShift, codedPts) != pts) codedPts = pts + (1i64 << msbShift)
+    const bestHeaderIdx = Self.findBestHeaderIdx(p)
+    var bestLen: i32 = 0x7FFFFFFF
+    var frameCode: i32 = -1
+    for (var i: usize = 0; i < 256; i++) {
+      const fc = &self.frameCode[i]
+      var flags: u32 = fc.flags
+      if ((flags & FLAG_INVALID) != 0) continue
+      const needed = self.getNeededFlags(&self.streams.asSlice()[si], fc, p, dataSize)
+      var length: i32 = 0
+      if ((flags & FLAG_CODED) != 0) {
+        length++
+        flags = needed
+      }
+      if ((flags & needed) != needed) continue
+      if (((flags ^ needed) & FLAG_KEY) != 0) continue
+      if ((flags & FLAG_STREAM_ID) != 0) length += @cast<i32>(varlenLen(@cast<u64>(si)))
+      if ((dataSize % @cast<usize>(fc.sizeMul)) != @cast<usize>(fc.sizeLsb)) continue
+      if ((flags & FLAG_SIZE_MSB) != 0) length += @cast<i32>(varlenLen(@cast<u64>(dataSize / @cast<usize>(fc.sizeMul))))
+      if ((flags & FLAG_CHECKSUM) != 0) length += 4
+      if ((flags & FLAG_CODED_PTS) != 0) length += @cast<i32>(varlenLen(@cast<u64>(codedPts)))
+      const bhLen: i32 = bestHeaderIdx > 0 ? ELISION_HEADERS[bestHeaderIdx - 1][0] : 0
+      const fhLen: i32 = fc.headerIdx > 0 ? ELISION_HEADERS[fc.headerIdx - 1][0] : 0
+      if ((flags & FLAG_CODED) != 0 && bhLen > fhLen + 1) flags |= FLAG_HEADER_IDX
+      length += (flags & FLAG_HEADER_IDX) != 0 ? (1 - bhLen) : -fhLen
+      length *= 4
+      if ((flags & FLAG_CODED_PTS) == 0) length++
+      if ((flags & FLAG_CHECKSUM) == 0) length++
+      if (length < bestLen) {
+        bestLen = length
+        frameCode = @cast<i32>(i)
+      }
+    }
+    if (frameCode < 0) return .Err(.InvalidData)
+    const fc = self.frameCode[@cast<usize>(frameCode)]
+    var flags: u32 = fc.flags
+    const needed = self.getNeededFlags(&self.streams.asSlice()[si], &fc, p, dataSize)
+    var headerIdx: usize = fc.headerIdx
+    var hdrBuf = Vec<u8>.new(env.alloc.asAllocRef())
+    _ = try (hdrBuf.push(@cast<u8>(frameCode)) |> Result.mapErr(noMemory))
+    if ((flags & FLAG_CODED) != 0) {
+      try putV(&mut hdrBuf, @cast<u64>((flags ^ needed) & ~FLAG_CODED))
+      flags = needed
+    }
+    if ((flags & FLAG_STREAM_ID) != 0) try putV(&mut hdrBuf, si)
+    if ((flags & FLAG_CODED_PTS) != 0) try putV(&mut hdrBuf, @cast<u64>(codedPts))
+    if ((flags & FLAG_SIZE_MSB) != 0) try putV(&mut hdrBuf, @cast<u64>(dataSize / @cast<usize>(fc.sizeMul)))
+    if ((flags & FLAG_HEADER_IDX) != 0) {
+      headerIdx = bestHeaderIdx
+      try putV(&mut hdrBuf, headerIdx)
+    }
+    out.write(hdrBuf.asSlice())
+    if ((flags & FLAG_CHECKSUM) != 0) out.le32(crcUpdate(0, hdrBuf.asSlice()))
+    if ((flags & FLAG_SM_DATA) != 0) out.write(smBuf.asSlice())
+    const hLen: usize = headerIdx > 0 ? ELISION_HEADERS[headerIdx - 1][0] : 0
+    out.write(p.data.bytes()[hLen..])
+
+    const nus = &mut self.streams.asMutSlice()[si]
+    nus.lastFlags = flags
+    nus.lastPts = pts
+    if ((flags & FLAG_KEY) != 0 && (self.flags & NUT_PIPE) == 0) {
+      _ = try (nus.idxPos.push(@cast<u64>(self.lastSyncpointPos)) |> Result.mapErr(noMemory))
+      _ = try (nus.idxTs.push(pts) |> Result.mapErr(noMemory))
+      const spCnt = self.syncpoints.len()
+      if (self.writeIndex && spCnt < nus.keyframePts.len()) {
+        if (match nus.keyframePts.asSlice()[spCnt] { .None => true, .Some(_) => false, }) {
+          nus.keyframePts.asMutSlice()[spCnt] = .Some(pts)
+        }
+      }
+    }
+    const tbId = self.streams.asSlice()[si].timeBaseId
+    const myTb = self.timeBases.asSlice()[tbId]
+    var updateMax = false
+    if let .Some(mtbId) = self.maxPtsTbId {
+      if (compareTimes(self.maxPts, self.timeBases.asSlice()[mtbId], pts, myTb) < 0) updateMax = true
+    } else {
+      updateMax = true
+    }
+    if (updateMax) {
+      self.maxPts = pts
+      self.maxPtsTbId = .Some(tbId)
+    }
+    return .Ok()
+  }
+
+  fn end(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    while (self.headerCount < 3) try self.writeHeaders(env.alloc, file, out)
+    if (self.syncpoints.len() == 0) return .Ok()
+    return self.writeIndex(env.alloc, file, out)
+  }
+}
+
+pub const NUT_MUXER: MuxerDesc = {
+  .name = "nut", .license = 0, .flags = MUXER_GLOBAL_HEADER | MUXER_VARIABLE_RATE,
+  .options = OPTIONS[..], .extensions = "nut",
+  .audioCodec = .Mp2, .videoCodec = .Mpeg4, .subtitleCodec = .None,
+  .tags = NUT_CODEC_TAGS[..], .check = .None, .codecNamed = .None, .takesName = .None, .open = open,
+}

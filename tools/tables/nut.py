@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Generate packages/formats/nut_gxf/src/nut_tables.silk from FFmpeg 9.1 sources."""
+import re
+import sys
+from pathlib import Path
+
+
+def parse_codec_tag_table(text: str, name: str):
+    m = re.search(rf"const AVCodecTag {name}\[\] = \{{(.*?)\}};", text, re.S)
+    if not m:
+        raise ValueError(f"table {name} not found")
+    rows = []
+    for line in m.group(1).splitlines():
+        line = re.sub(r"//.*", "", line).strip()
+        if not line or not line.startswith("{"):
+            continue
+        cm = re.match(r"\{\s*(AV_CODEC_ID_[A-Z0-9_]+)\s*,\s*([^}]+)\s*\}", line)
+        if not cm:
+            continue
+        cid = cm.group(1)
+        if cid == "AV_CODEC_ID_NONE":
+            continue
+        tag_expr = cm.group(2).strip()
+        if tag_expr.startswith("MKTAG("):
+            inner = tag_expr[6:-1]
+            parts = [p.strip() for p in inner.split(",")]
+            bs = []
+            for p in parts:
+                if p.startswith("'") and p.endswith("'"):
+                    bs.append(ord(p[1:-1]) if len(p) == 3 else ord(eval(p)))
+                else:
+                    bs.append(int(p, 0))
+            val = bs[0] | (bs[1] << 8) | (bs[2] << 16) | (bs[3] << 24)
+        else:
+            expr = re.sub(r"'(.)'", lambda cm: str(ord(cm.group(1))), tag_expr)
+            if not re.fullmatch(r"[0-9a-fA-FxX\s()+<>|\-&]+", expr):
+                raise ValueError(f"unsupported tag expr: {tag_expr}")
+            val = eval(expr, {"__builtins__": {}}, {}) & 0xFFFFFFFF
+        rows.append((cid, val))
+    return rows
+
+
+def cid_to_silk(cid: str, known: set[str]) -> str | None:
+    s = cid[len("AV_CODEC_ID_"):].lower()
+    # Map FFmpeg names to Silk CodecId enum variant names
+    camel = "".join(p.capitalize() for p in s.split("_"))
+    # Direct known match or case-insensitive match
+    if camel in known:
+        return camel
+    for k in known:
+        if k.lower() == camel.lower():
+            return k
+    return None
+
+
+def main() -> int:
+    if len(sys.argv) != 4:
+        print("usage: nut.py <ffmpeg_src> <codec_id_silk> <out_silk>", file=sys.stderr)
+        return 2
+    ff = Path(sys.argv[1])
+    cid_text = Path(sys.argv[2]).read_text(encoding="utf-8")
+    out = Path(sys.argv[3])
+
+    known = set()
+    in_enum = False
+    for line in cid_text.splitlines():
+        if line.startswith("pub enum CodecId"):
+            in_enum = True
+            continue
+        if in_enum:
+            if line.startswith("}"):
+                break
+            m = re.match(r"\s*([A-Za-z0-9_]+)\s*=", line)
+            if m:
+                known.add(m.group(1))
+
+    nut_c = (ff / "libavformat" / "nut.c").read_text(encoding="utf-8")
+    riff_c = (ff / "libavformat" / "riff.c").read_text(encoding="utf-8")
+
+    def emit_tags(sname: str, src_text: str, cname: str):
+        raw = parse_codec_tag_table(src_text, cname)
+        items = []
+        skipped = []
+        for cid, val in raw:
+            sc = cid_to_silk(cid, known)
+            if sc is None:
+                skipped.append(cid)
+                continue
+            items.append((sc, val))
+        res = [f"pub const {sname}: [{len(items)}]CodecTag = {{"]
+        for sc, val in items:
+            res.append(f"  {{ .{sc}, 0x{val:08x}u32 }},")
+        res.append("}")
+        res.append("")
+        if skipped:
+            print(f"note: skipped unmapped in {cname}: {skipped}", file=sys.stderr)
+        return res
+
+    # CRC-32 MSB-first table (poly 0x04C11DB7) matching av_crc(AV_CRC_32_IEEE, ...)? No, ff_crc04C11DB7_update!
+    crc_tbl = []
+    for i in range(256):
+        c = i << 24
+        for _ in range(8):
+            c = ((c << 1) ^ 0x04C11DB7) & 0xFFFFFFFF if (c & 0x80000000) else ((c << 1) & 0xFFFFFFFF)
+        c = ((c >> 24) | ((c >> 8) & 0xFF00) | ((c << 8) & 0xFF0000) | ((c << 24) & 0xFF000000)) & 0xFFFFFFFF
+        crc_tbl.append(c)
+
+    lines = [
+        "/*",
+        " * nut",
+        " * Copyright (c) 2004-2007 Michael Niedermayer",
+        " *",
+        " * This file is part of FFmpeg.",
+        " *",
+        " * FFmpeg is free software; you can redistribute it and/or",
+        " * modify it under the terms of the GNU Lesser General Public",
+        " * License as published by the Free Software Foundation; either",
+        " * version 2.1 of the License, or (at your option) any later version.",
+        " *",
+        " * FFmpeg is distributed in the hope that it will be useful,",
+        " * but WITHOUT ANY WARRANTY; without even the implied warranty of",
+        " * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU",
+        " * Lesser General Public License for more details.",
+        " *",
+        " * You should have received a copy of the GNU Lesser General Public",
+        " * License along with FFmpeg; if not, write to the Free Software",
+        " * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA",
+        " */",
+        "",
+        "// Generated by tools/tables/nut.py from libavformat/{nut,riff}.c (FFmpeg 9.1).",
+        "import av_core { CodecTag }",
+        "",
+    ]
+    lines += emit_tags("NUT_SUBTITLE_TAGS", nut_c, "ff_nut_subtitle_tags")
+    lines += emit_tags("NUT_DATA_TAGS", nut_c, "ff_nut_data_tags")
+    lines += emit_tags("NUT_VIDEO_TAGS", nut_c, "ff_nut_video_tags")
+    lines += emit_tags("NUT_AUDIO_EXTRA_TAGS", nut_c, "ff_nut_audio_extra_tags")
+    lines += emit_tags("NUT_AUDIO_TAGS", nut_c, "ff_nut_audio_tags")
+    lines += emit_tags("WAV_TAGS", riff_c, "ff_codec_wav_tags")
+
+    lines.append("pub const CRC32_04C11DB7: [256]u32 = {")
+    for i in range(0, 256, 8):
+        chunk = ", ".join(f"0x{x:08x}u32" for x in crc_tbl[i:i + 8])
+        lines.append(f"  {chunk},")
+    lines.append("}")
+    lines.append("")
+
+    # MPEG audio tables for find_expected_header in nutenc.c
+    lines.append("pub const MPA_FREQ_TAB: [3]i32 = { 44100, 48000, 32000 }")
+    lines.append("pub const MPA_BITRATE_TAB: [2][3][15]i32 = {")
+    lines.append("  {")
+    lines.append("    { 0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448 },")
+    lines.append("    { 0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384 },")
+    lines.append("    { 0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320 },")
+    lines.append("  },")
+    lines.append("  {")
+    lines.append("    { 0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256 },")
+    lines.append("    { 0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160 },")
+    lines.append("    { 0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160 },")
+    lines.append("  },")
+    lines.append("}")
+    lines.append("")
+    out.write_text("\n".join(lines), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
