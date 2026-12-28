@@ -1,0 +1,792 @@
+/*
+ * Ut Video decoder
+ * Copyright (c) 2011 Konstantin Shishkov
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/utvideo.h, libavcodec/utvideodsp.c, and libavcodec/utvideodec.c (FFmpeg 9.1).
+import av_bits { BigEndian, BitReader, Column, LittleEndian, Vlc }
+import av_core {
+  AnyDecoder, Buffer, CodecParams, Decoder, DecoderDesc, DecoderOpening, DECODER_SETS_PROPERTIES,
+  Env, Error, FramePool, FrameSink, median3, noMemory, Packet, Padded, PixelFormat, pixelInfo, setPictureProperties
+}
+import av_dsp { losslessVideoDsp, LosslessVideoDsp, MedianState }
+import huffyuv_common { bswap32Buf, readU16Le, writeU16Le }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+
+pub const UT_PRED_NONE: u32 = 0
+pub const UT_PRED_LEFT: u32 = 1
+pub const UT_PRED_GRADIENT: u32 = 2
+pub const UT_PRED_MEDIAN: u32 = 3
+
+const VLC_BITS: u32 = 11
+
+fn readU32Le(b: &[u8], off: usize) -> u32 {
+  return @cast<u32>(b[off]) | (@cast<u32>(b[off + 1]) << 8) | (@cast<u32>(b[off + 2]) << 16) | (@cast<u32>(b[off + 3]) << 24)
+}
+
+fn fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
+  return @cast<u32>(a) | (@cast<u32>(b) << 8) | (@cast<u32>(c) << 16) | (@cast<u32>(d) << 24)
+}
+
+fn computeCmask(planeNo: usize, interlaced: bool, fmt: PixelFormat) -> usize {
+  const isLuma: usize = (fmt == .Yuv420p && planeNo == 0) ? 1 : 0
+  if (interlaced) return ~(1 + 2 * isLuma)
+  return ~isLuma
+}
+
+owned struct BuiltHuff {
+  vlc: Option<Vlc>,
+  fsym: i32,
+}
+
+fn buildHuff(a: SyncAllocRef, src: &[u8], nbElems: usize) -> Result<BuiltHuff, Error> {
+  if (src.len < nbElems) return .Err(.InvalidData)
+  var bits = Vec<u8>.new(a.asAllocRef())
+  _ = try (bits.pushRepeated(0, nbElems) |> Result.mapErr(noMemory))
+  var codesCount: [33]u32 = {}
+  for (var i: usize = 0; i < nbElems; i++) {
+    const v = src[i]
+    if (v == 0) return .Ok({ .vlc = .None, .fsym = @cast<i32>(i) })
+    else if (v == 255) bits.asMutSlice()[i] = 0
+    else if (v <= 32) bits.asMutSlice()[i] = v
+    else return .Err(.InvalidData)
+    codesCount[@cast<usize>(bits.asSlice()[i])]++
+  }
+  if (codesCount[0] == @cast<u32>(nbElems)) return .Err(.InvalidData)
+  var ci: isize = 31
+  while (ci >= 0) {
+    const cu = @cast<usize>(ci)
+    codesCount[cu] += codesCount[cu + 1]
+    ci--
+  }
+  var sortedLen = Vec<u8>.new(a.asAllocRef())
+  var sortedSym = Vec<u16>.new(a.asAllocRef())
+  _ = try (sortedLen.pushRepeated(0, nbElems) |> Result.mapErr(noMemory))
+  _ = try (sortedSym.pushRepeated(0, nbElems) |> Result.mapErr(noMemory))
+  for (var i: usize = 0; i < nbElems; i++) {
+    const l: usize = bits.asSlice()[i]
+    if (codesCount[l] == 0) return .Err(.InvalidData)
+    codesCount[l]--
+    const dst = @cast<usize>(codesCount[l])
+    sortedLen.asMutSlice()[dst] = @cast<u8>(l)
+    sortedSym.asMutSlice()[dst] = @cast<u16>(i)
+  }
+  const nValid = @cast<usize>(codesCount[0])
+  if (nValid == 0) return .Err(.InvalidData)
+  const v = try Vlc.fromLengths(
+    a,
+    VLC_BITS,
+    Column.of(sortedLen.asSlice()[..nValid]),
+    Column.of(sortedSym.asSlice()[..nValid]),
+    0,
+    0
+  )
+  return .Ok({ .vlc = .Some(v), .fsym = -1 })
+}
+
+struct PackSlice {
+  start: usize,
+  size: usize,
+}
+
+owned struct UtVideoDecoder {
+  alloc: SyncAllocRef,
+  params: CodecParams,
+  pool: FramePool,
+  llviddsp: LosslessVideoDsp,
+  frameInfoSize: usize,
+  planes: usize,
+  slices: usize,
+  interlaced: bool,
+  pro: bool,
+  pack: bool,
+  rowBuf: Vec<u8>,
+  rowBuf16: Vec<u16>,
+}
+
+fn openDecoder(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  const w = @cast<i32>(o.params.width)
+  const h = @cast<i32>(o.params.height)
+  if (w <= 0 || h <= 0 || w > 32768 || h > 32768) return .Err(.InvalidArgument)
+  const tag = o.params.tag
+  var planes: usize = 3
+  var pro = false
+  var pack = false
+  var fmt: PixelFormat = .None
+  var isBt709 = false
+  var isBt470 = false
+
+  if (tag == fourcc(85, 76, 82, 71)) { fmt = .Gbrp } // ULRG
+  else if (tag == fourcc(85, 76, 82, 65)) {
+    planes = 4
+    fmt = .Gbrap
+  } // ULRA
+  else if (tag == fourcc(85, 76, 89, 48)) {
+    fmt = .Yuv420p
+    isBt470 = true
+  } // ULY0
+  else if (tag == fourcc(85, 76, 89, 50)) {
+    fmt = .Yuv422p
+    isBt470 = true
+  } // ULY2
+  else if (tag == fourcc(85, 76, 89, 52)) {
+    fmt = .Yuv444p
+    isBt470 = true
+  } // ULY4
+  else if (tag == fourcc(85, 81, 89, 48)) {
+    pro = true
+    fmt = .Yuv420p10le
+  } // UQY0
+  else if (tag == fourcc(85, 81, 89, 50)) {
+    pro = true
+    fmt = .Yuv422p10le
+  } // UQY2
+  else if (tag == fourcc(85, 81, 82, 71)) {
+    pro = true
+    fmt = .Gbrp10le
+  } // UQRG
+  else if (tag == fourcc(85, 81, 82, 65)) {
+    planes = 4
+    pro = true
+    fmt = .Gbrap10le
+  } // UQRA
+  else if (tag == fourcc(85, 76, 72, 48)) {
+    fmt = .Yuv420p
+    isBt709 = true
+  } // ULH0
+  else if (tag == fourcc(85, 76, 72, 50)) {
+    fmt = .Yuv422p
+    isBt709 = true
+  } // ULH2
+  else if (tag == fourcc(85, 76, 72, 52)) {
+    fmt = .Yuv444p
+    isBt709 = true
+  } // ULH4
+  else if (tag == fourcc(85, 77, 89, 50)) {
+    pack = true
+    fmt = .Yuv422p
+    isBt470 = true
+  } // UMY2
+  else if (tag == fourcc(85, 77, 72, 50)) {
+    pack = true
+    fmt = .Yuv422p
+    isBt709 = true
+  } // UMH2
+  else if (tag == fourcc(85, 77, 89, 52)) {
+    pack = true
+    fmt = .Yuv444p
+    isBt470 = true
+  } // UMY4
+  else if (tag == fourcc(85, 77, 72, 52)) {
+    pack = true
+    fmt = .Yuv444p
+    isBt709 = true
+  } // UMH4
+  else if (tag == fourcc(85, 77, 82, 71)) {
+    pack = true
+    fmt = .Gbrp
+  } // UMRG
+  else if (tag == fourcc(85, 77, 82, 65)) {
+    planes = 4
+    pack = true
+    fmt = .Gbrap
+  } // UMRA
+  else return .Err(.InvalidData)
+
+  if let .Some(info) = pixelInfo(fmt) {
+    if ((@cast<u32>(w) & ((1u32 << @cast<u32>(info.log2ChromaWidth)) - 1)) != 0 ||
+      (@cast<u32>(h) & ((1u32 << @cast<u32>(info.log2ChromaHeight)) - 1)) != 0) {
+      return .Err(.PatchWelcome)
+    }
+  }
+
+  const extra: &[u8] = match &o.params.extradata { .Some(b) => b.bytes(), .None => "", }
+  var frameInfoSize: usize = 4
+  var slices: usize = 1
+  var interlaced = false
+  if (pack && extra.len >= 16) {
+    slices = @cast<usize>(extra[9]) + 1
+  } else if (!pro && extra.len >= 16) {
+    frameInfoSize = @cast<usize>(readU32Le(extra, 8))
+    const flags = readU32Le(extra, 12)
+    slices = @cast<usize>(flags >> 24) + 1
+    interlaced = (flags & 0x800) != 0
+  } else if (pro && extra.len == 8) {
+    interlaced = false
+    frameInfoSize = 4
+  } else {
+    return .Err(.InvalidData)
+  }
+
+  var params = o.params.share()
+  params.pixelFormat = fmt
+  if (isBt470) params.color.space = .Bt470bg
+  else if (isBt709) params.color.space = .Bt709
+
+  var rowBuf = Vec<u8>.new(o.alloc.asAllocRef())
+  var rowBuf16 = Vec<u16>.new(o.alloc.asAllocRef())
+  _ = try (rowBuf.pushRepeated(0, @cast<usize>(w) + 64) |> Result.mapErr(noMemory))
+  _ = try (rowBuf16.pushRepeated(0, @cast<usize>(w) + 64) |> Result.mapErr(noMemory))
+
+  const d: UtVideoDecoder = {
+    .alloc = o.alloc,
+    .params = params,
+    .pool = FramePool.new(),
+    .llviddsp = losslessVideoDsp(),
+    .frameInfoSize = frameInfoSize,
+    .planes = planes,
+    .slices = slices,
+    .interlaced = interlaced,
+    .pro = pro,
+    .pack = pack,
+    .rowBuf = rowBuf,
+    .rowBuf16 = rowBuf16,
+  }
+  return AnyDecoder.new<UtVideoDecoder>(o.alloc, d)
+}
+
+impl UtVideoDecoder {
+  fn decodePlanePack(
+    self: &Self, dst: &mut [u8], base: usize, stride: usize, w: usize, h: usize,
+    src: &[u8], packed: &[PackSlice], control: &[PackSlice], cmask: usize,
+  ) -> Result<void, Error> {
+    var send: usize = 0
+    for (var sl: usize = 0; sl < self.slices; sl++) {
+      const sstart = send
+      send = (h * (sl + 1) / self.slices) & cmask
+      const csl = control[sl]
+      const psl = packed[sl]
+      var cBuf = try Buffer.zeroed(self.alloc, csl.size)
+      const cb = match cBuf.bytesMut() { .Some(b) => b, .None => { return .Err(.OutOfMemory) }, }
+      for (var i: usize = 0; i < csl.size; i++) cb[i] = src[csl.start + i]
+      var pBuf = try Buffer.zeroed(self.alloc, psl.size)
+      const pb = match pBuf.bytesMut() { .Some(b) => b, .None => { return .Err(.OutOfMemory) }, }
+      for (var i: usize = 0; i < psl.size; i++) pb[i] = src[psl.start + i]
+      var cbr = try BitReader<LittleEndian>.new(cBuf.padded())
+      var pbr = try BitReader<LittleEndian>.new(pBuf.padded())
+      const nBytes = (send - sstart) * stride
+      if (3 * ((nBytes + 7) / 8) > @cast<usize>(cbr.left() < 0 ? 0 : cbr.left())) return .Err(.InvalidData)
+      var pos: usize = base + sstart * stride
+      const endPos: usize = base + send * stride
+      while (pos < endPos) {
+        const b = cbr.read(3)
+        if (b == 0) {
+          for (var k: usize = 0; k < 8 && pos + k < endPos; k++) dst[pos + k] = 0
+        } else {
+          if (@cast<i32>((b + 1) * 8) > pbr.left()) return .Err(.InvalidData)
+          const sub: u32 = 0x80u32 >> (8 - (b + 1))
+          for (var k: usize = 0; k < 8 && pos + k < endPos; k++) {
+            const raw = pbr.read(b + 1)
+            const add = ((~raw) & sub) << (8 - b)
+            dst[pos + k] = @cast<u8>((raw - sub + add) & 0xFF)
+          }
+        }
+        pos += 8
+      }
+    }
+    return .Ok()
+  }
+
+  fn decodePlane8(
+    self: &mut Self, dst: &mut [u8], base: usize, stride: usize, w: usize, h: usize,
+    src: &[u8], usePred: bool, cmask: usize,
+  ) -> Result<void, Error> {
+    if (src.len < 256 + 4 * self.slices) return .Err(.InvalidData)
+    const built = try buildHuff(self.alloc, src[..256], 256)
+    const fsym = built.fsym
+    if (fsym >= 0) {
+      var send: usize = 0
+      for (var sl: usize = 0; sl < self.slices; sl++) {
+        const sstart = send
+        send = (h * (sl + 1) / self.slices) & cmask
+        var prev: u32 = 0x80
+        for (var j = sstart; j < send; j++) {
+          const row = base + j * stride
+          for (var i: usize = 0; i < w; i++) {
+            if (usePred) {
+              prev = (prev + @cast<u32>(fsym)) & 0xFF
+              dst[row + i] = @cast<u8>(prev)
+            } else {
+              dst[row + i] = @cast<u8>(fsym)
+            }
+          }
+        }
+      }
+      return .Ok()
+    }
+    const vlc = match &built.vlc { .Some(v) => v, .None => { return .Err(.InvalidData) }, }
+    var send: usize = 0
+    const offBase = 256 + self.slices * 4
+    for (var sl: usize = 0; sl < self.slices; sl++) {
+      const sstart = send
+      send = (h * (sl + 1) / self.slices) & cmask
+      const sdStart: usize = sl > 0 ? @cast<usize>(readU32Le(src, 256 + sl * 4 - 4)) : 0
+      const sdEnd: usize = @cast<usize>(readU32Le(src, 256 + sl * 4))
+      if (sdEnd <= sdStart || offBase + sdEnd > src.len) return .Err(.InvalidData)
+      const sdSize = sdEnd - sdStart
+      var swBuf = try Buffer.zeroed(self.alloc, (sdSize + 3) & ~3usize)
+      const sw = match swBuf.bytesMut() { .Some(b) => b, .None => { return .Err(.OutOfMemory) }, }
+      bswap32Buf(sw, src[offBase + sdStart..], (sdSize + 3) >> 2)
+      var br = try BitReader<BigEndian>.new(swBuf.padded())
+      var prev: i32 = 0x80
+      for (var j = sstart; j < send; j++) {
+        const row = base + j * stride
+        if (usePred) {
+          const rb = self.rowBuf.asMutSlice()
+          for (var i: usize = 0; i < w; i++) {
+            if (br.left() > 0) {
+              const s = br.readVlc(vlc.table(), VLC_BITS, 3)
+              rb[i] = @cast<u8>(s < 0 ? 0 : s)
+            } else {
+              rb[i] = 0
+            }
+          }
+          _ = self.llviddsp.addLeft(dst[row..row + w], rb[..w], prev)
+        } else {
+          for (var i: usize = 0; i < w; i++) {
+            if (br.left() > 0) {
+              const s = br.readVlc(vlc.table(), VLC_BITS, 3)
+              dst[row + i] = @cast<u8>(s < 0 ? 0 : s)
+            } else {
+              dst[row + i] = 0
+            }
+          }
+        }
+        if (w > 0) prev = @cast<i32>(dst[row + w - 1])
+      }
+    }
+    return .Ok()
+  }
+
+  fn decodePlane10(
+    self: &mut Self, dst: &mut [u8], base: usize, stride: usize, w: usize, h: usize,
+    src: &[u8], huff: &[u8], usePred: bool,
+  ) -> Result<void, Error> {
+    if (src.len < 4 * self.slices || huff.len < 1024) return .Err(.InvalidData)
+    const built = try buildHuff(self.alloc, huff[..1024], 1024)
+    const fsym = built.fsym
+    if (fsym >= 0) {
+      var send: usize = 0
+      for (var sl: usize = 0; sl < self.slices; sl++) {
+        const sstart = send
+        send = h * (sl + 1) / self.slices
+        var prev: u32 = 0x200
+        for (var j = sstart; j < send; j++) {
+          const row = base + j * stride
+          for (var i: usize = 0; i < w; i++) {
+            if (usePred) {
+              prev = (prev + @cast<u32>(fsym)) & 0x3FF
+              writeU16Le(dst, row + i * 2, @cast<u16>(prev))
+            } else {
+              writeU16Le(dst, row + i * 2, @cast<u16>(fsym))
+            }
+          }
+        }
+      }
+      return .Ok()
+    }
+    const vlc = match &built.vlc { .Some(v) => v, .None => { return .Err(.InvalidData) }, }
+    var send: usize = 0
+    const offBase = self.slices * 4
+    for (var sl: usize = 0; sl < self.slices; sl++) {
+      const sstart = send
+      send = h * (sl + 1) / self.slices
+      const sdStart: usize = sl > 0 ? @cast<usize>(readU32Le(src, sl * 4 - 4)) : 0
+      const sdEnd: usize = @cast<usize>(readU32Le(src, sl * 4))
+      if (sdEnd <= sdStart || offBase + sdEnd > src.len) return .Err(.InvalidData)
+      const sdSize = sdEnd - sdStart
+      var swBuf = try Buffer.zeroed(self.alloc, (sdSize + 3) & ~3usize)
+      const sw = match swBuf.bytesMut() { .Some(b) => b, .None => { return .Err(.OutOfMemory) }, }
+      bswap32Buf(sw, src[offBase + sdStart..], (sdSize + 3) >> 2)
+      var br = try BitReader<BigEndian>.new(swBuf.padded())
+      var prev: u32 = 0x200
+      for (var j = sstart; j < send; j++) {
+        const row = base + j * stride
+        if (usePred) {
+          const rb = self.rowBuf16.asMutSlice()
+          for (var i: usize = 0; i < w; i++) {
+            if (br.left() > 0) {
+              const s = br.readVlc(vlc.table(), VLC_BITS, 3)
+              rb[i] = @cast<u16>(s < 0 ? 0 : s)
+            } else {
+              rb[i] = 0
+            }
+          }
+          var sum = prev
+          for (var i: usize = 0; i < w; i++) {
+            sum = (sum + @cast<u32>(rb[i])) & 0x3FF
+            writeU16Le(dst, row + i * 2, @cast<u16>(sum))
+          }
+        } else {
+          for (var i: usize = 0; i < w; i++) {
+            if (br.left() > 0) {
+              const s = br.readVlc(vlc.table(), VLC_BITS, 3)
+              writeU16Le(dst, row + i * 2, @cast<u16>(s < 0 ? 0 : s))
+            } else {
+              writeU16Le(dst, row + i * 2, 0)
+            }
+          }
+        }
+        if (w > 0) prev = @cast<u32>(readU16Le(dst, row + (w - 1) * 2))
+      }
+    }
+    return .Ok()
+  }
+
+  fn restoreMedian(self: &Self, dst: &mut [u8], base: usize, stride: usize, w: usize, h: usize, rmode: usize) {
+    const cmask = ~rmode
+    var tmp = Vec<u8>.new(self.alloc.asAllocRef())
+    var top = Vec<u8>.new(self.alloc.asAllocRef())
+    for (var sl: usize = 0; sl < self.slices; sl++) {
+      const sStart = (sl * h / self.slices) & cmask
+      const sEnd = ((sl + 1) * h / self.slices) & cmask
+      if (sEnd <= sStart) continue
+      const sHeight = sEnd - sStart
+      var row = base + sStart * stride
+      dst[row] = @cast<u8>(dst[row] + 0x80)
+      tmp.clear()
+      _ = tmp.pushSlice(dst[row..row + w])
+      _ = self.llviddsp.addLeft(dst[row..row + w], tmp.asSlice(), 0)
+      if (sHeight <= 1) continue
+      row += stride
+      var cVal: i32 = dst[row - stride]
+      dst[row] = @cast<u8>(dst[row] + cVal)
+      var aVal: i32 = dst[row]
+      var bVal: i32 = aVal
+      for (var i: usize = 1; i < w; i++) {
+        bVal = dst[row - stride + i]
+        const pred = median3(aVal, bVal, (aVal + bVal - cVal) & 0xFF)
+        aVal = (pred + @cast<i32>(dst[row + i])) & 0xFF
+        dst[row + i] = @cast<u8>(aVal)
+        cVal = bVal
+      }
+      var state: MedianState = { .left = aVal, .leftTop = bVal }
+      for (var j: usize = 2; j < sHeight; j++) {
+        row += stride
+        top.clear()
+        _ = top.pushSlice(dst[row - stride..row - stride + w])
+        tmp.clear()
+        _ = tmp.pushSlice(dst[row..row + w])
+        self.llviddsp.addMedian(dst[row..row + w], top.asSlice(), tmp.asSlice(), &mut state)
+      }
+    }
+  }
+
+  fn restoreMedianIl(self: &Self, dst: &mut [u8], base: usize, stride: usize, w: usize, h: usize, rmode: usize) {
+    const cmask = ~(rmode != 0 ? 3usize : 1usize)
+    const stride2 = stride * 2
+    var tmp = Vec<u8>.new(self.alloc.asAllocRef())
+    var top = Vec<u8>.new(self.alloc.asAllocRef())
+    for (var sl: usize = 0; sl < self.slices; sl++) {
+      const sStart = (sl * h / self.slices) & cmask
+      const sEnd = ((sl + 1) * h / self.slices) & cmask
+      if (sEnd <= sStart) continue
+      const sHeight = (sEnd - sStart) >> 1
+      if (sHeight == 0) continue
+      var row = base + sStart * stride
+      dst[row] = @cast<u8>(dst[row] + 0x80)
+      tmp.clear()
+      _ = tmp.pushSlice(dst[row..row + w])
+      var aVal = self.llviddsp.addLeft(dst[row..row + w], tmp.asSlice(), 0)
+      tmp.clear()
+      _ = tmp.pushSlice(dst[row + stride..row + stride + w])
+      _ = self.llviddsp.addLeft(dst[row + stride..row + stride + w], tmp.asSlice(), aVal)
+      if (sHeight <= 1) continue
+      row += stride2
+      var cVal: i32 = dst[row - stride2]
+      dst[row] = @cast<u8>(dst[row] + cVal)
+      aVal = dst[row]
+      var bVal = aVal
+      for (var i: usize = 1; i < w; i++) {
+        bVal = dst[row - stride2 + i]
+        const pred = median3(aVal, bVal, (aVal + bVal - cVal) & 0xFF)
+        aVal = (pred + @cast<i32>(dst[row + i])) & 0xFF
+        dst[row + i] = @cast<u8>(aVal)
+        cVal = bVal
+      }
+      var state: MedianState = { .left = aVal, .leftTop = bVal }
+      top.clear()
+      _ = top.pushSlice(dst[row - stride..row - stride + w])
+      tmp.clear()
+      _ = tmp.pushSlice(dst[row + stride..row + stride + w])
+      self.llviddsp.addMedian(dst[row + stride..row + stride + w], top.asSlice(), tmp.asSlice(), &mut state)
+      for (var j: usize = 2; j < sHeight; j++) {
+        row += stride2
+        top.clear()
+        _ = top.pushSlice(dst[row - stride2..row - stride2 + w])
+        tmp.clear()
+        _ = tmp.pushSlice(dst[row..row + w])
+        self.llviddsp.addMedian(dst[row..row + w], top.asSlice(), tmp.asSlice(), &mut state)
+        top.clear()
+        _ = top.pushSlice(dst[row - stride..row - stride + w])
+        tmp.clear()
+        _ = tmp.pushSlice(dst[row + stride..row + stride + w])
+        self.llviddsp.addMedian(dst[row + stride..row + stride + w], top.asSlice(), tmp.asSlice(), &mut state)
+      }
+    }
+  }
+
+  fn restoreGradient(self: &Self, dst: &mut [u8], base: usize, stride: usize, w: usize, h: usize, rmode: usize) {
+    const cmask = ~rmode
+    var tmp = Vec<u8>.new(self.alloc.asAllocRef())
+    for (var sl: usize = 0; sl < self.slices; sl++) {
+      const sStart = (sl * h / self.slices) & cmask
+      const sEnd = ((sl + 1) * h / self.slices) & cmask
+      if (sEnd <= sStart) continue
+      const sHeight = sEnd - sStart
+      var row = base + sStart * stride
+      dst[row] = @cast<u8>(dst[row] + 0x80)
+      tmp.clear()
+      _ = tmp.pushSlice(dst[row..row + w])
+      _ = self.llviddsp.addLeft(dst[row..row + w], tmp.asSlice(), 0)
+      for (var j: usize = 1; j < sHeight; j++) {
+        row += stride
+        dst[row] = @cast<u8>(dst[row] + dst[row - stride])
+        for (var i: usize = 1; i < w; i++) {
+          const aVal: i32 = dst[row - stride + i]
+          const bVal: i32 = dst[row - stride + i - 1]
+          const cVal: i32 = dst[row + i - 1]
+          dst[row + i] = @cast<u8>((aVal - bVal + cVal + @cast<i32>(dst[row + i])) & 0xFF)
+        }
+      }
+    }
+  }
+
+  fn restoreGradientIl(self: &Self, dst: &mut [u8], base: usize, stride: usize, w: usize, h: usize, rmode: usize) {
+    const cmask = ~(rmode != 0 ? 3usize : 1usize)
+    const stride2 = stride * 2
+    var tmp = Vec<u8>.new(self.alloc.asAllocRef())
+    for (var sl: usize = 0; sl < self.slices; sl++) {
+      const sStart = (sl * h / self.slices) & cmask
+      const sEnd = ((sl + 1) * h / self.slices) & cmask
+      if (sEnd <= sStart) continue
+      const sHeight = (sEnd - sStart) >> 1
+      if (sHeight == 0) continue
+      var row = base + sStart * stride
+      dst[row] = @cast<u8>(dst[row] + 0x80)
+      tmp.clear()
+      _ = tmp.pushSlice(dst[row..row + w])
+      const a0 = self.llviddsp.addLeft(dst[row..row + w], tmp.asSlice(), 0)
+      tmp.clear()
+      _ = tmp.pushSlice(dst[row + stride..row + stride + w])
+      _ = self.llviddsp.addLeft(dst[row + stride..row + stride + w], tmp.asSlice(), a0)
+      for (var j: usize = 1; j < sHeight; j++) {
+        row += stride2
+        dst[row] = @cast<u8>(dst[row] + dst[row - stride2])
+        for (var i: usize = 1; i < w; i++) {
+          const aVal: i32 = dst[row - stride2 + i]
+          const bVal: i32 = dst[row - stride2 + i - 1]
+          const cVal: i32 = dst[row + i - 1]
+          dst[row + i] = @cast<u8>((aVal - bVal + cVal + @cast<i32>(dst[row + i])) & 0xFF)
+        }
+        const aF: i32 = dst[row - stride]
+        const bF: i32 = dst[row + w - 1 - stride2]
+        const cF: i32 = dst[row + w - 1]
+        dst[row + stride] = @cast<u8>((aF - bF + cF + @cast<i32>(dst[row + stride])) & 0xFF)
+        for (var i: usize = 1; i < w; i++) {
+          const aVal: i32 = dst[row - stride + i]
+          const bVal: i32 = dst[row - stride + i - 1]
+          const cVal: i32 = dst[row + stride + i - 1]
+          dst[row + stride + i] = @cast<u8>((aVal - bVal + cVal + @cast<i32>(dst[row + stride + i])) & 0xFF)
+        }
+      }
+    }
+  }
+}
+
+impl Decoder for UtVideoDecoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn flush(self: &mut Self) {}
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const src = data.bytes()
+    const fmt = self.params.pixelFormat
+    const w = @cast<usize>(self.params.width)
+    const h = @cast<usize>(self.params.height)
+
+    var pStarts: [5]usize = {}
+    var frameInfo: u32 = 0
+    var packed: [4]Vec<PackSlice> = {
+      Vec<PackSlice>.new(env.alloc.asAllocRef()), Vec<PackSlice>.new(env.alloc.asAllocRef()),
+      Vec<PackSlice>.new(env.alloc.asAllocRef()), Vec<PackSlice>.new(env.alloc.asAllocRef()),
+    }
+    var control: [4]Vec<PackSlice> = {
+      Vec<PackSlice>.new(env.alloc.asAllocRef()), Vec<PackSlice>.new(env.alloc.asAllocRef()),
+      Vec<PackSlice>.new(env.alloc.asAllocRef()), Vec<PackSlice>.new(env.alloc.asAllocRef()),
+    }
+
+    if (self.pack) {
+      frameInfo = UT_PRED_GRADIENT << 8
+      if (src.len < 8 || src[0] != 1) return .Err(.InvalidData)
+      const offset = @cast<usize>(readU32Le(src, 4))
+      if (src.len <= offset + 8) return .Err(.InvalidData)
+      var pb = offset + 8
+      if (pb + 4 > src.len) return .Err(.InvalidData)
+      const nbCbs = @cast<usize>(readU32Le(src, pb))
+      pb += 4
+      if (nbCbs > offset) return .Err(.InvalidData)
+      var pOff: usize = 8
+      var cOff: usize = 8 + (offset - nbCbs)
+      var pLeft: usize = offset - nbCbs
+      for (var i: usize = 0; i < self.planes; i++) {
+        for (var j: usize = 0; j < self.slices; j++) {
+          if (pb + 4 > src.len) return .Err(.InvalidData)
+          const sz = @cast<usize>(readU32Le(src, pb))
+          pb += 4
+          if (sz > pLeft) return .Err(.InvalidData)
+          _ = try (packed[i].push({ .start = pOff, .size = sz }) |> Result.mapErr(noMemory))
+          pOff += sz
+          pLeft -= sz
+        }
+      }
+      var cLeft: usize = src.len - cOff
+      for (var i: usize = 0; i < self.planes; i++) {
+        for (var j: usize = 0; j < self.slices; j++) {
+          if (pb + 4 > src.len) return .Err(.InvalidData)
+          const sz = @cast<usize>(readU32Le(src, pb))
+          pb += 4
+          if (sz > cLeft) return .Err(.InvalidData)
+          _ = try (control[i].push({ .start = cOff, .size = sz }) |> Result.mapErr(noMemory))
+          cOff += sz
+          cLeft -= sz
+        }
+      }
+    } else if (self.pro) {
+      if (src.len < self.frameInfoSize) return .Err(.InvalidData)
+      frameInfo = readU32Le(src, 0)
+      self.slices = @cast<usize>((frameInfo >> 16) & 0xFF) + 1
+      var pos = self.frameInfoSize
+      for (var i: usize = 0; i < self.planes; i++) {
+        pStarts[i] = pos
+        if (src.len - pos < 1024 + 4 * self.slices) return .Err(.InvalidData)
+        var sStart: usize = 0
+        var sEnd: usize = 0
+        for (var j: usize = 0; j < self.slices; j++) {
+          sEnd = @cast<usize>(readU32Le(src, pos + j * 4))
+          if (sEnd < sStart || src.len - (pos + 4 * self.slices) < sEnd + 1024) return .Err(.InvalidData)
+          sStart = sEnd
+        }
+        pos += 4 * self.slices + sEnd + 1024
+      }
+      pStarts[self.planes] = pos
+    } else {
+      var pos: usize = 0
+      for (var i: usize = 0; i < self.planes; i++) {
+        pStarts[i] = pos
+        if (src.len - pos < 256 + 4 * self.slices) return .Err(.InvalidData)
+        var sStart: usize = 0
+        var sEnd: usize = 0
+        for (var j: usize = 0; j < self.slices; j++) {
+          sEnd = @cast<usize>(readU32Le(src, pos + 256 + j * 4))
+          if (sEnd < sStart || src.len - (pos + 256 + 4 * self.slices) < sEnd) return .Err(.InvalidData)
+          sStart = sEnd
+        }
+        pos += 256 + 4 * self.slices + sEnd
+      }
+      pStarts[self.planes] = pos
+      if (src.len - pos < self.frameInfoSize) return .Err(.InvalidData)
+      frameInfo = readU32Le(src, pos)
+    }
+
+    const pred = (frameInfo >> 8) & 3
+    var vf = try self.pool.get(env.alloc, fmt, @cast<u32>(w), @cast<u32>(h))
+    try vf.show(@cast<u32>(w), @cast<u32>(h))
+    try setPictureProperties(&mut vf, env.alloc, &self.params, .Some(packet))
+    vf.isKey = true
+    vf.isLossless = true
+    vf.kind = .I
+    if (self.interlaced) vf.isInterlaced = true
+    const bytes = match vf.data.bytesMut() { .Some(b) => b, .None => { return .Err(.OutOfMemory) }, }
+
+    const is10 = self.pro
+    const isRgb = fmt == .Gbrp || fmt == .Gbrap || fmt == .Gbrp10le || fmt == .Gbrap10le
+    for (var pl: usize = 0; pl < self.planes; pl++) {
+      const hs: u32 = (fmt == .Yuv420p || fmt == .Yuv422p || fmt == .Yuv420p10le || fmt == .Yuv422p10le) && pl > 0 ? 1 : 0
+      const vs: u32 = (fmt == .Yuv420p || fmt == .Yuv420p10le) && pl > 0 ? 1 : 0
+      const pw = w >> hs
+      const ph = h >> vs
+      const base = vf.planes[pl].first
+      const stride = @cast<usize>(vf.planes[pl].stride)
+      const cmask = computeCmask(pl, self.interlaced, fmt)
+      if (self.pack) {
+        try self.decodePlanePack(bytes, base, stride, pw, ph, src, packed[pl].asSlice(), control[pl].asSlice(), cmask)
+      } else if (is10) {
+        const hStart = pStarts[pl + 1] - 1024
+        try self.decodePlane10(bytes, base, stride, pw, ph, src[pStarts[pl]..hStart], src[hStart..pStarts[pl + 1]], pred == UT_PRED_LEFT)
+      } else {
+        try self.decodePlane8(bytes, base, stride, pw, ph, src[pStarts[pl]..pStarts[pl + 1]], pred == UT_PRED_LEFT, cmask)
+      }
+      if (!is10) {
+        const rmode: usize = (fmt == .Yuv420p && pl == 0) ? 1 : 0
+        if (pred == UT_PRED_MEDIAN) {
+          if (!self.interlaced) self.restoreMedian(bytes, base, stride, pw, ph, rmode)
+          else self.restoreMedianIl(bytes, base, stride, pw, ph, rmode)
+        } else if (pred == UT_PRED_GRADIENT) {
+          if (!self.interlaced) self.restoreGradient(bytes, base, stride, pw, ph, rmode)
+          else self.restoreGradientIl(bytes, base, stride, pw, ph, rmode)
+        }
+      }
+    }
+
+    if (isRgb) {
+      const gBase = vf.planes[0].first
+      const bBase = vf.planes[1].first
+      const rBase = vf.planes[2].first
+      const gStr = @cast<usize>(vf.planes[0].stride)
+      const bStr = @cast<usize>(vf.planes[1].stride)
+      const rStr = @cast<usize>(vf.planes[2].stride)
+      if (is10) {
+        for (var j: usize = 0; j < h; j++) {
+          for (var i: usize = 0; i < w; i++) {
+            const g = @cast<u32>(readU16Le(bytes, gBase + j * gStr + i * 2))
+            const b = @cast<u32>(readU16Le(bytes, bBase + j * bStr + i * 2))
+            const r = @cast<u32>(readU16Le(bytes, rBase + j * rStr + i * 2))
+            writeU16Le(bytes, bBase + j * bStr + i * 2, @cast<u16>((b + g - 0x200) & 0x3FF))
+            writeU16Le(bytes, rBase + j * rStr + i * 2, @cast<u16>((r + g - 0x200) & 0x3FF))
+          }
+        }
+      } else {
+        for (var j: usize = 0; j < h; j++) {
+          for (var i: usize = 0; i < w; i++) {
+            const g = bytes[gBase + j * gStr + i]
+            const b = bytes[bBase + j * bStr + i]
+            const r = bytes[rBase + j * rStr + i]
+            bytes[bBase + j * bStr + i] = @cast<u8>(b + g - 0x80)
+            bytes[rBase + j * rStr + i] = @cast<u8>(r + g - 0x80)
+          }
+        }
+      }
+    }
+
+    try out.frame(.Video(vf))
+    return .Ok(src.len)
+  }
+}
+
+pub const UTVIDEO_DECODER: DecoderDesc = {
+  .name = "utvideo",
+  .codec = .Utvideo,
+  .license = 0,
+  .flags = DECODER_SETS_PROPERTIES,
+  .options = {},
+  .filters = "",
+  .open = openDecoder,
+}

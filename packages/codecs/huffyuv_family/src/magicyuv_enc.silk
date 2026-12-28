@@ -1,0 +1,512 @@
+/*
+ * MagicYUV encoder
+ * Copyright (c) 2017 Paul B Mahol
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/magicyuvenc.c (FFmpeg 9.1).
+import av_bits { BigEndian, BitWriter, quicksort }
+import av_core {
+  AnyEncoder, Buffer, CodecParams, ColorRange, Encoder, EncoderDesc, EncoderOpening, Env, Error, Frame,
+  noMemory, OptionDesc, Packet, PACKET_KEY, PacketSink, PixelFormat, pixelInfo, setOptions
+}
+import av_dsp { losslessVideoEncoderDsp, LosslessVideoEncoderDsp, MedianState }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+
+const MAGY_EXTRADATA_SIZE: usize = 32
+const PRED_LEFT: i32 = 1
+const PRED_GRADIENT: i32 = 2
+const PRED_MEDIAN: i32 = 3
+
+const MAGY_FORMATS: [7]PixelFormat = { .Gbrp, .Gbrap, .Yuv422p, .Yuv420p, .Yuv444p, .Yuva444p, .Gray }
+const RANGES: [1]ColorRange = { .Mpeg }
+
+struct MagyOptions {
+  pred: i32,
+}
+
+const MAGY_OPTIONS: [4]OptionDesc = {
+  {
+    .name = "pred", .help = "Prediction method", .kind = .Int, .usual = .Number(PRED_LEFT),
+    .min = @cast<f64>(PRED_LEFT), .max = @cast<f64>(PRED_MEDIAN), .unit = "pred",
+  },
+  { .name = "left", .kind = .Constant, .usual = .Number(PRED_LEFT), .unit = "pred" },
+  {
+    .name = "gradient", .kind = .Constant, .usual = .Number(PRED_GRADIENT), .unit = "pred"
+  },
+  { .name = "median", .kind = .Constant, .usual = .Number(PRED_MEDIAN), .unit = "pred" },
+}
+
+struct HuffEntry {
+  len: u8,
+  code: u32,
+}
+
+struct PTable {
+  value: i32,
+  prob: i64,
+}
+
+fn probLess(a: &PTable, b: &PTable) -> i32 {
+  return a.prob < b.prob ? -1 : a.prob > b.prob ? 1 : 0
+}
+
+fn writeU32Le(dst: &mut [u8], off: usize, v: u32) {
+  dst[off] = @cast<u8>(v & 0xFF)
+  dst[off + 1] = @cast<u8>((v >> 8) & 0xFF)
+  dst[off + 2] = @cast<u8>((v >> 16) & 0xFF)
+  dst[off + 3] = @cast<u8>((v >> 24) & 0xFF)
+}
+
+fn fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
+  return @cast<u32>(a) | (@cast<u32>(b) << 8) | (@cast<u32>(c) << 16) | (@cast<u32>(d) << 24)
+}
+
+struct PmState {
+  nTo: usize,
+  iIdx: usize,
+}
+
+fn pmStep(
+  probTable: &[256]PTable, nFrom: usize, iIn: usize,
+  fromIdx: &[i32], fromProb: &[i64], fromItems: &[i32],
+  toIdx: &mut [i32], toProb: &mut [i64], toItems: &mut [i32],
+) -> PmState {
+  var nTo: usize = 0
+  var j: usize = 0
+  var iIdx = iIn
+  toIdx[0] = 0
+  while (iIdx < 256 || j + 1 < nFrom) {
+    nTo++
+    toIdx[nTo] = toIdx[nTo - 1]
+    if (iIdx < 256 && (j + 1 >= nFrom || probTable[iIdx].prob < fromProb[j] + fromProb[j + 1])) {
+      const at = @cast<usize>(toIdx[nTo])
+      toItems[at] = probTable[iIdx].value
+      toIdx[nTo] = @cast<i32>(at + 1)
+      toProb[nTo - 1] = probTable[iIdx].prob
+      iIdx++
+    } else {
+      const startK = @cast<usize>(fromIdx[j])
+      const endK = @cast<usize>(fromIdx[j + 2])
+      for (var k = startK; k < endK; k++) {
+        const at = @cast<usize>(toIdx[nTo])
+        toItems[at] = fromItems[k]
+        toIdx[nTo] = @cast<i32>(at + 1)
+      }
+      toProb[nTo - 1] = fromProb[j] + fromProb[j + 1]
+      j += 2
+    }
+  }
+  return { .nTo = nTo, .iIdx = iIdx }
+}
+
+fn magyComputeBits(a: SyncAllocRef, probTable: &mut [256]PTable, out: &mut [256]HuffEntry, codesCount: &mut [33]u16) -> Result<void, Error> {
+  // Package-merger algorithm matching magy_huffman_compute_bits (max_length = 12).
+  var idxA = Vec<i32>.new(a.asAllocRef())
+  var idxB = Vec<i32>.new(a.asAllocRef())
+  var probA = Vec<i64>.new(a.asAllocRef())
+  var probB = Vec<i64>.new(a.asAllocRef())
+  var itemsA = Vec<i32>.new(a.asAllocRef())
+  var itemsB = Vec<i32>.new(a.asAllocRef())
+  _ = try (idxA.pushRepeated(0, 515) |> Result.mapErr(noMemory))
+  _ = try (idxB.pushRepeated(0, 515) |> Result.mapErr(noMemory))
+  _ = try (probA.pushRepeated(0, 514) |> Result.mapErr(noMemory))
+  _ = try (probB.pushRepeated(0, 514) |> Result.mapErr(noMemory))
+  _ = try (itemsA.pushRepeated(0, 257 * 16) |> Result.mapErr(noMemory))
+  _ = try (itemsB.pushRepeated(0, 257 * 16) |> Result.mapErr(noMemory))
+
+  quicksort<PTable>(probTable[..], probLess)
+
+  var nFrom: usize = 0
+  var useA = true
+  var iIdx: usize = 0
+  for (var times: usize = 0; times <= 12; times++) {
+    if (times < 12) iIdx = 0
+    const res = useA
+      ? pmStep(probTable, nFrom, iIdx, idxB.asSlice(), probB.asSlice(), itemsB.asSlice(), idxA.asMutSlice(), probA.asMutSlice(), itemsA.asMutSlice())
+    : pmStep(probTable, nFrom, iIdx, idxA.asSlice(), probA.asSlice(), itemsA.asSlice(), idxB.asMutSlice(), probB.asMutSlice(), itemsB.asMutSlice())
+    nFrom = res.nTo
+    iIdx = res.iIdx
+    useA = !useA
+  }
+  const finalIdx = useA ? idxB.asSlice() : idxA.asSlice()
+  const finalItems = useA ? itemsB.asSlice() : itemsA.asSlice()
+  var nbits: [257]u8 = {}
+  const minItems = nFrom < 255 ? nFrom : 255usize
+  const limit = @cast<usize>(finalIdx[minItems])
+  for (var k: usize = 0; k < limit; k++) {
+    nbits[@cast<usize>(finalItems[k])]++
+  }
+  for (var s: usize = 0; s < 256; s++) {
+    out[s].len = nbits[s]
+    codesCount[@cast<usize>(nbits[s])]++
+  }
+  return .Ok()
+}
+
+fn calculateCodes(he: &mut [256]HuffEntry, codesCount: &mut [33]u16) {
+  var nbCodes: u32 = 0
+  var i: usize = 32
+  while (i > 0) {
+    const curr: u32 = codesCount[i]
+    codesCount[i] = @cast<u16>(nbCodes / 2)
+    nbCodes = @cast<u32>(codesCount[i]) + curr
+    i--
+  }
+  for (var s: usize = 0; s < 256; s++) {
+    const l: usize = he[s].len
+    he[s].code = @cast<u32>(codesCount[l])
+    codesCount[l]++
+  }
+}
+
+fn predictPlane(dsp: &LosslessVideoEncoderDsp, pred: i32, src: &[u8], srcBase: usize, stride: usize, dst: &mut [u8], width: usize, height: usize) {
+  var prev: u8 = 0
+  for (var i: usize = 0; i < width; i++) {
+    const v = src[srcBase + i]
+    dst[i] = @cast<u8>(v - prev)
+    prev = v
+  }
+  if (pred == PRED_LEFT) {
+    for (var j: usize = 1; j < height; j++) {
+      const sOff = srcBase + j * stride
+      const dOff = j * width
+      var p = src[sOff - stride]
+      for (var i: usize = 0; i < width; i++) {
+        const v = src[sOff + i]
+        dst[dOff + i] = @cast<u8>(v - p)
+        p = v
+      }
+    }
+  } else if (pred == PRED_GRADIENT) {
+    for (var j: usize = 1; j < height; j++) {
+      const sOff = srcBase + j * stride
+      const dOff = j * width
+      const upOff = sOff - stride
+      dst[dOff] = @cast<u8>(src[sOff] - src[upOff])
+      for (var i: usize = 1; i < width; i++) {
+        const v: i32 = src[sOff + i]
+        const t: i32 = src[upOff + i]
+        const lt: i32 = src[upOff + i - 1]
+        const l: i32 = src[sOff + i - 1]
+        dst[dOff + i] = @cast<u8>((v - t - l + lt) & 0xFF)
+      }
+    }
+  } else {
+    for (var j: usize = 1; j < height; j++) {
+      const sOff = srcBase + j * stride
+      const dOff = j * width
+      const upOff = sOff - stride
+      const seed: i32 = src[upOff]
+      var state: MedianState = { .left = seed, .leftTop = seed }
+      dsp.subMedian(dst[dOff..dOff + width], src[upOff..upOff + width], src[sOff..sOff + width], &mut state)
+    }
+  }
+}
+
+owned struct MagicYuvEncoder {
+  alloc: SyncAllocRef,
+  params: CodecParams,
+  dsp: LosslessVideoEncoderDsp,
+  pred: i32,
+  planes: usize,
+  format: u8,
+  correlate: bool,
+  hShift: [4]u32,
+  vShift: [4]u32,
+  sliceHeight: usize,
+  nbSlices: usize,
+}
+
+fn openEncoder(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> {
+  const a = o.alloc
+  const fmt = o.params.pixelFormat
+  const w = @cast<usize>(o.params.width)
+  const h = @cast<usize>(o.params.height)
+  if (w == 0 || h == 0 || w > 32768 || h > 32768) return .Err(.InvalidArgument)
+  const info = match pixelInfo(fmt) { .Some(x) => x, .None => { return .Err(.InvalidArgument) }, }
+  var opts: MagyOptions = { .pred = PRED_LEFT }
+  try setOptions<MagyOptions>(a, &mut opts, MAGY_OPTIONS[..], o.options)
+
+  var fCode: u8 = 0
+  var tag: u32 = 0
+  var correlate = false
+  var hs: [4]u32 = {}
+  var vs: [4]u32 = {}
+  if (fmt == .Gbrp) {
+    tag = fourcc(77, 56, 82, 71)
+    correlate = true
+    fCode = 0x65
+  } else if (fmt == .Gbrap) {
+    tag = fourcc(77, 56, 82, 65)
+    correlate = true
+    fCode = 0x66
+  } else if (fmt == .Yuv420p) {
+    tag = fourcc(77, 56, 89, 48)
+    hs[1] = 1
+    hs[2] = 1
+    vs[1] = 1
+    vs[2] = 1
+    fCode = 0x69
+  } else if (fmt == .Yuv422p) {
+    tag = fourcc(77, 56, 89, 50)
+    hs[1] = 1
+    hs[2] = 1
+    fCode = 0x68
+  } else if (fmt == .Yuv444p) {
+    tag = fourcc(77, 56, 89, 52)
+    fCode = 0x67
+  } else if (fmt == .Yuva444p) {
+    tag = fourcc(77, 56, 89, 65)
+    fCode = 0x6A
+  } else if (fmt == .Gray) {
+    tag = fourcc(77, 56, 71, 48)
+    fCode = 0x6B
+  } else {
+    return .Err(.InvalidArgument)
+  }
+
+  const planes: usize = info.componentCount
+  var nbSlices: usize = o.settings.slices > 0 ? @cast<usize>(o.settings.slices) : 1
+  const maxByH = h >> vs[1]
+  if (nbSlices > maxByH) nbSlices = maxByH
+  if (nbSlices < 1) nbSlices = 1
+  const align = 1usize << vs[1]
+  const sliceHeight = (((h + nbSlices - 1) / nbSlices) + align - 1) & ~(align - 1)
+  nbSlices = (h + sliceHeight - 1) / sliceHeight
+  if (nbSlices > 256 / planes) nbSlices = 256 / planes
+
+  var params = o.params.share()
+  params.tag = tag
+  var extra = try Buffer.zeroed(a, MAGY_EXTRADATA_SIZE)
+  const ex = match extra.bytesMut() { .Some(b) => b, .None => { return .Err(.OutOfMemory) }, }
+  writeU32Le(ex, 0, fourcc(77, 65, 71, 89)) // "MAGY"
+  writeU32Le(ex, 4, 32)
+  ex[8] = 7
+  ex[9] = fCode
+  ex[10] = 12
+  ex[14] = 32
+  writeU32Le(ex, 16, @cast<u32>(w))
+  writeU32Le(ex, 20, @cast<u32>(h))
+  writeU32Le(ex, 24, @cast<u32>(w))
+  writeU32Le(ex, 28, @cast<u32>(h))
+  params.extradata = .Some(extra)
+
+  const e: MagicYuvEncoder = {
+    .alloc = a,
+    .params = params,
+    .dsp = losslessVideoEncoderDsp(),
+    .pred = opts.pred,
+    .planes = planes,
+    .format = fCode,
+    .correlate = correlate,
+    .hShift = hs,
+    .vShift = vs,
+    .sliceHeight = sliceHeight,
+    .nbSlices = nbSlices,
+  }
+  return AnyEncoder.new<MagicYuvEncoder>(a, e)
+}
+
+impl Encoder for MagicYuvEncoder {
+  fn params(self: &Self) -> &CodecParams { return &self.params }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> { return .Ok() }
+
+  fn encode(self: &mut Self, env: &Env, f: &Frame, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const vf = match f { .Video(v) => v, _ => { return .Err(.InvalidArgument) }, }
+    const w = @cast<usize>(vf.width)
+    const h = @cast<usize>(vf.height)
+    const bytes = vf.data.bytes()
+    const totalSlices = self.nbSlices * self.planes
+    var predBufs = Vec<Vec<u8>>.new(env.alloc.asAllocRef())
+    var sWidths = Vec<usize>.new(env.alloc.asAllocRef())
+    var sHeights = Vec<usize>.new(env.alloc.asAllocRef())
+    var counts: [4][256]i64 = {}
+
+    var decorB = Vec<u8>.new(env.alloc.asAllocRef())
+    var decorR = Vec<u8>.new(env.alloc.asAllocRef())
+    if (self.correlate) {
+      _ = try (decorB.pushRepeated(0, w * h) |> Result.mapErr(noMemory))
+      _ = try (decorR.pushRepeated(0, w * h) |> Result.mapErr(noMemory))
+      const gFirst = vf.planes[0].first
+      const gStr = @cast<usize>(vf.planes[0].stride)
+      const bFirst = vf.planes[1].first
+      const bStr = @cast<usize>(vf.planes[1].stride)
+      const rFirst = vf.planes[2].first
+      const rStr = @cast<usize>(vf.planes[2].stride)
+      for (var y: usize = 0; y < h; y++) {
+        const gRow = gFirst + y * gStr
+        const bRow = bFirst + y * bStr
+        const rRow = rFirst + y * rStr
+        for (var x: usize = 0; x < w; x++) {
+          const g = bytes[gRow + x]
+          decorB.asMutSlice()[y * w + x] = @cast<u8>(bytes[bRow + x] - g)
+          decorR.asMutSlice()[y * w + x] = @cast<u8>(bytes[rRow + x] - g)
+        }
+      }
+    }
+
+    for (var n: usize = 0; n < self.nbSlices; n++) {
+      const rem = h - n * self.sliceHeight
+      const shFull = self.sliceHeight < rem ? self.sliceHeight : rem
+      for (var pl: usize = 0; pl < self.planes; pl++) {
+        const sw = (w + ((1usize << self.hShift[pl]) - 1)) >> self.hShift[pl]
+        const sh = (shFull + ((1usize << self.vShift[pl]) - 1)) >> self.vShift[pl]
+        var pBuf = Vec<u8>.new(env.alloc.asAllocRef())
+        _ = try (pBuf.pushRepeated(0, sw * sh) |> Result.mapErr(noMemory))
+        if (self.correlate) {
+          if (pl == 0) {
+            predictPlane(&self.dsp, self.pred, decorB.asSlice(), n * self.sliceHeight * w, w, pBuf.asMutSlice(), sw, sh)
+          } else if (pl == 1) {
+            const pStr = @cast<usize>(vf.planes[0].stride)
+            predictPlane(&self.dsp, self.pred, bytes, vf.planes[0].first + n * self.sliceHeight * pStr, pStr, pBuf.asMutSlice(), sw, sh)
+          } else if (pl == 2) {
+            predictPlane(&self.dsp, self.pred, decorR.asSlice(), n * self.sliceHeight * w, w, pBuf.asMutSlice(), sw, sh)
+          } else {
+            const pStr = @cast<usize>(vf.planes[3].stride)
+            predictPlane(&self.dsp, self.pred, bytes, vf.planes[3].first + n * self.sliceHeight * pStr, pStr, pBuf.asMutSlice(), sw, sh)
+          }
+        } else {
+          const pStr = @cast<usize>(vf.planes[pl].stride)
+          const startRow = n * (self.sliceHeight >> self.vShift[pl])
+          predictPlane(&self.dsp, self.pred, bytes, vf.planes[pl].first + startRow * pStr, pStr, pBuf.asMutSlice(), sw, sh)
+        }
+        const ps = pBuf.asSlice()
+        for (var k: usize = 0; k < sw * sh; k++) counts[pl][@cast<usize>(ps[k])]++
+        _ = try (predBufs.push(pBuf) |> Result.mapErr(noMemory))
+        _ = try (sWidths.push(sw) |> Result.mapErr(noMemory))
+        _ = try (sHeights.push(sh) |> Result.mapErr(noMemory))
+      }
+    }
+
+    var he: [4][256]HuffEntry = {}
+    for (var pl: usize = 0; pl < self.planes; pl++) {
+      var probs: [256]PTable = {}
+      var codesCount: [33]u16 = {}
+      for (var s: usize = 0; s < 256; s++) {
+        probs[s] = { .value = @cast<i32>(s), .prob = 1 + counts[pl][s] }
+      }
+      try magyComputeBits(env.alloc, &mut probs, &mut he[pl], &mut codesCount)
+      calculateCodes(&mut he[pl], &mut codesCount)
+    }
+
+    const headerSize: usize = 32 + 5 * (totalSlices + 1) + 256 * self.planes
+    var pktSize = headerSize
+    var sSizes = Vec<usize>.new(env.alloc.asAllocRef())
+    var sPos = Vec<usize>.new(env.alloc.asAllocRef())
+    var sRaw = Vec<bool>.new(env.alloc.asAllocRef())
+    for (var n: usize = 0; n < self.nbSlices; n++) {
+      for (var pl: usize = 0; pl < self.planes; pl++) {
+        const idx = n * self.planes + pl
+        const ps = predBufs.asSlice()[idx].asSlice()
+        const sw = sWidths.asSlice()[idx]
+        const sh = sHeights.asSlice()[idx]
+        var bits: usize = 0
+        for (var k: usize = 0; k < sw * sh; k++) bits += @cast<usize>(he[pl][@cast<usize>(ps[k])].len)
+        var byteSz = (bits + 7) >> 3
+        const raw = byteSz >= sw * sh
+        if (raw) byteSz = sw * sh
+        const alignedSz = (byteSz + 2 + 3) & ~3usize
+        _ = try (sSizes.push(alignedSz) |> Result.mapErr(noMemory))
+        _ = try (sPos.push(pktSize) |> Result.mapErr(noMemory))
+        _ = try (sRaw.push(raw) |> Result.mapErr(noMemory))
+        pktSize += alignedSz
+      }
+    }
+
+    var buf = try Buffer.zeroed(env.alloc, pktSize)
+    const dst = match buf.bytesMut() { .Some(b) => b, .None => { return .Err(.OutOfMemory) }, }
+    writeU32Le(dst, 0, fourcc(77, 65, 71, 89))
+    writeU32Le(dst, 4, 32)
+    dst[8] = 7
+    dst[9] = self.format
+    dst[10] = 12
+    dst[14] = 32
+    writeU32Le(dst, 16, @cast<u32>(w))
+    writeU32Le(dst, 20, @cast<u32>(h))
+    writeU32Le(dst, 24, @cast<u32>(w))
+    writeU32Le(dst, 28, @cast<u32>(self.sliceHeight))
+    var wp: usize = 32
+    writeU32Le(dst, wp, @cast<u32>(headerSize - 32))
+    wp += 4
+    for (var pl: usize = 0; pl < self.planes; pl++) {
+      for (var n: usize = 0; n < self.nbSlices; n++) {
+        writeU32Le(dst, wp, @cast<u32>(sPos.asSlice()[n * self.planes + pl] - 32))
+        wp += 4
+      }
+    }
+    dst[wp] = @cast<u8>(self.planes)
+    wp++
+    for (var pl: usize = 0; pl < self.planes; pl++) {
+      for (var n: usize = 0; n < self.nbSlices; n++) {
+        dst[wp] = @cast<u8>(n * self.planes + pl)
+        wp++
+      }
+    }
+    for (var pl: usize = 0; pl < self.planes; pl++) {
+      for (var s: usize = 0; s < 256; s++) {
+        dst[wp] = he[pl][s].len
+        wp++
+      }
+    }
+
+    for (var n: usize = 0; n < self.nbSlices; n++) {
+      for (var pl: usize = 0; pl < self.planes; pl++) {
+        const idx = n * self.planes + pl
+        const ps = predBufs.asSlice()[idx].asSlice()
+        const sw = sWidths.asSlice()[idx]
+        const sh = sHeights.asSlice()[idx]
+        const pos = sPos.asSlice()[idx]
+        const sz = sSizes.asSlice()[idx]
+        if (sRaw.asSlice()[idx]) {
+          dst[pos] = 1
+          dst[pos + 1] = @cast<u8>(self.pred)
+          for (var k: usize = 0; k < sw * sh; k++) dst[pos + 2 + k] = ps[k]
+        } else {
+          var bw = BitWriter<BigEndian>.new(dst[pos..pos + sz])
+          bw.put(8, 0)
+          bw.put(8, @cast<u64>(self.pred))
+          for (var k: usize = 0; k < sw * sh; k++) {
+            const sym: usize = ps[k]
+            bw.put(he[pl][sym].len, he[pl][sym].code)
+          }
+          bw.flush()
+        }
+      }
+    }
+
+    var pkt = Packet.over(buf)
+    pkt.pts = vf.pts
+    pkt.dts = vf.pts
+    pkt.duration = vf.duration
+    pkt.flags = PACKET_KEY
+    return out.packet(pkt)
+  }
+}
+
+pub const MAGICYUV_ENCODER: EncoderDesc = {
+  .name = "magicyuv",
+  .codec = .Magicyuv,
+  .license = 0,
+  .flags = 0,
+  .options = MAGY_OPTIONS[..],
+  .pixelFormats = MAGY_FORMATS[..],
+  .ranges = RANGES[..],
+  .open = openEncoder,
+}

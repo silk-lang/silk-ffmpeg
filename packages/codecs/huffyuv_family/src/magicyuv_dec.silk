@@ -1,0 +1,478 @@
+/*
+ * MagicYUV decoder
+ * Copyright (c) 2016 Paul B Mahol
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/magicyuv.c (FFmpeg 9.1).
+import av_bits { BigEndian, BitReader, Column, Vlc }
+import av_core {
+  AnyDecoder, Buffer, CodecParams, ColorRange, ColorSpace, Decoder, DecoderDesc, DecoderOpening,
+  DECODER_SETS_PROPERTIES, Env, Error, FramePool, FrameSink, median3, noMemory, Packet, Padded,
+  PIXEL_RGB, PixelFormat, pixelInfo, setPictureProperties
+}
+import av_dsp { losslessVideoDsp, LosslessVideoDsp, MedianState }
+import huffyuv_common { readU16Le, writeU16Le }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+
+const VLC_BITS: u32 = 12
+const PRED_LEFT: u8 = 1
+const PRED_GRADIENT: u8 = 2
+const PRED_MEDIAN: u8 = 3
+
+struct MagySlice {
+  start: usize,
+  size: usize,
+}
+
+fn readU32Le(b: &[u8], off: usize) -> u32 {
+  return @cast<u32>(b[off]) | (@cast<u32>(b[off + 1]) << 8) | (@cast<u32>(b[off + 2]) << 16) | (@cast<u32>(b[off + 3]) << 24)
+}
+
+fn formatFromCode(code: u8) -> Option<PixelFormat> {
+  return match code {
+    0x65 => .Some(.Gbrp),
+    0x66 => .Some(.Gbrap),
+    0x67 => .Some(.Yuv444p),
+    0x68 => .Some(.Yuv422p),
+    0x69 => .Some(.Yuv420p),
+    0x6A => .Some(.Yuva444p),
+    0x6B => .Some(.Gray),
+    0x6C => .Some(.Yuv422p10le),
+    0x6D => .Some(.Gbrp10le),
+    0x6E => .Some(.Gbrap10le),
+    0x6F => .Some(.Gbrp12le),
+    0x70 => .Some(.Gbrap12le),
+    0x71 => .Some(.Gbrp14le),
+    0x72 => .Some(.Gbrap14le),
+    0x73 => .Some(.Gray10le),
+    0x76 => .Some(.Yuv444p10le),
+    0x7B => .Some(.Yuv420p10le),
+    _ => .None,
+  }
+}
+
+fn ceilShift(v: usize, sh: u32) -> usize {
+  return (v + ((1usize << sh) - 1)) >> sh
+}
+
+fn buildPlaneVlc(a: SyncAllocRef, lens: &[u8], codesPosIn: &[33]u32, nbElems: usize) -> Result<Vlc, Error> {
+  var codesPos = *codesPosIn
+  var i: usize = 31
+  while (i > 0) {
+    codesPos[i] += codesPos[i + 1]
+    i--
+  }
+  var sortedLen = Vec<u8>.new(a.asAllocRef())
+  var sortedSym = Vec<u16>.new(a.asAllocRef())
+  _ = try (sortedLen.pushRepeated(0, nbElems) |> Result.mapErr(noMemory))
+  _ = try (sortedSym.pushRepeated(0, nbElems) |> Result.mapErr(noMemory))
+  var j = nbElems
+  while (j > 0) {
+    j--
+    const l: usize = lens[j]
+    if (l > 32) return .Err(.InvalidData)
+    if (codesPos[l] == 0) return .Err(.InvalidData)
+    codesPos[l]--
+    const dst = @cast<usize>(codesPos[l])
+    if (dst >= nbElems) return .Err(.InvalidData)
+    sortedLen.asMutSlice()[dst] = @cast<u8>(l)
+    sortedSym.asMutSlice()[dst] = @cast<u16>(j)
+  }
+  const firstLen: u32 = sortedLen.asSlice()[0]
+  const bits = firstLen < VLC_BITS ? firstLen : VLC_BITS
+  if (bits == 0) return .Err(.InvalidData)
+  return Vlc.fromLengths(a, bits, Column.of(sortedLen.asSlice()), Column.of(sortedSym.asSlice()), 0, 0)
+}
+
+owned struct MagicYuvDecoder {
+  alloc: SyncAllocRef,
+  params: CodecParams,
+  pool: FramePool,
+  llviddsp: LosslessVideoDsp,
+}
+
+fn openDecoder(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  const d: MagicYuvDecoder = {
+    .alloc = o.alloc,
+    .params = o.params.share(),
+    .pool = FramePool.new(),
+    .llviddsp = losslessVideoDsp(),
+  }
+  return AnyDecoder.new<MagicYuvDecoder>(o.alloc, d)
+}
+
+fn magyMedianPred16(dst: &mut [u8], dstOff: usize, topOff: usize, w: usize, left: &mut i32, leftTop: &mut i32, mask: u32) {
+  var l = @cast<i32>(@cast<u32>(*left) & 0xFFFF)
+  var lt = @cast<i32>(@cast<u32>(*leftTop) & 0xFFFF)
+  for (var i: usize = 0; i < w; i++) {
+    const t = @cast<i32>(readU16Le(dst, topOff + i * 2))
+    const d = @cast<i32>(readU16Le(dst, dstOff + i * 2))
+    const m = median3(l, t, l + t - lt)
+    l = @cast<i32>(@cast<u32>(m + d) & mask)
+    lt = t
+    writeU16Le(dst, dstOff + i * 2, @cast<u16>(l))
+  }
+  *left = l
+  *leftTop = lt
+}
+
+impl Decoder for MagicYuvDecoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn flush(self: &mut Self) {}
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const src = data.bytes()
+    if (src.len < 36) return .Err(.InvalidData)
+    if (src[0] != 77 || src[1] != 65 || src[2] != 71 || src[3] != 89) return .Err(.InvalidData) // "MAGY"
+    const headerSize = @cast<usize>(readU32Le(src, 4))
+    if (headerSize < 32 || headerSize >= src.len) return .Err(.InvalidData)
+    const version = src[8]
+    if (version != 7) return .Err(.PatchWelcome)
+    const fmt = match formatFromCode(src[9]) { .Some(f) => f, .None => { return .Err(.PatchWelcome) }, }
+    const info = match pixelInfo(fmt) { .Some(x) => x, .None => { return .Err(.InvalidData) }, }
+    const isRgb = (info.flags & PIXEL_RGB) != 0
+    const hShift1: u32 = info.log2ChromaWidth
+    const vShift1: u32 = info.log2ChromaHeight
+    const bps: u32 = info.components[0].depth
+    const maxVal: usize = 1usize << bps
+    const mask: u32 = (1u32 << bps) - 1
+    const planes: usize = info.componentCount
+    const colorMatrix = src[11]
+    const hdrFlags = src[12]
+    const interlaced: usize = (hdrFlags & 2) != 0 ? 1 : 0
+    const w = @cast<usize>(readU32Le(src, 16))
+    const h = @cast<usize>(readU32Le(src, 20))
+    if (w == 0 || h == 0 || w > 32768 || h > 32768) return .Err(.InvalidData)
+    const sliceWidth = @cast<usize>(readU32Le(src, 24))
+    if (sliceWidth != w) return .Err(.PatchWelcome)
+    const sliceHeight = @cast<usize>(readU32Le(src, 28))
+    if (sliceHeight == 0 || sliceHeight > 0x7FFFFFFF - h) return .Err(.InvalidData)
+    if (vShift1 != 0 && (sliceHeight & ((1usize << vShift1) - 1)) != 0) return .Err(.InvalidData)
+    const nbSlices = (h + sliceHeight - 1) / sliceHeight
+    if (nbSlices > 0x7FFFFFFF / 20) return .Err(.InvalidData)
+    if ((sliceHeight >> vShift1) <= interlaced) return .Err(.InvalidData)
+    if (interlaced != 0) {
+      const rem = h % sliceHeight
+      if (rem != 0 && (rem >> vShift1) < 2) return .Err(.InvalidData)
+    }
+
+    var pos: usize = 36
+    if (src.len <= pos || src.len - pos <= nbSlices * planes * 5) return .Err(.InvalidData)
+    var slices: [4]Vec<MagySlice> = {
+      Vec<MagySlice>.new(env.alloc.asAllocRef()), Vec<MagySlice>.new(env.alloc.asAllocRef()),
+      Vec<MagySlice>.new(env.alloc.asAllocRef()), Vec<MagySlice>.new(env.alloc.asAllocRef()),
+    }
+    var firstOffset: usize = 0
+    for (var pl: usize = 0; pl < planes; pl++) {
+      var offset = @cast<usize>(readU32Le(src, pos))
+      pos += 4
+      if (offset >= src.len - headerSize) return .Err(.InvalidData)
+      if (pl == 0) firstOffset = offset
+      for (var j: usize = 0; j + 1 < nbSlices; j++) {
+        const nextOff = @cast<usize>(readU32Le(src, pos))
+        pos += 4
+        if (nextOff <= offset || nextOff >= src.len - headerSize) return .Err(.InvalidData)
+        const sSize = nextOff - offset
+        if (sSize < 2) return .Err(.InvalidData)
+        _ = try (slices[pl].push({ .start = offset + headerSize, .size = sSize }) |> Result.mapErr(noMemory))
+        offset = nextOff
+      }
+      const start = offset + headerSize
+      if (start >= src.len || src.len - start < 2) return .Err(.InvalidData)
+      _ = try (slices[pl].push({ .start = start, .size = src.len - start }) |> Result.mapErr(noMemory))
+    }
+    if (src[pos] != @cast<u8>(planes)) return .Err(.InvalidData)
+    pos += 1 + nbSlices * planes
+    if (headerSize + firstOffset < pos || headerSize + firstOffset - pos < 2) return .Err(.InvalidData)
+    const tableEnd = headerSize + firstOffset
+
+    var vlcs: [4]Option<Vlc> = { .None, .None, .None, .None }
+    var lenBuf = Vec<u8>.new(env.alloc.asAllocRef())
+    _ = try (lenBuf.pushRepeated(0, maxVal) |> Result.mapErr(noMemory))
+    var lenCounts: [33]u32 = {}
+    var tp = pos
+    var plIdx: usize = 0
+    var symIdx: usize = 0
+    while (tp < tableEnd) {
+      const b0 = src[tp]
+      tp++
+      const hasRun = (b0 & 0x80) != 0
+      const x: usize = b0 & 0x7F
+      var run: usize = 1
+      if (hasRun) {
+        if (tp >= tableEnd) break
+        run += @cast<usize>(src[tp])
+        tp++
+      }
+      const endSym = symIdx + run
+      if (endSym > maxVal || x == 0 || x > 32) return .Err(.InvalidData)
+      lenCounts[x] += @cast<u32>(run)
+      for (var k = symIdx; k < endSym; k++) lenBuf.asMutSlice()[k] = @cast<u8>(x)
+      symIdx = endSym
+      if (symIdx == maxVal) {
+        symIdx = 0
+        const v = try buildPlaneVlc(env.alloc, lenBuf.asSlice(), &lenCounts, maxVal)
+        vlcs[plIdx] = .Some(v)
+        plIdx++
+        if (plIdx == planes) break
+        lenCounts = {}
+      }
+    }
+    if (plIdx != planes) return .Err(.InvalidData)
+
+    self.params.pixelFormat = fmt
+    self.params.width = @cast<u32>(w)
+    self.params.height = @cast<u32>(h)
+    self.params.codedWidth = @cast<u32>(w)
+    self.params.codedHeight = @cast<u32>(h)
+    if (!isRgb) {
+      if (colorMatrix == 1) self.params.color.space = .Bt470bg
+      else if (colorMatrix == 2) self.params.color.space = .Bt709
+      self.params.color.range = (hdrFlags & 4) != 0 ? .Jpeg : .Mpeg
+    }
+
+    var vf = try self.pool.get(env.alloc, fmt, @cast<u32>(w), @cast<u32>(h))
+    try vf.show(@cast<u32>(w), @cast<u32>(h))
+    try setPictureProperties(&mut vf, env.alloc, &self.params, .Some(packet))
+    vf.isKey = true
+    vf.isLossless = true
+    vf.kind = .I
+    const bytes = match vf.data.bytesMut() { .Some(b) => b, .None => { return .Err(.OutOfMemory) }, }
+
+    for (var j: usize = 0; j < nbSlices; j++) {
+      for (var pl: usize = 0; pl < planes; pl++) {
+        // For GBR(A), MagicYUV stores B, G, R(, A) while GBR(A) frame planes are G, B, R(, A).
+        const dstPl: usize = isRgb ? (pl == 0 ? 1 : pl == 1 ? 0 : pl) : pl
+        const hs: u32 = (pl == 1 || pl == 2) ? hShift1 : 0
+        const vs: u32 = (pl == 1 || pl == 2) ? vShift1 : 0
+        const pw = ceilShift(w, hs)
+        const sRem = h - j * sliceHeight
+        const ph = ceilShift(sliceHeight < sRem ? sliceHeight : sRem, vs)
+        const sheight = ceilShift(sliceHeight, vs)
+        const stride = @cast<usize>(vf.planes[dstPl].stride)
+        const base = vf.planes[dstPl].first + j * sheight * stride
+        const fakeStride = stride * (1 + interlaced)
+        const sl = slices[pl].asSlice()[j]
+        const sData = src[sl.start..sl.start + sl.size]
+        const sFlags = sData[0]
+        const pred = sData[1]
+
+        if (bps == 8) {
+          if ((sFlags & 1) != 0) {
+            if (sl.size - 2 < pw * ph) return .Err(.InvalidData)
+            var sp: usize = 2
+            for (var k: usize = 0; k < ph; k++) {
+              for (var x: usize = 0; x < pw; x++) bytes[base + k * stride + x] = sData[sp + x]
+              sp += pw
+            }
+          } else {
+            var sBuf = try Buffer.zeroed(env.alloc, sl.size - 2)
+            const sb = match sBuf.bytesMut() { .Some(b) => b, .None => { return .Err(.OutOfMemory) }, }
+            for (var idx: usize = 0; idx < sb.len; idx++) sb[idx] = sData[2 + idx]
+            var br = try BitReader<BigEndian>.new(sBuf.padded())
+            const vlc = match &vlcs[pl] { .Some(v) => v, .None => { return .Err(.InvalidData) }, }
+            for (var k: usize = 0; k < ph; k++) {
+              for (var x: usize = 0; x < pw; x++) {
+                if (br.left() > 0) {
+                  const sym = br.readVlc(vlc.table(), vlc.bits(), 3)
+                  bytes[base + k * stride + x] = @cast<u8>(sym < 0 ? 0 : sym)
+                } else {
+                  bytes[base + k * stride + x] = 0
+                }
+              }
+            }
+          }
+          if (pred == PRED_LEFT) {
+            var tmp = Vec<u8>.new(env.alloc.asAllocRef())
+            for (var k: usize = 0; k < ph; k++) {
+              const row = base + k * stride
+              const init: i32 = k > interlaced ? @cast<i32>(bytes[row - fakeStride]) : 0
+              tmp.clear()
+              _ = tmp.pushSlice(bytes[row..row + pw])
+              _ = self.llviddsp.addLeft(bytes[row..row + pw], tmp.asSlice(), init)
+            }
+          } else if (pred == PRED_GRADIENT) {
+            var tmp = Vec<u8>.new(env.alloc.asAllocRef())
+            for (var k: usize = 0; k < ph && k <= interlaced; k++) {
+              const row = base + k * stride
+              tmp.clear()
+              _ = tmp.pushSlice(bytes[row..row + pw])
+              _ = self.llviddsp.addLeft(bytes[row..row + pw], tmp.asSlice(), 0)
+            }
+            for (var k: usize = 1 + interlaced; k < ph; k++) {
+              const row = base + k * stride
+              const up = row - fakeStride
+              var left: i32 = @cast<i32>(bytes[up]) + @cast<i32>(bytes[row])
+              bytes[row] = @cast<u8>(left & 0xFF)
+              for (var x: usize = 1; x < pw; x++) {
+                left = left + @cast<i32>(bytes[up + x]) - @cast<i32>(bytes[up + x - 1]) + @cast<i32>(bytes[row + x])
+                bytes[row + x] = @cast<u8>(left & 0xFF)
+              }
+            }
+          } else if (pred == PRED_MEDIAN) {
+            var tmp = Vec<u8>.new(env.alloc.asAllocRef())
+            for (var k: usize = 0; k < ph && k <= interlaced; k++) {
+              const row = base + k * stride
+              tmp.clear()
+              _ = tmp.pushSlice(bytes[row..row + pw])
+              _ = self.llviddsp.addLeft(bytes[row..row + pw], tmp.asSlice(), 0)
+            }
+            if (1 + interlaced < ph) {
+              var state: MedianState = {
+                .left = bytes[base + (1 + interlaced) * stride], .leftTop = bytes[base + (1 + interlaced) * stride]
+              }
+              for (var k: usize = 1 + interlaced; k < ph; k++) {
+                const row = base + k * stride
+                const up = row - fakeStride
+                var topBuf = Vec<u8>.new(env.alloc.asAllocRef())
+                _ = topBuf.pushSlice(bytes[up..up + pw])
+                tmp.clear()
+                _ = tmp.pushSlice(bytes[row..row + pw])
+                self.llviddsp.addMedian(bytes[row..row + pw], topBuf.asSlice(), tmp.asSlice(), &mut state)
+                const v0: i32 = bytes[row]
+                state = { .left = v0, .leftTop = v0 }
+              }
+            }
+          }
+        } else {
+          // 10/12/14-bit MagicYUV
+          var sBuf = try Buffer.zeroed(env.alloc, sl.size)
+          const sb = match sBuf.bytesMut() { .Some(b) => b, .None => { return .Err(.OutOfMemory) }, }
+          for (var idx: usize = 0; idx < sb.len; idx++) sb[idx] = sData[idx]
+          var br = try BitReader<BigEndian>.new(sBuf.padded())
+          const f2 = @cast<u8>(br.read(8))
+          const p2 = @cast<u8>(br.read(8))
+          if ((f2 & 1) != 0) {
+            if (@cast<usize>(br.left()) < @cast<usize>(bps) * pw * ph) return .Err(.InvalidData)
+            for (var k: usize = 0; k < ph; k++) {
+              for (var x: usize = 0; x < pw; x++) writeU16Le(bytes, base + k * stride + x * 2, @cast<u16>(br.read(bps)))
+            }
+          } else {
+            const vlc = match &vlcs[pl] { .Some(v) => v, .None => { return .Err(.InvalidData) }, }
+            for (var k: usize = 0; k < ph; k++) {
+              for (var x: usize = 0; x < pw; x++) {
+                if (br.left() > 0) {
+                  const sym = br.readVlc(vlc.table(), vlc.bits(), 3)
+                  writeU16Le(bytes, base + k * stride + x * 2, @cast<u16>(sym < 0 ? 0 : sym))
+                } else {
+                  writeU16Le(bytes, base + k * stride + x * 2, 0)
+                }
+              }
+            }
+          }
+          if (p2 == PRED_LEFT) {
+            for (var k: usize = 0; k < ph; k++) {
+              const row = base + k * stride
+              var sum: u32 = k > interlaced ? @cast<u32>(readU16Le(bytes, row - fakeStride)) : 0
+              for (var x: usize = 0; x < pw; x++) {
+                sum = (sum + @cast<u32>(readU16Le(bytes, row + x * 2))) & mask
+                writeU16Le(bytes, row + x * 2, @cast<u16>(sum))
+              }
+            }
+          } else if (p2 == PRED_GRADIENT) {
+            for (var k: usize = 0; k < ph && k <= interlaced; k++) {
+              const row = base + k * stride
+              var sum: u32 = 0
+              for (var x: usize = 0; x < pw; x++) {
+                sum = (sum + @cast<u32>(readU16Le(bytes, row + x * 2))) & mask
+                writeU16Le(bytes, row + x * 2, @cast<u16>(sum))
+              }
+            }
+            for (var k: usize = 1 + interlaced; k < ph; k++) {
+              const row = base + k * stride
+              const up = row - fakeStride
+              var left: i32 = @cast<i32>(readU16Le(bytes, up)) + @cast<i32>(readU16Le(bytes, row))
+              writeU16Le(bytes, row, @cast<u16>(@cast<u32>(left) & mask))
+              for (var x: usize = 1; x < pw; x++) {
+                const top = @cast<i32>(readU16Le(bytes, up + x * 2))
+                const lt = @cast<i32>(readU16Le(bytes, up + (x - 1) * 2))
+                left = left + top - lt + @cast<i32>(readU16Le(bytes, row + x * 2))
+                writeU16Le(bytes, row + x * 2, @cast<u16>(@cast<u32>(left) & mask))
+              }
+            }
+          } else if (p2 == PRED_MEDIAN) {
+            for (var k: usize = 0; k < ph && k <= interlaced; k++) {
+              const row = base + k * stride
+              var sum: u32 = 0
+              for (var x: usize = 0; x < pw; x++) {
+                sum = (sum + @cast<u32>(readU16Le(bytes, row + x * 2))) & mask
+                writeU16Le(bytes, row + x * 2, @cast<u16>(sum))
+              }
+            }
+            if (1 + interlaced < ph) {
+              var l: i32 = readU16Le(bytes, base + (1 + interlaced) * stride)
+              var lt = l
+              for (var k: usize = 1 + interlaced; k < ph; k++) {
+                const row = base + k * stride
+                magyMedianPred16(bytes, row, row - fakeStride, pw, &mut l, &mut lt, mask)
+                l = readU16Le(bytes, row)
+                lt = l
+              }
+            }
+          }
+        }
+      }
+
+      if (isRgb) {
+        const sRem = h - j * sliceHeight
+        const sh = sliceHeight < sRem ? sliceHeight : sRem
+        const gBase = vf.planes[0].first + j * sliceHeight * @cast<usize>(vf.planes[0].stride)
+        const bBase = vf.planes[1].first + j * sliceHeight * @cast<usize>(vf.planes[1].stride)
+        const rBase = vf.planes[2].first + j * sliceHeight * @cast<usize>(vf.planes[2].stride)
+        const gStr = @cast<usize>(vf.planes[0].stride)
+        const bStr = @cast<usize>(vf.planes[1].stride)
+        const rStr = @cast<usize>(vf.planes[2].stride)
+        if (bps == 8) {
+          for (var k: usize = 0; k < sh; k++) {
+            for (var x: usize = 0; x < w; x++) {
+              const g = bytes[gBase + k * gStr + x]
+              bytes[bBase + k * bStr + x] = @cast<u8>(bytes[bBase + k * bStr + x] + g)
+              bytes[rBase + k * rStr + x] = @cast<u8>(bytes[rBase + k * rStr + x] + g)
+            }
+          }
+        } else {
+          for (var k: usize = 0; k < sh; k++) {
+            for (var x: usize = 0; x < w; x++) {
+              const g = @cast<u32>(readU16Le(bytes, gBase + k * gStr + x * 2))
+              const b = (@cast<u32>(readU16Le(bytes, bBase + k * bStr + x * 2)) + g) & mask
+              const r = (@cast<u32>(readU16Le(bytes, rBase + k * rStr + x * 2)) + g) & mask
+              writeU16Le(bytes, bBase + k * bStr + x * 2, @cast<u16>(b))
+              writeU16Le(bytes, rBase + k * rStr + x * 2, @cast<u16>(r))
+            }
+          }
+        }
+      }
+    }
+
+    try out.frame(.Video(vf))
+    return .Ok(src.len)
+  }
+}
+
+pub const MAGICYUV_DECODER: DecoderDesc = {
+  .name = "magicyuv",
+  .codec = .Magicyuv,
+  .license = 0,
+  .flags = DECODER_SETS_PROPERTIES,
+  .options = {},
+  .filters = "",
+  .open = openDecoder,
+}
