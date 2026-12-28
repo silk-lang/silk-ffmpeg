@@ -1,0 +1,389 @@
+/*
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/apv_decode.c, apv_decode.h, apv_dsp.c, and apv_entropy.c (FFmpeg 9.1).
+//! APV (`apv`) decoder reusing `av_cbs_other.ApvBitstream`.
+import av_cbs { Coded }
+import av_cbs_other {
+  APV_METADATA_CLL, APV_METADATA_MDCV, APV_PBU_METADATA, APV_PBU_PRIMARY_FRAME, ApvBitstream, ApvFrame, ApvMetadataUnit, ApvUnit
+}
+import av_core {
+  AnyDecoder, Buffer, DecoderDesc, ChromaLocation, CodecId, ColorPrimaries, ColorSpace, ColorTransfer, CodecParams, ContentLight, Decoder, DecoderOpening, Env, Error, Frame,
+  FrameSink, MasteringDisplay, Packet, Padded, PixelFormat, pixelInfo, VideoFrame
+}
+import std.mem.allocator { SyncAllocRef }
+
+const CODECS: [1]CodecId = { .Apv }
+
+const APV_MIN_TRANS_COEFF: i32 = -32768
+const APV_MAX_TRANS_COEFF: i32 = 32767
+const APV_LEVEL_SCALE: [6]i32 = { 40, 45, 51, 57, 64, 71 }
+
+const APV_ZIGZAG: [64]usize = {
+  0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+  12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+  35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+  58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+}
+
+const APV_TRANS_MATRIX: [8][8]i32 = {
+  { 64, 64, 64, 64, 64, 64, 64, 64 },
+  { 89, 75, 50, 18, -18, -50, -75, -89 },
+  { 84, 35, -35, -84, -84, -35, 35, 84 },
+  { 75, -18, -89, -50, 50, 89, 18, -75 },
+  { 64, -64, -64, 64, 64, -64, -64, 64 },
+  { 50, -89, 18, 75, -75, -18, 89, -50 },
+  { 35, -84, 84, -35, -35, 84, -84, 35 },
+  { 18, -50, 75, -89, 89, -75, 50, -18 },
+}
+
+fn apvPixFmt(chromaIdc: u8, bitDepth: i32) -> PixelFormat {
+  if (bitDepth < 10 || bitDepth > 16 || (bitDepth & 1) != 0) return .None
+  const c = @cast<usize>(chromaIdc)
+  const b = @cast<usize>((bitDepth - 10) >> 1)
+  if (c == 0) {
+    const t: [4]PixelFormat = { .Gray10le, .Gray12le, .Gray14le, .Gray16le }
+    return t[b]
+  }
+  if (c == 2) {
+    const t: [4]PixelFormat = { .Yuv422p10le, .Yuv422p12le, .Yuv422p14le, .Yuv422p16le }
+    return t[b]
+  }
+  if (c == 3) {
+    const t: [4]PixelFormat = { .Yuv444p10le, .Yuv444p12le, .Yuv444p14le, .Yuv444p16le }
+    return t[b]
+  }
+  if (c == 4) {
+    const t: [4]PixelFormat = { .Yuva444p10le, .Yuva444p12le, .None, .Yuva444p16le }
+    return t[b]
+  }
+  return .None
+}
+
+fn clipI32(v: i32, lo: i32, hi: i32) -> i32 { return v < lo ? lo : (v > hi ? hi : v) }
+fn minI32(a: i32, b: i32) -> i32 { return a < b ? a : b }
+
+struct Bits<'a> { data: &'a [u8], pos: usize, end: usize }
+impl<'a> Bits<'a> {
+  fn new(data: &'a [u8]) -> Self { return { data, 0, data.len * 8 } }
+  fn left(self: &Self) -> usize { return self.end - self.pos }
+  fn position(self: &Self) -> usize { return self.pos }
+  fn bit(self: &mut Self) -> u32 {
+    const b = (self.data[self.pos >> 3] >> @cast<u32>(7 - (self.pos & 7))) & 1
+    self.pos++
+    return @cast<u32>(b)
+  }
+  fn bits(self: &mut Self, n: u32) -> u32 {
+    var v: u32 = 0
+    for (var i: u32 = 0; i < n; i++) v = (v << 1) | self.bit()
+    return v
+  }
+}
+
+struct ApvEntropy { prevDc: i32, prevKDc: u32, prevKLevel: u32 }
+
+/// Exact bit-by-bit APV VLC matching `apv_entropy.c` (single + multi-symbol LUTs).
+fn readVlc(br: &mut Bits, k: u32) -> Result<u32, Error> {
+  if (br.left() < 1) return .Err(.InvalidData)
+  const b0 = br.bit()
+  if (b0 != 0) {
+    if (br.left() < @cast<usize>(k)) return .Err(.InvalidData)
+    return .Ok(k > 0 ? br.bits(k) : 0)
+  }
+  if (br.left() < 1) return .Err(.InvalidData)
+  const b1 = br.bit()
+  if (b1 == 0) {
+    if (br.left() < @cast<usize>(k)) return .Err(.InvalidData)
+    const rem = k > 0 ? br.bits(k) : 0
+    return .Ok((1u32 << k) + rem)
+  }
+  var lz: u32 = 0
+  while (true) {
+    if (br.left() < 1 || lz >= 16) return .Err(.InvalidData)
+    if (br.bit() != 0) break
+    lz++
+  }
+  const remBits = lz + k
+  if (br.left() < @cast<usize>(remBits)) return .Err(.InvalidData)
+  const rem = remBits > 0 ? br.bits(remBits) : 0
+  return .Ok((2u32 << k) + ((1u32 << lz) - 1) * (1u32 << k) + rem)
+}
+
+fn decodeBlock(br: &mut Bits, st: &mut ApvEntropy, coeff: &mut [64]i16) -> Result<void, Error> {
+  for (var i: usize = 0; i < 64; i++) coeff[i] = 0
+  const dcAbsU = try readVlc(br, st.prevKDc)
+  var dcCoeff = st.prevDc
+  if (dcAbsU != 0) {
+    if (br.left() < 1) return .Err(.InvalidData)
+    const sign = br.bit()
+    const d = @cast<i32>(dcAbsU)
+    dcCoeff = sign != 0 ? st.prevDc - d : st.prevDc + d
+  }
+  if (dcCoeff < APV_MIN_TRANS_COEFF || dcCoeff > APV_MAX_TRANS_COEFF) return .Err(.InvalidData)
+  coeff[0] = @cast<i16>(dcCoeff)
+  st.prevDc = dcCoeff
+  st.prevKDc = @cast<u32>(minI32(@cast<i32>(dcAbsU >> 1), 5))
+
+  var scanPos: usize = 1
+  var kRun: u32 = 0
+  var kLevel: u32 = st.prevKLevel
+  var firstAc = true
+  while (scanPos < 64) {
+    const run = @cast<usize>(try readVlc(br, kRun))
+    scanPos += run
+    if (scanPos >= 64) break
+    kRun = @cast<u32>(minI32(@cast<i32>(run >> 2), 2))
+
+    const lvAbsU = (try readVlc(br, kLevel)) + 1
+    if (br.left() < 1) return .Err(.InvalidData)
+    const sign = br.bit()
+    const lv = sign != 0 ? -@cast<i32>(lvAbsU) : @cast<i32>(lvAbsU)
+    if (lv < APV_MIN_TRANS_COEFF || lv > APV_MAX_TRANS_COEFF) return .Err(.InvalidData)
+    coeff[APV_ZIGZAG[scanPos]] = @cast<i16>(lv)
+    scanPos++
+    kLevel = @cast<u32>(minI32(@cast<i32>(lvAbsU >> 2), 4))
+    if (firstAc) {
+      st.prevKLevel = kLevel
+      firstAc = false
+    }
+  }
+  if (scanPos > 64) return .Err(.InvalidData)
+  return .Ok()
+}
+
+fn transquantBlock(out: &mut VideoFrame, comp: u32, fx: usize, fy: usize, coeff: &[64]i16, qmat: &[64]i32, bitDepth: i32, qpShift: u32) {
+  var scaled: [8][8]i32 = {}
+  const bdShift1 = @cast<u32>(bitDepth + 3 - 5)
+  const add1 = 1i32 << (bdShift1 - 1)
+  for (var y: usize = 0; y < 8; y++) {
+    for (var x: usize = 0; x < 8; x++) {
+      const c = (@cast<i32>(coeff[y * 8 + x]) * qmat[y * 8 + x] * (1i32 << qpShift) + add1) >> bdShift1
+      scaled[y][x] = clipI32(c, APV_MIN_TRANS_COEFF, APV_MAX_TRANS_COEFF)
+    }
+  }
+  var tmp: [8][8]i32 = {}
+  for (var x: usize = 0; x < 8; x++) {
+    for (var i: usize = 0; i < 8; i++) {
+      var sum: i32 = 0
+      for (var j: usize = 0; j < 8; j++) sum += APV_TRANS_MATRIX[j][i] * scaled[j][x]
+      tmp[i][x] = (sum + 64) >> 7
+    }
+  }
+  var pl = match out.planeMut<u8>(comp) { .Some(p) => p, .None => { return }, }
+  const bdShift2 = @cast<u32>(20 - bitDepth)
+  const add2 = 1i32 << (bdShift2 - 1)
+  const mid = 1i32 << @cast<u32>(bitDepth - 1)
+  const maxV = (1i32 << @cast<u32>(bitDepth)) - 1
+  for (var y: usize = 0; y < 8; y++) {
+    const row = pl.row(fy + y)
+    for (var i: usize = 0; i < 8; i++) {
+      var sum: i32 = 0
+      for (var j: usize = 0; j < 8; j++) sum += APV_TRANS_MATRIX[j][i] * tmp[y][j]
+      const smp = clipI32(((sum + add2) >> bdShift2) + mid, 0, maxV)
+      const o = (fx + i) * 2
+      row[o] = @cast<u8>(smp & 0xFF)
+      row[o + 1] = @cast<u8>(smp >> 8)
+    }
+  }
+}
+
+fn attachMetadata(a: SyncAllocRef, frame: &mut VideoFrame, md: &ApvMetadataUnit) -> Result<void, Error> {
+  const sl = md.payloads.asSlice()
+  for (var i: usize = 0; i < sl.len; i++) {
+    const pl = &sl[i]
+    if (pl.payloadType == APV_METADATA_MDCV) {
+      var m: MasteringDisplay = {}
+      for (var j: usize = 0; j < 3; j++) {
+        m.primaries[j * 2] = { @cast<i32>(pl.primaryX[j]), 65536 }
+        m.primaries[j * 2 + 1] = { @cast<i32>(pl.primaryY[j]), 65536 }
+      }
+      m.white[0] = { @cast<i32>(pl.whiteX), 65536 }
+      m.white[1] = { @cast<i32>(pl.whiteY), 65536 }
+      m.maxLuminance = { @cast<i32>(pl.maxLum), 256 }
+      m.minLuminance = { @cast<i32>(pl.minLum), 16384 }
+      m.hasPrimaries = true
+      m.hasLuminance = true
+      const w = m.toBytes()
+      _ = try frame.side.setBytes(a, .MasteringDisplayMetadata, w.asBytes())
+    } else if (pl.payloadType == APV_METADATA_CLL) {
+      const cl: ContentLight = { @cast<u32>(pl.maxCll), @cast<u32>(pl.maxFall) }
+      const w = cl.toBytes()
+      _ = try frame.side.setBytes(a, .ContentLightLevel, w.asBytes())
+    }
+  }
+  return .Ok()
+}
+
+owned struct ApvDecoder {
+  params: CodecParams,
+}
+
+fn open(c: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  return AnyDecoder.new<ApvDecoder>(c.alloc, { .params = c.params.share() })
+}
+
+impl Decoder for ApvDecoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    if (data.len() == 0) return .Ok(0)
+    var cbs = try ApvBitstream.new(env.alloc)
+    try cbs.split(env.alloc, &packet.data, false)
+    const nUnits = cbs.fragment.units.len()
+    for (var i: usize = 0; i < nUnits; i++) {
+      const kind = cbs.fragment.units.at(i).kind
+      if (kind == APV_PBU_PRIMARY_FRAME || kind == APV_PBU_METADATA) {
+        try cbs.readUnit(env.alloc, i)
+      }
+    }
+
+    var mdOpt: Option<usize> = .None
+    for (var i: usize = 0; i < nUnits; i++) {
+      const u = cbs.fragment.units.at(i)
+      const cIdx = match u.content { .Some(v) => v, .None => { continue }, }
+      if (u.kind == APV_PBU_METADATA) {
+        mdOpt = .Some(cIdx)
+        continue
+      }
+      if (u.kind != APV_PBU_PRIMARY_FRAME) continue
+      const f = match cbs.contents.at(cIdx) { .Frame(fr) => fr, _ => { continue }, }
+      const bitDepth = @cast<i32>(f.info.bitDepthMinus8) + 8
+      if (bitDepth < 10 || bitDepth > 16 || (bitDepth & 1) != 0) return .Err(.PatchWelcome)
+      const fmt = apvPixFmt(f.info.chromaFormatIdc, bitDepth)
+      if (fmt == .None) return .Err(.PatchWelcome)
+      const w = f.info.frameWidth
+      const h = f.info.frameHeight
+      const codedW = (w + 15) & ~15u32
+      const codedH = (h + 15) & ~15u32
+      const info = match pixelInfo(fmt) { .Some(v) => v, .None => { return .Err(.InvalidData) }, }
+      self.params.profile = .Some(@cast<i32>(f.info.profileIdc))
+      self.params.level = .Some(@cast<i32>(f.info.levelIdc))
+      self.params.width = w
+      self.params.height = h
+      self.params.codedWidth = codedW
+      self.params.codedHeight = codedH
+      self.params.pixelFormat = fmt
+      self.params.sampleAspect = .Some({ 1, 1 })
+      self.params.color = {
+        .range = f.fullRangeFlag != 0 ? .Jpeg : .Mpeg,
+        .primaries = Type.enumFrom<ColorPrimaries>(@cast<u16>(f.colorPrimaries)) |> Option.unwrapOr(.Unspecified),
+        .transfer = Type.enumFrom<ColorTransfer>(@cast<u16>(f.transferCharacteristics)) |> Option.unwrapOr(.Unspecified),
+        .space = Type.enumFrom<ColorSpace>(@cast<u16>(f.matrixCoefficients)) |> Option.unwrapOr(.Unspecified),
+        .location = .Topleft,
+        .alpha = .Unspecified,
+      }
+
+      var frame = try VideoFrame.new(env.alloc, fmt, codedW, codedH)
+      frame.crop = { .left = 0, .top = 0, .right = codedW - w, .bottom = codedH - h }
+      frame.color = self.params.color
+      frame.sampleAspect = { 1, 1 }
+      frame.isKey = true
+      frame.kind = .I
+      frame.pts = packet.pts
+      frame.dts = packet.dts
+      frame.duration = packet.duration
+      frame.position = packet.position
+      frame.packetSize = .Some(@cast<u32>(data.len()))
+      if let .Some(mi) = mdOpt {
+        if let .Metadata(md) = cbs.contents.at(mi) {
+          try attachMetadata(env.alloc, &mut frame, md)
+        }
+      }
+
+      const mbW = @cast<usize>((w + 15) >> 4)
+      const mbH = @cast<usize>((h + 15) >> 4)
+      const twMbs = @cast<usize>(f.tileWidthInMbs)
+      const thMbs = @cast<usize>(f.tileHeightInMbs)
+      if (twMbs == 0 || thMbs == 0) return .Err(.InvalidData)
+      var cols: [21]usize = {}
+      var rows: [21]usize = {}
+      var nCols: usize = 0
+      var m: usize = 0
+      while (m < mbW && nCols < 20) {
+        cols[nCols] = m * 16
+        m += twMbs
+        nCols++
+      }
+      cols[nCols] = mbW * 16
+      var nRows: usize = 0
+      m = 0
+      while (m < mbH && nRows < 20) {
+        rows[nRows] = m * 16
+        m += thMbs
+        nRows++
+      }
+      rows[nRows] = mbH * 16
+      const numTiles = nCols * nRows
+      if (f.tiles.len() < numTiles) return .Err(.InvalidData)
+      const nbComp = @cast<usize>(info.componentCount)
+      for (var ti: usize = 0; ti < numTiles; ti++) {
+        const tile = f.tiles.at(ti)
+        const ty = ti / nCols
+        const tx = ti % nCols
+        const sx = cols[tx]
+        const sy = rows[ty]
+        const tw = cols[tx + 1] - sx
+        const th = rows[ty + 1] - sy
+        const tMbW = tw / 16
+        const tMbH = th / 16
+        for (var ci: usize = 0; ci < nbComp; ci++) {
+          const subW = ci == 0 ? 0u32 : info.log2ChromaWidth
+          const subH = ci == 0 ? 0u32 : info.log2ChromaHeight
+          const blkMbW = 2usize >> subW
+          const blkMbH = 2usize >> subH
+          const td = tile.data[ci].asSlice()
+          if (td.len == 0) return .Err(.InvalidData)
+          var br = Bits.new(td)
+          var st: ApvEntropy = { 0, 5, 0 }
+          const qp = @cast<i32>(tile.header.tileQp[ci])
+          const lvScale = APV_LEVEL_SCALE[@cast<usize>(qp % 6)]
+          const qpShift = @cast<u32>(qp / 6)
+          var qmat: [64]i32 = {}
+          for (var y: usize = 0; y < 8; y++) {
+            for (var x: usize = 0; x < 8; x++) {
+              qmat[y * 8 + x] = lvScale * @cast<i32>(f.qMatrix[ci][x][y])
+            }
+          }
+          var coeff: [64]i16 = {}
+          for (var mby: usize = 0; mby < tMbH; mby++) {
+            for (var mbx: usize = 0; mbx < tMbW; mbx++) {
+              for (var by: usize = 0; by < blkMbH; by++) {
+                for (var bx: usize = 0; bx < blkMbW; bx++) {
+                  const fy = (sy + 16 * mby + 8 * by) >> subH
+                  const fx = (sx + 16 * mbx + 8 * bx) >> subW
+                  try decodeBlock(&mut br, &mut st, &mut coeff)
+                  transquantBlock(&mut frame, @cast<u32>(ci), fx, fy, &coeff, &qmat, bitDepth, qpShift)
+                }
+              }
+            }
+          }
+        }
+      }
+      try out.frame(.Video(frame))
+      return .Ok(data.len())
+    }
+    return .Ok(data.len())
+  }
+
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn flush(self: &mut Self) {}
+}
+
+pub const APV_DECODER: DecoderDesc = {
+  .name = "apv", .codec = .Apv, .license = 0, .flags = 0, .options = {}, .filters = "", .open = open,
+}
