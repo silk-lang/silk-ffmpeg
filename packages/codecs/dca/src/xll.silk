@@ -1,0 +1,1135 @@
+/*
+ * Copyright (C) 2016 foo86
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/dca_xll.h and dca_xll.c (FFmpeg 9.1).
+//! DTS-HD Master Audio lossless (XLL) decoder.
+import av_bits { BigEndian, BitReader }
+import av_core {
+  AudioFrame, ChannelLayout, clipI16, CodecParams, Env, Error, FrameSink, noMemory, Padded, Packet, SampleFormat, setSoundProperties
+}
+import common {
+  checkCrc, clip23, DCA_DMIX_TYPE_COUNT, DCA_DMIX_TYPE_LoRo, DCA_DMIX_TYPE_LtRt, DCA_PACKET_CORE, DCA_PACKET_RECOVERY, DCA_SPEAKER_COUNT,
+  DCA_SPEAKER_L, DCA_SPEAKER_LAYOUT_5POINT0, DCA_SPEAKER_LAYOUT_5POINT1, DCA_SPEAKER_LAYOUT_STEREO, DCA_SPEAKER_Ls, DCA_SPEAKER_Lss,
+  DCA_SPEAKER_MASK_C, DCA_SPEAKER_MASK_Ls, DCA_SPEAKER_MASK_Lss, DCA_SPEAKER_MASK_Rs, DCA_SPEAKER_MASK_Rss, DCA_SPEAKER_R, DCA_SPEAKER_Rs,
+  DCA_SPEAKER_Rss, DCA_SYNCWORD_XLL, DCA_SYNCWORD_XLL_X, DCA_SYNCWORD_XLL_X_IMAX, FF_DCA_DMIXTABLE_OFFSET, FF_DCA_DMIXTABLE_SIZE, FF_DCA_INV_DMIXTABLE_SIZE,
+  hasStereo, mul15, mul16, mul22, mul23, norm16, popcount32, PROFILE_DTS_HD_MA, PROFILE_DTS_HD_MA_X, PROFILE_DTS_HD_MA_X_IMAX, seekBits
+}
+import core { DcaCoreDecoder, setChannelLayout }
+import data { DMIX_PRIMARY_NCH, DMIXTABLE, INV_DMIXTABLE, SAMPLING_FREQS, XLL_BAND_COEFF, XLL_REFL_COEFF }
+import dsp { decor, dmixScale, dmixSub }
+import exss { ExssAsset }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+
+const DCA_XLL_CHSETS_MAX: usize = 3
+const DCA_XLL_CHANNELS_MAX: usize = 8
+const DCA_XLL_BANDS_MAX: usize = 2
+const DCA_XLL_ADAPT_PRED_ORDER_MAX: usize = 16
+const DCA_XLL_DECI_HISTORY_MAX: usize = 8
+const DCA_XLL_DMIX_SCALES_MAX: usize = (DCA_XLL_CHSETS_MAX - 1) * DCA_XLL_CHANNELS_MAX
+const DCA_XLL_DMIX_COEFFS_MAX: usize = DCA_XLL_DMIX_SCALES_MAX * DCA_XLL_CHANNELS_MAX
+const DCA_XLL_PBR_BUFFER_MAX: usize = 240 << 10
+const DCA_REPR_TYPE_LtRt: i32 = 2
+const DCA_REPR_TYPE_LhRh: i32 = 3
+
+fn ceilLog2(x: u32) -> u32 {
+  if (x <= 1) return 0
+  return 32 - @cast<u32>(@clz(x - 1))
+}
+
+fn getLinear(gb: &mut BitReader<BigEndian>, n: u32) -> i32 {
+  const v = gb.readLong(n)
+  return @cast<i32>((v >> 1) ^ (0u32 - (v & 1)))
+}
+
+fn getRiceUn(gb: &mut BitReader<BigEndian>, k: u32) -> u32 {
+  const left = gb.left()
+  if (left <= 0) return 0
+  const v = gb.readUnary(1, @cast<u32>(left))
+  const lo = k == 0 ? 0u32 : gb.readLong(k)
+  return (v << k) | lo
+}
+
+fn getRice(gb: &mut BitReader<BigEndian>, k: u32) -> i32 {
+  const v = getRiceUn(gb, k)
+  return @cast<i32>((v >> 1) ^ (0u32 - (v & 1)))
+}
+
+fn getLinearArray(gb: &mut BitReader<BigEndian>, dst: &mut [i32], size: usize, n: u32) {
+  if (n == 0) {
+    for (var i: usize = 0; i < size; i++) dst[i] = 0
+  } else {
+    for (var i: usize = 0; i < size; i++) dst[i] = getLinear(gb, n)
+  }
+}
+
+fn getRiceArray(gb: &mut BitReader<BigEndian>, dst: &mut [i32], size: usize, k: u32) -> Result<void, Error> {
+  for (var i: usize = 0; i < size; i++) {
+    if (gb.left() <= @cast<i32>(k)) return .Err(.InvalidData)
+    dst[i] = getRice(gb, k)
+  }
+  return .Ok()
+}
+
+fn filter0(dst: &mut [i32], src: &[i32], coeff: i32, len: usize) {
+  for (var i: usize = 0; i < len; i++) dst[i] = dst[i] - mul22(src[i], coeff)
+}
+fn filter1(dst: &mut [i32], src: &[i32], coeff: i32, len: usize) {
+  for (var i: usize = 0; i < len; i++) dst[i] = dst[i] - mul23(src[i], coeff)
+}
+
+fn assembleFreqBands(dst: &mut [i32], b0Buf: &mut [i32], b0Base: usize, b1Buf: &mut [i32], b1Base: usize, len: usize) {
+  filter0(b0Buf[b0Base..b0Base + len], b1Buf[b1Base..b1Base + len], XLL_BAND_COEFF[0], len)
+  filter0(b1Buf[b1Base..b1Base + len], b0Buf[b0Base..b0Base + len], XLL_BAND_COEFF[1], len)
+  filter0(b0Buf[b0Base..b0Base + len], b1Buf[b1Base..b1Base + len], XLL_BAND_COEFF[2], len)
+  filter0(b1Buf[b1Base..b1Base + len], b0Buf[b0Base..b0Base + len], XLL_BAND_COEFF[3], len)
+  for (var i: usize = 0; i < 8; i++) {
+    const o0 = b0Base - i
+    filter1(b0Buf[o0..o0 + len], b1Buf[b1Base..b1Base + len], XLL_BAND_COEFF[i + 4], len)
+    filter1(b1Buf[b1Base..b1Base + len], b0Buf[o0..o0 + len], XLL_BAND_COEFF[i + 12], len)
+    filter1(b0Buf[o0..o0 + len], b1Buf[b1Base..b1Base + len], XLL_BAND_COEFF[i + 4], len)
+  }
+  const s0 = b0Base - 7
+  for (var i: usize = 0; i < len; i++) {
+    dst[2 * i] = b1Buf[b1Base + i]
+    dst[2 * i + 1] = b0Buf[s0 + i]
+  }
+}
+
+[[zeroable]]
+pub struct XllBand {
+  pub decorEnabled: i32,
+  pub origOrder: [DCA_XLL_CHANNELS_MAX]usize,
+  pub decorCoeff: [DCA_XLL_CHANNELS_MAX / 2]i32,
+  pub adaptPredOrder: [DCA_XLL_CHANNELS_MAX]usize,
+  pub highestPredOrder: usize,
+  pub fixedPredOrder: [DCA_XLL_CHANNELS_MAX]usize,
+  pub adaptReflCoeff: [DCA_XLL_CHANNELS_MAX][DCA_XLL_ADAPT_PRED_ORDER_MAX]i32,
+  pub dmixEmbedded: i32,
+  pub lsbSectionSize: i32,
+  pub nscalablelsbs: [DCA_XLL_CHANNELS_MAX]u32,
+  pub bitWidthAdjust: [DCA_XLL_CHANNELS_MAX]u32,
+  pub msbOff: [DCA_XLL_CHANNELS_MAX]usize,
+  pub lsbOff: [DCA_XLL_CHANNELS_MAX]usize,
+  pub hasLsb: [DCA_XLL_CHANNELS_MAX]bool,
+}
+
+owned struct XllChSet {
+  pub nchannels: usize,
+  pub residualEncode: u32,
+  pub pcmBitRes: i32,
+  pub storageBitRes: i32,
+  pub freq: u32,
+  pub primaryChset: bool,
+  pub dmixCoeffsPresent: bool,
+  pub dmixEmbedded: bool,
+  pub dmixType: i32,
+  pub hierChset: bool,
+  pub hierOfs: usize,
+  pub dmixCoeff: [DCA_XLL_DMIX_COEFFS_MAX]i32,
+  pub dmixScale: [DCA_XLL_DMIX_SCALES_MAX]i32,
+  pub dmixScaleInv: [DCA_XLL_DMIX_SCALES_MAX]i32,
+  pub chMask: u32,
+  pub chRemap: [DCA_XLL_CHANNELS_MAX]u32,
+  pub nfreqbands: usize,
+  pub nabits: u32,
+  bands: [DCA_XLL_BANDS_MAX]XllBand,
+  pub segCommon: bool,
+  pub riceCodeFlag: [DCA_XLL_CHANNELS_MAX]bool,
+  pub bitallocHybridLinear: [DCA_XLL_CHANNELS_MAX]u32,
+  pub bitallocPartA: [DCA_XLL_CHANNELS_MAX]u32,
+  pub bitallocPartB: [DCA_XLL_CHANNELS_MAX]u32,
+  pub nsamplesPartA: [DCA_XLL_CHANNELS_MAX]usize,
+  pub deciHistory: [DCA_XLL_CHANNELS_MAX][DCA_XLL_DECI_HISTORY_MAX]i32,
+  pub msbBuf: Vec<i32>,
+  pub lsbBuf: Vec<i32>,
+  pub asmBuf: Vec<i32>,
+  pub msbStride: usize,
+  pub asmOff: [DCA_XLL_CHANNELS_MAX]usize,
+}
+
+impl XllChSet {
+  fn new(a: SyncAllocRef) -> Self {
+    return {
+      .nchannels = 0, .residualEncode = 0, .pcmBitRes = 0, .storageBitRes = 0, .freq = 0,
+      .primaryChset = false, .dmixCoeffsPresent = false, .dmixEmbedded = false, .dmixType = 0,
+      .hierChset = false, .hierOfs = 0, .dmixCoeff = {}, .dmixScale = {}, .dmixScaleInv = {},
+      .chMask = 0, .chRemap = {}, .nfreqbands = 0, .nabits = 0, .bands = {},
+      .segCommon = false, .riceCodeFlag = {}, .bitallocHybridLinear = {}, .bitallocPartA = {},
+      .bitallocPartB = {}, .nsamplesPartA = {}, .deciHistory = {},
+      .msbBuf = Vec<i32>.new(a.asAllocRef()), .lsbBuf = Vec<i32>.new(a.asAllocRef()),
+      .asmBuf = Vec<i32>.new(a.asAllocRef()), .msbStride = 0, .asmOff = {},
+    }
+  }
+}
+
+pub struct OutputLoc { pub chsetIdx: usize, pub bufKind: u8, pub offset: usize } // bufKind: 0=msb, 1=asm, 2=none
+pub owned struct DcaXllDecoder {
+  pub alloc: SyncAllocRef,
+  pub frameSize: usize,
+  pub nchsets: usize,
+  pub nframesegs: usize,
+  pub nsegsamplesLog2: u32,
+  pub nsegsamples: usize,
+  pub nframesamplesLog2: u32,
+  pub nframesamples: usize,
+  pub segSizeNbits: u32,
+  pub bandCrcPresent: u32,
+  pub scalableLsbs: bool,
+  pub chMaskNbits: u32,
+  pub fixedLsbWidth: u32,
+  chset: [DCA_XLL_CHSETS_MAX]XllChSet,
+  pub navi: Vec<i32>,
+  pub nfreqbands: usize,
+  pub nchannels: usize,
+  pub nreschsets: usize,
+  pub nactivechsets: usize,
+  pub hdStreamId: i32,
+  pub pbrBuf: Vec<u8>,
+  pub pbrLength: usize,
+  pub pbrDelay: i32,
+  pub xSyncwordPresent: bool,
+  pub xImaxSyncwordPresent: bool,
+  pub outputMask: u32,
+  pub outputLoc: [DCA_SPEAKER_COUNT]OutputLoc,
+}
+
+fn coreMapSpkr(core: &DcaCoreDecoder, spkr: u32) -> i32 {
+  if ((core.chMask & (1u32 << spkr)) != 0) return @cast<i32>(spkr)
+  if (spkr == DCA_SPEAKER_Lss && (core.chMask & DCA_SPEAKER_MASK_Ls) != 0) return @cast<i32>(DCA_SPEAKER_Ls)
+  if (spkr == DCA_SPEAKER_Rss && (core.chMask & DCA_SPEAKER_MASK_Rs) != 0) return @cast<i32>(DCA_SPEAKER_Rs)
+  return -1
+}
+
+impl DcaXllDecoder {
+  pub fn ch0Freq(self: &Self) -> u32 { return self.chset[0].freq }
+  pub fn new(a: SyncAllocRef) -> Self {
+    return {
+      .alloc = a, .frameSize = 0, .nchsets = 0, .nframesegs = 0, .nsegsamplesLog2 = 0, .nsegsamples = 0,
+      .nframesamplesLog2 = 0, .nframesamples = 0, .segSizeNbits = 0, .bandCrcPresent = 0, .scalableLsbs = false,
+      .chMaskNbits = 0, .fixedLsbWidth = 0,
+      .chset = { XllChSet.new(a), XllChSet.new(a), XllChSet.new(a) },
+      .navi = Vec<i32>.new(a.asAllocRef()),
+      .nfreqbands = 0, .nchannels = 0, .nreschsets = 0, .nactivechsets = 0, .hdStreamId = 0,
+      .pbrBuf = Vec<u8>.new(a.asAllocRef()), .pbrLength = 0, .pbrDelay = 0,
+      .xSyncwordPresent = false, .xImaxSyncwordPresent = false, .outputMask = 0, .outputLoc = {},
+    }
+  }
+
+  fn clearPbr(self: &mut Self) {
+    self.pbrLength = 0
+    self.pbrDelay = 0
+  }
+
+  pub fn flush(self: &mut Self) { self.clearPbr() }
+
+  fn parseDmixCoeffs(gb: &mut BitReader<BigEndian>, c: &mut XllChSet) -> Result<void, Error> {
+    const m: usize = c.primaryChset ? @cast<usize>(DMIX_PRIMARY_NCH[@cast<usize>(c.dmixType)]) : c.hierOfs
+    var cIdx: usize = 0
+    for (var i: usize = 0; i < m; i++) {
+      var scaleInv: i32 = 0
+      if (!c.primaryChset) {
+        const code = @cast<i32>(gb.read(9))
+        const sign = (code >> 8) - 1
+        const idx = @cast<i32>(code & 0xFF) - @cast<i32>(FF_DCA_DMIXTABLE_OFFSET)
+        if (idx < 0 || @cast<usize>(idx) >= FF_DCA_INV_DMIXTABLE_SIZE) return .Err(.InvalidData)
+        const scale = @cast<i32>(DMIXTABLE[@cast<usize>(idx) + FF_DCA_DMIXTABLE_OFFSET])
+        scaleInv = @cast<i32>(INV_DMIXTABLE[@cast<usize>(idx)])
+        c.dmixScale[i] = (scale ^ sign) - sign
+        c.dmixScaleInv[i] = (scaleInv ^ sign) - sign
+      }
+      for (var j: usize = 0; j < c.nchannels; j++) {
+        const code = @cast<i32>(gb.read(9))
+        const sign = (code >> 8) - 1
+        const idx = @cast<usize>(code & 0xFF)
+        if (idx >= FF_DCA_DMIXTABLE_SIZE) return .Err(.InvalidData)
+        var coeff = @cast<i32>(DMIXTABLE[idx])
+        if (!c.primaryChset) coeff = mul16(scaleInv, coeff)
+        c.dmixCoeff[cIdx] = (coeff ^ sign) - sign
+        cIdx++
+      }
+    }
+    return .Ok()
+  }
+
+  fn parseChsHeader(self: &mut Self, gb: &mut BitReader<BigEndian>, bytes: &[u8], idx: usize, asset: &ExssAsset, doCrc: bool) -> Result<void, Error> {
+    const headerPos = @cast<i32>(gb.position())
+    const headerSize = @cast<i32>(gb.read(10) + 1)
+    if (!checkCrc(bytes, @cast<i32>(gb.size()), headerPos, headerPos + headerSize * 8, doCrc)) return .Err(.InvalidData)
+    const pFreq = self.chset[0].freq
+    const pNfb = self.chset[0].nfreqbands
+    const pPcm = self.chset[0].pcmBitRes
+    const pStor = self.chset[0].storageBitRes
+    const nchsets = self.nchsets
+    const chMaskNbits = self.chMaskNbits
+    const frameSize = self.frameSize
+    const nsegsamples = self.nsegsamples
+    const segSizeNbits = self.segSizeNbits
+    const bandCrcPresent = self.bandCrcPresent
+    const scalableLsbs = self.scalableLsbs
+    const c = &mut self.chset[idx]
+    c.nchannels = @cast<usize>(gb.read(4) + 1)
+    if (c.nchannels > DCA_XLL_CHANNELS_MAX) return .Err(.PatchWelcome)
+    c.residualEncode = gb.read(@cast<u32>(c.nchannels))
+    c.pcmBitRes = @cast<i32>(gb.read(5) + 1)
+    c.storageBitRes = @cast<i32>(gb.read(5) + 1)
+    if (c.storageBitRes != 16 && c.storageBitRes != 20 && c.storageBitRes != 24) return .Err(.PatchWelcome)
+    if (c.pcmBitRes > c.storageBitRes) return .Err(.InvalidData)
+    c.freq = SAMPLING_FREQS[@cast<usize>(gb.read(4))]
+    if (c.freq > 192000) return .Err(.PatchWelcome)
+    if (gb.read(2) != 0) return .Err(.PatchWelcome)
+    if (gb.read(2) != 0) return .Err(.PatchWelcome)
+    if (asset.oneToOneMapChToSpkr != 0) {
+      c.primaryChset = gb.readBit() != 0
+      if (c.primaryChset != (idx == 0)) return .Err(.InvalidData)
+      c.dmixCoeffsPresent = gb.readBit() != 0
+      c.dmixEmbedded = c.dmixCoeffsPresent && gb.readBit() != 0
+      if (c.dmixCoeffsPresent && c.primaryChset) {
+        c.dmixType = @cast<i32>(gb.read(3))
+        if (c.dmixType >= DCA_DMIX_TYPE_COUNT) return .Err(.InvalidData)
+      }
+      c.hierChset = gb.readBit() != 0
+      if (!c.hierChset && nchsets != 1) return .Err(.PatchWelcome)
+      if (c.dmixCoeffsPresent) try Self.parseDmixCoeffs(gb, c)
+      if (gb.readBit() == 0) return .Err(.PatchWelcome)
+      c.chMask = gb.readLong(chMaskNbits)
+      if (@cast<usize>(popcount32(c.chMask)) != c.nchannels) return .Err(.InvalidData)
+      var j: usize = 0
+      for (var i: u32 = 0; i < chMaskNbits; i++) {
+        if ((c.chMask & (1u32 << i)) != 0) {
+          c.chRemap[j] = i
+          j++
+        }
+      }
+    } else {
+      if (c.nchannels != 2 || nchsets != 1 || gb.readBit() != 0) return .Err(.PatchWelcome)
+      c.primaryChset = true
+      c.dmixCoeffsPresent = false
+      c.dmixEmbedded = false
+      c.hierChset = false
+      c.chMask = DCA_SPEAKER_LAYOUT_STEREO
+      c.chRemap[0] = DCA_SPEAKER_L
+      c.chRemap[1] = DCA_SPEAKER_R
+    }
+    if (c.freq > 96000) {
+      if (gb.readBit() != 0) return .Err(.PatchWelcome)
+      c.nfreqbands = 2
+    } else {
+      c.nfreqbands = 1
+    }
+    c.freq >>= @cast<u32>(c.nfreqbands - 1)
+    if (idx != 0 && (c.nfreqbands != pNfb || c.freq != pFreq || c.pcmBitRes != pPcm || c.storageBitRes != pStor)) {
+      return .Err(.PatchWelcome)
+    }
+    if (c.storageBitRes > 16) c.nabits = 5
+    else if (c.storageBitRes > 8) c.nabits = 4
+    else c.nabits = 3
+    if ((nchsets > 1 || c.nfreqbands > 1) && c.nabits < 5) c.nabits++
+    for (var band: usize = 0; band < c.nfreqbands; band++) {
+      const b = &mut c.bands[band]
+      b.decorEnabled = @cast<i32>(gb.readBit())
+      if (b.decorEnabled != 0 && c.nchannels > 1) {
+        const chNbits = ceilLog2(@cast<u32>(c.nchannels))
+        for (var i: usize = 0; i < c.nchannels; i++) {
+          b.origOrder[i] = @cast<usize>(gb.read(chNbits))
+          if (b.origOrder[i] >= c.nchannels) return .Err(.InvalidData)
+        }
+        for (var i: usize = 0; i < c.nchannels / 2; i++) {
+          b.decorCoeff[i] = gb.readBit() != 0 ? getLinear(gb, 7) : 0
+        }
+      } else {
+        for (var i: usize = 0; i < c.nchannels; i++) b.origOrder[i] = i
+        for (var i: usize = 0; i < c.nchannels / 2; i++) b.decorCoeff[i] = 0
+      }
+      b.highestPredOrder = 0
+      for (var i: usize = 0; i < c.nchannels; i++) {
+        b.adaptPredOrder[i] = @cast<usize>(gb.read(4))
+        if (b.adaptPredOrder[i] > b.highestPredOrder) b.highestPredOrder = b.adaptPredOrder[i]
+      }
+      if (b.highestPredOrder > nsegsamples) return .Err(.InvalidData)
+      for (var i: usize = 0; i < c.nchannels; i++) {
+        b.fixedPredOrder[i] = b.adaptPredOrder[i] != 0 ? 0 : @cast<usize>(gb.read(2))
+      }
+      for (var i: usize = 0; i < c.nchannels; i++) {
+        for (var j: usize = 0; j < b.adaptPredOrder[i]; j++) {
+          const k = getLinear(gb, 8)
+          if (k == -128) return .Err(.InvalidData)
+          b.adaptReflCoeff[i][j] = k < 0 ? -@cast<i32>(XLL_REFL_COEFF[@cast<usize>(-k)]) : @cast<i32>(XLL_REFL_COEFF[@cast<usize>(k)])
+        }
+      }
+      b.dmixEmbedded = (c.dmixEmbedded && (band == 0 || gb.readBit() != 0)) ? 1 : 0
+      if ((band == 0 && scalableLsbs) || (band != 0 && gb.readBit() != 0)) {
+        b.lsbSectionSize = @cast<i32>(gb.readLong(segSizeNbits))
+        if (b.lsbSectionSize < 0 || @cast<usize>(b.lsbSectionSize) > frameSize) return .Err(.InvalidData)
+        if (b.lsbSectionSize != 0 && (bandCrcPresent > 2 || (band == 0 && bandCrcPresent > 1))) b.lsbSectionSize += 2
+        for (var i: usize = 0; i < c.nchannels; i++) {
+          b.nscalablelsbs[i] = gb.read(4)
+          if (b.nscalablelsbs[i] != 0 && b.lsbSectionSize == 0) return .Err(.InvalidData)
+        }
+      } else {
+        b.lsbSectionSize = 0
+        for (var i: usize = 0; i < c.nchannels; i++) b.nscalablelsbs[i] = 0
+      }
+      if ((band == 0 && scalableLsbs) || (band != 0 && gb.readBit() != 0)) {
+        for (var i: usize = 0; i < c.nchannels; i++) b.bitWidthAdjust[i] = gb.read(4)
+      } else {
+        for (var i: usize = 0; i < c.nchannels; i++) b.bitWidthAdjust[i] = 0
+      }
+    }
+    return seekBits(gb, headerPos + headerSize * 8)
+  }
+
+  fn allocChsData(c: &mut XllChSet, nframesamples: usize) -> Result<void, Error> {
+    const ndeci: usize = c.nfreqbands > 1 ? DCA_XLL_DECI_HISTORY_MAX : 0
+    const nch = nframesamples + ndeci
+    const msbNeed = nch * c.nchannels * c.nfreqbands
+    if (c.msbBuf.len() < msbNeed) {
+      c.msbBuf.clear()
+      _ = try (c.msbBuf.pushRepeated(0i32, msbNeed) |> Result.mapErr(noMemory))
+    }
+    c.msbStride = nch
+    var cur = ndeci
+    for (var i: usize = 0; i < c.nfreqbands; i++) {
+      for (var j: usize = 0; j < c.nchannels; j++) {
+        c.bands[i].msbOff[j] = cur
+        cur += nch
+      }
+    }
+    var lsbNeed: usize = 0
+    for (var i: usize = 0; i < c.nfreqbands; i++) {
+      if (c.bands[i].lsbSectionSize != 0) lsbNeed += nframesamples * c.nchannels
+    }
+    if (lsbNeed != 0 && c.lsbBuf.len() < lsbNeed) {
+      c.lsbBuf.clear()
+      _ = try (c.lsbBuf.pushRepeated(0i32, lsbNeed) |> Result.mapErr(noMemory))
+    }
+    var lcur: usize = 0
+    for (var i: usize = 0; i < c.nfreqbands; i++) {
+      const present = c.bands[i].lsbSectionSize != 0
+      for (var j: usize = 0; j < c.nchannels; j++) {
+        c.bands[i].hasLsb[j] = present
+        if (present) {
+          c.bands[i].lsbOff[j] = lcur
+          lcur += nframesamples
+        } else {
+          c.bands[i].lsbOff[j] = 0
+        }
+      }
+    }
+    return .Ok()
+  }
+
+  fn clearBandData(c: &mut XllChSet, nframesamples: usize, nsegsamples: usize, band: usize, seg: i32) {
+    const offset: usize = seg < 0 ? 0 : @cast<usize>(seg) * nsegsamples
+    const count: usize = seg < 0 ? nframesamples : nsegsamples
+    const msb = c.msbBuf.asMutSlice()
+    const lsb = c.lsbBuf.asMutSlice()
+    for (var i: usize = 0; i < c.nchannels; i++) {
+      const mo = c.bands[band].msbOff[i] + offset
+      for (var n: usize = 0; n < count; n++) msb[mo + n] = 0
+      if (c.bands[band].lsbSectionSize != 0 && c.bands[band].hasLsb[i]) {
+        const lo = c.bands[band].lsbOff[i] + offset
+        for (var n: usize = 0; n < count; n++) lsb[lo + n] = 0
+      }
+    }
+    if (seg <= 0 && band != 0) {
+      for (var i: usize = 0; i < DCA_XLL_CHANNELS_MAX; i++) {
+        for (var j: usize = 0; j < DCA_XLL_DECI_HISTORY_MAX; j++) c.deciHistory[i][j] = 0
+      }
+    }
+    if (seg < 0) {
+      for (var i: usize = 0; i < DCA_XLL_CHANNELS_MAX; i++) {
+        c.bands[band].nscalablelsbs[i] = 0
+        c.bands[band].bitWidthAdjust[i] = 0
+      }
+    }
+  }
+
+  fn parseBandData(self: &mut Self, gb: &mut BitReader<BigEndian>, idx: usize, band: usize, seg: usize, bandDataEnd: i32) -> Result<void, Error> {
+    const nsegsamples = self.nsegsamples
+    const nsegsamplesLog2 = self.nsegsamplesLog2
+    const c = &mut self.chset[idx]
+    if (seg == 0 || gb.readBit() == 0) {
+      c.segCommon = gb.readBit() != 0
+      const kCount: usize = c.segCommon ? 1 : c.nchannels
+      for (var i: usize = 0; i < kCount; i++) {
+        c.riceCodeFlag[i] = gb.readBit() != 0
+        if (!c.segCommon && c.riceCodeFlag[i] && gb.readBit() != 0) {
+          c.bitallocHybridLinear[i] = gb.read(c.nabits) + 1
+        } else {
+          c.bitallocHybridLinear[i] = 0
+        }
+      }
+      for (var i: usize = 0; i < kCount; i++) {
+        if (seg == 0) {
+          c.bitallocPartA[i] = gb.read(c.nabits)
+          if (!c.riceCodeFlag[i] && c.bitallocPartA[i] != 0) c.bitallocPartA[i]++
+          c.nsamplesPartA[i] = c.segCommon ? c.bands[band].highestPredOrder : c.bands[band].adaptPredOrder[i]
+        } else {
+          c.bitallocPartA[i] = 0
+          c.nsamplesPartA[i] = 0
+        }
+        c.bitallocPartB[i] = gb.read(c.nabits)
+        if (!c.riceCodeFlag[i] && c.bitallocPartB[i] != 0) c.bitallocPartB[i]++
+      }
+    }
+    const msb = c.msbBuf.asMutSlice()
+    for (var i: usize = 0; i < c.nchannels; i++) {
+      const k: usize = c.segCommon ? 0 : i
+      const partA = c.bands[band].msbOff[i] + seg * nsegsamples
+      const nA = c.nsamplesPartA[k]
+      const partB = partA + nA
+      const nB = nsegsamples - nA
+      if (gb.left() < 0) return .Err(.InvalidData)
+      if (!c.riceCodeFlag[k]) {
+        getLinearArray(gb, msb[partA..partA + nA], nA, c.bitallocPartA[k])
+        getLinearArray(gb, msb[partB..partB + nB], nB, c.bitallocPartB[k])
+      } else {
+        try getRiceArray(gb, msb[partA..partA + nA], nA, c.bitallocPartA[k])
+        if (c.bitallocHybridLinear[k] != 0) {
+          const nIso = @cast<usize>(gb.read(nsegsamplesLog2))
+          for (var j: usize = 0; j < nB; j++) msb[partB + j] = 0
+          for (var j: usize = 0; j < nIso; j++) {
+            const loc = @cast<usize>(gb.read(nsegsamplesLog2))
+            if (loc >= nB) return .Err(.InvalidData)
+            msb[partB + loc] = -1
+          }
+          for (var j: usize = 0; j < nB; j++) {
+            if (msb[partB + j] != 0) msb[partB + j] = getLinear(gb, c.bitallocHybridLinear[k])
+            else msb[partB + j] = getRice(gb, c.bitallocPartB[k])
+          }
+        } else {
+          try getRiceArray(gb, msb[partB..partB + nB], nB, c.bitallocPartB[k])
+        }
+      }
+    }
+    if (seg == 0 && band == 1) {
+      const nbits = gb.read(5) + 1
+      for (var i: usize = 0; i < c.nchannels; i++) {
+        for (var j: usize = 1; j < DCA_XLL_DECI_HISTORY_MAX; j++) c.deciHistory[i][j] = gb.readSignedLong(nbits)
+      }
+    }
+    if (c.bands[band].lsbSectionSize != 0) {
+      try seekBits(gb, bandDataEnd - c.bands[band].lsbSectionSize * 8)
+      const lsb = c.lsbBuf.asMutSlice()
+      for (var i: usize = 0; i < c.nchannels; i++) {
+        const w = c.bands[band].nscalablelsbs[i]
+        if (w != 0) {
+          const off = c.bands[band].lsbOff[i] + seg * nsegsamples
+          for (var j: usize = 0; j < nsegsamples; j++) lsb[off + j] = @cast<i32>(gb.read(w))
+        }
+      }
+    }
+    return seekBits(gb, bandDataEnd)
+  }
+
+  fn parseCommonHeader(self: &mut Self, gb: &mut BitReader<BigEndian>, bytes: &[u8], doCrc: bool) -> Result<i32, Error> {
+    if (gb.readLong(32) != DCA_SYNCWORD_XLL) return .Ok(-1) // EAGAIN
+    const streamVer = gb.read(4) + 1
+    if (streamVer > 1) return .Err(.PatchWelcome)
+    const headerSize = @cast<i32>(gb.read(8) + 1)
+    if (!checkCrc(bytes, @cast<i32>(gb.size()), 32, headerSize * 8, doCrc)) return .Err(.InvalidData)
+    const frameSizeNbits = gb.read(5) + 1
+    const fs = @cast<usize>(gb.readLong(frameSizeNbits))
+    if (fs >= DCA_XLL_PBR_BUFFER_MAX) return .Err(.InvalidData)
+    self.frameSize = fs + 1
+    self.nchsets = @cast<usize>(gb.read(4) + 1)
+    if (self.nchsets > DCA_XLL_CHSETS_MAX) return .Err(.PatchWelcome)
+    const nframesegsLog2 = gb.read(4)
+    self.nframesegs = 1usize << nframesegsLog2
+    if (self.nframesegs > 1024) return .Err(.InvalidData)
+    self.nsegsamplesLog2 = gb.read(4)
+    if (self.nsegsamplesLog2 == 0) return .Err(.InvalidData)
+    self.nsegsamples = 1usize << self.nsegsamplesLog2
+    if (self.nsegsamples > 512) return .Err(.InvalidData)
+    self.nframesamplesLog2 = self.nsegsamplesLog2 + nframesegsLog2
+    self.nframesamples = 1usize << self.nframesamplesLog2
+    if (self.nframesamples > 65536) return .Err(.InvalidData)
+    self.segSizeNbits = gb.read(5) + 1
+    self.bandCrcPresent = gb.read(2)
+    self.scalableLsbs = gb.readBit() != 0
+    self.chMaskNbits = gb.read(5) + 1
+    self.fixedLsbWidth = self.scalableLsbs ? gb.read(4) : 0
+    try seekBits(gb, headerSize * 8)
+    return .Ok(0)
+  }
+
+  fn isHierDmixChset(c: &XllChSet) -> bool { return !c.primaryChset && c.dmixEmbedded && c.hierChset }
+
+  fn findNextHierDmix(self: &Self, start: usize) -> Option<usize> {
+    if (!self.chset[start].hierChset) return .None
+    for (var i = start + 1; i < self.nchsets; i++) {
+      if (Self.isHierDmixChset(&self.chset[i])) return .Some(i)
+    }
+    return .None
+  }
+
+  fn prescaleDownMix(self: &mut Self, ci: usize, oi: usize) {
+    const oScale = self.chset[oi].dmixScale
+    const oScaleInv = self.chset[oi].dmixScaleInv
+    const c = &mut self.chset[ci]
+    var cIdx: usize = 0
+    for (var i: usize = 0; i < c.hierOfs; i++) {
+      const scale = oScale[i]
+      const scaleInv = oScaleInv[i]
+      c.dmixScale[i] = mul15(c.dmixScale[i], scale)
+      c.dmixScaleInv[i] = mul16(c.dmixScaleInv[i], scaleInv)
+      for (var j: usize = 0; j < c.nchannels; j++) {
+        const coeff = mul16(c.dmixCoeff[cIdx], scaleInv)
+        c.dmixCoeff[cIdx] = mul15(coeff, oScale[c.hierOfs + j])
+        cIdx++
+      }
+    }
+  }
+
+  fn parseFrame(self: &mut Self, data: Padded, asset: &ExssAsset, reqLayout: u32, doCrc: bool, explode: bool) -> Result<i32, Error> {
+    const bytes = data.bytes()
+    var gb = try BitReader<BigEndian>.new(data)
+    const rc = try self.parseCommonHeader(&mut gb, bytes, doCrc)
+    if (rc < 0) return .Ok(rc)
+    self.nfreqbands = 0
+    self.nchannels = 0
+    self.nreschsets = 0
+    for (var i: usize = 0; i < self.nchsets; i++) {
+      self.chset[i].hierOfs = self.nchannels
+      try self.parseChsHeader(&mut gb, bytes, i, asset, doCrc)
+      if (self.chset[i].nfreqbands > self.nfreqbands) self.nfreqbands = self.chset[i].nfreqbands
+      if (self.chset[i].hierChset) self.nchannels += self.chset[i].nchannels
+      if (self.chset[i].residualEncode != ((1u32 << @cast<u32>(self.chset[i].nchannels)) - 1)) self.nreschsets++
+    }
+    var idx = self.nchsets
+    while (idx > 1) {
+      idx--
+      if (Self.isHierDmixChset(&self.chset[idx])) {
+        if let .Some(o) = self.findNextHierDmix(idx) {
+          self.prescaleDownMix(idx, o)
+        }
+      }
+    }
+    if (reqLayout == DCA_SPEAKER_LAYOUT_STEREO) self.nactivechsets = 1
+    else if (reqLayout == DCA_SPEAKER_LAYOUT_5POINT0 || reqLayout == DCA_SPEAKER_LAYOUT_5POINT1) {
+      self.nactivechsets = (self.chset[0].nchannels < 5 && self.nchsets > 1) ? 2 : 1
+    } else {
+      self.nactivechsets = self.nchsets
+    }
+    const naviNb = self.nfreqbands * self.nframesegs * self.nchsets
+    if (naviNb > 1024) return .Err(.InvalidData)
+    self.navi.clear()
+    const naviPos = @cast<i32>(gb.position())
+    for (var band: usize = 0; band < self.nfreqbands; band++) {
+      for (var seg: usize = 0; seg < self.nframesegs; seg++) {
+        for (var chs: usize = 0; chs < self.nchsets; chs++) {
+          var size: i32 = 0
+          if (self.chset[chs].nfreqbands > band) {
+            size = @cast<i32>(gb.readLong(self.segSizeNbits))
+            if (size < 0 || @cast<usize>(size) >= self.frameSize) return .Err(.InvalidData)
+            size++
+          }
+          _ = try (self.navi.push(size) |> Result.mapErr(noMemory))
+        }
+      }
+    }
+    const pad = (0u32 - gb.position()) & 7
+    gb.skip(pad + 16)
+    if (!checkCrc(bytes, @cast<i32>(gb.size()), naviPos, @cast<i32>(gb.position()), doCrc)) return .Err(.InvalidData)
+    for (var chs: usize = 0; chs < self.nactivechsets; chs++) try Self.allocChsData(&mut self.chset[chs], self.nframesamples)
+    var pos = @cast<i32>(gb.position())
+    var nIdx: usize = 0
+    for (var band: usize = 0; band < self.nfreqbands; band++) {
+      for (var seg: usize = 0; seg < self.nframesegs; seg++) {
+        for (var chs: usize = 0; chs < self.nchsets; chs++) {
+          if (self.chset[chs].nfreqbands > band) {
+            pos += self.navi.asSlice()[nIdx] * 8
+            if (pos > @cast<i32>(gb.size())) return .Err(.InvalidData)
+            if (chs < self.nactivechsets) {
+              match self.parseBandData(&mut gb, chs, band, seg, pos) {
+                .Ok(_) => {},
+                .Err(e) => {
+                  if (explode) return .Err(e)
+                  Self.clearBandData(&mut self.chset[chs], self.nframesamples, self.nsegsamples, band, @cast<i32>(seg))
+                },
+              }
+            }
+            const cur = @cast<i32>(gb.position())
+            if (pos > cur) gb.skip(@cast<u32>(pos - cur))
+          }
+          nIdx++
+        }
+      }
+    }
+    if (@cast<i32>(self.frameSize * 8) > ((@cast<i32>(gb.position()) + 31) & ~31)) {
+      const apad = (0u32 - gb.position()) & 31
+      gb.skip(apad)
+      const sw = gb.showLong(32)
+      if (sw == DCA_SYNCWORD_XLL_X) self.xSyncwordPresent = true
+      else if ((sw >> 1) == (DCA_SYNCWORD_XLL_X_IMAX >> 1)) self.xImaxSyncwordPresent = true
+    }
+    try seekBits(&mut gb, @cast<i32>(self.frameSize * 8))
+    return .Ok(0)
+  }
+
+  fn copyToPbr(self: &mut Self, data: &[u8], delay: i32) -> Result<void, Error> {
+    if (data.len > DCA_XLL_PBR_BUFFER_MAX) return .Err(.InvalidData)
+    if (self.pbrBuf.len() < DCA_XLL_PBR_BUFFER_MAX + 64) {
+      self.pbrBuf.clear()
+      _ = try (self.pbrBuf.pushRepeated(0u8, DCA_XLL_PBR_BUFFER_MAX + 64) |> Result.mapErr(noMemory))
+    }
+    const dst = self.pbrBuf.asMutSlice()
+    for (var i: usize = 0; i < data.len; i++) dst[i] = data[i]
+    for (var i = data.len; i < data.len + 64; i++) dst[i] = 0
+    self.pbrLength = data.len
+    self.pbrDelay = delay
+    return .Ok()
+  }
+
+  /// `ff_dca_xll_parse`. Returns `.Ok(0)` on frame ready, `.Ok(-1)` for sync recovery (`EAGAIN`).
+  pub fn parse(self: &mut Self, data: Padded, asset: &ExssAsset, reqLayout: u32, doCrc: bool, explode: bool) -> Result<i32, Error> {
+    if (self.hdStreamId != asset.hdStreamId) {
+      self.clearPbr()
+      self.hdStreamId = asset.hdStreamId
+    }
+    const sub = data.after(@cast<usize>(asset.xllOffset)).first(@cast<usize>(asset.xllSize))
+    const raw = sub.bytes()
+    if (self.pbrLength != 0) {
+      if (raw.len > DCA_XLL_PBR_BUFFER_MAX - self.pbrLength) {
+        self.clearPbr()
+        return .Err(.InvalidData)
+      }
+      if (self.pbrBuf.len() < self.pbrLength + raw.len + 64) {
+        _ = try (self.pbrBuf.pushRepeated(0u8, self.pbrLength + raw.len + 64 - self.pbrBuf.len()) |> Result.mapErr(noMemory))
+      }
+      const pb = self.pbrBuf.asMutSlice()
+      for (var i: usize = 0; i < raw.len; i++) pb[self.pbrLength + i] = raw[i]
+      self.pbrLength += raw.len
+      for (var i = self.pbrLength; i < self.pbrLength + 64; i++) pb[i] = 0
+      if (self.pbrDelay > 0) {
+        self.pbrDelay--
+        if (self.pbrDelay > 0) return .Ok(-1)
+      }
+      var pbrCopy = Vec<u8>.new(self.alloc.asAllocRef())
+      _ = try (pbrCopy.pushRepeated(0u8, self.pbrLength + 64) |> Result.mapErr(noMemory))
+      const srcPb = self.pbrBuf.asSlice()
+      const dstPb = pbrCopy.asMutSlice()
+      for (var i: usize = 0; i < self.pbrLength; i++) dstPb[i] = srcPb[i]
+      const pPad = match Padded.from(pbrCopy.asSlice(), self.pbrLength) {
+        .Some(p) => p,
+        .None => {
+          self.clearPbr()
+          return .Err(.InvalidData)
+        },
+      }
+      const rc = match self.parseFrame(pPad, asset, reqLayout, doCrc, explode) {
+        .Ok(v) => v,
+        .Err(e) => {
+          self.clearPbr()
+          return .Err(e)
+        },
+      }
+      if (rc < 0 || self.frameSize > self.pbrLength) {
+        self.clearPbr()
+        return .Err(.InvalidData)
+      }
+      if (self.frameSize == self.pbrLength) {
+        self.clearPbr()
+      } else {
+        const rem = self.pbrLength - self.frameSize
+        const m = self.pbrBuf.asMutSlice()
+        for (var i: usize = 0; i < rem; i++) m[i] = m[self.frameSize + i]
+        self.pbrLength = rem
+      }
+      return .Ok(0)
+    }
+    var cur = sub
+    var rc = try self.parseFrame(cur, asset, reqLayout, doCrc, explode)
+    if (rc < 0 && asset.xllSyncPresent != 0 && @cast<usize>(asset.xllSyncOffset) < raw.len) {
+      cur = sub.after(@cast<usize>(asset.xllSyncOffset))
+      if (asset.xllDelayNframes > 0) {
+        try self.copyToPbr(cur.bytes(), asset.xllDelayNframes)
+        return .Ok(-1)
+      }
+      rc = try self.parseFrame(cur, asset, reqLayout, doCrc, explode)
+    }
+    if (rc < 0) return .Ok(rc)
+    if (self.frameSize > cur.len()) return .Err(.InvalidArgument)
+    if (self.frameSize < cur.len()) try self.copyToPbr(cur.bytes()[self.frameSize..], 0)
+    return .Ok(0)
+  }
+
+  fn getLsbWidth(self: &Self, ci: usize, band: usize, ch: usize) -> u32 {
+    const adj = self.chset[ci].bands[band].bitWidthAdjust[ch]
+    var shift = self.chset[ci].bands[band].nscalablelsbs[ch]
+    if (self.fixedLsbWidth != 0) shift = self.fixedLsbWidth
+    else if (shift != 0 && adj != 0) shift += adj - 1
+    else shift += adj
+    return shift
+  }
+
+  fn filterBandData(self: &mut Self, ci: usize, band: usize) {
+    const nsamples = self.nframesamples
+    const c = &mut self.chset[ci]
+    const b = &mut c.bands[band]
+    const msb = c.msbBuf.asMutSlice()
+    for (var i: usize = 0; i < c.nchannels; i++) {
+      const base = b.msbOff[i]
+      const order = b.adaptPredOrder[i]
+      if (order > 0) {
+        var coeff: [DCA_XLL_ADAPT_PRED_ORDER_MAX]i32 = {}
+        for (var j: usize = 0; j < order; j++) {
+          const rc = b.adaptReflCoeff[i][j]
+          for (var k: usize = 0; k < (j + 1) / 2; k++) {
+            const t1 = coeff[k]
+            const t2 = coeff[j - k - 1]
+            coeff[k] = t1 + mul16(rc, t2)
+            coeff[j - k - 1] = t2 + mul16(rc, t1)
+          }
+          coeff[j] = rc
+        }
+        for (var j: usize = 0; j < nsamples - order; j++) {
+          var err: i64 = 0
+          for (var k: usize = 0; k < order; k++) err += @cast<i64>(msb[base + j + k]) * @cast<i64>(coeff[order - k - 1])
+          msb[base + j + order] = msb[base + j + order] - clip23(norm16(err))
+        }
+      } else {
+        for (var j: usize = 0; j < b.fixedPredOrder[i]; j++) {
+          for (var k: usize = 1; k < nsamples; k++) msb[base + k] = msb[base + k] + msb[base + k - 1]
+        }
+      }
+    }
+    if (b.decorEnabled != 0) {
+      for (var i: usize = 0; i < c.nchannels / 2; i++) {
+        const coeff = b.decorCoeff[i]
+        if (coeff != 0) {
+          const dstOff = b.msbOff[i * 2 + 1]
+          const srcOff = b.msbOff[i * 2]
+          for (var n: usize = 0; n < nsamples; n++) {
+            const t: i32 = @cast<i32>(@cast<u32>(msb[srcOff + n]) * @cast<u32>(coeff) + 4u32) >> 3
+            msb[dstOff + n] = msb[dstOff + n] + t
+          }
+        }
+      }
+      var tmp: [DCA_XLL_CHANNELS_MAX]usize = {}
+      for (var i: usize = 0; i < c.nchannels; i++) tmp[i] = b.msbOff[i]
+      for (var i: usize = 0; i < c.nchannels; i++) b.msbOff[b.origOrder[i]] = tmp[i]
+    }
+    if (c.nfreqbands == 1) {
+      for (var i: usize = 0; i < c.nchannels; i++) {
+        self.outputLoc[@cast<usize>(c.chRemap[i])] = { .chsetIdx = ci, .bufKind = 0, .offset = b.msbOff[i] }
+      }
+    }
+  }
+
+  fn assembleMsbsLsbs(self: &mut Self, ci: usize, band: usize) {
+    const nsamples = self.nframesamples
+    for (var ch: usize = 0; ch < self.chset[ci].nchannels; ch++) {
+      const shift = self.getLsbWidth(ci, band, ch)
+      if (shift != 0) {
+        const c = &mut self.chset[ci]
+        const mOff = c.bands[band].msbOff[ch]
+        const msb = c.msbBuf.asMutSlice()
+        if (c.bands[band].nscalablelsbs[ch] != 0) {
+          const lOff = c.bands[band].lsbOff[ch]
+          const lsb = c.lsbBuf.asSlice()
+          const adj = c.bands[band].bitWidthAdjust[ch]
+          for (var n: usize = 0; n < nsamples; n++) msb[mOff + n] = (msb[mOff + n] << shift) + (lsb[lOff + n] << adj)
+        } else {
+          for (var n: usize = 0; n < nsamples; n++) msb[mOff + n] = msb[mOff + n] << shift
+        }
+      }
+    }
+  }
+
+  fn combineResidual(self: &mut Self, core: &DcaCoreDecoder, packetFlags: u32, ci: usize) -> Result<void, Error> {
+    if ((packetFlags & DCA_PACKET_CORE) == 0) return .Err(.InvalidArgument)
+    if (self.chset[ci].freq != core.outputRate) return .Err(.InvalidData)
+    const nsamples = self.nframesamples
+    if (nsamples != core.npcmsamples) return .Err(.InvalidData)
+    const nextHier = self.findNextHierDmix(ci)
+    var coreSpkrOff: [DCA_SPEAKER_COUNT]i32 = {}
+    var cur: usize = 0
+    for (var s: u32 = 0; s < @cast<u32>(DCA_SPEAKER_COUNT); s++) {
+      if ((core.chMask & (1u32 << s)) != 0) {
+        coreSpkrOff[@cast<usize>(s)] = @cast<i32>(cur)
+        cur += nsamples
+      } else {
+        coreSpkrOff[@cast<usize>(s)] = -1
+      }
+    }
+    const coreSamples = core.outputFixed.asSlice()
+    for (var ch: usize = 0; ch < self.chset[ci].nchannels; ch++) {
+      if ((self.chset[ci].residualEncode & (1u32 << @cast<u32>(ch))) != 0) continue
+      const spkr = coreMapSpkr(core, self.chset[ci].chRemap[ch])
+      if (spkr < 0) return .Err(.InvalidData)
+      const shift = 24 - self.chset[ci].pcmBitRes + @cast<i32>(self.getLsbWidth(ci, 0, ch))
+      if (shift > 24 || shift < 0) return .Err(.InvalidData)
+      const round: i32 = shift > 0 ? (1 << @cast<u32>(shift - 1)) : 0
+      const srcBase = @cast<usize>(coreSpkrOff[@cast<usize>(spkr)])
+      const dstBase = self.chset[ci].bands[0].msbOff[ch]
+      const scaleInvOpt: Option<i32> = match nextHier {
+        .Some(oi) => .Some(self.chset[oi].dmixScaleInv[self.chset[ci].hierOfs + ch]),
+        .None => .None,
+      }
+      const dst = self.chset[ci].msbBuf.asMutSlice()
+      match scaleInvOpt {
+        .Some(scaleInv) => {
+          for (var n: usize = 0; n < nsamples; n++) {
+            dst[dstBase + n] = dst[dstBase + n] + clip23((mul16(coreSamples[srcBase + n], scaleInv) + round) >> @cast<u32>(shift))
+          }
+        },
+        .None => {
+          for (var n: usize = 0; n < nsamples; n++) {
+            dst[dstBase + n] = dst[dstBase + n] + ((coreSamples[srcBase + n] + round) >> @cast<u32>(shift))
+          }
+        },
+      }
+    }
+    return .Ok()
+  }
+
+  fn forceLossyOutput(self: &mut Self, core: &DcaCoreDecoder, ci: usize) {
+    for (var band: usize = 0; band < self.chset[ci].nfreqbands; band++) {
+      Self.clearBandData(&mut self.chset[ci], self.nframesamples, self.nsegsamples, band, -1)
+    }
+    for (var ch: usize = 0; ch < self.chset[ci].nchannels; ch++) {
+      if ((self.chset[ci].residualEncode & (1u32 << @cast<u32>(ch))) == 0) continue
+      if (coreMapSpkr(core, self.chset[ci].chRemap[ch]) < 0) continue
+      self.chset[ci].residualEncode &= ~(1u32 << @cast<u32>(ch))
+    }
+  }
+
+  fn undoDownMix(self: &mut Self, oi: usize, band: usize) {
+    const nsamples = self.nframesamples
+    const oNch = self.chset[oi].nchannels
+    const oHierOfs = self.chset[oi].hierOfs
+    var oOffs: [DCA_XLL_CHANNELS_MAX]usize = {}
+    for (var k: usize = 0; k < oNch; k++) oOffs[k] = self.chset[oi].bands[band].msbOff[k]
+    var oCoeffs: [DCA_XLL_DMIX_COEFFS_MAX]i32 = self.chset[oi].dmixCoeff
+    var cIdx: usize = 0
+    var nchannels: usize = 0
+    for (var i: usize = 0; i < self.nactivechsets; i++) {
+      if (!self.chset[i].hierChset || i == oi) continue
+      for (var j: usize = 0; j < self.chset[i].nchannels; j++) {
+        const dOff = self.chset[i].bands[band].msbOff[j]
+        for (var k: usize = 0; k < oNch; k++) {
+          const coeff = oCoeffs[cIdx]
+          cIdx++
+          if (coeff != 0) {
+            for (var n: usize = 0; n < nsamples; n++) {
+              const srcVal = self.chset[oi].msbBuf.asSlice()[oOffs[k] + n]
+              const dstVal = self.chset[i].msbBuf.asSlice()[dOff + n]
+              self.chset[i].msbBuf.asMutSlice()[dOff + n] = dstVal - mul15(srcVal, coeff)
+            }
+            if (band != 0) {
+              for (var n: usize = 0; n < DCA_XLL_DECI_HISTORY_MAX; n++) {
+                self.chset[i].deciHistory[j][n] = self.chset[i].deciHistory[j][n] - mul15(self.chset[oi].deciHistory[k][n], coeff)
+              }
+            }
+          }
+        }
+      }
+      nchannels += self.chset[i].nchannels
+      if (nchannels >= oHierOfs) break
+    }
+  }
+
+  fn scaleDownMix(self: &mut Self, oi: usize, band: usize) {
+    const nsamples = self.nframesamples
+    const oHierOfs = self.chset[oi].hierOfs
+    const oScales = self.chset[oi].dmixScale
+    var nchannels: usize = 0
+    for (var i: usize = 0; i < self.nactivechsets; i++) {
+      if (!self.chset[i].hierChset || i == oi) continue
+      for (var j: usize = 0; j < self.chset[i].nchannels; j++) {
+        const scale = oScales[nchannels]
+        nchannels++
+        if (scale != (1 << 15)) {
+          const dOff = self.chset[i].bands[band].msbOff[j]
+          dmixScale(self.chset[i].msbBuf.asMutSlice()[dOff..dOff + nsamples], scale, nsamples)
+          if (band != 0) dmixScale(self.chset[i].deciHistory[j][..], scale, DCA_XLL_DECI_HISTORY_MAX)
+        }
+      }
+      if (nchannels >= oHierOfs) break
+    }
+  }
+
+  fn assembleBands(self: &mut Self, ci: usize) -> Result<void, Error> {
+    const nsamples = self.nframesamples
+    const c = &mut self.chset[ci]
+    const need = 2 * nsamples * c.nchannels
+    if (c.asmBuf.len() < need) {
+      c.asmBuf.clear()
+      _ = try (c.asmBuf.pushRepeated(0i32, need) |> Result.mapErr(noMemory))
+    }
+    const msb = c.msbBuf.asMutSlice()
+    const outAsm = c.asmBuf.asMutSlice()
+    // Copy band 0 and band 1 using temporary slice for band 1 to keep borrows disjoint.
+    var b1Tmp = Vec<i32>.new(self.alloc.asAllocRef())
+    _ = try (b1Tmp.pushRepeated(0i32, nsamples) |> Result.mapErr(noMemory))
+    for (var ch: usize = 0; ch < c.nchannels; ch++) {
+      const b0Base = c.bands[0].msbOff[ch]
+      const b1Base = c.bands[1].msbOff[ch]
+      for (var h: usize = 0; h < DCA_XLL_DECI_HISTORY_MAX; h++) msb[b0Base - DCA_XLL_DECI_HISTORY_MAX + h] = c.deciHistory[ch][h]
+      for (var n: usize = 0; n < nsamples; n++) b1Tmp.asMutSlice()[n] = msb[b1Base + n]
+      const aOff = ch * nsamples * 2
+      assembleFreqBands(outAsm[aOff..aOff + nsamples * 2], msb, b0Base, b1Tmp.asMutSlice(), 0, nsamples)
+      c.asmOff[ch] = aOff
+      self.outputLoc[@cast<usize>(c.chRemap[ch])] = { .chsetIdx = ci, .bufKind = 1, .offset = aOff }
+    }
+    return .Ok()
+  }
+
+  /// `ff_dca_xll_filter_frame`.
+  pub fn filterFrame(
+    self: &mut Self, env: &Env, params: &mut CodecParams, core: &DcaCoreDecoder, asset: &ExssAsset, packet: &Packet, packetFlags: u32,
+    reqLayout: u32, out: &mut dyn FrameSink
+  ) -> Result<void, Error> {
+    if ((packetFlags & DCA_PACKET_RECOVERY) != 0) {
+      for (var i: usize = 0; i < self.nchsets; i++) {
+        if (i < self.nactivechsets) self.forceLossyOutput(core, i)
+        if (!self.chset[i].primaryChset) self.chset[i].dmixEmbedded = false
+      }
+      self.scalableLsbs = false
+      self.fixedLsbWidth = 0
+    }
+    self.outputMask = 0
+    for (var i: usize = 0; i < self.nactivechsets; i++) {
+      self.filterBandData(i, 0)
+      if (self.chset[i].residualEncode != ((1u32 << @cast<u32>(self.chset[i].nchannels)) - 1)) {
+        try self.combineResidual(core, packetFlags, i)
+      }
+      if (self.scalableLsbs) self.assembleMsbsLsbs(i, 0)
+      if (self.chset[i].nfreqbands > 1) {
+        self.filterBandData(i, 1)
+        self.assembleMsbsLsbs(i, 1)
+      }
+      self.outputMask |= self.chset[i].chMask
+    }
+    for (var i: usize = 1; i < self.nchsets; i++) {
+      if (!Self.isHierDmixChset(&self.chset[i])) continue
+      if (i >= self.nactivechsets) {
+        for (var j: usize = 0; j < self.chset[i].nfreqbands; j++) {
+          if (self.chset[i].bands[j].dmixEmbedded != 0) self.scaleDownMix(i, j)
+        }
+        break
+      }
+      for (var j: usize = 0; j < self.chset[i].nfreqbands; j++) {
+        if (self.chset[i].bands[j].dmixEmbedded != 0) self.undoDownMix(i, j)
+      }
+    }
+    if (self.nfreqbands > 1) {
+      for (var i: usize = 0; i < self.nactivechsets; i++) try self.assembleBands(i)
+    }
+    if (reqLayout != 0) {
+      if ((self.outputMask & DCA_SPEAKER_MASK_Lss) != 0) {
+        self.outputLoc[@cast<usize>(DCA_SPEAKER_Ls)] = self.outputLoc[@cast<usize>(DCA_SPEAKER_Lss)]
+        self.outputMask = (self.outputMask & ~DCA_SPEAKER_MASK_Lss) | DCA_SPEAKER_MASK_Ls
+      }
+      if ((self.outputMask & DCA_SPEAKER_MASK_Rss) != 0) {
+        self.outputLoc[@cast<usize>(DCA_SPEAKER_Rs)] = self.outputLoc[@cast<usize>(DCA_SPEAKER_Rss)]
+        self.outputMask = (self.outputMask & ~DCA_SPEAKER_MASK_Rss) | DCA_SPEAKER_MASK_Rs
+      }
+    }
+    const requestMask: u32 = (reqLayout == DCA_SPEAKER_LAYOUT_STEREO && hasStereo(self.outputMask) && self.chset[0].dmixEmbedded &&
+      (self.chset[0].dmixType == DCA_DMIX_TYPE_LoRo || self.chset[0].dmixType == DCA_DMIX_TYPE_LtRt))
+    ? DCA_SPEAKER_LAYOUT_STEREO
+      : self.outputMask
+    var chRemap: [DCA_SPEAKER_COUNT]i32 = {}
+    const lay = try setChannelLayout(false, &mut chRemap, requestMask)
+    params.layout = lay
+    const sr = self.chset[0].freq << @cast<u32>(self.nfreqbands - 1)
+    const stor = self.chset[0].storageBitRes
+    const pcm = self.chset[0].pcmBitRes
+    var fmt: SampleFormat = .S32p
+    var shift: u32 = 0
+    if (stor == 16) {
+      fmt = .S16p
+      shift = @cast<u32>(16 - pcm)
+    } else if (stor == 20 || stor == 24) {
+      fmt = .S32p
+      shift = @cast<u32>(24 - pcm)
+    } else {
+      return .Err(.InvalidArgument)
+    }
+    params.sampleRate = sr
+    params.sampleFormat = fmt
+    params.bitsPerRawSample = @cast<u32>(stor)
+    params.bitRate = 0
+    params.profile = .Some(self.xImaxSyncwordPresent ? PROFILE_DTS_HD_MA_X_IMAX : (self.xSyncwordPresent ? PROFILE_DTS_HD_MA_X : PROFILE_DTS_HD_MA))
+    const nsamples = self.nframesamples << @cast<u32>(self.nfreqbands - 1)
+    const nOutCh = @cast<usize>(lay.channels)
+    // Materialize speaker planes for optional stereo downmix.
+    const nSpkrs = @cast<usize>(popcount32(self.outputMask))
+    var planes = Vec<i32>.new(self.alloc.asAllocRef())
+    _ = try (planes.pushRepeated(0i32, nSpkrs * nsamples) |> Result.mapErr(noMemory))
+    var spkrOff: [DCA_SPEAKER_COUNT]i32 = {}
+    var cur: usize = 0
+    for (var s: u32 = 0; s < @cast<u32>(DCA_SPEAKER_COUNT); s++) {
+      if ((self.outputMask & (1u32 << s)) != 0) {
+        spkrOff[@cast<usize>(s)] = @cast<i32>(cur)
+        const loc = self.outputLoc[@cast<usize>(s)]
+        const src = loc.bufKind == 1 ? self.chset[loc.chsetIdx].asmBuf.asSlice() : self.chset[loc.chsetIdx].msbBuf.asSlice()
+        for (var n: usize = 0; n < nsamples; n++) planes.asMutSlice()[cur + n] = src[loc.offset + n]
+        cur += nsamples
+      } else {
+        spkrOff[@cast<usize>(s)] = -1
+      }
+    }
+    if (requestMask != self.outputMask && hasStereo(self.outputMask)) {
+      const pBuf = planes.asMutSlice()
+      const nch = nSpkrs
+      const pos = @cast<usize>(self.outputMask & DCA_SPEAKER_MASK_C)
+      const lOff = @cast<usize>(spkrOff[@cast<usize>(DCA_SPEAKER_L)])
+      const rOff = @cast<usize>(spkrOff[@cast<usize>(DCA_SPEAKER_R)])
+      dmixScale(pBuf[lOff..lOff + nsamples], self.chset[0].dmixCoeff[pos], nsamples)
+      dmixScale(pBuf[rOff..rOff + nsamples], self.chset[0].dmixCoeff[nch + pos + 1], nsamples)
+      var cIdx: usize = 0
+      for (var s: u32 = 0; s < 32; s++) {
+        if ((self.outputMask & (1u32 << s)) == 0) continue
+        const sOff = @cast<usize>(spkrOff[@cast<usize>(s)])
+        const cl = self.chset[0].dmixCoeff[cIdx]
+        const cr = self.chset[0].dmixCoeff[nch + cIdx]
+        if (cl != 0 && s != DCA_SPEAKER_L) {
+          for (var n: usize = 0; n < nsamples; n++) pBuf[lOff + n] = pBuf[lOff + n] + mul15(pBuf[sOff + n], cl)
+        }
+        if (cr != 0 && s != DCA_SPEAKER_R) {
+          for (var n: usize = 0; n < nsamples; n++) pBuf[rOff + n] = pBuf[rOff + n] + mul15(pBuf[sOff + n], cr)
+        }
+        cIdx++
+      }
+    }
+    var f = try AudioFrame.new(env.alloc, fmt, lay, sr, @cast<u32>(nsamples))
+    try setSoundProperties(&mut f, env.alloc, params, .Some(packet))
+    if (fmt == .S16p) {
+      var dst = match f.samplePlanesMut<i16>() { .Some(p) => p, .None => { return .Err(.InvalidData) }, }
+      for (var i: usize = 0; i < nOutCh; i++) {
+        const sOff = @cast<usize>(spkrOff[@cast<usize>(chRemap[i])])
+        const row = dst.row(i)
+        for (var k: usize = 0; k < nsamples; k++) row[k] = clipI16(planes.asSlice()[sOff + k] << shift)
+      }
+    } else {
+      var dst = match f.samplePlanesMut<i32>() { .Some(p) => p, .None => { return .Err(.InvalidData) }, }
+      for (var i: usize = 0; i < nOutCh; i++) {
+        const sOff = @cast<usize>(spkrOff[@cast<usize>(chRemap[i])])
+        const row = dst.row(i)
+        for (var k: usize = 0; k < nsamples; k++) row[k] = clip23(planes.asSlice()[sOff + k] << shift) << 8
+      }
+    }
+    return out.frame(.Audio(f))
+  }
+}
