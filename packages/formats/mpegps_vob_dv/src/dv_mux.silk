@@ -1,0 +1,385 @@
+/*
+ * General DV muxer/demuxer
+ * Copyright (c) 2003 Roman Shaposhnik
+ *
+ * Many thanks to Dan Dennedy <dan@dennedy.org> for providing wealth
+ * of DV technical info.
+ *
+ * Raw DV format
+ * Copyright (c) 2002 Fabrice Bellard
+ *
+ * 50 Mbps (DVCPRO50) support
+ * Copyright (c) 2006 Daniel Maas <dmaas@maasdigital.com>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/dvenc.c (FFmpeg 9.1).
+import av_core {
+  AnyMuxer, CodecId, Container, copyBytes, creationTime, Env, Error, MediaKind, Muxer, MUXER_ONLY_USUAL_CODECS, MuxerDesc, MuxerOpening,
+  noMemory, Packet, PixelFormat, Rational, Timecode, Writer
+}
+import av_headers { dvProfileOf, DvProfile }
+import std.collections.vec { Vec }
+import std.encoding.endian { writeU32Be }
+
+/// `MAX_AUDIO_FRAME_SIZE` (1 second of 48 kHz 32-bit audio) and the 100-second FIFO cap.
+const MAX_AUDIO_FIFO: usize = 100 * 192000
+/// `DV_MAX_FRAME_SIZE`.
+const MOST_FRAME: usize = 576000
+/// `DV_PROFILE_IS_HD`.
+fn isHd(sys: &DvProfile) -> bool { return (sys.kind & 0x10) != 0 }
+
+// `DVPackType`.
+const TIMECODE: u8 = 0x13
+const AUDIO_SOURCE: u8 = 0x50
+const AUDIO_CONTROL: u8 = 0x51
+const AUDIO_RECDATE: u8 = 0x52
+const AUDIO_RECTIME: u8 = 0x53
+const VIDEO_RECDATE: u8 = 0x62
+const VIDEO_RECTIME: u8 = 0x63
+
+const AAUX_PACKS_DIST: [12][9]u8 = {
+  { 0xFF, 0xFF, 0xFF, 0x50, 0x51, 0x52, 0x53, 0xFF, 0xFF },
+  { 0x50, 0x51, 0x52, 0x53, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF },
+  { 0xFF, 0xFF, 0xFF, 0x50, 0x51, 0x52, 0x53, 0xFF, 0xFF },
+  { 0x50, 0x51, 0x52, 0x53, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF },
+  { 0xFF, 0xFF, 0xFF, 0x50, 0x51, 0x52, 0x53, 0xFF, 0xFF },
+  { 0x50, 0x51, 0x52, 0x53, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF },
+  { 0xFF, 0xFF, 0xFF, 0x50, 0x51, 0x52, 0x53, 0xFF, 0xFF },
+  { 0x50, 0x51, 0x52, 0x53, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF },
+  { 0xFF, 0xFF, 0xFF, 0x50, 0x51, 0x52, 0x53, 0xFF, 0xFF },
+  { 0x50, 0x51, 0x52, 0x53, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF },
+  { 0xFF, 0xFF, 0xFF, 0x50, 0x51, 0x52, 0x53, 0xFF, 0xFF },
+  { 0x50, 0x51, 0x52, 0x53, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF },
+}
+
+/// UTC calendar breakdown (`brktimegm`).
+struct Calendar { year: i64, mon: i64, mday: i64, hour: i64, min: i64, sec: i64 }
+
+fn brktimegm(secs: i64) -> Calendar {
+  var days = secs / 86400
+  var rest = secs % 86400
+  if (rest < 0) {
+    rest += 86400
+    days--
+  }
+  const day = days + 719468
+  const era = (day >= 0 ? day : day - 146096) / 146097
+  const inEra = day - era * 146097
+  const yearOfEra = (inEra - inEra / 1460 + inEra / 36524 - inEra / 146096) / 365
+  const inYear = inEra - (365 * yearOfEra + yearOfEra / 4 - yearOfEra / 100)
+  const month = (5 * inYear + 2) / 153
+  const isLate = month >= 10
+  return {
+    .year = yearOfEra + era * 400 + (isLate ? 1i64 : 0i64),
+    .mon = isLate ? month - 9 : month + 3,
+    .mday = inYear - (153 * month + 2) / 5 + 1,
+    .hour = rest / 3600,
+    .min = rest / 60 % 60,
+    .sec = rest % 60,
+  }
+}
+
+/// `dv_audio_frame_size`.
+fn audioFrameSize(sys: &DvProfile, frame: i32, sampleRate: u32) -> usize {
+  if ((sys.timeUnit.den == 25 || sys.timeUnit.den == 50) && sys.timeUnit.num == 1) {
+    if (sampleRate == 32000) return 1280
+    if (sampleRate == 44100) return 1764
+    return 1920
+  }
+  return sys.usualSamples[@cast<usize>(frame) % 5]
+}
+
+/// Simple growable byte queue capped at `MAX_AUDIO_FIFO`.
+owned struct AudioFifo {
+  buf: Vec<u8>,
+  head: usize,
+}
+impl AudioFifo {
+  fn len(self: &Self) -> usize { return self.buf.len() - self.head }
+  fn write(self: &mut Self, data: &[u8]) -> Result<void, Error> {
+    if (self.len() + data.len > MAX_AUDIO_FIFO) return .Err(.InvalidArgument)
+    if (self.head > 0 && (self.head == self.buf.len() || self.head >= 65536)) {
+      const rem = self.buf.len() - self.head
+      const slice = self.buf.asMutSlice()
+      for (var i: usize = 0; i < rem; i++) slice[i] = slice[self.head + i]
+      self.buf.truncate(rem)
+      self.head = 0
+    }
+    _ = try (self.buf.pushSlice(data) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+  fn peek2(self: &Self, offset: usize) -> [2]u8 {
+    const s = self.buf.asSlice()
+    const at = self.head + offset
+    return { s[at], s[at + 1] }
+  }
+  fn drain(self: &mut Self, n: usize) {
+    self.head += n
+    if (self.head == self.buf.len()) {
+      self.buf.truncate(0)
+      self.head = 0
+    }
+  }
+}
+
+owned struct DvMuxer {
+  sys: &'static DvProfile,
+  nAst: usize,
+  audioStreams: [2]u32,
+  audioRates: [2]u32,
+  audioData: [2]AudioFifo,
+  frames: i32,
+  startTime: i64,
+  hasAudio: u32,
+  hasVideo: bool,
+  frameBuf: Vec<u8>,
+  tc: Timecode,
+}
+
+impl DvMuxer {
+  /// `dv_write_pack`.
+  fn writePack(self: &Self, packId: u8, buf: &mut [u8], channel: usize, seq: u32) {
+    buf[0] = packId
+    match packId {
+      TIMECODE => {
+        const tc = self.tc.toSmpte(self.frames) | (1u32 << 23) | (1u32 << 15) | (1u32 << 7) | (1u32 << 6)
+        writeU32Be(buf, 1, tc)
+      },
+      AUDIO_SOURCE => {
+        const rate = self.audioRates[channel]
+        const audioType: u32 = rate == 44100 ? 1 : rate == 32000 ? 2 : 0
+        const samples = @cast<u32>(audioFrameSize(self.sys, self.frames, rate))
+        buf[1] = @cast<u8>((1u32 << 7) | (1u32 << 6) | ((samples - self.sys.leastSamples[audioType]) & 0x3F))
+        buf[2] = @cast<u8>(seq >= self.sys.segments / 2 ? 1u32 : 0u32)
+        const stype: u32 = isHd(self.sys) ? 3 : self.sys.kind != 0 ? 2 : 0
+        buf[3] = @cast<u8>((1u32 << 7) | (1u32 << 6) | (self.sys.dsf << 5) | stype)
+        buf[4] = @cast<u8>((1u32 << 7) | (audioType << 3))
+      },
+      AUDIO_CONTROL => {
+        buf[1] = 1u8 << 4 | 3u8 << 2
+        buf[2] = (1u8 << 7) | (1u8 << 6) | (1u8 << 3) | 7u8
+        const speed: u32 = self.sys.format == PixelFormat.Yuv420p ? 0x20 : self.sys.timecodeRate * 4
+        buf[3] = @cast<u8>((1u32 << 7) | speed)
+        buf[4] = 0xFF
+      },
+      AUDIO_RECDATE | VIDEO_RECDATE => {
+        const ct = self.startTime + (@cast<i64>(self.frames) * self.sys.timeUnit.num) / self.sys.timeUnit.den
+        const tc = brktimegm(ct)
+        buf[1] = 0xFF
+        buf[2] = @cast<u8>((3 << 6) | ((tc.mday / 10) << 4) | (tc.mday % 10))
+        buf[3] = @cast<u8>(((tc.mon / 10) << 4) | (tc.mon % 10))
+        const yy = ((tc.year % 100) + 100) % 100
+        buf[4] = @cast<u8>(((yy / 10) << 4) | (yy % 10))
+      },
+      AUDIO_RECTIME | VIDEO_RECTIME => {
+        const ct = self.startTime + (@cast<i64>(self.frames) * self.sys.timeUnit.num) / self.sys.timeUnit.den
+        const tc = brktimegm(ct)
+        buf[1] = 0xFF
+        buf[2] = @cast<u8>((1 << 7) | ((tc.sec / 10) << 4) | (tc.sec % 10))
+        buf[3] = @cast<u8>((1 << 7) | ((tc.min / 10) << 4) | (tc.min % 10))
+        buf[4] = @cast<u8>((3 << 6) | ((tc.hour / 10) << 4) | (tc.hour % 10))
+      },
+      _ => {
+        buf[1] = 0xFF
+        buf[2] = 0xFF
+        buf[3] = 0xFF
+        buf[4] = 0xFF
+      },
+    }
+  }
+
+  /// `dv_inject_audio`.
+  fn injectAudio(self: &mut Self, channel: usize) {
+    const size = 4 * audioFrameSize(self.sys, self.frames, self.audioRates[channel])
+    var at = channel * self.sys.segments * 150 * 80
+    const stride: usize = self.sys.audioStride
+    for (var i: u32 = 0; i < self.sys.segments; i++) {
+      at += 6 * 80
+      for (var j: usize = 0; j < 9; j++) {
+        const packId = AAUX_PACKS_DIST[i][j]
+        var pack: [5]u8 = {}
+        self.writePack(packId, pack[..], channel, i)
+        const frame = self.frameBuf.asMutSlice()
+        for (var p: usize = 0; p < 5; p++) frame[at + 3 + p] = pack[p]
+        for (var d: usize = 8; d < 80; d += 2) {
+          const of: usize = self.sys.shuffle[i][j] + (d - 8) / 2 * stride
+          if (of * 2 >= size) continue
+          const sample = self.audioData[channel].peek2(of * 2)
+          frame[at + d] = sample[1]
+          frame[at + d + 1] = sample[0]
+        }
+        at += 16 * 80
+      }
+    }
+  }
+
+  /// `dv_inject_metadata`.
+  fn injectMetadata(self: &mut Self) {
+    const unit = self.sys.frameSize / (self.sys.segments * self.sys.channels)
+    var seq: u32 = 0
+    for (var base: usize = 0; base < self.sys.frameSize; base += 150 * 80) {
+      var pack: [5]u8 = {}
+      for (var j: usize = 80; j < 80 * 3; j += 80) {
+        for (var k: usize = 6; k < 6 * 8; k += 8) {
+          self.writePack(TIMECODE, pack[..], 0, seq)
+          copyBytes(self.frameBuf.asMutSlice()[base + j + k..][..5], pack[..])
+        }
+        if ((base / unit) % self.sys.segments > 5) {
+          self.writePack(VIDEO_RECDATE, pack[..], 0, seq)
+          copyBytes(self.frameBuf.asMutSlice()[base + j + 14..][..5], pack[..])
+          self.writePack(VIDEO_RECTIME, pack[..], 0, seq)
+          copyBytes(self.frameBuf.asMutSlice()[base + j + 22..][..5], pack[..])
+          self.writePack(VIDEO_RECDATE, pack[..], 0, seq)
+          copyBytes(self.frameBuf.asMutSlice()[base + j + 38..][..5], pack[..])
+          self.writePack(VIDEO_RECTIME, pack[..], 0, seq)
+          copyBytes(self.frameBuf.asMutSlice()[base + j + 46..][..5], pack[..])
+        }
+      }
+      for (var j: usize = 80 * 3 + 3; j < 80 * 6; j += 80) {
+        self.writePack(VIDEO_RECDATE, pack[..], 0, seq)
+        copyBytes(self.frameBuf.asMutSlice()[base + j + 10..][..5], pack[..])
+        self.writePack(VIDEO_RECTIME, pack[..], 0, seq)
+        copyBytes(self.frameBuf.asMutSlice()[base + j + 15..][..5], pack[..])
+        self.writePack(VIDEO_RECDATE, pack[..], 0, seq)
+        copyBytes(self.frameBuf.asMutSlice()[base + j + 55..][..5], pack[..])
+        self.writePack(VIDEO_RECTIME, pack[..], 0, seq)
+        copyBytes(self.frameBuf.asMutSlice()[base + j + 60..][..5], pack[..])
+      }
+      seq++
+    }
+  }
+}
+
+/// `dv_init_mux` + `dv_write_header`.
+fn open(o: &mut MuxerOpening) -> Result<AnyMuxer, Error> {
+  const a = o.alloc
+  const streams = o.file.streams.asSlice()
+  if (streams.len > 5) return .Err(.InvalidData)
+  var videoIndex: Option<usize> = .None
+  var nAst: usize = 0
+  var audioStreams: [2]u32 = {}
+  var audioRates: [2]u32 = {}
+  for (var i: usize = 0; i < streams.len; i++) {
+    const p = &streams[i].params
+    match p.kind {
+      .Video => {
+        if let .Some(_) = videoIndex { return .Err(.InvalidData) }
+        if (p.codec != CodecId.Dvvideo) return .Err(.InvalidData)
+        videoIndex = .Some(i)
+      },
+      .Audio => {
+        if (nAst > 1) return .Err(.InvalidData)
+        if (p.codec != CodecId.PcmS16le) return .Err(.InvalidData)
+        if (p.layout.channels != 2) return .Err(.InvalidData)
+        if (p.sampleRate != 48000 && p.sampleRate != 44100 && p.sampleRate != 32000) return .Err(.InvalidData)
+        audioStreams[nAst] = @cast<u32>(i)
+        audioRates[nAst] = p.sampleRate
+        nAst++
+      },
+      _ => { return .Err(.InvalidData) },
+    }
+  }
+  const vi = match videoIndex { .Some(i) => i, .None => { return .Err(.InvalidData) }, }
+  const vst = &streams[vi]
+  const sys = match dvProfileOf(vst.params.width, vst.params.height, vst.params.pixelFormat, vst.timeUnit) {
+    .Some(p) => p,
+    .None => { return .Err(.InvalidData) },
+  }
+  if ((sys.timeUnit.den != 25 && sys.timeUnit.den != 50) || sys.timeUnit.num != 1) {
+    for (var i: usize = 0; i < nAst; i++) {
+      if (audioRates[i] != 48000) return .Err(.InvalidData)
+    }
+  }
+  if (nAst > 1 && sys.channels < 2) return .Err(.InvalidData)
+
+  var startTime: i64 = 0
+  if let .Ok(r) = creationTime(&o.file.metadata, o.now) {
+    if let .Some(us) = r { startTime = us / 1000000 }
+  }
+  const rate: Rational = { @cast<i32>(sys.timecodeRate), 1 }
+  var tcr = o.file.metadata.get("timecode")
+  if let .None = tcr {
+    for (var i: usize = 0; i < streams.len; i++) {
+      if let .Some(v) = streams[i].metadata.get("timecode") {
+        tcr = .Some(v)
+        break
+      }
+    }
+  }
+  var tc = try Timecode.new(rate, 0, 0)
+  if let .Some(text) = tcr {
+    if let .Ok(parsed) = Timecode.parse(rate, text) { tc = parsed }
+  }
+  const allocRef = a.asAllocRef()
+  return AnyMuxer.new<DvMuxer>(a, {
+    .sys = sys, .nAst = nAst, .audioStreams = audioStreams, .audioRates = audioRates,
+    .audioData = { { Vec<u8>.new(allocRef), 0 }, { Vec<u8>.new(allocRef), 0 } },
+    .frames = 0, .startTime = startTime, .hasAudio = 0, .hasVideo = false,
+    .frameBuf = try (Vec<u8>.zeroed(allocRef, MOST_FRAME) |> Result.mapErr(noMemory)),
+    .tc = tc,
+  })
+}
+
+impl Muxer for DvMuxer {
+  fn begin(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> { return .Ok() }
+
+  /// `dv_write_packet` + `dv_assemble_frame`.
+  fn packet(self: &mut Self, env: &Env, file: &Container, p: &Packet, out: &mut Writer) -> Result<void, Error> {
+    const st = &file.streams.asSlice()[p.stream]
+    const data = p.bytes()
+    match st.params.kind {
+      .Video => {
+        if (self.hasVideo) return .Err(.InvalidArgument)
+        if (data.len != self.sys.frameSize) return .Err(.Io(38))
+        copyBytes(self.frameBuf.asMutSlice()[..self.sys.frameSize], data)
+        self.hasVideo = true
+      },
+      .Audio => {
+        var idx: usize = 0
+        while (idx < self.nAst && self.audioStreams[idx] != p.stream) idx++
+        if (idx >= self.nAst) return .Err(.InvalidArgument)
+        try self.audioData[idx].write(data)
+        const req = 4 * audioFrameSize(self.sys, self.frames, self.audioRates[idx])
+        if (req <= self.audioData[idx].len()) self.hasAudio |= 1u32 << @cast<u32>(idx)
+      },
+      _ => {},
+    }
+    if (self.hasVideo && self.hasAudio + 1 == (1u32 << @cast<u32>(self.nAst))) {
+      self.injectMetadata()
+      self.hasAudio = 0
+      for (var i: usize = 0; i < self.nAst; i++) {
+        self.injectAudio(i)
+        const req = 4 * audioFrameSize(self.sys, self.frames, self.audioRates[i])
+        self.audioData[i].drain(req)
+        if (req <= self.audioData[i].len()) self.hasAudio |= 1u32 << @cast<u32>(i)
+      }
+      self.hasVideo = false
+      self.frames++
+      out.write(self.frameBuf.asSlice()[..self.sys.frameSize])
+    }
+    return .Ok()
+  }
+
+  fn end(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> { return .Ok() }
+}
+
+pub const DV_MUXER: MuxerDesc = {
+  .name = "dv", .license = 0, .flags = MUXER_ONLY_USUAL_CODECS, .extensions = "dv",
+  .audioCodec = .PcmS16le, .videoCodec = .Dvvideo, .subtitleCodec = .None, .tags = {}, .open = open,
+}

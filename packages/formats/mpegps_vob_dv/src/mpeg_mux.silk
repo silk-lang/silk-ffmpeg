@@ -1,0 +1,865 @@
+/*
+ * MPEG-1/2 muxer
+ * Copyright (c) 2000, 2001, 2002 Fabrice Bellard
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/mpegenc.c (FFmpeg 9.1).
+import av_bits { BigEndian, BitWriter }
+import av_core {
+  AnyMuxer, CodecId, Container, Env, Error, MediaKind, Muxer, MuxerDesc, MuxerOpening, noMemory, NO_TIME, OptionDesc, Packet, PACKET_KEY,
+  rawTime, scaled, setOptions, StartTime, Writer
+}
+import mpegps {
+  AC3_ID, AUDIO_ID, DTS_ID, H264_ID, LPCM_FREQ_TAB, LPCM_ID, PACK_START_CODE, PADDING_STREAM, PRIVATE_STREAM_1, PRIVATE_STREAM_2, SUB_ID, SYSTEM_HEADER_START_CODE, VIDEO_ID
+}
+import std.collections.vec { Vec }
+import std.encoding.endian { readU64Le, writeU16Be }
+
+const VCD_PADDING_BITRATE_DEN: i64 = 2279 * 2294
+
+enum MpegVariant : u8 { System, Vcd, Vob, Svcd, Dvd }
+
+[[zeroable]]
+struct MpegMuxOptions {
+  muxrate: i32,
+  preload: i32,
+}
+
+const OPTIONS: [2]OptionDesc = {
+  {
+    .name = "muxrate", .kind = .Int, .min = 0.0, .max = 1677721200.0, .usual = .Number(0), .field = "muxrate",
+    .help = "mux rate as bits/s"
+  },
+  {
+    .name = "preload", .kind = .Int, .min = 0.0, .max = 2147483647.0, .usual = .Number(500000), .field = "preload",
+    .help = "initial demux-decode delay in microseconds"
+  },
+}
+
+struct PacketDesc {
+  pts: i64,
+  dts: i64,
+  size: i32,
+  unwrittenSize: i32,
+}
+
+owned struct ByteFifo {
+  buf: Vec<u8>,
+  head: usize,
+}
+impl ByteFifo {
+  fn len(self: &Self) -> usize { return self.buf.len() - self.head }
+  fn write(self: &mut Self, data: &[u8]) -> Result<void, Error> {
+    if (self.head > 0 && (self.head == self.buf.len() || self.head >= 65536)) {
+      const rem = self.buf.len() - self.head
+      const slice = self.buf.asMutSlice()
+      for (var i: usize = 0; i < rem; i++) slice[i] = slice[self.head + i]
+      self.buf.truncate(rem)
+      self.head = 0
+    }
+    _ = try (self.buf.pushSlice(data) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+  fn readTo(self: &mut Self, n: usize, out: &mut Writer) {
+    out.write(self.buf.asSlice()[self.head..self.head + n])
+    self.head += n
+    if (self.head == self.buf.len()) {
+      self.buf.truncate(0)
+      self.head = 0
+    }
+  }
+}
+
+owned struct StreamInfo {
+  fifo: ByteFifo,
+  id: u8,
+  maxBufferSize: i32,
+  bufferIndex: i32,
+  descs: Vec<PacketDesc>,
+  predecodeHead: usize,
+  premuxHead: usize,
+  packetNumber: i32,
+  lpcmHeader: [3]u8,
+  lpcmAlign: i32,
+  bytesToIframe: i32,
+  alignIframe: bool,
+  vobuStartPts: i64,
+}
+impl StreamInfo {
+  fn hasPredecode(self: &Self) -> bool { return self.predecodeHead < self.descs.len() }
+  fn hasPremux(self: &Self) -> bool { return self.premuxHead < self.descs.len() }
+  fn predecode(self: &Self) -> PacketDesc { return self.descs.asSlice()[self.predecodeHead] }
+  fn premux(self: &Self) -> PacketDesc { return self.descs.asSlice()[self.premuxHead] }
+  fn compactDescs(self: &mut Self) {
+    if (self.predecodeHead == self.descs.len()) {
+      self.descs.truncate(0)
+      self.predecodeHead = 0
+      self.premuxHead = 0
+    } else if (self.predecodeHead >= 64) {
+      const drop = self.predecodeHead
+      const rem = self.descs.len() - drop
+      const s = self.descs.asMutSlice()
+      for (var i: usize = 0; i < rem; i++) s[i] = s[drop + i]
+      self.descs.truncate(rem)
+      self.predecodeHead = 0
+      self.premuxHead -= drop
+    }
+  }
+}
+
+owned struct MpegMuxer {
+  variant: MpegVariant,
+  packetSize: i32,
+  packetNumber: i32,
+  packHeaderFreq: i32,
+  systemHeaderFreq: i32,
+  systemHeaderSize: i32,
+  userMuxRate: i32,
+  muxRate: i32,
+  audioBound: i32,
+  videoBound: i32,
+  isMpeg2: bool,
+  isVcd: bool,
+  isSvcd: bool,
+  isDvd: bool,
+  lastScr: i64,
+  vcdPaddingBitrateNum: i64,
+  vcdPaddingBytesWritten: i64,
+  preload: i32,
+  avoidNegativeTs: bool,
+  maxDelay: i64,
+  streams: Vec<StreamInfo>,
+}
+
+fn fillByte(out: &mut Writer, b: u8, count: i32) {
+  if (count <= 0) return
+  var buf: [256]u8 = {}
+  if (b != 0) for (var i: usize = 0; i < 256; i++) buf[i] = b
+  var left = count
+  while (left > 0) {
+    const n: usize = left < 256 ? @cast<usize>(left) : 256
+    out.write(buf[..n])
+    left -= @cast<i32>(n)
+  }
+}
+
+fn putTimestamp(out: &mut Writer, id: u32, timestamp: i64) {
+  out.byte((id << 4) | (@cast<u32>((timestamp >> 30) & 7) << 1) | 1)
+  out.be16((@cast<u32>((timestamp >> 15) & 0x7FFF) << 1) | 1)
+  out.be16((@cast<u32>(timestamp & 0x7FFF) << 1) | 1)
+}
+
+fn getSystemHeaderSize(isDvd: bool, streams: &[StreamInfo]) -> i32 {
+  if (isDvd) return 18
+  var size: i32 = 12
+  var privateCoded = false
+  for (var i: usize = 0; i < streams.len; i++) {
+    if (streams[i].id < 0xC0) {
+      if (privateCoded) continue
+      privateCoded = true
+    }
+    size += 3
+  }
+  return size
+}
+
+impl MpegMuxer {
+  /// `put_pack_header`.
+  fn putPackHeader(self: &Self, buf: &mut [u8], timestamp: i64) -> usize {
+    var pb = BitWriter<BigEndian>.new(buf)
+    pb.put(32, PACK_START_CODE)
+    if (self.isMpeg2) pb.put(2, 1)
+    else pb.put(4, 2)
+    pb.put(3, @cast<u64>((timestamp >> 30) & 7))
+    pb.put(1, 1)
+    pb.put(15, @cast<u64>((timestamp >> 15) & 0x7FFF))
+    pb.put(1, 1)
+    pb.put(15, @cast<u64>(timestamp & 0x7FFF))
+    pb.put(1, 1)
+    if (self.isMpeg2) pb.put(9, 0)
+    pb.put(1, 1)
+    pb.put(22, @cast<u64>(self.muxRate))
+    pb.put(1, 1)
+    if (self.isMpeg2) {
+      pb.put(1, 1)
+      pb.put(5, 0x1F)
+      pb.put(3, 0)
+    }
+    pb.flush()
+    return pb.bytes()
+  }
+
+  /// `put_system_header`.
+  fn putSystemHeader(self: &Self, buf: &mut [u8], onlyForStreamId: u32) -> usize {
+    var pb = BitWriter<BigEndian>.new(buf)
+    pb.put(32, SYSTEM_HEADER_START_CODE)
+    pb.put(16, 0)
+    pb.put(1, 1)
+    pb.put(22, @cast<u64>(self.muxRate))
+    pb.put(1, 1)
+    if (self.isVcd && onlyForStreamId == VIDEO_ID) pb.put(6, 0)
+    else pb.put(6, @cast<u64>(self.audioBound))
+    if (self.isVcd) {
+      pb.put(1, 0)
+      pb.put(1, 1)
+    } else {
+      pb.put(1, 0)
+      pb.put(1, 0)
+    }
+    if (self.isVcd || self.isDvd) {
+      pb.put(1, 1)
+      pb.put(1, 1)
+    } else {
+      pb.put(1, 0)
+      pb.put(1, 0)
+    }
+    pb.put(1, 1)
+    if (self.isVcd && (onlyForStreamId & 0xE0) == AUDIO_ID) pb.put(5, 0)
+    else pb.put(5, @cast<u64>(self.videoBound))
+    if (self.isDvd) {
+      pb.put(1, 0)
+      pb.put(7, 0x7F)
+    } else {
+      pb.put(8, 0xFF)
+    }
+    const list = self.streams.asSlice()
+    if (self.isDvd) {
+      var pstdVideo: i32 = 0
+      var pstdAudio: i32 = 0
+      var pstdPs1: i32 = 0
+      for (var i: usize = 0; i < list.len; i++) {
+        const id: u32 = list[i].id
+        if (id == 0xBD && list[i].maxBufferSize > pstdPs1) pstdPs1 = list[i].maxBufferSize
+        else if (id >= 0xC0 && id <= 0xC7 && list[i].maxBufferSize > pstdAudio) pstdAudio = list[i].maxBufferSize
+        else if (id == 0xE0 && list[i].maxBufferSize > pstdVideo) pstdVideo = list[i].maxBufferSize
+      }
+      pb.put(8, 0xB9)
+      pb.put(2, 3)
+      pb.put(1, 1)
+      pb.put(13, @cast<u64>(pstdVideo / 1024))
+      if (pstdAudio == 0) pstdAudio = 4096
+      pb.put(8, 0xB8)
+      pb.put(2, 3)
+      pb.put(1, 0)
+      pb.put(13, @cast<u64>(pstdAudio / 128))
+      pb.put(8, 0xBD)
+      pb.put(2, 3)
+      pb.put(1, 0)
+      pb.put(13, @cast<u64>(pstdPs1 / 128))
+      pb.put(8, 0xBF)
+      pb.put(2, 3)
+      pb.put(1, 1)
+      pb.put(13, 2)
+    } else {
+      var privateCoded = false
+      for (var i: usize = 0; i < list.len; i++) {
+        if (!self.isVcd || list[i].id == onlyForStreamId || onlyForStreamId == 0) {
+          var id: u32 = list[i].id
+          if (id < 0xC0) {
+            if (privateCoded) continue
+            privateCoded = true
+            id = 0xBD
+          }
+          pb.put(8, id)
+          pb.put(2, 3)
+          if (id < 0xE0) {
+            pb.put(1, 0)
+            pb.put(13, @cast<u64>(list[i].maxBufferSize / 128))
+          } else {
+            pb.put(1, 1)
+            pb.put(13, @cast<u64>(list[i].maxBufferSize / 1024))
+          }
+        }
+      }
+    }
+    pb.flush()
+    const size = pb.bytes()
+    writeU16Be(buf, 4, @cast<u16>(size - 6))
+    return size
+  }
+
+  /// `get_vcd_padding_size`.
+  fn vcdPaddingSize(self: &Self, pts: i64) -> i32 {
+    if (self.vcdPaddingBitrateNum > 0 && pts != NO_TIME) {
+      const full = scaled(self.vcdPaddingBitrateNum, pts, 90000i64 * 8 * VCD_PADDING_BITRATE_DEN)
+      const pad = full - self.vcdPaddingBytesWritten
+      return pad > 0 ? @cast<i32>(pad) : 0
+    }
+    return 0
+  }
+
+  /// `put_padding_packet`.
+  fn putPaddingPacket(self: &Self, out: &mut Writer, packetBytes: i32) {
+    out.be32(PADDING_STREAM)
+    out.be16(@cast<u32>(packetBytes - 6))
+    var left = packetBytes - 6
+    if (!self.isMpeg2) {
+      out.byte(0x0F)
+      left--
+    }
+    fillByte(out, 0xFF, left)
+  }
+
+  /// `get_nb_frames`.
+  fn nbFrames(stream: &StreamInfo, len: i32) -> u32 {
+    var count: u32 = 0
+    var left = len
+    var idx = stream.premuxHead
+    const descs = stream.descs.asSlice()
+    while (left > 0 && idx < descs.len) {
+      if (descs[idx].size == descs[idx].unwrittenSize) count++
+      left -= descs[idx].unwrittenSize
+      idx++
+    }
+    return count
+  }
+
+  /// `put_vcd_padding_sector`.
+  fn putVcdPaddingSector(self: &mut Self, out: &mut Writer) {
+    fillByte(out, 0, self.packetSize)
+    self.vcdPaddingBytesWritten += self.packetSize
+    self.packetNumber++
+  }
+
+  /// `remove_decoded_packets`.
+  fn removeDecodedPackets(self: &mut Self, scr: i64) {
+    const list = self.streams.asMutSlice()
+    for (var i: usize = 0; i < list.len; i++) {
+      const st = &mut list[i]
+      while (st.hasPredecode() && scr > st.predecode().dts) {
+        const pd = st.predecode()
+        if (st.bufferIndex < pd.size || st.predecodeHead == st.premuxHead) break
+        st.bufferIndex -= pd.size
+        st.predecodeHead++
+      }
+      st.compactDescs()
+    }
+  }
+
+  /// `flush_packet`.
+  fn flushPacket(self: &mut Self, streamIndex: usize, givenPts: i64, givenDts: i64, givenScr: i64, trailerSize: i32, out: &mut Writer) -> i32 {
+    var pts = givenPts
+    var dts = givenDts
+    var scr = givenScr
+    const id: u32 = self.streams.asSlice()[streamIndex].id
+    var buffer: [128]u8 = {}
+    var pos: usize = 0
+    if ((self.packetNumber % self.packHeaderFreq) == 0 || self.lastScr != scr) {
+      const packSize = self.putPackHeader(buffer[pos..], scr)
+      pos += packSize
+      self.lastScr = scr
+      if (self.isVcd) {
+        if (self.streams.asSlice()[streamIndex].packetNumber == 0) {
+          pos += self.putSystemHeader(buffer[pos..], id)
+        }
+      } else if (self.isDvd) {
+        const alignIframe = self.streams.asSlice()[streamIndex].alignIframe
+        if (alignIframe || self.packetNumber == 0) {
+          var pesToFill = self.packetSize - @cast<i32>(packSize) - 10
+          if (pts != NO_TIME) pesToFill -= dts != pts ? 10 : 5
+          if (self.streams.asSlice()[streamIndex].bytesToIframe == 0 || self.packetNumber == 0) {
+            pos += self.putSystemHeader(buffer[pos..], 0)
+            out.write(buffer[..pos])
+            out.be32(PRIVATE_STREAM_2)
+            out.be16(0x03D4)
+            out.byte(0x00)
+            fillByte(out, 0x00, 979)
+            out.be32(PRIVATE_STREAM_2)
+            out.be16(0x03FA)
+            out.byte(0x01)
+            fillByte(out, 0x00, 1017)
+            for (var k: usize = 0; k < 128; k++) buffer[k] = 0
+            pos = 0
+            self.packetNumber++
+            self.streams.asMutSlice()[streamIndex].alignIframe = false
+            scr += @cast<i64>(self.packetSize) * 90000 / (@cast<i64>(self.muxRate) * 50)
+            pos += self.putPackHeader(buffer[pos..], scr)
+            self.lastScr = scr
+          }
+          // padPacketBytes calculated below if needed
+        }
+      } else if ((self.packetNumber % self.systemHeaderFreq) == 0) {
+        pos += self.putSystemHeader(buffer[pos..], 0)
+      }
+    }
+    var padPacketBytes: i32 = 0
+    if (self.isDvd && self.streams.asSlice()[streamIndex].alignIframe) {
+      var pesToFill = self.packetSize - @cast<i32>(pos) - 10
+      if (pts != NO_TIME) pesToFill -= dts != pts ? 10 : 5
+      const bti = self.streams.asSlice()[streamIndex].bytesToIframe
+      if (bti != 0 && self.packetNumber != 0 && bti < pesToFill) {
+        padPacketBytes = pesToFill - bti
+      }
+    }
+    out.write(buffer[..pos])
+
+    var packetSize = self.packetSize - @cast<i32>(pos)
+    var zeroTrailBytes: i32 = 0
+    var generalPack = false
+    if (self.isVcd && (id & 0xE0) == AUDIO_ID) zeroTrailBytes += 20
+    if (self.isVcd && self.streams.asSlice()[streamIndex].packetNumber == 0 || self.isSvcd && self.packetNumber == 0) {
+      if (self.isSvcd) generalPack = true
+      padPacketBytes = packetSize - zeroTrailBytes
+    }
+    packetSize -= padPacketBytes + zeroTrailBytes
+
+    var payloadSize: i32 = 0
+    var stuffingSize: i32 = 0
+    if (packetSize > 0) {
+      packetSize -= 6
+      var headerLen: i32 = 0
+      if (self.isMpeg2) {
+        headerLen = 3
+        if (self.streams.asSlice()[streamIndex].packetNumber == 0) headerLen += 3
+        headerLen += 1
+      }
+      if (pts != NO_TIME) headerLen += dts != pts ? 10 : 5
+      else if (!self.isMpeg2) headerLen++
+
+      payloadSize = packetSize - headerLen
+      var startcode: u32 = 0x100 + id
+      if (id < 0xC0) {
+        startcode = PRIVATE_STREAM_1
+        payloadSize -= 1
+        if (id >= 0x40) {
+          payloadSize -= 3
+          if (id >= 0xA0) payloadSize -= 3
+        }
+      }
+
+      const fifoAvail = @cast<i32>(self.streams.asSlice()[streamIndex].fifo.len())
+      stuffingSize = payloadSize - fifoAvail
+
+      if (payloadSize <= trailerSize && pts != NO_TIME) {
+        var timestampLen: i32 = 0
+        if (dts != pts) timestampLen += 5
+        timestampLen += self.isMpeg2 ? 5 : 4
+        pts = NO_TIME
+        dts = NO_TIME
+        headerLen -= timestampLen
+        if (self.isDvd && self.streams.asSlice()[streamIndex].alignIframe) {
+          padPacketBytes += timestampLen
+          packetSize -= timestampLen
+        } else {
+          payloadSize += timestampLen
+        }
+        stuffingSize += timestampLen
+        if (payloadSize > trailerSize) stuffingSize += payloadSize - trailerSize
+      }
+
+      if (padPacketBytes > 0 && padPacketBytes <= 7) {
+        packetSize += padPacketBytes
+        payloadSize += padPacketBytes
+        stuffingSize = stuffingSize < 0 ? padPacketBytes : stuffingSize + padPacketBytes
+        padPacketBytes = 0
+      }
+      if (stuffingSize < 0) stuffingSize = 0
+      if (startcode == PRIVATE_STREAM_1 && id >= 0xA0 && payloadSize < fifoAvail) {
+        const align = self.streams.asSlice()[streamIndex].lpcmAlign
+        if (align > 0) stuffingSize += payloadSize % align
+      }
+      if (stuffingSize > 16) {
+        padPacketBytes += stuffingSize
+        packetSize -= stuffingSize
+        payloadSize -= stuffingSize
+        stuffingSize = 0
+      }
+
+      const nb = Self.nbFrames(&self.streams.asSlice()[streamIndex], payloadSize - stuffingSize)
+      out.be32(startcode)
+      out.be16(@cast<u32>(packetSize))
+      if (!self.isMpeg2) fillByte(out, 0xFF, stuffingSize)
+      if (self.isMpeg2) {
+        out.byte(0x80)
+        var pesFlags: u32 = 0
+        if (pts != NO_TIME) {
+          pesFlags |= 0x80
+          if (dts != pts) pesFlags |= 0x40
+        }
+        if (self.streams.asSlice()[streamIndex].packetNumber == 0) pesFlags |= 0x01
+        out.byte(pesFlags)
+        out.byte(@cast<u32>(headerLen - 3 + stuffingSize))
+        if ((pesFlags & 0x80) != 0) putTimestamp(out, (pesFlags & 0x40) != 0 ? 3u32 : 2u32, pts)
+        if ((pesFlags & 0x40) != 0) putTimestamp(out, 1, dts)
+        if ((pesFlags & 0x01) != 0) {
+          out.byte(0x10)
+          const bufSz = self.streams.asSlice()[streamIndex].maxBufferSize
+          if ((id & 0xE0) == AUDIO_ID) out.be16(0x4000 | @cast<u32>(bufSz / 128))
+          else out.be16(0x6000 | @cast<u32>(bufSz / 1024))
+        }
+      } else {
+        if (pts != NO_TIME) {
+          if (dts != pts) {
+            putTimestamp(out, 3, pts)
+            putTimestamp(out, 1, dts)
+          } else {
+            putTimestamp(out, 2, pts)
+          }
+        } else {
+          out.byte(0x0F)
+        }
+      }
+      if (self.isMpeg2) {
+        out.byte(0xFF)
+        fillByte(out, 0xFF, stuffingSize)
+      }
+      if (startcode == PRIVATE_STREAM_1) {
+        out.byte(id)
+        if (id >= 0xA0) {
+          out.byte(7)
+          out.be16(4)
+          const h = self.streams.asSlice()[streamIndex].lpcmHeader
+          out.write(h[..])
+        } else if (id >= 0x40) {
+          out.byte(nb)
+          out.be16(@cast<u32>(trailerSize + 1))
+        }
+      }
+      const fifoData = payloadSize - stuffingSize
+      const st = &mut self.streams.asMutSlice()[streamIndex]
+      st.fifo.readTo(@cast<usize>(fifoData), out)
+      st.bytesToIframe -= fifoData
+    }
+
+    if (padPacketBytes > 0) self.putPaddingPacket(out, padPacketBytes)
+    fillByte(out, 0x00, zeroTrailBytes)
+    self.packetNumber++
+    if (!generalPack) self.streams.asMutSlice()[streamIndex].packetNumber++
+    return payloadSize - stuffingSize
+  }
+
+  /// `output_packet`.
+  fn outputPacket(self: &mut Self, file: &Container, flush: bool, out: &mut Writer) -> i32 {
+    var bestIdx: i32 = -1
+    var ignoreConstraints = false
+    var ignoreDelay = false
+    var scr = self.lastScr
+    const maxDelay = scaled(self.maxDelay, 90000, 1000000)
+
+    while (true) {
+      bestIdx = -1
+      var bestScore: i32 = -0x7FFFFFFF - 1
+      const all = file.streams.asSlice()
+      const mine = self.streams.asSlice()
+      for (var i: usize = 0; i < all.len; i++) {
+        const st = &mine[i]
+        const availData = @cast<i32>(st.fifo.len())
+        const space = st.maxBufferSize - st.bufferIndex
+        var relSpace = @cast<i32>(1024i64 * space / st.maxBufferSize)
+        if (self.packetSize > availData && !flush && all[i].params.kind != MediaKind.Subtitle) return 0
+        if (availData == 0) continue
+        if (space < self.packetSize && !ignoreConstraints) continue
+        if (st.hasPremux() && st.premux().dts - scr > maxDelay && !ignoreDelay) continue
+        if (st.hasPredecode() && st.predecode().size > st.bufferIndex) relSpace += 1 << 28
+        if (relSpace > bestScore) {
+          bestScore = relSpace
+          bestIdx = @cast<i32>(i)
+        }
+      }
+      if (bestIdx >= 0) break
+
+      var bestDts: i64 = 0x7FFFFFFFFFFFFFFF
+      var hasPremux = false
+      for (var i: usize = 0; i < mine.len; i++) {
+        if (mine[i].hasPredecode() && mine[i].predecode().dts < bestDts) bestDts = mine[i].predecode().dts
+        if (mine[i].hasPremux()) hasPremux = true
+      }
+      if (bestDts < 0x7FFFFFFFFFFFFFFF) {
+        if (scr >= bestDts + 1 && !ignoreConstraints) ignoreConstraints = true
+        scr = bestDts + 1 > scr ? bestDts + 1 : scr
+        self.removeDecodedPackets(scr)
+      } else if (hasPremux && flush) {
+        ignoreDelay = true
+        ignoreConstraints = true
+      } else {
+        return 0
+      }
+    }
+
+    const bi = @cast<usize>(bestIdx)
+    var tsPts = NO_TIME
+    var tsDts = NO_TIME
+    var trailerSize: i32 = 0
+    {
+      const st = &self.streams.asSlice()[bi]
+      const head = st.premuxHead
+      const descs = st.descs.asSlice()
+      var tsIdx = head
+      if (descs[head].unwrittenSize == descs[head].size) {
+        trailerSize = 0
+      } else {
+        trailerSize = descs[head].unwrittenSize
+        tsIdx = head + 1
+      }
+      if (tsIdx < descs.len) {
+        tsPts = descs[tsIdx].pts
+        tsDts = descs[tsIdx].dts
+      }
+    }
+    var esSize = self.flushPacket(bi, tsPts, tsDts, scr, trailerSize, out)
+    if (self.isVcd) {
+      while (self.vcdPaddingSize(self.streams.asSlice()[bi].premux().pts) >= self.packetSize) {
+        self.putVcdPaddingSector(out)
+        self.lastScr += @cast<i64>(self.packetSize) * 90000 / (@cast<i64>(self.muxRate) * 50)
+      }
+    }
+    self.streams.asMutSlice()[bi].bufferIndex += esSize
+    self.lastScr += @cast<i64>(self.packetSize) * 90000 / (@cast<i64>(self.muxRate) * 50)
+
+    const st = &mut self.streams.asMutSlice()[bi]
+    while (st.hasPremux() && st.premux().unwrittenSize <= esSize) {
+      esSize -= st.premux().unwrittenSize
+      st.premuxHead++
+    }
+    if (esSize > 0 && st.hasPremux()) {
+      st.descs.asMutSlice()[st.premuxHead].unwrittenSize -= esSize
+    }
+    self.removeDecodedPackets(self.lastScr)
+    return 1
+  }
+}
+
+/// `mpeg_mux_init`.
+fn openVariant(o: &mut MuxerOpening, variant: MpegVariant) -> Result<AnyMuxer, Error> {
+  const a = o.alloc
+  var options: MpegMuxOptions = {}
+  try setOptions(a, &mut options, OPTIONS[..], o.options)
+  const isVcd = variant == MpegVariant.Vcd
+  const isSvcd = variant == MpegVariant.Svcd
+  const isDvd = variant == MpegVariant.Dvd
+  const isMpeg2 = variant == MpegVariant.Vob || isDvd || isSvcd
+  const packetSize: i32 = 2048
+  const maxDelay = o.maxDelay < 0 ? 700000i64 : o.maxDelay
+  const avoidNegativeTs = *o.startTime != StartTime.AsIs
+
+  var mpaId = AUDIO_ID
+  var ac3Id = AC3_ID
+  var dtsId = DTS_ID
+  var mpvId = VIDEO_ID
+  var h264Id = H264_ID
+  var mpsId = SUB_ID
+  var lpcmId = LPCM_ID
+  var audioBound: i32 = 0
+  var videoBound: i32 = 0
+
+  var infos = Vec<StreamInfo>.new(a.asAllocRef())
+  const streams = o.file.streams.asMutSlice()
+  for (var i: usize = 0; i < streams.len; i++) {
+    const st = &mut streams[i]
+    st.timeUnit = { 1, 90000 }
+    st.wrapBits = 64
+    const p = &st.params
+    var info: StreamInfo = {
+      .fifo = { Vec<u8>.new(a.asAllocRef()), 0 }, .id = 0, .maxBufferSize = 0, .bufferIndex = 0,
+      .descs = Vec<PacketDesc>.new(a.asAllocRef()), .predecodeHead = 0, .premuxHead = 0, .packetNumber = 0,
+      .lpcmHeader = {}, .lpcmAlign = 0, .bytesToIframe = 0, .alignIframe = false, .vobuStartPts = 0,
+    }
+    match p.kind {
+      .Audio => {
+        match p.codec {
+          .Ac3 => {
+            info.id = @cast<u8>(ac3Id)
+            ac3Id++
+          },
+          .Dts => {
+            info.id = @cast<u8>(dtsId)
+            dtsId++
+          },
+          .PcmS16be => {
+            info.id = @cast<u8>(lpcmId)
+            lpcmId++
+            var j: usize = 0
+            while (j < 4 && LPCM_FREQ_TAB[j] != p.sampleRate) j++
+            if (j == 4 || p.layout.channels > 8 || p.layout.channels == 0) return .Err(.InvalidArgument)
+            info.lpcmHeader = { 0x0C, @cast<u8>((p.layout.channels - 1) | (j << 4)), 0x80 }
+            info.lpcmAlign = @cast<i32>(p.layout.channels * 2)
+          },
+          .PcmDvd => {
+            const freq: u32 = match p.sampleRate {
+              48000 => 0, 96000 => 1, 44100 => 2, 32000 => 3, _ => { return .Err(.InvalidArgument) },
+            }
+            if (p.layout.channels == 0 || p.bitsPerCodedSample < 16) return .Err(.InvalidArgument)
+            info.lpcmHeader = {
+              0x0C, @cast<u8>((freq << 4) | (((p.bitsPerCodedSample - 16) / 4) << 6) | (p.layout.channels - 1)), 0x80
+            }
+            info.id = @cast<u8>(lpcmId)
+            lpcmId++
+            info.lpcmAlign = @cast<i32>(p.layout.channels * p.bitsPerCodedSample / 8)
+          },
+          .Mlp | .Truehd => { return .Err(.PatchWelcome) },
+          .Mp1 | .Mp2 | .Mp3 => {
+            info.id = @cast<u8>(mpaId)
+            mpaId++
+          },
+          _ => { return .Err(.InvalidArgument) },
+        }
+        info.maxBufferSize = 4 * 1024
+        audioBound++
+      },
+      .Video => {
+        if (p.codec == CodecId.H264) {
+          info.id = @cast<u8>(h264Id)
+          h264Id++
+        } else {
+          info.id = @cast<u8>(mpvId)
+          mpvId++
+        }
+        var cpbBuf: i64 = 0
+        if let .Some(b) = p.side.get(.CpbProperties) {
+          if (b.len >= 32) cpbBuf = @cast<i64>(readU64Le(b, 24))
+        }
+        if (cpbBuf != 0) info.maxBufferSize = @cast<i32>(6 * 1024 + cpbBuf / 8)
+        else info.maxBufferSize = 230 * 1024
+        if (info.maxBufferSize > 1024 * 8191) info.maxBufferSize = 1024 * 8191
+        videoBound++
+      },
+      .Subtitle => {
+        info.id = @cast<u8>(mpsId)
+        mpsId++
+        info.maxBufferSize = 16 * 1024
+      },
+      _ => { return .Err(.InvalidArgument) },
+    }
+    _ = try (infos.push(info) |> Result.mapErr(noMemory))
+  }
+
+  const sysHdrSize = getSystemHeaderSize(isDvd, infos.asSlice())
+  if (sysHdrSize > 128 - 14) return .Err(.InvalidArgument)
+
+  var bitrate: i64 = 0
+  var audioBitrate: i64 = 0
+  var videoBitrate: i64 = 0
+  for (var i: usize = 0; i < streams.len; i++) {
+    const p = &streams[i].params
+    var codecRate: i64 = p.bitRate
+    if let .Some(b) = p.side.get(.CpbProperties) {
+      if (b.len >= 8) codecRate = @cast<i64>(readU64Le(b, 0))
+    }
+    if (codecRate == 0) codecRate = (1i64 << 21) * 8 * 50 / @cast<i64>(streams.len)
+    bitrate += codecRate
+    if ((infos.asSlice()[i].id & 0xE0) == AUDIO_ID) audioBitrate += codecRate
+    else if (p.kind == MediaKind.Video) videoBitrate += codecRate
+  }
+
+  var muxRate: i32 = 0
+  if (options.muxrate != 0) {
+    muxRate = @cast<i32>((@cast<i64>(options.muxrate) + 400 - 1) / 400)
+  } else {
+    bitrate += bitrate / 20
+    bitrate += 10000
+    muxRate = @cast<i32>((bitrate + 400 - 1) / 400)
+    if (muxRate >= (1 << 22)) muxRate = (1 << 22) - 1
+  }
+
+  var vcdPadNum: i64 = 0
+  if (isVcd) {
+    const overhead = audioBitrate * 2294 * (2324 - 2279) + videoBitrate * 2279 * (2324 - 2294)
+    vcdPadNum = (2324i64 * 75 * 8 - bitrate) * 2279 * 2294 - overhead
+  }
+  var packFreq: i32 = isVcd || isMpeg2 ? 1 : @cast<i32>(2 * bitrate / packetSize / 8)
+  if (packFreq == 0) packFreq = 1
+  const sysFreq: i32 = isMpeg2 ? packFreq * 40 : isVcd ? 0x7FFFFFFF : packFreq * 5
+
+  return AnyMuxer.new<MpegMuxer>(a, {
+    .variant = variant, .packetSize = packetSize, .packetNumber = 0, .packHeaderFreq = packFreq, .systemHeaderFreq = sysFreq,
+    .systemHeaderSize = sysHdrSize, .userMuxRate = options.muxrate, .muxRate = muxRate, .audioBound = audioBound, .videoBound = videoBound,
+    .isMpeg2 = isMpeg2, .isVcd = isVcd, .isSvcd = isSvcd, .isDvd = isDvd, .lastScr = NO_TIME,
+    .vcdPaddingBitrateNum = vcdPadNum, .vcdPaddingBytesWritten = 0, .preload = options.preload,
+    .avoidNegativeTs = avoidNegativeTs, .maxDelay = maxDelay, .streams = infos,
+  })
+}
+
+impl Muxer for MpegMuxer {
+  fn begin(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> { return .Ok() }
+
+  /// `mpeg_mux_write_packet`.
+  fn packet(self: &mut Self, env: &Env, file: &Container, p: &Packet, out: &mut Writer) -> Result<void, Error> {
+    const idx: usize = p.stream
+    const st = &file.streams.asSlice()[idx]
+    var data = p.bytes()
+    var pts = rawTime(p.pts)
+    var dts = rawTime(p.dts)
+    const isIframe = st.params.kind == MediaKind.Video && (p.flags & PACKET_KEY) != 0
+
+    var preload = scaled(self.preload, 90000, 1000000)
+    if (self.lastScr == NO_TIME) {
+      if (dts == NO_TIME || dts < preload && self.avoidNegativeTs || self.isDvd) {
+        if (dts != NO_TIME) self.preload += @cast<i32>(scaled(-dts, 1000000, 90000))
+        self.lastScr = 0
+      } else {
+        self.lastScr = dts - preload
+        self.preload = 0
+      }
+      preload = scaled(self.preload, 90000, 1000000)
+    }
+    if (dts != NO_TIME) dts += preload
+    if (pts != NO_TIME) pts += preload
+
+    if (st.params.codec == CodecId.PcmDvd) {
+      if (data.len < 3) return .Err(.InvalidArgument)
+      data = data[3..]
+    }
+    const info = &mut self.streams.asMutSlice()[idx]
+    const desc: PacketDesc = {
+      .pts = pts, .dts = dts, .size = @cast<i32>(data.len), .unwrittenSize = @cast<i32>(data.len)
+    }
+    _ = try (info.descs.push(desc) |> Result.mapErr(noMemory))
+    if (self.isDvd && isIframe && (self.packetNumber == 0 || pts != NO_TIME && pts - info.vobuStartPts >= 36000)) {
+      info.bytesToIframe = @cast<i32>(info.fifo.len())
+      info.alignIframe = true
+      info.vobuStartPts = pts
+    }
+    try info.fifo.write(data)
+    while (self.outputPacket(file, false, out) > 0) {}
+    return .Ok()
+  }
+
+  /// `mpeg_mux_end`.
+  fn end(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    while (self.outputPacket(file, true, out) > 0) {}
+    return .Ok()
+  }
+}
+
+fn openSystem(o: &mut MuxerOpening) -> Result<AnyMuxer, Error> { return openVariant(o, .System) }
+fn openVcd(o: &mut MuxerOpening) -> Result<AnyMuxer, Error> { return openVariant(o, .Vcd) }
+fn openVob(o: &mut MuxerOpening) -> Result<AnyMuxer, Error> { return openVariant(o, .Vob) }
+fn openSvcd(o: &mut MuxerOpening) -> Result<AnyMuxer, Error> { return openVariant(o, .Svcd) }
+fn openDvd(o: &mut MuxerOpening) -> Result<AnyMuxer, Error> { return openVariant(o, .Dvd) }
+
+pub const MPEG1SYSTEM_MUXER: MuxerDesc = {
+  .name = "mpeg", .license = 0, .flags = 0, .options = OPTIONS[..], .extensions = "mpg,mpeg",
+  .audioCodec = .Mp2, .videoCodec = .Mpeg1video, .subtitleCodec = .None, .tags = {}, .open = openSystem,
+}
+pub const MPEG1VCD_MUXER: MuxerDesc = {
+  .name = "vcd", .license = 0, .flags = 0, .options = OPTIONS[..], .extensions = "",
+  .audioCodec = .Mp2, .videoCodec = .Mpeg1video, .subtitleCodec = .None, .tags = {}, .open = openVcd,
+}
+pub const MPEG2VOB_MUXER: MuxerDesc = {
+  .name = "vob", .license = 0, .flags = 0, .options = OPTIONS[..], .extensions = "vob",
+  .audioCodec = .Mp2, .videoCodec = .Mpeg2video, .subtitleCodec = .None, .tags = {}, .open = openVob,
+}
+pub const MPEG2SVCD_MUXER: MuxerDesc = {
+  .name = "svcd", .license = 0, .flags = 0, .options = OPTIONS[..], .extensions = "vob",
+  .audioCodec = .Mp2, .videoCodec = .Mpeg2video, .subtitleCodec = .None, .tags = {}, .open = openSvcd,
+}
+pub const MPEG2DVD_MUXER: MuxerDesc = {
+  .name = "dvd", .license = 0, .flags = 0, .options = OPTIONS[..], .extensions = "dvd",
+  .audioCodec = .Mp2, .videoCodec = .Mpeg2video, .subtitleCodec = .None, .tags = {}, .open = openDvd,
+}
