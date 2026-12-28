@@ -108,3 +108,6 @@ silk fmt "$here/../../packages/codecs/tiff/src/geotiff_data.silk"
 
 # This one formats what it writes.
 python3 -I "$here/mpegvideo.py" "$1" "$here/../../packages/codecs"
+
+(cd "$here/../.." && python3 -I tools/tables/h263_h261.py "$1")
+silk fmt "$here/../../packages/codecs/h263_h261/src/data_tables.silk"

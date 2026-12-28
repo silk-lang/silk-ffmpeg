@@ -13,7 +13,7 @@ have=$(mktemp)
 trap 'rm -f "$have"' EXIT
 # What cases ask for and what is no component: the programs, conversion of samples, the alpha channel in the
 # scaler, zlib, which av_bits has, the character sets of av_text_subtitles, and leave to run the one case that FFmpeg calls large.
-printf 'FILE_PROTOCOL\nPIPE_PROTOCOL\nFFMPEG\nFFPROBE\nSWRESAMPLE\nSWSCALE_ALPHA\nZLIB\nICONV\nLARGE_TESTS\n' > "$have"
+printf 'FILE_PROTOCOL\nPIPE_PROTOCOL\nFFMPEG\nFFPROBE\nAVDEVICE\nSWRESAMPLE\nSWSCALE_ALPHA\nZLIB\nICONV\nLARGE_TESTS\n' > "$have"
 $program -components >> "$have"
 python3 -I "$root/tools/oracle/run_cases.py" --cases "$root/tests/fate/cases.json" --extra "$root/tests/fate/refs-extra" \
   --src "$cache/source" --samples "$cache/fate-suite" --gen "$cache/build" --ffmpeg "$program" --ffprobe "$root/apps/ffprobe/.silk-cache/out/ffprobe" \
