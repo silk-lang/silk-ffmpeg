@@ -1,0 +1,503 @@
+/*
+ * VP7/VP8 compatible video decoder
+ *
+ * Copyright (C) 2010 David Conrad
+ * Copyright (C) 2010 Ronald S. Bultje
+ * Copyright (C) 2010 Fiona Glaser
+ * Copyright (C) 2012 Daniel Kang
+ * Copyright (C) 2014 Peter Ross
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of decode_mb_row_no_filter and filter_mb_row of libavcodec/vp8.c with what they call (FFmpeg 9.1).
+//! A row of macroblocks: coefficients, prediction and the loop filter.
+//!
+//! C swaps the row above a macroblock with the one from before the filter while it predicts from it. Here that row is never put into the
+//! picture: prediction reads it where it was kept, for all pictures, so that rows can also be decoded next to each other.
+import av_core { Waiter }
+import av_dsp { copyRow, rowAt, VideoDsp, ZIGZAG }
+import vp8_dsp {
+  addBlock, addDc, addLumaDc, addLumaDcAlone, filterColumn, filterColumnSimply, filterRow, filterRowSimply, moveBlock, MOTION_ROOM
+}
+import vp8_intra { Borders, predictBlock, predictSquare }
+import vp8_state {
+  Cells, Coder, Earlier, FilterStrength, Frame, Header, Macroblock, MODE_4X4, MODE_SPLIT, MODE_ZERO, mvX, mvY, packMv, SPLIT_16X8, SPLIT_4X4,
+  SPLIT_8X16, SPLIT_8X8
+}
+import vp8_tables { DCT_CAT1_PROB, DCT_CAT2_PROB, DCT_CAT3_PROB, DCT_CAT4_PROB, DCT_CAT5_PROB, DCT_CAT6_PROB }
+
+/// `EDGE_EMU_LINESIZE`.
+const EMULATED: usize = 32
+
+/// `VP8ThreadData`.
+[[zeroable]]
+pub struct Room {
+  /// `block`: 16 blocks of luma and 4 of each plane of chroma behind each other.
+  pub blocks: [24 * 16]i16,
+  pub dc: [16]i16,
+  /// `non_zero_count_cache`.
+  pub counts: [24]u8,
+  /// `left_nnz`: 4 of luma, 2 of each plane of chroma and the one of `dc`.
+  pub left: [9]u8,
+  pub emulated: [21 * EMULATED]u8,
+  pub motion: [MOTION_ROOM]u8,
+}
+
+/// What rows keep for the ones below: `top_nnz`, 9 for each column, and `top_border`, the last samples before the loop filter.
+pub struct Above { pub counts: Cells<u8>, pub borders: [3]Cells<u8> }
+
+/// What the rows of a picture read.
+pub struct Context<'a> {
+  pub f: &'a Frame, pub v: &'a VideoDsp<u8>, pub e: &'a Earlier, pub w: &'a dyn Waiter, pub above: &'a Above
+}
+
+const BIG_PROBS: [4 * 12]u8 = joinProbs()
+const fn joinProbs() -> [4 * 12]u8 {
+  var t: [4 * 12]u8 = {}
+  for (var i: usize = 0; i < 12; i++) {
+    if (i < 4) t[i] = DCT_CAT3_PROB[i]
+    if (i < 5) t[12 + i] = DCT_CAT4_PROB[i]
+    if (i < 6) t[24 + i] = DCT_CAT5_PROB[i]
+    t[36 + i] = DCT_CAT6_PROB[i]
+  }
+  return t
+}
+
+/// The categories 3 to 6 with `vp8_rac_get_coeff`.
+[[gnu::noinline]]
+fn readLarge(c: &mut Coder, category: usize) -> i32 {
+  var v: u32 = 0
+  for (var i = 12 * category; BIG_PROBS[i] != 0; i++) v = v << 1 | c.read<u8>(BIG_PROBS[i])
+  return 3 + (8 << @cast<i32>(category)) + @cast<i32>(v)
+}
+
+/// `decode_block_coeffs`: the coefficients of one block from `first` on. The result is the place behind the last one, 0 for none.
+[[gnu::always_inline]]
+fn readBlock(given: &mut Coder, b: &mut [i16], probs: &[u8], first: usize, context: u32, factors: &[2]i32) -> u32 {
+  if (!given.isSet<u8>(probs[33 * first + 11 * context])) return 0
+  var c = *given
+  var i = first
+  var at: usize = 33 * first + 11 * context
+  while (true) {
+    var isLast = false
+    while (!c.isSet<u8>(probs[at + 1])) {
+      i++
+      if (i == 16) {
+        isLast = true
+        break
+      }
+      at = 33 * i
+    }
+    if (isLast) break
+    var v: i32 = 1
+    var next: usize = 11
+    if (c.isSet<u8>(probs[at + 2])) {
+      next = 22
+      if (!c.isSet<u8>(probs[at + 3])) {
+        v = 2
+        if (c.isSet<u8>(probs[at + 4])) v = 3 + @cast<i32>(c.read<u8>(probs[at + 5]))
+      }
+      else if (!c.isSet<u8>(probs[at + 6])) {
+        if (!c.isSet<u8>(probs[at + 7])) v = 5 + @cast<i32>(c.read<u8>(DCT_CAT1_PROB[0]))
+        else {
+          v = 7 + 2 * @cast<i32>(c.read<u8>(DCT_CAT2_PROB[0]))
+          v += @cast<i32>(c.read<u8>(DCT_CAT2_PROB[1]))
+        }
+      } else {
+        const high = c.read<u8>(probs[at + 8])
+        const low = c.read<u8>(probs[at + 9 + high])
+        v = readLarge(&mut c, 2 * high + low)
+      }
+    }
+    const place = PLACES[i]
+    b[place] = @cast<i16>((c.isSet<u8>(128) ? -v : v) * factors[i > 0 ? 1 : 0])
+    i++
+    if (i == 16) break
+    at = 33 * i + next
+    if (!c.isSet<u8>(probs[at])) break
+  }
+  *given = c
+  return @cast<u32>(i)
+}
+/// `ff_zigzag_scan`.
+const PLACES: [16]u8 = { 0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15 }
+
+/// `decode_mb_coeffs`.
+fn readCoefficients(f: &Frame, r: &mut Room, c: &mut Coder, m: &mut Macroblock, top: &mut [u8]) {
+  const q = &f.h.quantizers[m.segment]
+  const probs = f.probs.tokens[..]
+  const size: usize = 16 * 33
+  var first: usize = 0
+  var hasDc: u32 = 0
+  var total: u32 = 0
+  var luma = probs[3 * size..][..size]
+  if (m.mode != MODE_4X4 && m.mode != MODE_SPLIT) {
+    const n = readBlock(c, r.dc[..], probs[size..][..size], 0, @cast<u32>(top[8] + r.left[8]), &q.lumaDc)
+    const has: u8 = n != 0 ? 1 : 0
+    top[8] = has
+    r.left[8] = has
+    if (n != 0) {
+      total = n
+      hasDc = 1
+      if (n == 1) addLumaDcAlone(r.blocks[..], &mut r.dc)
+      else addLumaDc(r.blocks[..], &mut r.dc)
+    }
+    first = 1
+    luma = probs[..size]
+  }
+  for (var i: usize = 0; i < 16; i++) {
+    const x = i & 3
+    const y = i >> 2
+    const n = readBlock(c, r.blocks[16 * i..][..16], luma, first, @cast<u32>(top[x] + r.left[y]), &q.luma)
+    const has: u8 = n != 0 ? 1 : 0
+    top[x] = has
+    r.left[y] = has
+    r.counts[i] = @cast<u8>(n + hasDc)
+    total += n
+  }
+  const chroma = probs[2 * size..][..size]
+  for (var i: usize = 16; i < 24; i++) {
+    const plane = 4 + (i - 16 >> 2) * 2
+    const x = plane + (i & 1)
+    const y = plane + (i >> 1 & 1)
+    const n = readBlock(c, r.blocks[16 * i..][..16], chroma, 0, @cast<u32>(top[x] + r.left[y]), &q.chroma)
+    const has: u8 = n != 0 ? 1 : 0
+    top[x] = has
+    r.left[y] = has
+    r.counts[i] = @cast<u8>(n)
+    total += n
+  }
+  // Without coefficients the block is like a skipped one, though it did not say so.
+  if (total == 0) m.skips = true
+}
+
+[[gnu::always_inline]]
+fn addResidual(r: &mut Room, i: usize, d: &mut [u8], at: usize, stride: isize) {
+  const n = r.counts[i]
+  if (n == 0) return
+  const b = r.blocks[16 * i..][..16]
+  if (n == 1) addDc(d, at, stride, b)
+  else addBlock(d, at, stride, b)
+}
+
+/// The index of a sample below another one.
+[[gnu::always_inline]]
+fn below(at: usize, stride: isize, rows: usize) -> usize { return at + @cast<usize>(stride) * rows }
+
+/// Where a macroblock is: its column and row, and its first sample in each plane.
+struct Place { x: i32, y: i32, at: [3]usize }
+
+/// The samples above a square of `n`, and those to its left. Outside of the picture they are 127 and 129.
+[[gnu::always_inline]]
+fn bordersOf(c: &Context, plane: usize, n: usize, k: &Place, top: &mut [24]u8, left: &mut [16]u8) {
+  const x = @cast<usize>(k.x)
+  if (k.y > 0) {
+    const row = c.above.borders[plane].all()
+    copyRow<u8>(top[..n], rowAt<u8>(row, x * n, n))
+    if (plane == 0) {
+      // Behind the last column, the last sample above goes on.
+      const isLast = k.x == c.f.cols - 1
+      for (var i: usize = 0; i < 4; i++) top[16 + i] = isLast ? top[15] : row[(x + 1) * 16 + i]
+    }
+  }
+  else for (var i: usize = 0; i < 24; i++) top[i] = 127
+  if (k.x > 0) {
+    const p = c.f.pixels.planes[plane].all()
+    var at = k.at[plane] - 1
+    for (var i: usize = 0; i < n; i++) {
+      left[i] = p[at]
+      at += @cast<usize>(c.f.pixels.stride[plane])
+    }
+  }
+  else for (var i: usize = 0; i < n; i++) left[i] = 129
+}
+
+/// `intra_predict`. `corners` has the samples above and to the left of each plane.
+fn predictIntra(c: &Context, r: &mut Room, m: &Macroblock, k: &Place, corners: &[3]u8) {
+  const f = c.f
+  const b: Borders = { .hasTop = k.y > 0, .hasLeft = k.x > 0 }
+  var top: [24]u8 = {}
+  var left: [16]u8 = {}
+  bordersOf(c, 0, 16, k, &mut top, &mut left)
+  const d = f.pixels.planes[0].all()
+  const stride = f.pixels.stride[0]
+  if (m.mode < MODE_4X4) predictSquare(d, k.at[0], stride, 16, m.mode, top[..], left[..], corners[0], b)
+  else {
+    if (m.skips) for (var i: usize = 0; i < 16; i++) r.counts[i] = 0
+    var e: [16]u8 = {}
+    for (var y: usize = 0; y < 4; y++) {
+      const at = below(k.at[0], stride, 4 * y)
+      const above = at - @cast<usize>(stride)
+      for (var i: usize = 0; i < 4; i++) e[3 - i] = left[4 * y + i]
+      e[4] = y == 0 ? corners[0] : left[4 * y - 1]
+      for (var x: usize = 0; x < 4; x++) {
+        const p = at + 4 * x
+        if (x > 0) {
+          e[4] = e[8]
+          for (var i: usize = 0; i < 4; i++) e[3 - i] = d[below(p - 1, stride, i)]
+        }
+        if (y == 0) for (var i: usize = 0; i < 8; i++) e[5 + i] = top[4 * x + i]
+        else {
+          const n: usize = x == 3 ? 4 : 8
+          for (var i: usize = 0; i < n; i++) e[5 + i] = d[above + 4 * x + i]
+          // The blocks on the right take what is above the macroblock in every row.
+          for (var i = n; i < 8; i++) e[5 + i] = top[12 + i]
+        }
+        predictBlock(d, p, stride, m.modes[4 * y + x], &e)
+        addResidual(r, 4 * y + x, d, p, stride)
+      }
+    }
+  }
+  for (var i: usize = 1; i < 3; i++) {
+    bordersOf(c, i, 8, k, &mut top, &mut left)
+    predictSquare(f.pixels.planes[i].all(), k.at[i], f.pixels.stride[i], 8, m.chromaMode, top[..], left[..], corners[i], b)
+  }
+}
+
+/// How many samples to the left and in all a fraction needs beside the block, `subpel_idx`.
+const TAPS_LEFT: [8]u8 = { 0, 1, 2, 1, 2, 1, 2, 1 }
+const TAPS: [8]u8 = { 0, 3, 5, 3, 5, 3, 5, 3 }
+
+/// `vp8_mc_luma`, and `vp8_mc_chroma` for one plane: the block of `w` x `h` samples at (`x`, `y`) moved by a vector in eighths.
+fn move (c: &Context, r: &mut Room, ref: u8, plane: usize, at: usize, x0: i32, y0: i32, w: i32, h: i32, mvx: i32, mvy: i32) {
+  const f = c.f
+  const from = &f.references[ref]
+  const chroma: u32 = plane != 0 ? 1 : 0
+  const x = x0 + (mvx >> 3)
+  const y = y0 + (mvy >> 3)
+  const mx = @cast<u32>(mvx & 7)
+  const my = @cast<u32>(mvy & 7)
+  const leftOf: i32 = TAPS_LEFT[mx]
+  const topOf: i32 = TAPS_LEFT[my]
+  const more: i32 = TAPS[mx]
+  const moreRows: i32 = TAPS[my]
+  if let .Some(p) = &c.e.pictures[ref] {
+    const rows = y + h + moreRows - topOf << chroma
+    // A block above the picture repeats the first row.
+    _ = p.plane<u8>(0, rows < 1 ? 1u32 : @cast<u32>(rows), c.w)
+  }
+  const stride = from.stride[plane]
+  var s: &[u8] = from.planes[plane].all()
+  var first = @cast<usize>(@cast<isize>(y) * stride + x)
+  var step = stride
+  const width = f.cols * 16 >> chroma
+  const height = f.rows * 16 >> chroma
+  if ((mvx | mvy) != 0 && (x < leftOf || x >= width - w - (more - leftOf) || y < topOf || y >= height - h - (moreRows - topOf))) {
+    (c.v.emulatedEdge)(
+      r.emulated[..], 0, EMULATED, s, @cast<usize>(@cast<isize>(first) - topOf * stride - leftOf), stride, w + more, h + moreRows, x - leftOf, y - topOf, width,
+      height
+    )
+    first = @cast<usize>(topOf) * EMULATED + @cast<usize>(leftOf)
+    step = EMULATED
+    s = r.emulated[..]
+  }
+  moveBlock(
+    f.pixels.planes[plane].all(), at, f.pixels.stride[plane], s, first, step, @cast<usize>(w), @cast<usize>(h), mx, my, f.h.profile != 0, r.motion[..]
+  )
+}
+
+/// `vp8_mc_part`: a part of the macroblock in all planes. `x` and `y` are inside of the macroblock.
+fn movePart(c: &Context, r: &mut Room, m: &Macroblock, k: &Place, x: i32, y: i32, w: i32, h: i32, mv: u32) {
+  const s = &c.f.pixels.stride
+  const vx = mvX(mv)
+  const vy = mvY(mv)
+  move (c, r, m.ref, 0, below(k.at[0], s[0], @cast<usize>(y)) + @cast<usize>(x), 16 * k.x + x, 16 * k.y + y, w, h, 2 * vx, 2 * vy)
+  // Vectors of profile 3 are whole samples in chroma.
+  const mask: i32 = c.f.h.profile == 3 ? ~7 : ~0
+  for (var i: usize = 1; i < 3; i++) {
+    const at = below(k.at[i], s[i], @cast<usize>(y / 2)) + @cast<usize>(x / 2)
+    move (c, r, m.ref, i, at, 8 * k.x + x / 2, 8 * k.y + y / 2, w / 2, h / 2, vx & mask, vy & mask)
+  }
+}
+
+/// The mean of a sum of four.
+[[gnu::always_inline]]
+fn meanOf(sum: i32) -> i32 {
+  const v: i32 = @cast<i16>(sum)
+  return (v + 2 + (v >> 31)) >> 2
+}
+
+/// `inter_predict`.
+fn predictInter(c: &Context, r: &mut Room, m: &Macroblock, k: &Place) {
+  const v = &m.blockMvs
+  if (m.partitioning == SPLIT_16X8) {
+    movePart(c, r, m, k, 0, 0, 16, 8, v[0])
+    movePart(c, r, m, k, 0, 8, 16, 8, v[1])
+  }
+  else if (m.partitioning == SPLIT_8X16) {
+    movePart(c, r, m, k, 0, 0, 8, 16, v[0])
+    movePart(c, r, m, k, 8, 0, 8, 16, v[1])
+  }
+  else if (m.partitioning == SPLIT_8X8) {
+    for (var i: i32 = 0; i < 4; i++) movePart(c, r, m, k, 8 * (i & 1), 8 * (i >> 1), 8, 8, v[i])
+  }
+  else if (m.partitioning == SPLIT_4X4) {
+    const s = &c.f.pixels.stride
+    for (var i: i32 = 0; i < 16; i++) {
+      const x = 4 * (i & 3)
+      const y = 4 * (i >> 2)
+      const at = below(k.at[0], s[0], @cast<usize>(y)) + @cast<usize>(x)
+      move (c, r, m.ref, 0, at, 16 * k.x + x, 16 * k.y + y, 4, 4, 2 * mvX(v[i]), 2 * mvY(v[i]))
+    }
+    const mask: i32 = c.f.h.profile == 3 ? ~7 : ~0
+    for (var i: i32 = 0; i < 4; i++) {
+      const n = 2 * (i & 1) + 8 * (i >> 1)
+      const vx = meanOf(mvX(v[n]) + mvX(v[n + 1]) + mvX(v[n + 4]) + mvX(v[n + 5])) & mask
+      const vy = meanOf(mvY(v[n]) + mvY(v[n + 1]) + mvY(v[n + 4]) + mvY(v[n + 5])) & mask
+      const x = 4 * (i & 1)
+      const y = 4 * (i >> 1)
+      for (var p: usize = 1; p < 3; p++) {
+        move (c, r, m.ref, p, below(k.at[p], s[p], @cast<usize>(y)) + @cast<usize>(x), 8 * k.x + x, 8 * k.y + y, 4, 4, vx, vy)
+      }
+    }
+  }
+  else movePart(c, r, m, k, 0, 0, 16, 16, m.mv)
+}
+
+/// `idct_mb`.
+fn addResiduals(f: &Frame, r: &mut Room, m: &Macroblock, k: &Place) {
+  if (m.mode != MODE_4X4) {
+    const d = f.pixels.planes[0].all()
+    const s = f.pixels.stride[0]
+    for (var i: usize = 0; i < 16; i++) addResidual(r, i, d, below(k.at[0], s, 4 * (i >> 2)) + 4 * (i & 3), s)
+  }
+  for (var i: usize = 16; i < 24; i++) {
+    const plane = 1 + (i - 16 >> 2)
+    const s = f.pixels.stride[plane]
+    addResidual(r, i, f.pixels.planes[plane].all(), below(k.at[plane], s, 4 * (i >> 1 & 1)) + 4 * (i & 1), s)
+  }
+}
+
+/// `filter_level_for_mb`.
+fn strengthOf(h: &Header, m: &Macroblock) -> FilterStrength {
+  var level = h.hasSegments ? h.segmentLevels[m.segment] + (h.isAbsolute ? 0i32 : @cast<i32>(h.level)) : @cast<i32>(h.level)
+  if (h.hasDeltas) level += h.refDeltas[m.ref] + h.modeDeltas[m.mode]
+  level = level < 0 ? 0 : level > 63 ? 63 : level
+  var inner = level
+  if (h.sharpness != 0) {
+    inner >>= @cast<i32>(h.sharpness + 3 >> 2)
+    const most = 9 - @cast<i32>(h.sharpness)
+    if (inner > most) inner = most
+  }
+  if (inner < 1) inner = 1
+  return {
+    @cast<u8>(level), @cast<u8>(inner), !m.skips || m.mode == MODE_4X4 || m.mode == MODE_SPLIT
+  }
+}
+
+fn placeOf(f: &Frame, x: i32, y: i32) -> Place {
+  const s = &f.pixels.stride
+  return {
+    x, y,
+    {
+      below(0, s[0], 16 * @cast<usize>(y)) + 16 * @cast<usize>(x), below(0, s[1], 8 * @cast<usize>(y)) + 8 * @cast<usize>(x),
+      below(0, s[2], 8 * @cast<usize>(y)) + 8 * @cast<usize>(x)
+    }
+  }
+}
+
+/// `backup_mb_border`: keeps the last row of a macroblock.
+fn keepBorder(c: &Context, k: &Place) {
+  for (var i: usize = 0; i < 3; i++) {
+    const n: usize = i == 0 ? 16 : 8
+    const at = below(k.at[i], c.f.pixels.stride[i], n - 1)
+    copyRow<u8>(c.above.borders[i].all()[@cast<usize>(k.x) * n..][..n], rowAt<u8>(c.f.pixels.planes[i].all(), at, n))
+  }
+}
+
+/// The corners of a macroblock for the next one, before `keepBorder` puts others in their place.
+fn cornersAfter(c: &Context, k: &Place) -> [3]u8 {
+  if (k.y == 0) return [3]u8 { 127, 127, 127 }
+  const x = @cast<usize>(k.x)
+  return {
+    c.above.borders[0].all()[16 * x + 15], c.above.borders[1].all()[8 * x + 7], c.above.borders[2].all()[8 * x + 7]
+  }
+}
+
+/// Where a row starts.
+pub fn startRow(r: &mut Room, y: i32) -> [3]u8 {
+  r.left = {}
+  if (y == 0) return { 127, 127, 127 }
+  return { 129, 129, 129 }
+}
+
+/// One macroblock of a row, whose modes are known. The result is false when the coefficients ended too early.
+pub fn decodeMacroblock(c: &Context, r: &mut Room, coder: &mut Coder, m: &mut Macroblock, x: i32, y: i32, corners: &mut [3]u8, strength: &mut FilterStrength) -> bool {
+  const f = c.f
+  const k = placeOf(f, x, y)
+  const top = c.above.counts.all()[9 * @cast<usize>(x)..][..9]
+  if (!m.skips) {
+    if (coder.isEnd()) return false
+    readCoefficients(f, r, coder, m, top)
+  }
+  if (m.mode <= MODE_4X4) predictIntra(c, r, m, &k, corners)
+  else predictInter(c, r, m, &k)
+  if (!m.skips) addResiduals(f, r, m, &k)
+  else {
+    const n: usize = m.mode != MODE_4X4 && m.mode != MODE_SPLIT ? 9 : 8
+    for (var i: usize = 0; i < n; i++) {
+      r.left[i] = 0
+      top[i] = 0
+    }
+  }
+  if (f.filters) *strength = strengthOf(&f.h, m)
+  *corners = cornersAfter(c, &k)
+  keepBorder(c, &k)
+  return true
+}
+
+/// `filter_mb_row` with `filter_mb` and `filter_mb_simple`.
+pub fn filterMacroblocks(f: &Frame, strengths: &[FilterStrength], y: i32) {
+  const s = &f.pixels.stride
+  const luma = f.pixels.planes[0].all()
+  for (var x: i32 = 0; x < f.cols; x++) {
+    const t = strengths[x]
+    const level: i32 = t.level
+    if (level == 0) continue
+    const k = placeOf(f, x, y)
+    const inner: i32 = t.inner
+    const inside = 2 * level + inner
+    const edge = inside + 4
+    const at = k.at[0]
+    if (f.h.isSimpleFilter) {
+      if (x > 0) filterColumnSimply(luma, at, s[0], edge)
+      if (t.hasInner) for (var i: usize = 4; i < 16; i += 4) filterColumnSimply(luma, at + i, s[0], inside)
+      if (y > 0) filterRowSimply(luma, at, s[0], edge)
+      if (t.hasInner) for (var i: usize = 4; i < 16; i += 4) filterRowSimply(luma, below(at, s[0], i), s[0], inside)
+      continue
+    }
+    // `hev_thresh_lut`.
+    const high: i32 = level >= 40 ? (f.h.isKey ? 2 : 3) : level >= 15 ? (f.h.isKey || level < 20 ? 1 : 2) : 0
+    if (x > 0) {
+      filterColumn(luma, at, s[0], 16, edge, inner, high, false)
+      for (var i: usize = 1; i < 3; i++) filterColumn(f.pixels.planes[i].all(), k.at[i], s[i], 8, edge, inner, high, false)
+    }
+    if (t.hasInner) {
+      for (var i: usize = 4; i < 16; i += 4) filterColumn(luma, at + i, s[0], 16, inside, inner, high, true)
+      for (var i: usize = 1; i < 3; i++) filterColumn(f.pixels.planes[i].all(), k.at[i] + 4, s[i], 8, inside, inner, high, true)
+    }
+    if (y > 0) {
+      filterRow(luma, at, s[0], 16, edge, inner, high, false)
+      for (var i: usize = 1; i < 3; i++) filterRow(f.pixels.planes[i].all(), k.at[i], s[i], 8, edge, inner, high, false)
+    }
+    if (t.hasInner) {
+      for (var i: usize = 4; i < 16; i += 4) filterRow(luma, below(at, s[0], i), s[0], 16, inside, inner, high, true)
+      for (var i: usize = 1; i < 3; i++) filterRow(f.pixels.planes[i].all(), below(k.at[i], s[i], 4), s[i], 8, inside, inner, high, true)
+    }
+  }
+}

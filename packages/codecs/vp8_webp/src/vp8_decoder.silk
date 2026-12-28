@@ -1,0 +1,269 @@
+/*
+ * VP7/VP8 compatible video decoder
+ *
+ * Copyright (C) 2010 David Conrad
+ * Copyright (C) 2010 Ronald S. Bultje
+ * Copyright (C) 2010 Fiona Glaser
+ * Copyright (C) 2012 Daniel Kang
+ * Copyright (C) 2014 Peter Ross
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of vp78_decode_frame and vp8_decode_update_thread_context of libavcodec/vp8.c (FFmpeg 9.1).
+//! The decoder: which pictures a frame refers to, and what it leaves for the next one. WebP uses it for single pictures.
+import av_core {
+  AnyDecoder, AnyTask, Buffer, CodecParams, DecodeSettings, DECODER_SETS_PROPERTIES, DecoderDesc, DecoderOpening, Env, Error, FramePool, noMemory, Packet, Padded,
+  Picture, PixelFormat, setPictureProperties, StepDecoder, StepSink, Table, TableWriter, VideoFrame
+}
+import std.mem.allocator { SyncAllocRef }
+import std.sync.arc { Arc }
+import vp8_frame_job { FrameJob, Shared }
+import vp8_header { Headers }
+import vp8_state { Cells, Earlier, Frame, Pixels, REF_ALTREF, REF_CURRENT, REF_GOLDEN, REF_PREVIOUS }
+
+/// A picture that later ones may refer to.
+owned struct Kept { picture: Picture, pixels: Pixels }
+impl Kept {
+  fn share(self: &Self) -> Self { return { self.picture.share(), self.pixels } }
+}
+/// The segments of the picture in front.
+owned struct Segments { table: Table<u8>, cells: Cells<u8> }
+
+/// The pool of pictures, with room for whole macroblocks. WebP takes all its pictures from here: what damage leaves of an older one is then
+/// the same as in C, where all have one pool.
+pub owned struct Pictures { _frames: FramePool, _width: u32, _height: u32 }
+impl Pictures {
+  pub fn take(self: &mut Self, a: SyncAllocRef, format: PixelFormat, width: u32, height: u32) -> Result<VideoFrame, Error> {
+    if (width != self._width || height != self._height) {
+      self._frames = FramePool.new()
+      self._width = width
+      self._height = height
+    }
+    return self._frames.get(a, format, width + 15 & ~15u32, height + 15 & ~15u32)
+  }
+}
+
+/// `VP8Context`.
+pub owned struct Vp8Context {
+  _headers: Headers,
+  pub pictures: Pictures,
+  _shared: Option<Arc<Shared>>,
+  _last: Option<Segments>,
+  /// `framep`, without the current one.
+  _refs: [4]Option<Kept>,
+}
+
+/// A frame with its header read. `job` is still to do.
+pub owned struct Begun { pub job: FrameJob, pub picture: Picture, _pixels: Pixels }
+
+/// How a frame is decoded.
+pub struct Purpose<'a> {
+  /// The packet, whose properties the picture gets, or none.
+  pub source: Option<&'a Packet>,
+  /// `actually_webp`: the format of a picture that stands alone.
+  pub still: Option<PixelFormat>,
+}
+
+/// Where the samples of a frame are.
+fn pixelsOf(f: &VideoFrame) -> Pixels {
+  var p = Pixels.none()
+  const all = f.data.bytes()
+  for (var i: usize = 0; i < 3; i++) {
+    const l = f.planes[i]
+    const n = @cast<usize>(l.stride) * l.height
+    // SAFETY: the pool has just given the buffer to nobody else, and from now on only the job of the picture writes to it.
+    p.planes[i] = Cells<u8>.over(unsafe { { .ptr = @cast<*u8>(all[l.first..][..n].ptr), .len = n } })
+    p.stride[i] = l.stride
+  }
+  return p
+}
+
+fn cellsOf(w: &mut TableWriter<u8>) -> Cells<u8> {
+  // SAFETY: only the job of the picture writes to it, and readers wait for the rows.
+  return Cells<u8>.over(unsafe { w.shared().flat() }.data)
+}
+
+/// The packet as data that lives as long as the decoder reads it.
+fn longer(p: Padded) -> Padded<'static> {
+  // SAFETY: the job has a share of the buffer.
+  return unsafe { Padded.assume({ .ptr = p.bytes().ptr, .len = p.bytes().len }) }
+}
+
+// `AVDISCARD_NONREF`, `AVDISCARD_NONKEY` and `AVDISCARD_ALL`.
+const NOT_REFERENCED: i8 = 8
+const NOT_KEY: i8 = 32
+const EVERYTHING: i8 = 48
+
+impl Vp8Context {
+  pub fn new() -> Self {
+    return {
+      ._headers = Headers.new(), .pictures = { ._frames = FramePool.new(), ._width = 0, ._height = 0 }, ._shared = .None, ._last = .None, ._refs = { .None, .None, .None, .None }
+    }
+  }
+
+  /// `vp8_decode_flush`.
+  pub fn flush(self: &mut Self) {
+    self._last = .None
+    for (var i: usize = 0; i < 4; i++) self._refs[i] = .None
+  }
+
+  /// `vp78_decode_frame` up to the rows. `.None` stands for a frame that is left out.
+  pub fn begin(self: &mut Self, env: &Env, params: &mut CodecParams, settings: &DecodeSettings, data: &Buffer, by: Purpose) -> Result<Option<Begun>, Error> {
+    const a = env.alloc
+    var isResized = false
+    const r = self._headers.read(params, settings.mostPixels, longer(data.padded()), &mut isResized)
+    if (isResized) {
+      self.flush()
+      self._shared = .None
+    }
+    const parts = try r
+    const q = &self._headers
+    const h = &q.h
+    const isStill = match by.still { .Some(_) => true, .None => false, }
+    if (isStill && !h.isKey) return .Err(.InvalidData)
+    const isReferenced = q.updatesLast || isCurrent(q.golden) || isCurrent(q.altref)
+    const least = !isReferenced ? NOT_REFERENCED : !h.isKey ? NOT_KEY : EVERYTHING
+    if (settings.skipFrame >= least) return .Ok(.None)
+    if (!q.hasUnknownColors) params.color.space = .Bt470bg
+    params.color.range = q.isFullRange ? .Jpeg : .Mpeg
+    if (!h.isKey) {
+      for (var i: usize = REF_PREVIOUS; i <= REF_ALTREF; i++) if let .None = self._refs[i] { return .Err(.InvalidData) }
+    }
+
+    const canSplit = !isStill && !settings.hasFrameThreads && !settings.isAlone && env.jobs.workers() > 1 && h.partitionMask != 0
+    const workers: usize = canSplit ? env.jobs.workers() : 1
+    const cols: usize = q.cols
+    const rows: usize = q.rows
+    const isKnown = match &self._shared { .Some(s) => s.get().workers == workers, .None => false, }
+    if (!isKnown) self._shared = .Some(try (Arc.new(a, Shared.new(a, cols, rows, workers)) |> Result.mapErr(noMemory)))
+    const shared = match &self._shared { .Some(s) => s.clone(), .None => { return .Err(.InvalidArgument) }, }
+
+    const format = by.still |> Option.unwrapOr(PixelFormat.Yuv420p)
+    var f = try self.pictures.take(a, format, params.width, params.height)
+    const pixels = pixelsOf(&f)
+    try f.show(params.width, params.height)
+    if let .Some(p) = by.source { try setPictureProperties(&mut f, a, params, .Some(p)) }
+    f.isKey = h.isKey
+    f.kind = h.isKey ? .I : .P
+    const fresh = try Picture.start(a, f)
+    var segments = try Table<u8>.start(a, cols, rows, 0)
+    const cells = cellsOf(&mut segments.writer)
+    const none = Pixels.none()
+    var frame: Frame = {
+      .h = *h, .probs = q.probs, .cols = @cast<i32>(cols), .rows = @cast<i32>(rows), .filters = h.level != 0 && settings.skipLoopFilter < least, .pixels = pixels,
+      .references = { none, none, none, none }, .segments = cells, .lastSegments = Cells<u8>.none(), .modes = parts.modes, .partitions = parts.coefficients,
+    }
+    // Everything that is read is kept until the job ends.
+    var earlier: Earlier = { .pictures = { .None, .None, .None, .None }, .segments = .None }
+    if let .Some(l) = &self._last {
+      frame.lastSegments = l.cells
+      earlier.segments = .Some(l.table.share())
+    }
+    if (!h.isKey) {
+      for (var i: usize = REF_PREVIOUS; i <= REF_ALTREF; i++) {
+        if let .Some(k) = &self._refs[i] {
+          frame.references[i] = k.pixels
+          earlier.pictures[i] = .Some(k.picture.share())
+        }
+      }
+    }
+    self._last = .Some({ segments.table, cells })
+    return .Ok(.Some({
+      .job = {
+        .shared = shared, .frame = frame, .earlier = earlier, .writer = fresh.writer, .segments = segments.writer, .data = data.share()
+      },
+      .picture = fresh.picture,
+      ._pixels = pixels,
+    }))
+  }
+
+  /// `ref_to_update`, once the picture is known.
+  fn updated(self: &Self, b: &Begun, from: Option<u8>, own: usize) -> Option<Kept> {
+    const i: usize = from |> Option.unwrapOr(@cast<u8>(own))
+    if (i == REF_CURRENT) return .Some({ b.picture.share(), b._pixels })
+    return match &self._refs[i] { .Some(k) => .Some(k.share()), .None => .None, }
+  }
+
+  /// What the next frame refers to.
+  fn refresh(self: &mut Self, b: &Begun) {
+    const altref = self.updated(b, self._headers.altref, REF_ALTREF)
+    const golden = self.updated(b, self._headers.golden, REF_GOLDEN)
+    self._refs[REF_ALTREF] = altref
+    self._refs[REF_GOLDEN] = golden
+    if (self._headers.updatesLast) self._refs[REF_PREVIOUS] = .Some({ b.picture.share(), b._pixels })
+  }
+
+  /// After the last look at the probabilities of a frame.
+  pub fn endFrame(self: &mut Self) { self._headers.endFrame() }
+}
+
+fn isCurrent(v: Option<u8>) -> bool { return (v |> Option.unwrapOr(9u8)) == REF_CURRENT }
+
+owned struct Decoder { params: CodecParams, settings: DecodeSettings, context: Vp8Context, hasWarned: bool }
+
+fn openDecoder(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  var params = o.params.share()
+  params.pixelFormat = .Yuv420p
+  const c: Decoder = {
+    .params = params, .settings = o.settings, .context = Vp8Context.new(), .hasWarned = false
+  }
+  return AnyDecoder.steps<Decoder>(o.alloc, c)
+}
+
+impl Decoder {
+  /// `vp8_warn_unsupported_webm_alpha`.
+  fn warnOfAlpha(self: &mut Self, env: &Env, packet: &Packet) {
+    if (self.hasWarned) return
+    const b = match packet.side.get(.MatroskaBlockadditional) { .Some(b) => b, .None => { return }, }
+    if (b.len < 8) return
+    for (var i: usize = 0; i < 8; i++) if (b[i] != (i == 7 ? 1u8 : 0u8)) return
+    self.hasWarned = true
+    env.say("Ignoring unsupported WebM alpha channel side data; use the libvpx decoder to decode it.\n")
+  }
+}
+
+impl StepDecoder for Decoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn begin(self: &mut Self, env: &Env, packet: &Packet, out: &mut dyn StepSink) -> Result<void, Error> {
+    self.warnOfAlpha(env, packet)
+    const c = &mut self.context
+    var found = try c.begin(env, &mut self.params, &self.settings, &packet.data, { .source = .Some(packet), .still = .None })
+    if let .Some(b) = found {
+      const isShown = !b.job.frame.h.isInvisible
+      if (self.settings.hasFrameThreads) {
+        // The pictures that later packets see are known now, and the rest can go to another thread.
+        c.refresh(&b)
+        c.endFrame()
+        try out.task(try AnyTask.new<FrameJob>(env.alloc, b.job))
+      } else {
+        try b.job.finish(env)
+        c.refresh(&b)
+        c.endFrame()
+      }
+      return isShown ? out.picture(b.picture) : .Ok()
+    }
+    c.endFrame()
+    return .Ok()
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn StepSink) -> Result<void, Error> { return .Ok() }
+  fn flush(self: &mut Self) { self.context.flush() }
+}
+
+pub const VP8_DECODER: DecoderDesc = {
+  .name = "vp8", .codec = .Vp8, .license = 0, .flags = DECODER_SETS_PROPERTIES, .options = {}, .filters = "", .open = openDecoder,
+}

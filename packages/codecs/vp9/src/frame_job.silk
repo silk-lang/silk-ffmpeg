@@ -1,0 +1,431 @@
+/*
+ * VP9 compatible video decoder
+ *
+ * Copyright (C) 2013 Ronald S. Bultje <rsbultje gmail com>
+ * Copyright (C) 2013 Clément Bœsch <u pkh me>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of update_block_buffers, decode_tiles, decode_tiles_mt and loopfilter_proc of libavcodec/vp9.c (FFmpeg 9.1).
+//! The work of one picture: its tiles and the loop filter. It owns or shares all that it needs, so it can run on another thread while the next
+//! pictures begin.
+import av_core {
+  ALL_ROWS, Buffer, DecoderTask, Env, Error, forEachOf, noMemory, Padded, PictureWriter, Progress, TableWriter, Waiter
+}
+import av_dsp { VideoDsp, videoDsp16, videoDsp8 }
+import dsp { Dsp, dsp16, dsp8 }
+import motion_dsp { MOTION_ROOM }
+import reconstruction { Context }
+import state {
+  Above, Block, Cells, Coder, Counts, Earlier, EDGE_FRONT, FilterMask, Frame, MotionRef, Tile
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { take }
+import std.sync.arc { Arc }
+import std.sync.locks { Mutex }
+import tile { decodeRow, filterRow, keepEdge, Pass }
+
+/// How pictures are decoded: all at once, several tiles at once, or several pictures at once.
+pub enum Threads { None, Tiles, Pictures }
+
+/// The functions and tables for pictures of one size. A new one is made when the size, the format or the number of tiles changes.
+pub owned struct Shared {
+  pub bits: u32,
+  pub ssH: u32,
+  pub ssV: u32,
+  pub cols: usize,
+  pub rows: usize,
+  pub sbCols: usize,
+  pub sbRows: usize,
+  pub tileCols: usize,
+  pub threads: Threads,
+  pub narrow: Option<Dsp<u8, i16>>,
+  pub wide: Option<Dsp<u16, i32>>,
+  _rooms: Mutex<Vec<Workspace>>,
+}
+
+/// What a tile writes besides the picture. A single one takes all tiles in turn.
+owned struct TileRoom {
+  blocks: Vec<Block>, coefficients: [3]Vec<u8>, ends: [3]Vec<u16>, scratch: Vec<u8>
+}
+
+/// `intra_pred_data` with all that follows it in one block of memory in C, and the data of the tiles. It is used again for later pictures.
+pub owned struct Workspace {
+  _above: Vec<u8>,
+  _aboveMv: Vec<[2]u32>,
+  _edges: Vec<u8>,
+  _masks: Vec<FilterMask>,
+  _rooms: Vec<TileRoom>,
+  pub tiles: Vec<Tile>,
+  /// `c_b`: 4 rows of tiles.
+  _coders: Vec<Coder>,
+}
+
+fn filled<T>(a: SyncAllocRef, n: usize, v: T) -> Result<Vec<T>, Error> {
+  var all = Vec<T>.new(a.asAllocRef())
+  _ = try (all.pushRepeated(v, n) |> Result.mapErr(noMemory))
+  return .Ok(all)
+}
+
+// What the scratch of a tile has: where each part begins.
+const EMULATED: usize = 135 * 144 * 2
+const OVERHANG: usize = 64 * 64 * 2
+const ROOM: usize = 2 * MOTION_ROOM
+const EDGE: usize = 256
+const CACHE: usize = 1024
+
+impl Shared {
+  pub fn new(a: SyncAllocRef, bits: u32, ssH: u32, ssV: u32, cols: i32, rows: i32, tileCols: usize, threads: Threads) -> Self {
+    return {
+      .bits = bits, .ssH = ssH, .ssV = ssV, .cols = @cast<usize>(cols), .rows = @cast<usize>(rows), .sbCols = @cast<usize>(cols + 7 >> 3),
+      .sbRows = @cast<usize>(rows + 7 >> 3), .tileCols = tileCols, .threads = threads, .narrow = bits == 8 ? .Some(dsp8()) : .None,
+      .wide = bits == 8 ? .None : .Some(dsp16(bits)), ._rooms = Mutex<Vec<Workspace>>.new(Vec<Workspace>.new(a.asAllocRef())),
+    }
+  }
+  fn take(self: &Self, a: SyncAllocRef) -> Result<Workspace, Error> {
+    {
+      var g = self._rooms.lock()
+      if let .Some(w) = g.getMut().pop() { return .Ok(w) }
+    }
+    return Workspace.new(a, self)
+  }
+  fn give(self: &Self, w: Workspace) {
+    var g = self._rooms.lock()
+    // Without memory for the list the room is freed, and the next picture makes another.
+    _ = g.getMut().push(w)
+  }
+}
+
+impl Workspace {
+  fn new(a: SyncAllocRef, s: &Shared) -> Result<Self, Error> {
+    const size: usize = s.bits > 8 ? 2 : 1
+    const isWhole = s.threads == Threads.Pictures
+    const count: usize = s.threads == Threads.Tiles ? s.tileCols : 1
+    const squares: usize = isWhole ? s.sbCols * s.sbRows : 1
+    const maskRows: usize = s.threads == Threads.Tiles ? s.sbRows : 1
+    var w: Self = {
+      ._above = try filled<u8>(a, 128 * s.sbCols, 0), ._aboveMv = try filled<[2]u32>(a, 16 * s.sbCols, [2]u32 {}),
+      ._edges = try filled<u8>(a, 3 * size * (EDGE_FRONT + 64 * s.sbCols + 64), 0), ._masks = try filled<FilterMask>(a, s.sbCols * maskRows, FilterMask {}),
+      ._rooms = Vec<TileRoom>.new(a.asAllocRef()), .tiles = Vec<Tile>.new(a.asAllocRef()), ._coders = try filled<Coder>(a, 4 * s.tileCols, Coder.none()),
+    }
+    for (var i: usize = 0; i < count; i++) {
+      const luma = 4096 * squares
+      const chroma = luma >> (s.ssH + s.ssV)
+      var room: TileRoom = {
+        .blocks = try filled<Block>(a, isWhole ? s.cols * s.rows : 1, Block {}),
+        .coefficients = {
+          try filled<u8>(a, 2 * size * luma, 0), try filled<u8>(a, 2 * size * chroma, 0), try filled<u8>(a, 2 * size * chroma, 0)
+        },
+        .ends = {
+          try filled<u16>(a, luma / 16, 0), try filled<u16>(a, chroma / 16, 0), try filled<u16>(a, chroma / 16, 0)
+        },
+        .scratch = try filled<u8>(a, EMULATED + 3 * OVERHANG + ROOM + 2 * EDGE + CACHE, 0),
+      }
+      const all = Cells<u8>.over(room.scratch.asMutSlice())
+      const rest = EMULATED + 3 * OVERHANG
+      const t: Tile = {
+        .coder = Coder.none(), .row = 0, .col = 0, .row7 = 0, .startCol = 0, .leastX = 0, .leastY = 0, .mostX = 0, .mostY = 0, .isBad = false,
+        .partition = {}, .skip = {}, .tx = {}, .predicted = {}, .intra = {}, .comp = {}, .ref = {}, .filter = {}, .mode = {}, .nonZero = {}, .mv = {}, .counts = {},
+        .blocks = Cells<Block>.over(room.blocks.asMutSlice()),
+        .coefficients = {
+          Cells<u8>.over(room.coefficients[0].asMutSlice()), Cells<u8>.over(room.coefficients[1].asMutSlice()), Cells<u8>.over(room.coefficients[2].asMutSlice())
+        },
+        .ends = {
+          Cells<u16>.over(room.ends[0].asMutSlice()), Cells<u16>.over(room.ends[1].asMutSlice()), Cells<u16>.over(room.ends[2].asMutSlice())
+        },
+        .blockAt = 0, .coefficientAt = {}, .emulated = sliceOf(all, 0, EMULATED),
+        .overhang = {
+          sliceOf(all, EMULATED, OVERHANG), sliceOf(all, EMULATED + OVERHANG, OVERHANG), sliceOf(all, EMULATED + 2 * OVERHANG, OVERHANG)
+        },
+        .room = sliceOf(all, rest, ROOM), .top = sliceOf(all, rest + ROOM, EDGE), .left = sliceOf(all, rest + ROOM + EDGE, EDGE),
+        .cache = sliceOf(all, rest + ROOM + 2 * EDGE, CACHE),
+      }
+      _ = try (w._rooms.push(room) |> Result.mapErr(noMemory))
+      _ = try (w.tiles.push(t) |> Result.mapErr(noMemory))
+    }
+    return .Ok(w)
+  }
+
+  /// Puts the tables of this room into `f` and clears what a picture starts without.
+  fn attach(self: &mut Self, f: &mut Frame, s: &Shared) {
+    const n = 8 * s.sbCols
+    const all = Cells<u8>.over(self._above.asMutSlice())
+    f.above = {
+      .partition = part(all, n, 0, 1), .skip = part(all, n, 1, 1), .tx = part(all, n, 2, 1), .predicted = part(all, n, 3, 1), .intra = part(all, n, 4, 1), .comp = part(all, n, 5, 1), .ref = part(all, n, 6, 1),
+      .filter = part(all, n, 7, 1), .mode = part(all, n, 8, 2), .nonZero = { part(all, n, 10, 2), part(all, n, 12, 2), part(all, n, 14, 2) }, .mv = Cells<[2]u32>.over(self._aboveMv.asMutSlice()),
+    }
+    const size: usize = s.bits > 8 ? 2 : 1
+    const edge = size * (EDGE_FRONT + 64 * s.sbCols + 64)
+    const edges = Cells<u8>.over(self._edges.asMutSlice())
+    f.edges = { part(edges, edge, 0, 1), part(edges, edge, 1, 1), part(edges, edge, 2, 1) }
+    f.masks = Cells<FilterMask>.over(self._masks.asMutSlice())
+    clear(f.above.partition.all(), 0)
+    clear(f.above.skip.all(), 0)
+    clear(f.above.predicted.all(), 0)
+    // `DC_PRED` or `NEARESTMV`.
+    clear(f.above.mode.all(), f.h.isIntra() ? 2 : 10)
+    for (var i: usize = 0; i < 3; i++) clear(f.above.nonZero[i].all(), 0)
+    const tiles = self.tiles.asMutSlice()
+    for (var i: usize = 0; i < tiles.len; i++) {
+      const t = &mut tiles[i]
+      t.counts = {}
+      t.isBad = false
+    }
+  }
+}
+fn sliceOf(all: Cells<u8>, at: usize, n: usize) -> Cells<u8> { return Cells<u8>.over(all.all()[at..][..n]) }
+fn part(all: Cells<u8>, n: usize, i: usize, count: usize) -> Cells<u8> { return sliceOf(all, i * n, count * n) }
+fn clear(b: &mut [u8], v: u8) {
+  for (var i: usize = 0; i < b.len; i++) b[i] = v
+}
+
+/// `set_tile_offset`: where tile `i` of 1 << `log2` begins, when there are `n` superblocks.
+fn startOf(i: usize, log2: u32, n: i32) -> i32 { return 8 * @cast<i32>(i * @cast<usize>(n) >> log2) }
+
+/// One picture.
+pub owned struct FrameJob {
+  pub shared: Arc<Shared>,
+  /// All but the tables of the workspace.
+  pub frame: Frame,
+  pub earlier: Earlier,
+  pub writer: PictureWriter,
+  /// Until all vectors and segments are known.
+  pub motion: Option<TableWriter<MotionRef>>,
+  pub segments: Option<TableWriter<u8>>,
+  /// The packet, and where its tiles begin.
+  pub data: Buffer,
+  pub at: usize,
+  pub room: Option<Workspace>,
+  /// The symbols are read already.
+  pub hasSymbols: bool,
+  /// The tiles ended too early, so the counts are worth nothing.
+  pub isStopped: bool,
+}
+
+// SAFETY: what the pointers of `frame` lead to is kept by `earlier`, `writer`, `motion`, `segments`, `room` and the references in `earlier`, and
+// every row of a picture has one writer.
+unsafe impl Send for FrameJob {}
+
+/// The tiles of a picture for several threads.
+struct Batch<'a, P, C> {
+  c: &'a Context<'a, P, C>, job: &'a FrameJob, tiles: Cells<Tile>, coders: Cells<Coder>, done: &'a [64]Progress
+}
+// SAFETY: each index has a tile of its own, and `Cells` says how tiles share the rest.
+unsafe impl<'a, P, C> Sync for Batch<'a, P, C> {}
+
+fn functionsOf<P, C>(s: &Shared) -> Option<&Dsp<P, C>> {
+  static if (Type.sizeOf<P>() == 1) { return match &s.narrow { .Some(f) => .Some(f), .None => .None, } }
+  else { return match &s.wide { .Some(f) => .Some(f), .None => .None, } }
+}
+
+impl FrameJob {
+  /// Takes a room for the tiles.
+  pub fn prepare(self: &mut Self, a: SyncAllocRef) -> Result<void, Error> {
+    const s = self.shared.get()
+    var w = try s.take(a)
+    w.attach(&mut self.frame, s)
+    self.room = .Some(w)
+    return .Ok()
+  }
+
+  /// The counts of all tiles.
+  pub fn counts(self: &mut Self) -> Option<&Counts> {
+    if let .Some(w) = &mut self.room {
+      const all = w.tiles.asMutSlice()
+      if (all.len == 0) return .None
+      const n = Type.sizeOf<Counts>() / 4
+      const to = Cells<Counts>.over(all[..1] |> countsOf)
+      const sum = to.typed<u32>()
+      for (var i: usize = 1; i < all.len; i++) {
+        const from = Cells<Counts>.over(all[i..][..1] |> countsOf).typed<u32>()
+        for (var k: usize = 0; k < n; k++) sum[k] += from[k]
+      }
+      return .Some(&to.all()[0])
+    }
+    return .None
+  }
+
+  /// The data from byte `at` on, up to the end of the packet.
+  fn dataAt(self: &Self, at: usize) -> Padded<'static> {
+    const p = self.data.padded().after(at)
+    // SAFETY: the job keeps the buffer longer than the coders read from it, and nobody writes to it.
+    return unsafe { Padded.assume({ .ptr = p.bytes().ptr, .len = p.bytes().len }) }
+  }
+
+  /// The coders of one row of tiles, and where the next row begins.
+  fn startTiles(self: &Self, coders: &mut [Coder], tileRow: usize, at: usize) -> Result<usize, Error> {
+    const h = &self.frame.h
+    const cols = 1usize << h.tileColsLog2
+    const rows = 1usize << h.tileRowsLog2
+    const total = self.data.len()
+    var i = at
+    for (var col: usize = 0; col < cols; col++) {
+      var size = total - i
+      if (col != cols - 1 || tileRow != rows - 1) {
+        // The size is read also behind the end, where there are zeros, and then it does not fit.
+        const b = self.dataAt(i).bytes()
+        size = 0
+        for (var k: usize = 0; k < 4; k++) size = size << 8 | (k < b.len ? b[k] : 0)
+        i += 4
+        if (i > total || size > total - i) return .Err(.InvalidData)
+      }
+      var c = try Coder.new(self.dataAt(i).first(size))
+      if (c.isSet<u8>(128)) return .Err(.InvalidData)
+      coders[col] = c
+      i += size
+    }
+    return .Ok(i)
+  }
+
+  fn reportTables(self: &Self, row: i32, w: &dyn Waiter) {
+    if let .Some(m) = &self.motion { m.report(@cast<u32>(row + 8), w) }
+    if let .Some(s) = &self.segments { s.report(@cast<u32>(row + 8), w) }
+  }
+
+  /// `decode_tiles`.
+  fn decodeInTurn<P, C>(self: &Self, c: &Context<P, C>, t: &mut Tile, coders: &mut [Coder], pass: Pass) -> Result<void, Error> {
+    const f = c.f
+    const h = &f.h
+    const isLast = pass != .Symbols
+    var at = self.at
+    t.blockAt = 0
+    t.coefficientAt = {}
+    for (var tileRow: usize = 0; tileRow < 1usize << h.tileRowsLog2; tileRow++) {
+      if (pass != .Samples) at = try self.startTiles(coders, tileRow, at)
+      const end = startOf(tileRow + 1, h.tileRowsLog2, f.sbRows)
+      for (var row = startOf(tileRow, h.tileRowsLog2, f.sbRows); row < end; row += 8) {
+        for (var i: usize = 0; i < 1usize << h.tileColsLog2; i++) {
+          t.startCol = startOf(i, h.tileColsLog2, f.sbCols)
+          t.coder = coders[i]
+          const isGood = decodeRow<P, C>(c, t, 0, row, startOf(i + 1, h.tileColsLog2, f.sbCols), pass, true)
+          coders[i] = t.coder
+          if (!isGood) return .Err(.InvalidData)
+        }
+        if (pass != .Samples) self.reportTables(row, c.w)
+        if (!isLast) continue
+        keepEdge<P>(f, row, 0, f.cols)
+        filterRow<P, C>(c, 0, row)
+        // The filter of the next row still changes the last 7 rows.
+        self.writer.report(@cast<u32>(8 * row + 56), c.w)
+      }
+    }
+    return .Ok()
+  }
+
+  /// `ff_slice_thread_execute_with_mainfunc` with `decode_tiles_mt` and `loopfilter_proc`.
+  fn decodeAtOnce<P, C>(self: &Self, env: &Env, c: &Context<P, C>, tiles: Cells<Tile>, coders: Cells<Coder>) -> Result<void, Error> {
+    const h = &c.f.h
+    const cols = 1usize << h.tileColsLog2
+    var at = self.at
+    for (var i: usize = 0; i < 1usize << h.tileRowsLog2; i++) at = try self.startTiles(coders.all()[i * cols..][..cols], i, at)
+    const done: [64]Progress = {}
+    const b: Batch<P, C> = { c, self, tiles, coders, &done }
+    // The last one is the loop filter, since a job may only wait for those in front.
+    forEachOf(env.jobs, @cast<u32>(cols + 1), &b, runTile<P, C>)
+    return .Ok()
+  }
+
+  fn decode<P, C>(self: &mut Self, env: &Env, v: &VideoDsp<P>, pass: Pass) -> Result<void, Error> {
+    const s = self.shared.clone()
+    const d = match functionsOf<P, C>(s.get()) { .Some(d) => d, .None => { return .Err(.InvalidArgument) }, }
+    const room = match &mut self.room { .Some(w) => w, .None => { return .Err(.InvalidArgument) }, }
+    const tiles = Cells<Tile>.over(room.tiles.asMutSlice())
+    const coders = Cells<Coder>.over(room._coders.asMutSlice())
+    self.isStopped = true
+    const own = &*self
+    const c: Context<P, C> = { &own.frame, d, v, &own.earlier, env.waiter() }
+    if (s.get().threads == Threads.Tiles) try own.decodeAtOnce<P, C>(env, &c, tiles, coders)
+    else try own.decodeInTurn<P, C>(&c, &mut tiles.all()[0], coders.all(), pass)
+    self.isStopped = false
+    // Like C, this looks at the first tile only.
+    return tiles.all()[0].isBad ? .Err(.InvalidData) : .Ok()
+  }
+
+  fn decodeAny(self: &mut Self, env: &Env, pass: Pass) -> Result<void, Error> {
+    if (self.frame.bits == 8) return self.decode<u8, i16>(env, &videoDsp8(), pass)
+    return self.decode<u16, i32>(env, &videoDsp16(), pass)
+  }
+
+  /// The first of two passes. After it, all vectors, segments and counts are known.
+  pub fn readSymbols(self: &mut Self, env: &Env) -> Result<void, Error> {
+    const r = self.decodeAny(env, .Symbols)
+    self.motion = .None
+    self.segments = .None
+    self.hasSymbols = true
+    return r
+  }
+
+  /// All that is left to do.
+  pub fn finish(self: &mut Self, env: &Env) -> Result<void, Error> {
+    if let .None = self.room { try self.prepare(env.alloc) }
+    return self.decodeAny(env, self.hasSymbols ? .Samples : .Whole)
+  }
+
+  /// Gives the room back.
+  pub fn leave(self: &mut Self) {
+    if let .Some(w) = take(&mut self.room) { self.shared.get().give(w) }
+  }
+}
+
+fn countsOf(t: &mut [Tile]) -> &mut [Counts] {
+  // SAFETY: it is one value inside of another.
+  return unsafe { { .ptr = &mut t[0].counts, .len = 1 } }
+}
+
+impl DecoderTask for FrameJob {
+  fn run(self: &mut Self, env: &Env) -> Result<void, Error> {
+    const r = self.finish(env)
+    self.leave()
+    self.motion = .None
+    self.segments = .None
+    self.writer.report(ALL_ROWS, env.waiter())
+    return r
+  }
+}
+
+/// `decode_tiles_mt` for one column of tiles, or `loopfilter_proc`.
+fn runTile<P, C>(b: &Batch<P, C>, index: u32, worker: u32) {
+  const c = b.c
+  const f = c.f
+  const h = &f.h
+  const cols = 1usize << h.tileColsLog2
+  const width: usize = @cast<usize>(f.sbCols)
+  if (index == cols) {
+    for (var row: i32 = 0; row < f.sbRows; row++) {
+      for (var i: usize = 0; i < cols; i++) b.done[i].await(@cast<u32>(row + 1), c.w)
+      filterRow<P, C>(c, @cast<usize>(row) * width, 8 * row)
+      b.job.writer.report(@cast<u32>(64 * row + 56), c.w)
+    }
+    return
+  }
+  const t = &mut b.tiles.all()[index]
+  t.blockAt = 0
+  t.coefficientAt = {}
+  t.startCol = startOf(index, h.tileColsLog2, f.sbCols)
+  const end = startOf(@cast<usize>(index) + 1, h.tileColsLog2, f.sbCols)
+  for (var tileRow: usize = 0; tileRow < 1usize << h.tileRowsLog2; tileRow++) {
+    t.coder = b.coders.all()[tileRow * cols + index]
+    const last = startOf(tileRow + 1, h.tileRowsLog2, f.sbRows)
+    for (var row = startOf(tileRow, h.tileRowsLog2, f.sbRows); row < last; row += 8) {
+      _ = decodeRow<P, C>(c, t, @cast<usize>(row >> 3) * width, row, end, .Whole, false)
+      keepEdge<P>(f, row, t.startCol, end < f.cols ? end : f.cols)
+      b.done[index].report(@cast<u32>(row >> 3) + 1, c.w)
+    }
+  }
+}
