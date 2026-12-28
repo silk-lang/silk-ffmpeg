@@ -1,0 +1,794 @@
+/*
+ * H.261 decoder
+ * Copyright (c) 2002-2004 Michael Niedermayer <michaelni@gmx.at>
+ * Copyright (c) 2004 Maarten Daniels
+ *
+ * H.261 encoder
+ * Copyright (c) 2002-2004 Michael Niedermayer <michaelni@gmx.at>
+ * Copyright (c) 2004 Maarten Daniels
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/h261dec.c and libavcodec/h261enc.c (FFmpeg 9.1).
+//! H.261 decoder and encoder.
+import av_bits { BigEndian, BitReader, BitWriter }
+import av_core {
+  AnyDecoder, AnyEncoder, Decoder, DecoderDesc, Encoder, EncoderDesc, FrameSink, PacketSink, Statistics,
+  Padded,
+  Buffer, CodecId, CodecParams, ColorRange, DecodeSettings, DecoderOpening, Dictionary, EncodeSettings, EncoderOpening, Env, Error, Frame, noMemory, OptionDesc, Packet, DECODER_SKIP_FILLS_PARAMS, ENCODER_DELAY,
+  PictureType, PixelFormat, Rational, VideoFrame
+}
+import av_dsp { HpelDsp, hpelDsp, IdctDsp, idctDsp8, ZIGZAG }
+import av_mpegvideo {
+  clipI32, CMP_DCTMAX, CMP_SAD, EncConfig, EncFormat, EncHooks, MAX_DMV, MAX_FCODE, MAX_MV, MB_DECISION_SIMPLE, ME_EPZS, MpvEncoder,
+  PicMeta, SliceCtx, uniAcIndex
+}
+import common {
+  h261LoopFilterMb, H261Vlcs, MB_16X16, MB_CBP, MB_H261_FIL, MB_INTRA4X4, MB_QUANT, readVlc, skip1Stop8DataBits
+}
+import data_tables {
+  H261_CBP_TAB, H261_MBA_BITS, H261_MBA_CODE, H261_MTYPE_BITS, H261_MTYPE_CODE, H261_MTYPE_MAP, H261_MV_TAB, H261_TCOEFF_LEVEL,
+  H261_TCOEFF_RUN, H261_TCOEFF_VLC
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { replace }
+import std.sync.arc { Arc }
+
+const H261_SLICE_OK: i32 = 0
+const H261_SLICE_ERROR: i32 = -1
+const H261_SLICE_END: i32 = -2
+const H261_MBA_STUFFING: i32 = 33
+const H261_MBA_STARTCODE: i32 = 34
+const H261_MAX_RUN: usize = 26
+const H261_MAX_LEVEL: i32 = 15
+const H261_ESC_LEN: u8 = 20
+const H261_MV_OFFSET: usize = 32
+const EDGE: usize = 16
+
+const H261_FMTS: [1]PixelFormat = { .Yuv420p }
+
+// ---------------------------------------------------------------------------
+// H.261 Decoder
+// ---------------------------------------------------------------------------
+owned struct H261Plane {
+  data: Vec<u8>,
+  stride: isize,
+  origin: usize,
+}
+
+impl H261Plane {
+  fn new(a: SyncAllocRef, w: usize, h: usize) -> Result<Self, Error> {
+    const stride = (w + EDGE * 2 + 15) & ~15
+    const total = stride * (h + EDGE * 2)
+    var data = Vec<u8>.new(a.asAllocRef())
+    _ = try (data.pushRepeated(0, total) |> Result.mapErr(noMemory))
+    return .Ok({ .data = data, .stride = @cast<isize>(stride), .origin = EDGE * stride + EDGE })
+  }
+
+  fn drawEdges(self: &mut Self, w: usize, h: usize) {
+    const st = @cast<usize>(self.stride)
+    const buf = self.data.asMutSlice()
+    for (var y: usize = 0; y < h; y++) {
+      const row = self.origin + y * st
+      const l = buf[row]
+      const r = buf[row + w - 1]
+      for (var x: usize = 0; x < EDGE; x++) {
+        buf[row - EDGE + x] = l
+        buf[row + w + x] = r
+      }
+    }
+    const top = self.origin
+    const bot = self.origin + (h - 1) * st
+    const rowLen = w + EDGE * 2
+    for (var y: usize = 1; y <= EDGE; y++) {
+      for (var x: usize = 0; x < rowLen; x++) {
+        buf[top - y * st - EDGE + x] = buf[top - EDGE + x]
+        buf[bot + y * st - EDGE + x] = buf[bot - EDGE + x]
+      }
+    }
+  }
+}
+
+owned struct H261Pic {
+  y: H261Plane,
+  u: H261Plane,
+  v: H261Plane,
+  width: i32,
+  height: i32,
+}
+
+impl H261Pic {
+  fn new(a: SyncAllocRef, w: i32, h: i32) -> Result<Self, Error> {
+    const wu = @cast<usize>(w)
+    const hu = @cast<usize>(h)
+    return .Ok({
+      .y = try H261Plane.new(a, wu, hu),
+      .u = try H261Plane.new(a, (wu + 1) >> 1, (hu + 1) >> 1),
+      .v = try H261Plane.new(a, (wu + 1) >> 1, (hu + 1) >> 1),
+      .width = w,
+      .height = h,
+    })
+  }
+}
+
+owned struct H261Decoder {
+  alloc: SyncAllocRef,
+  params: CodecParams,
+  vlcs: H261Vlcs,
+  idsp: IdctDsp<u8>,
+  hdsp: HpelDsp,
+  permScan: [64]u8,
+  curPic: Option<H261Pic>,
+  lastPic: Option<H261Pic>,
+  width: i32,
+  height: i32,
+  mbWidth: i32,
+  mbHeight: i32,
+  mbX: i32,
+  mbY: i32,
+  qscale: i32,
+  mtype: u16,
+  mbIntra: bool,
+  currentMba: i32,
+  mbaDiff: i32,
+  currentMvX: i32,
+  currentMvY: i32,
+  gobNumber: i32,
+  gobStartCodeSkipped: bool,
+  blockLastIndex: [6]i32,
+  blocks: [6][64]i16,
+  skipNonIntra: bool,
+}
+
+fn copyBytes(dst: &mut [u8], src: &[u8]) {
+  for (var i: usize = 0; i < dst.len; i++) dst[i] = src[i]
+}
+fn fillU8(dst: &mut [u8], v: u8) {
+  for (var i: usize = 0; i < dst.len; i++) dst[i] = v
+}
+fn fillU16(dst: &mut [u16], v: u16) {
+  for (var i: usize = 0; i < dst.len; i++) dst[i] = v
+}
+
+fn h261DecOpen(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  const a = o.alloc
+  const idsp = idctDsp8(.Auto, 8)
+  var permScan: [64]u8 = {}
+  for (var i: usize = 0; i < 64; i++) permScan[i] = idsp.permutation[@cast<usize>(ZIGZAG[i])]
+  var p = o.params.share()
+  p.pixelFormat = .Yuv420p
+  p.color.range = .Mpeg
+  p.frameRate = .Some(Rational { 30000, 1001 })
+  const d: H261Decoder = {
+    .alloc = a, .params = p, .vlcs = try H261Vlcs.new(a), .idsp = idsp, .hdsp = hpelDsp(), .permScan = permScan,
+    .curPic = .None, .lastPic = .None, .width = 0, .height = 0, .mbWidth = 0, .mbHeight = 0, .mbX = 0, .mbY = 0,
+    .qscale = 1, .mtype = 0, .mbIntra = false, .currentMba = 0, .mbaDiff = 0, .currentMvX = 0, .currentMvY = 0,
+    .gobNumber = 0, .gobStartCodeSkipped = false, .blockLastIndex = {}, .blocks = {},
+    .skipNonIntra = false,
+  }
+  return AnyDecoder.new(a, d)
+}
+
+fn h261UnquantH261(block: &mut [64]i16, last: i32, qscale: i32, isIntra: bool) {
+  const qmul = qscale << 1
+  const qadd = (qscale - 1) | 1
+  var i: usize = isIntra ? 1 : 0
+  if (last < @cast<i32>(i)) return
+  _ = qmul
+  _ = qadd
+  // Note: h261_decode_block already dequantizes AC coefficients and scales DC by 8!
+}
+
+fn h261ReconstructMb(self: &mut H261Decoder, mvx: i32, mvy: i32) {
+  const dst = match &mut self.curPic { .Some(p) => p, .None => { return }, }
+  const sy = dst.y.stride
+  const sc = dst.u.stride
+  const yAt = @cast<usize>(@cast<isize>(dst.y.origin) + @cast<isize>(self.mbY * 16) * sy + @cast<isize>(self.mbX * 16))
+  const uAt = @cast<usize>(@cast<isize>(dst.u.origin) + @cast<isize>(self.mbY * 8) * sc + @cast<isize>(self.mbX * 8))
+  const vAt = @cast<usize>(@cast<isize>(dst.v.origin) + @cast<isize>(self.mbY * 8) * sc + @cast<isize>(self.mbX * 8))
+  if (self.mbIntra) {
+    const put = self.idsp.put
+    put(dst.y.data.asMutSlice(), yAt, sy, &mut self.blocks[0])
+    put(dst.y.data.asMutSlice(), yAt + 8, sy, &mut self.blocks[1])
+    put(dst.y.data.asMutSlice(), @cast<usize>(@cast<isize>(yAt) + 8 * sy), sy, &mut self.blocks[2])
+    put(dst.y.data.asMutSlice(), @cast<usize>(@cast<isize>(yAt) + 8 * sy) + 8, sy, &mut self.blocks[3])
+    put(dst.u.data.asMutSlice(), uAt, sc, &mut self.blocks[4])
+    put(dst.v.data.asMutSlice(), vAt, sc, &mut self.blocks[5])
+    return
+  }
+  // H.261 uses full-pel motion vectors; mvx/mvy are already multiplied by 2 (`h261dec.c:436`).
+  const fx = mvx >> 1
+  const fy = mvy >> 1
+  const cdxy: usize = 0
+  if let .Some(rp) = &self.lastPic {
+    const ryAt = @cast<usize>(@cast<isize>(rp.y.origin) + @cast<isize>(self.mbY * 16 + fy) * sy + @cast<isize>(self.mbX * 16 + fx))
+    const ruAt = @cast<usize>(@cast<isize>(rp.u.origin) + @cast<isize>(self.mbY * 8 + (fy / 2)) * sc + @cast<isize>(self.mbX * 8 + (fx / 2)))
+    const rvAt = @cast<usize>(@cast<isize>(rp.v.origin) + @cast<isize>(self.mbY * 8 + (fy / 2)) * sc + @cast<isize>(self.mbX * 8 + (fx / 2)))
+    self.hdsp.put[0][0](dst.y.data.asMutSlice(), yAt, rp.y.data.asSlice(), ryAt, sy, 16)
+    self.hdsp.put[1][cdxy](dst.u.data.asMutSlice(), uAt, rp.u.data.asSlice(), ruAt, sc, 8)
+    self.hdsp.put[1][cdxy](dst.v.data.asMutSlice(), vAt, rp.v.data.asSlice(), rvAt, sc, 8)
+  }
+  if ((self.mtype & MB_H261_FIL) != 0) {
+    h261LoopFilterMb(dst.y.data.asMutSlice(), yAt, sy, dst.u.data.asMutSlice(), uAt, dst.v.data.asMutSlice(), vAt, sc)
+  }
+  const add = self.idsp.add
+  if (self.blockLastIndex[0] >= 0) add(dst.y.data.asMutSlice(), yAt, sy, &mut self.blocks[0])
+  if (self.blockLastIndex[1] >= 0) add(dst.y.data.asMutSlice(), yAt + 8, sy, &mut self.blocks[1])
+  if (self.blockLastIndex[2] >= 0) add(dst.y.data.asMutSlice(), @cast<usize>(@cast<isize>(yAt) + 8 * sy), sy, &mut self.blocks[2])
+  if (self.blockLastIndex[3] >= 0) add(dst.y.data.asMutSlice(), @cast<usize>(@cast<isize>(yAt) + 8 * sy) + 8, sy, &mut self.blocks[3])
+  if (self.blockLastIndex[4] >= 0) add(dst.u.data.asMutSlice(), uAt, sc, &mut self.blocks[4])
+  if (self.blockLastIndex[5] >= 0) add(dst.v.data.asMutSlice(), vAt, sc, &mut self.blocks[5])
+}
+
+fn h261DecodePicHeader(self: &mut H261Decoder, gb: &mut BitReader<BigEndian>) -> Option<bool> {
+  var sc: u32 = 0
+  var rem = gb.left()
+  while (rem > 24) {
+    sc = ((sc << 1) | gb.read(1)) & 0x000FFFFF
+    if (sc == 0x10) break
+    rem--
+  }
+  if (sc != 0x10) return .None
+  gb.skip(5) // temporal reference
+  gb.skip(1) // split screen
+  gb.skip(1) // camera
+  const isKey = gb.read(1) != 0
+  const fmt = gb.read(1)
+  if (fmt == 0) {
+    self.width = 176
+    self.height = 144
+  } else {
+    self.width = 352
+    self.height = 288
+  }
+  gb.skip(1) // still image
+  gb.skip(1) // reserved
+  if (!skip1Stop8DataBits(gb)) return .None
+  self.gobNumber = 0
+  return .Some(isKey)
+}
+
+fn h261DecodeGobHeader(self: &mut H261Decoder, gb: &mut BitReader<BigEndian>) -> bool {
+  if (!self.gobStartCodeSkipped) {
+    if (gb.left() < 25) return false
+    if (gb.show(15) != 0) return false
+    gb.skip(16)
+  }
+  self.gobStartCodeSkipped = false
+  self.gobNumber = @cast<i32>(gb.read(4))
+  self.qscale = @cast<i32>(gb.read(5))
+  if (self.mbHeight == 18) {
+    if (self.gobNumber <= 0 || self.gobNumber > 12) return false
+  } else {
+    if (self.gobNumber != 1 && self.gobNumber != 3 && self.gobNumber != 5) return false
+  }
+  if (!skip1Stop8DataBits(gb)) return false
+  if (self.qscale == 0) self.qscale = 1
+  self.currentMba = 0
+  self.mbaDiff = 0
+  return true
+}
+
+fn h261DecodeMv(self: &H261Decoder, gb: &mut BitReader<BigEndian>, vIn: i32) -> i32 {
+  var v = vIn
+  var diff = readVlc(gb, &self.vlcs.mv, 2)
+  if (diff < 0) return v
+  if (diff != 0 && gb.read(1) != 0) diff = -diff
+  v += diff
+  if (v <= -16) v += 32
+  else if (v >= 16) v -= 32
+  return v
+}
+
+fn h261DecodeBlock(self: &mut H261Decoder, gb: &mut BitReader<BigEndian>, n: usize, coded: bool) -> bool {
+  const qmul = self.qscale << 1
+  const qadd = (self.qscale - 1) | 1
+  var i: i32 = 0
+  if (self.mbIntra) {
+    var lev = @cast<i32>(gb.read(8))
+    if ((lev & 0x7F) == 0) return false
+    if (lev == 255) lev = 128
+    self.blocks[n][0] = @cast<i16>(lev * 8)
+    i = 1
+  } else if (coded) {
+    const chk = gb.show(2)
+    if ((chk & 2) != 0) {
+      gb.skip(2)
+      const mag = qmul + qadd
+      self.blocks[n][0] = @cast<i16>((chk & 1) != 0 ? -mag : mag)
+      i = 1
+    }
+  }
+  if (!coded) {
+    self.blockLastIndex[n] = i - 1
+    return true
+  }
+  i--
+  while (true) {
+    const pair = self.vlcs.tcoeff.read(gb)
+    var lev = pair[0]
+    var run = pair[1]
+    if (run == 192) {
+      if (lev != 0) return false
+      run = @cast<i32>(gb.read(6)) + 1
+      lev = gb.readSigned(8)
+      if (lev > 0) lev = lev * qmul + qadd
+      else if (lev < 0) lev = lev * qmul - qadd
+    } else if (lev == 0) {
+      break
+    } else {
+      lev = lev * qmul + qadd
+      if (gb.read(1) != 0) lev = -lev
+    }
+    i += run
+    if (i >= 64) return false
+    self.blocks[n][@cast<usize>(self.permScan[@cast<usize>(i)])] = @cast<i16>(lev)
+  }
+  self.blockLastIndex[n] = i
+  return true
+}
+
+fn h261DecodeMbSkipped(self: &mut H261Decoder, mba1: i32, mba2: i32) {
+  self.mbIntra = false
+  self.mtype &= ~MB_H261_FIL
+  for (var i = mba1; i < mba2; i++) {
+    self.mbX = ((self.gobNumber - 1) % 2) * 11 + i % 11
+    self.mbY = ((self.gobNumber - 1) / 2) * 3 + i / 11
+    self.blockLastIndex = { -1, -1, -1, -1, -1, -1 }
+    h261ReconstructMb(self, 0, 0)
+  }
+}
+
+fn h261DecodeMb(self: &mut H261Decoder, gb: &mut BitReader<BigEndian>) -> i32 {
+  var cbp: i32 = 63
+  while (true) {
+    self.mbaDiff = readVlc(gb, &self.vlcs.mba, 2)
+    if (self.mbaDiff == H261_MBA_STARTCODE) {
+      self.gobStartCodeSkipped = true
+      return H261_SLICE_END
+    }
+    if (self.mbaDiff != H261_MBA_STUFFING) break
+  }
+  if (self.mbaDiff < 0) {
+    if (gb.left() <= 7) return H261_SLICE_END
+    return H261_SLICE_ERROR
+  }
+  self.mbaDiff += 1
+  self.currentMba += self.mbaDiff
+  if (self.currentMba > H261_MBA_STUFFING) return H261_SLICE_ERROR
+  self.mbX = ((self.gobNumber - 1) % 2) * 11 + ((self.currentMba - 1) % 11)
+  self.mbY = ((self.gobNumber - 1) / 2) * 3 + ((self.currentMba - 1) / 11)
+  const mt = readVlc(gb, &self.vlcs.mtype, 2)
+  if (mt < 0) return H261_SLICE_ERROR
+  self.mtype = @cast<u16>(mt)
+  if ((self.mtype & MB_QUANT) != 0) {
+    self.qscale = @cast<i32>(gb.read(5))
+    if (self.qscale == 0) self.qscale = 1
+  }
+  self.mbIntra = (self.mtype & MB_INTRA4X4) != 0
+  if ((self.mtype & MB_16X16) != 0) {
+    if (self.currentMba == 1 || self.currentMba == 12 || self.currentMba == 23 || self.mbaDiff != 1) {
+      self.currentMvX = 0
+      self.currentMvY = 0
+    }
+    self.currentMvX = h261DecodeMv(self, gb, self.currentMvX)
+    self.currentMvY = h261DecodeMv(self, gb, self.currentMvY)
+  } else {
+    self.currentMvX = 0
+    self.currentMvY = 0
+  }
+  if ((self.mtype & MB_CBP) != 0) {
+    cbp = readVlc(gb, &self.vlcs.cbp, 1) + 1
+  }
+  if (self.mbIntra || (self.mtype & MB_CBP) != 0) {
+    self.blocks = {}
+    for (var i: usize = 0; i < 6; i++) {
+      if (!h261DecodeBlock(self, gb, i, (cbp & 32) != 0)) return H261_SLICE_ERROR
+      cbp += cbp
+    }
+  } else {
+    self.blockLastIndex = { -1, -1, -1, -1, -1, -1 }
+  }
+  h261ReconstructMb(self, self.mbIntra ? 0 : self.currentMvX * 2, self.mbIntra ? 0 : self.currentMvY * 2)
+  return H261_SLICE_OK
+}
+
+impl Decoder for H261Decoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+
+  fn decode(self: &mut Self, env: &Env, pkt: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    _ = env
+    const buf = data.bytes()
+    if (buf.len == 0) return .Ok(0)
+    var gb = try BitReader<BigEndian>.new(data)
+    self.gobStartCodeSkipped = false
+    const isKey = match h261DecodePicHeader(self, &mut gb) {
+      .Some(k) => k,
+      .None => { return .Err(.InvalidData) },
+    }
+    if (self.width != @cast<i32>(self.params.width) || self.height != @cast<i32>(self.params.height) || self.mbHeight == 0) {
+      self.params.width = @cast<u32>(self.width)
+      self.params.height = @cast<u32>(self.height)
+      self.mbWidth = (self.width + 15) >> 4
+      self.mbHeight = (self.height + 15) >> 4
+      self.lastPic = .None
+    }
+    if (self.skipNonIntra && !isKey) return .Ok(buf.len)
+    var pic = try H261Pic.new(self.alloc, self.width, self.height)
+    self.curPic = .Some(move pic)
+    self.mbX = 0
+    self.mbY = 0
+    const maxGob = self.mbHeight == 18 ? 12 : 5
+    while (self.gobNumber < maxGob) {
+      if (!h261DecodeGobHeader(self, &mut gb)) break
+      while (self.currentMba <= H261_MBA_STUFFING) {
+        const ret = h261DecodeMb(self, &mut gb)
+        if (ret < 0) {
+          if (ret == H261_SLICE_END) {
+            h261DecodeMbSkipped(self, self.currentMba, 33)
+            break
+          }
+          break
+        }
+        h261DecodeMbSkipped(self, self.currentMba - self.mbaDiff, self.currentMba - 1)
+      }
+    }
+    if let .Some(cur) = &mut self.curPic {
+      const wu = @cast<usize>(cur.width)
+      const hu = @cast<usize>(cur.height)
+      cur.y.drawEdges(wu, hu)
+      cur.u.drawEdges((wu + 1) >> 1, (hu + 1) >> 1)
+      cur.v.drawEdges((wu + 1) >> 1, (hu + 1) >> 1)
+      var frame = try VideoFrame.new(self.alloc, .Yuv420p, @cast<u32>(cur.width), @cast<u32>(cur.height))
+      for (var p: usize = 0; p < 3; p++) {
+        const pl: &H261Plane = p == 0 ? &cur.y : p == 1 ? &cur.u : &cur.v
+        const pw = p == 0 ? wu : (wu + 1) >> 1
+        const ph = p == 0 ? hu : (hu + 1) >> 1
+        const src = pl.data.asSlice()
+        const dstS = frame.planes[p].stride
+        const dst = match frame.data.bytesMut() {
+          .Some(b) => b[frame.planes[p].first..], .None => { return .Err(.OutOfMemory) },
+        }
+        for (var y: usize = 0; y < ph; y++) {
+          copyBytes(dst[@cast<usize>(@cast<isize>(y) * dstS)..][..pw], src[pl.origin + y * @cast<usize>(pl.stride)..][..pw])
+        }
+      }
+      frame.pts = pkt.pts
+      frame.duration = pkt.duration
+      frame.isKey = isKey
+      frame.kind = isKey ? .I : .P
+      frame.color.range = .Mpeg
+      try out.frame(.Video(move frame))
+    }
+    self.lastPic = replace(&mut self.curPic, .None)
+    self.curPic = .None
+    return .Ok(buf.len)
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> {
+    _ = env
+    _ = out
+    return .Ok()
+  }
+
+  fn flush(self: &mut Self) {
+    self.curPic = .None
+    self.lastPic = .None
+  }
+}
+
+// ---------------------------------------------------------------------------
+// H.261 Encoder
+// ---------------------------------------------------------------------------
+owned struct H261EncTables {
+  mvPenalty: [MAX_FCODE + 1][16385]u8,
+  fcodeTab: [8193]u8,
+  uniRlLen: [64 * 128]u8,
+  uniRlLenLast: [64 * 128]u8,
+  vlcLen: [H261_MAX_RUN + 1][32]u8,
+  vlcCode: [H261_MAX_RUN + 1][32]u16,
+  mvCodes: [64][2]u8,
+  isCif: bool,
+  gobNumber: i32,
+}
+
+impl H261EncTables {
+  fn new(a: SyncAllocRef, isCif: bool) -> Result<Arc<Self>, Error> {
+    var t: H261EncTables = {
+      .mvPenalty = {}, .fcodeTab = {}, .uniRlLen = {}, .uniRlLenLast = {}, .vlcLen = {}, .vlcCode = {},
+      .mvCodes = {}, .isCif = isCif, .gobNumber = 0,
+    }
+    fillU8(t.fcodeTab[..], 1)
+    fillU8(t.uniRlLen[..], H261_ESC_LEN)
+    fillU8(t.uniRlLenLast[..], H261_ESC_LEN + 2)
+    for (var i: usize = 1; i < 64; i++) {
+      const run = @cast<usize>(H261_TCOEFF_RUN[i])
+      const lev = @cast<usize>(H261_TCOEFF_LEVEL[i])
+      const len = @cast<u8>(H261_TCOEFF_VLC[i][1] + 1)
+      const code = H261_TCOEFF_VLC[i][0]
+      t.vlcLen[run][15 + lev] = len
+      t.vlcCode[run][15 + lev] = code << 1
+      t.vlcLen[run][15 - lev] = len
+      t.vlcCode[run][15 - lev] = (code << 1) | 1
+      t.uniRlLen[uniAcIndex(run, 64 + lev)] = len
+      t.uniRlLen[uniAcIndex(run, 64 - lev)] = len
+      t.uniRlLenLast[uniAcIndex(run, 64 + lev)] = len + 2
+      t.uniRlLenLast[uniAcIndex(run, 64 - lev)] = len + 2
+    }
+    for (var i: usize = 1; i <= 16; i++) {
+      t.mvCodes[H261_MV_OFFSET + 32 - i] = { @cast<u8>((H261_MV_TAB[i][0] << 1) | 1), H261_MV_TAB[i][1] + 1 }
+      t.mvCodes[H261_MV_OFFSET - i] = { @cast<u8>((H261_MV_TAB[i][0] << 1) | 1), H261_MV_TAB[i][1] + 1 }
+      if (i < 16) {
+        t.mvCodes[H261_MV_OFFSET + i] = { @cast<u8>(H261_MV_TAB[i][0] << 1), H261_MV_TAB[i][1] + 1 }
+        t.mvCodes[H261_MV_OFFSET + i - 32] = { @cast<u8>(H261_MV_TAB[i][0] << 1), H261_MV_TAB[i][1] + 1 }
+      }
+    }
+    t.mvCodes[H261_MV_OFFSET] = { 1, 1 }
+    return Arc.new(a, t) |> Result.mapErr(noMemory)
+  }
+}
+
+fn h261EncPicHdr(
+  state: *void, cfg: &EncConfig, pb: &mut BitWriter<BigEndian>, pic: &PicMeta, pictType: PictureType, pictureNumber: i32,
+  fCode: i32, bCode: i32, isIntraOnly: bool, gopPicNum: &mut i32, vbvDelayPos: &mut usize, progressiveSeq: bool
+) {
+  _ = pic
+  _ = fCode
+  _ = bCode
+  _ = isIntraOnly
+  _ = gopPicNum
+  _ = vbvDelayPos
+  _ = progressiveSeq
+  const tp = @cast<*H261EncTables>(state)
+  const t = unsafe { &mut *tp }
+  pb.put(20, 0x10)
+  const tr = @cast<i64>(pictureNumber) * 30000 * @cast<i64>(cfg.timeUnit.num) / (1001 * @cast<i64>(cfg.timeUnit.den))
+  pb.putSigned(5, tr)
+  pb.put(1, 0)
+  pb.put(1, 0)
+  pb.put(1, pictType == .I ? 1 : 0)
+  pb.put(1, t.isCif ? 1 : 0)
+  pb.put(1, 1)
+  pb.put(1, 1)
+  pb.put(1, 0)
+  t.gobNumber = t.isCif ? 0 : -1
+}
+
+fn h261EncSliceHdr(state: *void, cfg: &EncConfig, pb: &mut BitWriter<BigEndian>, mbY: i32, qscale: i32) {
+  _ = state
+  _ = cfg
+  _ = pb
+  _ = mbY
+  _ = qscale
+}
+
+fn h261ReorderMb(state: *void, s: &mut SliceCtx, pb: &mut BitWriter<BigEndian>) {
+  const tp = @cast<*H261EncTables>(state)
+  const t = unsafe { &mut *tp }
+  var idx = s.mbX + s.mbY * s.tab().mbWidth
+  if (idx % 11 == 0) {
+    if (idx % 33 == 0) {
+      t.gobNumber += t.isCif ? 1 : 2
+      pb.put(16, 1)
+      pb.put(4, @cast<u64>(t.gobNumber))
+      pb.put(5, @cast<u64>(s.qscale))
+      pb.put(1, 0)
+      s.mbSkipRun = 0
+    }
+    s.lastMv[0][0] = { 0, 0 }
+  }
+  if (t.isCif) {
+    s.mbX = idx % 11
+    idx /= 11
+    s.mbY = idx % 3
+    idx /= 3
+    s.mbX += 11 * (idx % 2)
+    idx /= 2
+    s.mbY += 3 * idx
+    s.initBlockIndex()
+  }
+}
+
+fn h261EncBlock(t: &H261EncTables, s: &mut SliceCtx, pb: &mut BitWriter<BigEndian>, n: usize) {
+  const bi = s.activeBlock
+  var i: i32 = 0
+  const lastIdx = s.blockLastIndex[n]
+  if (s.mbIntra) {
+    var lev: i32 = s.blocks[bi][n][0]
+    if (lev > 254) {
+      lev = 254
+      s.blocks[bi][n][0] = 254
+    } else if (lev < 1) {
+      lev = 1
+      s.blocks[bi][n][0] = 1
+    }
+    pb.put(8, lev == 128 ? 0xFF : @cast<u64>(lev))
+    i = 1
+  } else if ((s.blocks[bi][n][0] == 1 || s.blocks[bi][n][0] == -1) && lastIdx > -1) {
+    pb.put(2, s.blocks[bi][n][0] > 0 ? 2 : 3)
+    i = 1
+  }
+  const perm = &s.tab().intraScan.permuted
+  var lastNz = i - 1
+  while (i <= lastIdx) {
+    const lev: i32 = s.blocks[bi][n][@cast<usize>(perm[@cast<usize>(i)])]
+    if (lev != 0) {
+      const run = @cast<usize>(i - lastNz - 1)
+      if (run <= H261_MAX_RUN && lev + H261_MAX_LEVEL >= 0 && lev + H261_MAX_LEVEL <= 2 * H261_MAX_LEVEL && t.vlcLen[run][@cast<usize>(lev + H261_MAX_LEVEL)] != 0) {
+        const idx = @cast<usize>(lev + H261_MAX_LEVEL)
+        pb.put(@cast<u32>(t.vlcLen[run][idx]), @cast<u64>(t.vlcCode[run][idx]))
+      } else {
+        pb.put(12, @cast<u64>((1 << 6) | @cast<i32>(run)))
+        pb.putSigned(8, lev)
+      }
+      lastNz = i
+    }
+    i++
+  }
+  if (lastIdx > -1) pb.put(2, 2)
+}
+
+fn h261EncMb(state: *void, s: &mut SliceCtx, pb: &mut BitWriter<BigEndian>, motionX: i32, motionY: i32) {
+  const tp = @cast<*H261EncTables>(state)
+  const t = unsafe { &*tp }
+  var cbp: usize = 63
+  var mvd: i32 = 0
+  var mtypeIdx: usize = 0
+  if (!s.mbIntra) {
+    cbp = 0
+    for (var i: usize = 0; i < 6; i++) if (s.blockLastIndex[i] >= 0) cbp |= 1usize << (5 - i)
+    mvd = motionX | motionY
+    if ((@cast<i32>(cbp) | mvd) == 0) {
+      s.mbSkipRun++
+      s.lastMv[0][0] = { 0, 0 }
+      s.qscale -= s.dquant
+      return
+    }
+  }
+  const sr = @cast<usize>(s.mbSkipRun)
+  pb.put(@cast<u32>(H261_MBA_BITS[sr]), @cast<u64>(H261_MBA_CODE[sr]))
+  s.mbSkipRun = 0
+  if (!s.mbIntra) {
+    mtypeIdx++
+    if (mvd != 0) mtypeIdx += 3
+    if (cbp != 0) mtypeIdx++
+  }
+  if (s.dquant != 0 && cbp != 0) mtypeIdx++
+  else s.qscale -= s.dquant
+  pb.put(@cast<u32>(H261_MTYPE_BITS[mtypeIdx]), @cast<u64>(H261_MTYPE_CODE[mtypeIdx]))
+  const mtype = H261_MTYPE_MAP[mtypeIdx]
+  if ((mtype & MB_QUANT) != 0) {
+    s.setQscale(s.qscale + s.dquant)
+    pb.put(5, @cast<u64>(s.qscale))
+  }
+  if ((mtype & MB_16X16) != 0) {
+    const mx = motionX >> 1
+    const my = motionY >> 1
+    const dx = @cast<usize>(@cast<i32>(H261_MV_OFFSET) + mx - s.lastMv[0][0][0])
+    const dy = @cast<usize>(@cast<i32>(H261_MV_OFFSET) + my - s.lastMv[0][0][1])
+    s.lastMv[0][0] = { mx, my }
+    pb.put(@cast<u32>(t.mvCodes[dx][1]), @cast<u64>(t.mvCodes[dx][0]))
+    pb.put(@cast<u32>(t.mvCodes[dy][1]), @cast<u64>(t.mvCodes[dy][0]))
+  }
+  if ((mtype & MB_CBP) != 0) {
+    pb.put(@cast<u32>(H261_CBP_TAB[cbp - 1][1]), @cast<u64>(H261_CBP_TAB[cbp - 1][0]))
+  }
+  for (var i: usize = 0; i < 6; i++) h261EncBlock(t, s, pb, i)
+  if ((mtype & MB_16X16) == 0) s.lastMv[0][0] = { 0, 0 }
+}
+
+owned struct H261Encoder {
+  tables: Arc<H261EncTables>,
+  mpv: MpvEncoder,
+}
+
+fn h261EncOpen(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> {
+  const a = o.alloc
+  const params = o.params
+  const settings = &o.settings
+  const w = @cast<i32>(params.width)
+  const h = @cast<i32>(params.height)
+  var isCif = false
+  if (w == 176 && h == 144) isCif = false
+  else if (w == 352 && h == 288) isCif = true
+  else return .Err(.InvalidArgument)
+  const tables = try H261EncTables.new(a, isCif)
+  var intraMat: [64]u16 = {}
+  fillU16(intraMat[..], 16)
+  const cfg: EncConfig = {
+    .codec = .H261, .format = .H261, .width = w, .height = h, .pixFmt = .Yuv420p,
+    .chromaX = 1, .chromaY = 1, .chromaFormat = 1, .aspect = params.sampleAspect |> Option.unwrapOr(Rational { 0, 1 }),
+    .timeUnit = settings.timeUnit, .frameRate = params.frameRate |> Option.unwrapOr(Rational { settings.timeUnit.den, settings.timeUnit.num }),
+    .colorPrimaries = params.color.primaries, .colorTransfer = params.color.transfer, .colorSpace = params.color.space,
+    .bitRate = params.bitRate > 0 ? params.bitRate : 200000, .maxRate = 0, .minRate = 0, .bufSize = 0, .initialBuf = 0,
+    .tolerance = settings.rate.tolerance,
+    .maxUse = 0.8f, .minUse = 0.0f, .qCompress = 0.5f, .qBlur = 0.5f, .maxQdiff = 3,
+    .iFactor = -0.8f, .iOffset = 0.0f, .bFactor = 1.25f, .bOffset = 1.25f,
+    .qMin = settings.qMin |> Option.unwrapOr(2), .qMax = settings.qMax |> Option.unwrapOr(31),
+    .lMin = 2 * 118, .lMax = 31 * 118, .mbLMin = 2 * 118, .mbLMax = 31 * 118,
+    .gopSize = settings.gop >= 0 ? settings.gop : 12, .maxBFrames = 0,
+    .fixedQscale = match settings.quality { .Some(_) => true, .None => false, },
+    .fixedQuality = settings.quality |> Option.unwrapOr(0),
+    .isBitexact = settings.isBitexact, .isInterlacedDct = false, .isInterlacedMe = false,
+    .isClosedGop = false, .isLowDelay = true, .isPsnr = false, .isGray = false, .isQpel = false, .is4mv = false,
+    .isGlobalHeader = false, .compliance = settings.compliance, .slices = 1, .sliceThreads = 1,
+    .trellis = settings.trellis, .dctAlgo = settings.dct, .idctAlgo = 0, .passes = settings.passes, .profile = 0, .level = 0,
+    .mpvFlags = 0, .motionEst = ME_EPZS, .meCmp = CMP_SAD, .meSubCmp = CMP_SAD, .mbCmp = CMP_SAD, .mePreCmp = CMP_SAD,
+    .ildctCmp = 8, .mbDecision = MB_DECISION_SIMPLE, .diaSize = 0, .preDiaSize = 0, .meRange = 0, .mePre = 0,
+    .mePenaltyComp = 256, .mv0Threshold = 256, .lastPredictorCount = 0, .bidirRefine = 0, .intraPenalty = 0,
+    .scThreshold = 0, .bStrategy = 0, .bSensitivity = 40, .brdScale = 0, .qSquish = 0.0f, .qModAmp = 0.0f, .qModFreq = 0,
+    .initialCplx = 0.0f, .bufferAggressivity = 1.0f, .lumiMasking = 0.0f, .darkMasking = 0.0f,
+    .tempCplxMasking = 0.0f, .spatialCplxMasking = 0.0f, .pMasking = 0.0f, .borderMasking = 0.0f,
+    .lumaElim = 0, .chromaElim = 0, .noiseReduction = 0, .rtpPayloadSize = 0, .rtpMode = false, .errorRate = 0,
+    .intraDcPrecision = 0, .intraVlcFormat = false, .alternateScan = false, .qScaleType = false, .mpegQuant = false,
+    .minQcoeff = -127, .maxQcoeff = 127, .acEscLength = @cast<i32>(H261_ESC_LEN),
+    .skipThreshold = 0, .skipFactor = 0, .skipExp = 0, .skipCmp = CMP_DCTMAX,
+    .yDcScaleVal = 8, .cDcScaleVal = 8, .hasIntraMatrix = false, .hasInterMatrix = false,
+    .intraMatrix = intraMat, .interMatrix = intraMat,
+    .frameRateIndex = 0, .frameRateExt = { 1, 1 }, .dropFrameTimecode = false, .scanOffset = false,
+    .timecodeFrameStart = 0, .a53Cc = false, .seqDispExt = 0, .videoFormat = 5,
+    .isH263Aic = false, .umvplus = false, .altInterVlc = false, .modifiedQuant = false,
+    .h263LoopFilter = false, .h263SliceStructured = false, .gobIndex = 3, .mbInfo = 0, .flipflopRounding = false, .isAcPred = false, .isDataPart = false, .timeIncrementBits = 1,
+  }
+  const tPtr = tables.get()
+  const hooks: EncHooks = {
+    .state = unsafe { @cast<*void>(tPtr) },
+    .mvPenalty = &tPtr.mvPenalty,
+    .fcodeTab = &tPtr.fcodeTab,
+    .intraAcLen = &tPtr.uniRlLen,
+    .interAcLen = &tPtr.uniRlLen,
+    .intraAcLastLen = &tPtr.uniRlLenLast,
+    .interAcLastLen = &tPtr.uniRlLenLast,
+    .hasLastAcBit = false,
+    .writePictureHeader = h261EncPicHdr,
+    .writeSliceHeader = h261EncSliceHdr,
+    .encodeMb = h261EncMb,
+    .encodeGobHeader = .None,
+    .resetDc = .None,
+    .cleanQscales = .None,
+    .reorderMb = .Some(h261ReorderMb),
+    .afterMb = .None,
+  }
+  const mpv = try MpvEncoder.new(a, cfg, params.share(), hooks, "tex^qComp", o.statistics)
+  return AnyEncoder.withStatistics(a, H261Encoder { .tables = move tables, .mpv = move mpv })
+}
+
+impl Statistics for H261Encoder {
+  fn statistics(self: &Self) -> &[u8] { return self.mpv.statisticsBytes() }
+}
+
+impl Encoder for H261Encoder {
+  fn params(self: &Self) -> &CodecParams { return &self.mpv.params }
+  fn encode(self: &mut Self, env: &Env, f: &Frame, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const v: &VideoFrame = match f { .Video(v) => v, _ => { return .Err(.InvalidArgument) }, }
+    return self.mpv.encodeFrame(env, v, out)
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> {
+    return self.mpv.drainFrames(env, out)
+  }
+}
+
+const H261_RANGES: [1]ColorRange = { .Mpeg }
+
+pub const H261_DECODER: DecoderDesc = {
+  .name = "h261", .codec = .H261, .license = 0, .flags = DECODER_SKIP_FILLS_PARAMS, .options = {}, .filters = "", .open = h261DecOpen,
+}
+pub const H261_ENCODER: EncoderDesc = {
+  .name = "h261", .codec = .H261, .license = 0, .flags = 0, .options = {},
+  .pixelFormats = H261_FMTS[..], .ranges = H261_RANGES[..], .open = h261EncOpen,
+}

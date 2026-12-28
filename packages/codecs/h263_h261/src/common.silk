@@ -1,0 +1,416 @@
+/*
+ * H.261 / H.263 shared decoder/encoder helpers
+ * Copyright (c) 2000,2001 Fabrice Bellard
+ * Copyright (c) 2001 Juan J. Sierralta P
+ * Copyright (c) 2002-2004 Michael Niedermayer <michaelni@gmx.at>
+ * Copyright (c) 2004 Maarten Daniels
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of shared helpers from libavcodec/h261.c, libavcodec/h263dsp.c, libavcodec/h263.c, libavcodec/ituh263enc.c, and libavcodec/rl.c (FFmpeg 9.1).
+//! Shared VLC/RL tables, motion-vector prediction, loop filters, and aspect/GOB helpers for H.261, H.263, and MPEG-4.
+import av_bits { BigEndian, BitReader, Column, RunEntry, Vlc }
+import av_core { Error, noMemory, Rational }
+import av_mpegvideo { midPred }
+import data_tables {
+  CBPC_B_TAB, H261_CBP_TAB, H261_MBA_BITS, H261_MBA_CODE, H261_MTYPE_BITS, H261_MTYPE_CODE, H261_MTYPE_MAP, H261_MV_TAB,
+  H261_TCOEFF_LEVEL, H261_TCOEFF_RUN, H261_TCOEFF_VLC, H263_CBPY_TAB, H263_INTER_LEVEL, H263_INTER_MCBPC_BITS,
+  H263_INTER_MCBPC_CODE, H263_INTER_RUN, H263_INTER_VLC, H263_INTRA_AIC_LEVEL, H263_INTRA_AIC_RUN, H263_INTRA_AIC_VLC,
+  H263_INTRA_MCBPC_BITS, H263_INTRA_MCBPC_CODE, H263_LOOP_FILTER_STRENGTH, H263_MBTYPE_B_TAB, H263_MV_TAB, H263_PIXEL_ASPECT
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+
+pub const MAX_RUN: usize = 64
+pub const MB_INTRA4X4: u16 = 0x0002
+pub const MB_16X16: u16 = 0x0008
+pub const MB_8X8: u16 = 0x0040
+pub const MB_FORWARD_MV: u16 = 0x0100
+pub const MB_BACKWARD_MV: u16 = 0x0200
+pub const MB_BIDIR_MV: u16 = 0x0300
+pub const MB_DIRECT2: u16 = 0x0400
+pub const MB_SKIP: u16 = 0x0800
+pub const MB_QUANT: u16 = 0x1000
+pub const MB_CBP: u16 = 0x2000
+pub const MB_ACPRED: u16 = 0x4000
+pub const MB_H261_FIL: u16 = 0x8000
+
+fn clipI(v: i32, lo: i32, hi: i32) -> i32 {
+  return v < lo ? lo : v > hi ? hi : v
+}
+
+fn clipU8(v: i32) -> u8 {
+  return @cast<u8>(v < 0 ? 0 : v > 255 ? 255 : v)
+}
+
+/// Sign-extend the low `bits` bits of `val` into an `i32`.
+pub fn signExtend(val: i32, bits: u32) -> i32 {
+  const shift = 32u32 - bits
+  return (val << shift) >> shift
+}
+
+/// `skip_1stop_8data_bits`.
+pub fn skip1Stop8DataBits(gb: &mut BitReader<BigEndian>) -> bool {
+  return match gb.skipStopData() { .Ok(_) => true, .Err(_) => false, }
+}
+
+/// `get_vlc2` with `maxDepth` in 1..=2 using `av_bits.Vlc`.
+pub fn readVlc(gb: &mut BitReader<BigEndian>, vlc: &Vlc, maxDepth: u32) -> i32 {
+  const tbl = vlc.table()
+  const bits = vlc.bits()
+  var index = @cast<usize>(gb.show(bits))
+  var code: i32 = tbl[index].symbol
+  var n: i32 = tbl[index].length
+  if (maxDepth > 1 && n < 0) {
+    gb.skip(bits)
+    const nb = @cast<u32>(-n)
+    index = @cast<usize>(code) + @cast<usize>(gb.show(nb))
+    code = tbl[index].symbol
+    n = tbl[index].length
+  }
+  if (n > 0) gb.skip(@cast<u32>(n))
+  return code
+}
+
+fn vlcFromPairs(a: SyncAllocRef, bits: u32, pairs: *const [2]u8, count: usize, symbols: Column) -> Result<Vlc, Error> {
+  var lens = Vec<u8>.new(a.asAllocRef())
+  var codes = Vec<u8>.new(a.asAllocRef())
+  for (var i: usize = 0; i < count; i++) {
+    _ = try (codes.push(unsafe { pairs[i] }[0]) |> Result.mapErr(noMemory))
+    _ = try (lens.push(unsafe { pairs[i] }[1]) |> Result.mapErr(noMemory))
+  }
+  return Vlc.fromCodes(a, bits, Column.of(lens.asSlice()), Column.of(codes.asSlice()), symbols, 0)
+}
+
+/// Run-level table (`RLTable` in `libavcodec/rl.h`) built once per codec instance.
+pub owned struct RlTable {
+  pub n: usize,
+  pub last: usize,
+  pub rlVlc: Vec<RunEntry>,
+  pub vlcBits: u32,
+  pub maxLevel: [2][MAX_RUN]u8,
+  pub maxRun: [2][MAX_RUN]u8,
+  pub indexRun: [2][MAX_RUN]u8,
+}
+
+impl RlTable {
+  /// Build an `RlTable` from parallel `(code, len)` VLC pairs, `runs`, and `levels`.
+  pub fn build(
+    a: SyncAllocRef, n: usize, last: usize, vlcCodes: *const [2]u16, vlcCount: usize, runs: &[u8], levels: &[u8], bits: u32,
+    isH261: bool
+  ) -> Result<Self, Error> {
+    var maxLevel: [2][MAX_RUN]u8 = {}
+    var maxRun: [2][MAX_RUN]u8 = {}
+    var indexRun: [2][MAX_RUN]u8 = {}
+    var rlLen: [2][MAX_RUN]u8 = {}
+    for (var l: usize = 0; l < 2; l++) {
+      const start = l == 0 ? 0 : last
+      const end = l == 0 ? last : n
+      for (var i = start; i < end; i++) {
+        const run = @cast<usize>(runs[i])
+        const lev = levels[i]
+        if (run < MAX_RUN && lev > maxLevel[l][run]) maxLevel[l][run] = lev
+        if (@cast<usize>(lev) < MAX_RUN && @cast<u8>(run) > maxRun[l][@cast<usize>(lev)]) {
+          maxRun[l][@cast<usize>(lev)] = @cast<u8>(run)
+        }
+        if (i == start || runs[i - 1] != runs[i]) {
+          if (run < MAX_RUN) indexRun[l][run] = @cast<u8>(i)
+        }
+      }
+      for (var i: usize = 0; i < MAX_RUN; i++) {
+        if (indexRun[l][i] == 0 && (i != 0 || maxLevel[l][0] == 0)) indexRun[l][i] = @cast<u8>(n)
+      }
+    }
+    _ = rlLen
+    var lens = Vec<u8>.new(a.asAllocRef())
+    var codes = Vec<u16>.new(a.asAllocRef())
+    for (var i: usize = 0; i < vlcCount; i++) {
+      _ = try (codes.push(unsafe { vlcCodes[i] }[0]) |> Result.mapErr(noMemory))
+      _ = try (lens.push(@cast<u8>(unsafe { vlcCodes[i] }[1])) |> Result.mapErr(noMemory))
+    }
+    const raw = try Vlc.fromCodes(a, bits, Column.of(lens.asSlice()), Column.of(codes.asSlice()), Column.counted(), 0)
+    const rawTbl = raw.table()
+    var rlVlc = Vec<RunEntry>.new(a.asAllocRef())
+    _ = try (rlVlc.pushRepeated({}, rawTbl.len) |> Result.mapErr(noMemory))
+    const dst = rlVlc.asMutSlice()
+    for (var i: usize = 0; i < rawTbl.len; i++) {
+      const sym = rawTbl[i].symbol
+      const len = rawTbl[i].length
+      if (len < 0) {
+        dst[i] = { .level = sym, .length = @cast<i8>(len), .run = 0 }
+      } else if (len == 0) {
+        dst[i] = { .level = 1, .length = 0, .run = 192 }
+      } else if (isH261 && sym == 0) {
+        dst[i] = { .level = 0, .length = @cast<i8>(len), .run = 65 }
+      } else if (@cast<usize>(sym) >= n) {
+        dst[i] = { .level = 0, .length = @cast<i8>(len), .run = 192 }
+      } else {
+        const s = @cast<usize>(sym)
+        var r = runs[s] + 1
+        if (s >= last) r += 64
+        dst[i] = { .level = @cast<i16>(levels[s]), .length = @cast<i8>(len), .run = r }
+      }
+    }
+    return .Ok({
+      .n = n, .last = last, .rlVlc = rlVlc, .vlcBits = bits,
+      .maxLevel = maxLevel, .maxRun = maxRun, .indexRun = indexRun,
+    })
+  }
+
+  /// `GET_RL_VLC` with max_depth = 2. Returns `(level, run)`. `run == 192` with `level == 0` is escape; `level != 0` is invalid; `level == 0` and `run != 192` is EOB.
+  pub fn read(self: &Self, gb: &mut BitReader<BigEndian>) -> [2]i32 {
+    const tbl = self.rlVlc.asSlice()
+    var index = @cast<usize>(gb.show(self.vlcBits))
+    var lev: i32 = tbl[index].level
+    var run: i32 = tbl[index].run
+    var n: i32 = tbl[index].length
+    if (n < 0) {
+      gb.skip(self.vlcBits)
+      const nb = @cast<u32>(-n)
+      index = @cast<usize>(lev) + @cast<usize>(gb.show(nb))
+      lev = tbl[index].level
+      run = tbl[index].run
+      n = tbl[index].length
+    }
+    if (n > 0) gb.skip(@cast<u32>(n))
+    return { lev, run }
+  }
+}
+
+/// `get_rl_index` (`libavcodec/rl.h`).
+pub fn getRlIndex(
+  runs: &[u8], levels: &[u8], maxLevel: &[2][MAX_RUN]u8, indexRun: &[2][MAX_RUN]u8, n: usize, lastEntries: usize,
+  isLast: usize, run: usize, level: i32
+) -> usize {
+  if (run >= MAX_RUN || level <= 0 || level > @cast<i32>(maxLevel[isLast][run])) return n
+  var i = @cast<usize>(indexRun[isLast][run])
+  const end = isLast == 0 ? lastEntries : n
+  while (i < end && @cast<usize>(runs[i]) == run) {
+    if (@cast<i32>(levels[i]) == level) return i
+    i++
+  }
+  return n
+}
+
+/// Per-instance H.261 VLC tables (`h261dec.c`).
+pub owned struct H261Vlcs {
+  pub mba: Vlc,
+  pub mtype: Vlc,
+  pub mv: Vlc,
+  pub cbp: Vlc,
+  pub tcoeff: RlTable,
+}
+
+impl H261Vlcs {
+  pub fn new(a: SyncAllocRef) -> Result<Self, Error> {
+    return .Ok({
+      .mba = try Vlc.fromCodes(a, 8, Column.of(H261_MBA_BITS[..]), Column.of(H261_MBA_CODE[..]), Column.counted(), 0),
+      .mtype = try Vlc.fromCodes(a, 6, Column.of(H261_MTYPE_BITS[..]), Column.of(H261_MTYPE_CODE[..]), Column.of(H261_MTYPE_MAP[..]), 0),
+      .mv = try vlcFromPairs(a, 7, H261_MV_TAB[..].ptr, H261_MV_TAB[..].len, Column.counted()),
+      .cbp = try vlcFromPairs(a, 9, H261_CBP_TAB[..].ptr, H261_CBP_TAB[..].len, Column.counted()),
+      .tcoeff = try RlTable.build(a, 64, 64, H261_TCOEFF_VLC[..].ptr, H261_TCOEFF_VLC[..].len, H261_TCOEFF_RUN[..], H261_TCOEFF_LEVEL[..], 9, true),
+    })
+  }
+}
+
+/// Per-instance H.263/MPEG-4 shared VLC tables (`ituh263dec.c`).
+pub owned struct H263Vlcs {
+  pub intraMcbpc: Vlc,
+  pub interMcbpc: Vlc,
+  pub cbpy: Vlc,
+  pub mv: Vlc,
+  pub mbtypeB: Vlc,
+  pub cbpcB: Vlc,
+  pub rlInter: RlTable,
+  pub rlIntraAic: RlTable,
+}
+
+const H263_MB_TYPE_B_MAP: [15]u16 = {
+  MB_DIRECT2 | MB_BIDIR_MV,
+  MB_DIRECT2 | MB_BIDIR_MV | MB_CBP,
+  MB_DIRECT2 | MB_BIDIR_MV | MB_CBP | MB_QUANT,
+  MB_FORWARD_MV | MB_16X16,
+  MB_FORWARD_MV | MB_CBP | MB_16X16,
+  MB_FORWARD_MV | MB_CBP | MB_QUANT | MB_16X16,
+  MB_BACKWARD_MV | MB_16X16,
+  MB_BACKWARD_MV | MB_CBP | MB_16X16,
+  MB_BACKWARD_MV | MB_CBP | MB_QUANT | MB_16X16,
+  MB_BIDIR_MV | MB_16X16,
+  MB_BIDIR_MV | MB_CBP | MB_16X16,
+  MB_BIDIR_MV | MB_CBP | MB_QUANT | MB_16X16,
+  0,
+  MB_INTRA4X4 | MB_CBP,
+  MB_INTRA4X4 | MB_CBP | MB_QUANT,
+}
+
+impl H263Vlcs {
+  pub fn new(a: SyncAllocRef) -> Result<Self, Error> {
+    return .Ok({
+      .intraMcbpc = try Vlc.fromCodes(a, 9, Column.of(H263_INTRA_MCBPC_BITS[..]), Column.of(H263_INTRA_MCBPC_CODE[..]), Column.counted(), 0),
+      .interMcbpc = try Vlc.fromCodes(a, 9, Column.of(H263_INTER_MCBPC_BITS[..]), Column.of(H263_INTER_MCBPC_CODE[..]), Column.counted(), 0),
+      .cbpy = try vlcFromPairs(a, 6, H263_CBPY_TAB[..].ptr, H263_CBPY_TAB[..].len, Column.counted()),
+      .mv = try vlcFromPairs(a, 9, H263_MV_TAB[..].ptr, H263_MV_TAB[..].len, Column.counted()),
+      .mbtypeB = try vlcFromPairs(a, 6, H263_MBTYPE_B_TAB[..].ptr, H263_MBTYPE_B_TAB[..].len, Column.of(H263_MB_TYPE_B_MAP[..])),
+      .cbpcB = try vlcFromPairs(a, 3, CBPC_B_TAB[..].ptr, CBPC_B_TAB[..].len, Column.counted()),
+      .rlInter = try RlTable.build(a, 102, 58, H263_INTER_VLC[..].ptr, H263_INTER_VLC[..].len, H263_INTER_RUN[..], H263_INTER_LEVEL[..], 9, false),
+      .rlIntraAic = try RlTable.build(a, 102, 58, H263_INTRA_AIC_VLC[..].ptr, H263_INTRA_AIC_VLC[..].len, H263_INTRA_AIC_RUN[..], H263_INTRA_AIC_LEVEL[..], 9, false),
+    })
+  }
+}
+
+/// `h261_loop_filter` on an 8x8 block (`h261.c:33`).
+fn h261FilterBlock(plane: &mut [u8], at: usize, stride: isize) {
+  var tmp: [64]i32 = {}
+  const st = @cast<isize>(stride)
+  const base = @cast<isize>(at)
+  for (var y: usize = 0; y < 8; y++) {
+    const row = @cast<usize>(base + @cast<isize>(y) * st)
+    tmp[y * 8] = @cast<i32>(plane[row]) * 4
+    tmp[y * 8 + 7] = @cast<i32>(plane[row + 7]) * 4
+    for (var x: usize = 1; x < 7; x++) {
+      tmp[y * 8 + x] = @cast<i32>(plane[row + x - 1]) + 2 * @cast<i32>(plane[row + x]) + @cast<i32>(plane[row + x + 1])
+    }
+  }
+  for (var x: usize = 0; x < 8; x++) {
+    plane[@cast<usize>(base) + x] = @cast<u8>((tmp[x] + 2) >> 2)
+    plane[@cast<usize>(base + 7 * st) + x] = @cast<u8>((tmp[56 + x] + 2) >> 2)
+    for (var y: usize = 1; y < 7; y++) {
+      plane[@cast<usize>(base + @cast<isize>(y) * st) + x] = @cast<u8>((tmp[(y - 1) * 8 + x] + 2 * tmp[y * 8 + x] + tmp[(y + 1) * 8 + x] + 8) >> 4)
+    }
+  }
+}
+
+/// `ff_h261_loop_filter` (`h261.c:55`).
+pub fn h261LoopFilterMb(
+  y: &mut [u8], yAt: usize, sy: isize, u: &mut [u8], uAt: usize, v: &mut [u8], vAt: usize, sc: isize
+) {
+  h261FilterBlock(y, yAt, sy)
+  h261FilterBlock(y, yAt + 8, sy)
+  h261FilterBlock(y, @cast<usize>(@cast<isize>(yAt) + 8 * sy), sy)
+  h261FilterBlock(y, @cast<usize>(@cast<isize>(yAt) + 8 * sy) + 8, sy)
+  h261FilterBlock(u, uAt, sc)
+  h261FilterBlock(v, vAt, sc)
+}
+
+/// `h263_h_loop_filter_c` (`h263dsp.c`).
+pub fn h263HLoopFilter(plane: &mut [u8], at: usize, stride: isize, qscale: i32) {
+  const strength = @cast<i32>(H263_LOOP_FILTER_STRENGTH[@cast<usize>(qscale)])
+  const base = @cast<isize>(at)
+  for (var y: usize = 0; y < 8; y++) {
+    const row = @cast<usize>(base + @cast<isize>(y) * stride)
+    const p0 = @cast<i32>(plane[row - 2])
+    var p1 = @cast<i32>(plane[row - 1])
+    var p2 = @cast<i32>(plane[row])
+    const p3 = @cast<i32>(plane[row + 1])
+    const d = (p0 - p3 + 4 * (p2 - p1)) / 8
+    var d1: i32 = 0
+    if (d < -2 * strength) d1 = 0
+    else if (d < -strength) d1 = -2 * strength - d
+    else if (d < strength) d1 = d
+    else if (d < 2 * strength) d1 = 2 * strength - d
+    p1 += d1
+    p2 -= d1
+    plane[row - 1] = clipU8(p1)
+    plane[row] = clipU8(p2)
+    const ad1 = (d1 < 0 ? -d1 : d1) >> 1
+    const d2 = clipI((p0 - p3) / 4, -ad1, ad1)
+    plane[row - 2] = @cast<u8>(p0 - d2)
+    plane[row + 1] = @cast<u8>(p3 + d2)
+  }
+}
+
+/// `h263_v_loop_filter_c` (`h263dsp.c`).
+pub fn h263VLoopFilter(plane: &mut [u8], at: usize, stride: isize, qscale: i32) {
+  const strength = @cast<i32>(H263_LOOP_FILTER_STRENGTH[@cast<usize>(qscale)])
+  const base = @cast<isize>(at)
+  for (var x: usize = 0; x < 8; x++) {
+    const p0At = @cast<usize>(base - 2 * stride) + x
+    const p1At = @cast<usize>(base - stride) + x
+    const p2At = @cast<usize>(base) + x
+    const p3At = @cast<usize>(base + stride) + x
+    const p0 = @cast<i32>(plane[p0At])
+    var p1 = @cast<i32>(plane[p1At])
+    var p2 = @cast<i32>(plane[p2At])
+    const p3 = @cast<i32>(plane[p3At])
+    const d = (p0 - p3 + 4 * (p2 - p1)) / 8
+    var d1: i32 = 0
+    if (d < -2 * strength) d1 = 0
+    else if (d < -strength) d1 = -2 * strength - d
+    else if (d < strength) d1 = d
+    else if (d < 2 * strength) d1 = 2 * strength - d
+    p1 += d1
+    p2 -= d1
+    plane[p1At] = clipU8(p1)
+    plane[p2At] = clipU8(p2)
+    const ad1 = (d1 < 0 ? -d1 : d1) >> 1
+    const d2 = clipI((p0 - p3) / 4, -ad1, ad1)
+    plane[p0At] = @cast<u8>(p0 - d2)
+    plane[p3At] = @cast<u8>(p3 + d2)
+  }
+}
+
+/// `ff_h263_aspect_to_info` (`ituh263enc.c:205`).
+pub fn h263AspectToInfo(aspect: Rational) -> u32 {
+  if (aspect.num == 0) return 1
+  for (var i: usize = 1; i <= 5; i++) {
+    if (aspect.num * H263_PIXEL_ASPECT[i][1] == aspect.den * H263_PIXEL_ASPECT[i][0]) return @cast<u32>(i)
+  }
+  return 15
+}
+
+/// `ff_h263_get_gob_height` (`h263.c:42`).
+pub fn h263GobHeight(height: i32) -> i32 {
+  if (height <= 400) return 1
+  if (height <= 800) return 2
+  return 4
+}
+
+/// `ff_h263_pred_motion` (`h263.c:180`).
+pub fn h263PredMotion(
+  motionVal: *[2]i16, motLen: usize, blockIndex: &[6]usize, b8Stride: usize, mbX: i32, resyncMbX: i32,
+  firstSliceLine: bool, isBidir: bool, block: usize
+) -> [2]i32 {
+  const mv: &mut [[2]i16] = unsafe { { .ptr = motionVal, .len = motLen } }
+  const offs: [4]isize = { 2, 1, 1, -1 }
+  const idx = @cast<isize>(blockIndex[block])
+  const wrap = @cast<isize>(b8Stride)
+  const ax: i32 = mv[@cast<usize>(idx - 1)][0]
+  const ay: i32 = mv[@cast<usize>(idx - 1)][1]
+  if (firstSliceLine && block < 3) {
+    if (block == 0) {
+      if (mbX == resyncMbX) return { 0, 0 }
+      return { ax, ay }
+    }
+    if (block == 1) return { ax, ay }
+    const bx: i32 = mv[@cast<usize>(idx - wrap)][0]
+    const by: i32 = mv[@cast<usize>(idx - wrap)][1]
+    const cx: i32 = mv[@cast<usize>(idx + offs[block] - wrap)][0]
+    const cy: i32 = mv[@cast<usize>(idx + offs[block] - wrap)][1]
+    if (mbX == resyncMbX) {
+      mv[@cast<usize>(idx - 1)] = { 0, 0 }
+      return { midPred(0, bx, cx), midPred(0, by, cy) }
+    }
+    return { midPred(ax, bx, cx), midPred(ay, by, cy) }
+  }
+  const bx: i32 = mv[@cast<usize>(idx - wrap)][0]
+  const by: i32 = mv[@cast<usize>(idx - wrap)][1]
+  const cx: i32 = mv[@cast<usize>(idx + offs[block] - wrap)][0]
+  const cy: i32 = mv[@cast<usize>(idx + offs[block] - wrap)][1]
+  _ = isBidir
+  return { midPred(ax, bx, cx), midPred(ay, by, cy) }
+}
