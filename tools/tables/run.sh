@@ -111,3 +111,6 @@ python3 -I "$here/mpegvideo.py" "$1" "$here/../../packages/codecs"
 
 (cd "$here/../.." && python3 -I tools/tables/h263_h261.py "$1")
 silk fmt "$here/../../packages/codecs/h263_h261/src/data_tables.silk"
+
+python3 -I "$here/nut.py" "$1" "$here/../../packages/core/base/src/codec_id.silk" "$here/../../packages/formats/nut_gxf/src/nut_tables.silk"
+silk fmt "$here/../../packages/formats/nut_gxf/src/nut_tables.silk"
