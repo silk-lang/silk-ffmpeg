@@ -1,0 +1,1610 @@
+/*
+ * MLP encoder
+ * Copyright (c) 2008 Ramiro Polla
+ * Copyright (c) 2016-2019 Jai Luthra
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/mlpenc.c (FFmpeg 9.1).
+import av_bits { BigEndian, BitWriter }
+import av_codec { SampleQueue }
+import av_core {
+  AnyEncoder, AudioFrame, clip, clipSigned, CodecParams, Encoder, ENCODER_DELAY, ENCODER_EXPERIMENTAL,
+  ENCODER_SMALL_LAST_FRAME, EncoderDesc, EncoderOpening, Env, Error, Frame, noMemory, OptionDesc, Packet,
+  PACKET_KEY, PacketSink, Rational, SampleFormat, setOptions
+}
+import av_dsp { Lpc, LpcMethod, LpcQuantizer, MAX_LPC_ORDER }
+import common {
+  calculateParity, CH_LAYOUT_2_1, CH_LAYOUT_2POINT1, CH_LAYOUT_3POINT1, CH_LAYOUT_4POINT0, CH_LAYOUT_4POINT1,
+  CH_LAYOUT_5POINT0, CH_LAYOUT_5POINT0_BACK, CH_LAYOUT_5POINT1, CH_LAYOUT_5POINT1_BACK, CH_LAYOUT_MONO,
+  CH_LAYOUT_QUAD, CH_LAYOUT_STEREO, CH_LAYOUT_SURROUND, ChannelParams, END_OF_STREAM, FilterParams, FIR, IIR,
+  layoutTruehd, MAX_BLOCKSIZE, MAX_CHANNELS, MAX_FIR_ORDER, MAX_MATRICES, MAX_SUBSTREAMS, MLP_CH_INFO,
+  MLP_CH_LAYOUTS, MLP_HUFFMAN_CODES, MLP_HUFFMAN_LENGTHS, MLP_SAMPLE_RATES, MlpCrc, NUM_FILTERS, PARAM_BLOCKSIZE,
+  PARAM_FIR, PARAM_HUFFOFFSET, PARAM_IIR, PARAM_MATRIX, PARAM_OUTSHIFT, PARAM_PRESENCE, PARAM_QUANTSTEP,
+  restartChecksum, SYNC_MLP, SYNC_TRUEHD, THD_ENC_LAYOUTS, xor32To8
+}
+import std.collections.vec { Vec }
+import std.encoding.endian { writeU16Be, writeU16Le }
+import std.mem.allocator { SyncAllocRef }
+
+const MAX_NCHANNELS: usize = MAX_CHANNELS + 2
+const MIN_HEADER_INTERVAL: i32 = 8
+const MAX_HEADER_INTERVAL: usize = 128
+
+const MLP_MIN_LPC_ORDER: usize = 1
+const MLP_MAX_LPC_ORDER: usize = 8
+const MLP_MIN_LPC_SHIFT: i32 = 0
+const MLP_MAX_LPC_SHIFT: i32 = 15
+
+const HUFF_OFFSET_MIN: i32 = -16384
+const HUFF_OFFSET_MAX: i32 = 16383
+const NUM_CODEBOOKS: usize = 4
+
+const PARAMS_DEFAULT: u8 = 0xff
+const PARAM_PRESENCE_FLAGS: i32 = 1 << 8
+
+const SYNC_MAJOR: u64 = 0xf8726f
+const MAJOR_SYNC_INFO_SIGNATURE: u64 = 0xB752
+const FLAGS_DVDA: u32 = 0x4000
+
+const SUBSTREAM_INFO_MAX_2_CHAN: u32 = 0x01
+const SUBSTREAM_INFO_HIGH_RATE: u32 = 0x02
+const SUBSTREAM_INFO_ALWAYS_SET: u32 = 0x04
+
+const BITS_16: u32 = 0
+const BITS_24: u32 = 2
+
+const LPC_TYPE_LEVINSON: i32 = 2
+const LPC_TYPE_CHOLESKY: i32 = 3
+const ORDER_METHOD_EST: i32 = 0
+const ORDER_METHOD_SEARCH: i32 = 4
+
+const CODEBOOK_CHANGE_BITS: u32 = 21
+const BLOCKS_PER_SUBSTR: usize = MAX_HEADER_INTERVAL + 1
+
+const CODEBOOK_EXTREMES: [3][2]i32 = { { -9, 8 }, { -8, 7 }, { -15, 14 } }
+
+const LAYOUT_ARRANGEMENT: [13]u64 = {
+  CH_LAYOUT_MONO, CH_LAYOUT_STEREO, CH_LAYOUT_2_1, CH_LAYOUT_QUAD, CH_LAYOUT_2POINT1, 0, 0,
+  CH_LAYOUT_SURROUND, CH_LAYOUT_4POINT0, CH_LAYOUT_5POINT0_BACK, CH_LAYOUT_3POINT1, CH_LAYOUT_4POINT1,
+  CH_LAYOUT_5POINT1_BACK,
+}
+
+struct RestartHeader {
+  minChannel: usize,
+  maxChannel: usize,
+  maxMatrixChannel: usize,
+  maxShift: i8,
+  noiseShift: u8,
+  noisegenSeed: u32,
+  dataCheckPresent: u8,
+  losslessCheckData: u32,
+  maxHuffLsbs: u8,
+  maxOutputBits: u8,
+}
+
+struct MatrixParams {
+  count: usize,
+  outch: [MAX_MATRICES]u8,
+  forco: [MAX_MATRICES][MAX_NCHANNELS]i32,
+  coeff: [MAX_MATRICES][MAX_NCHANNELS]i32,
+  fbits: [MAX_MATRICES]u8,
+  noiseShift: [MAX_CHANNELS]i8,
+  lsbBypass: [MAX_MATRICES]u8,
+  bypassedLsbs: [MAX_MATRICES][MAX_BLOCKSIZE]i8,
+}
+
+struct DecodingParams {
+  blocksize: usize,
+  quantStepSize: [MAX_CHANNELS]u8,
+  outputShift: [MAX_CHANNELS]i8,
+  maxOrder: [MAX_CHANNELS]u8,
+  matrixParams: MatrixParams,
+  paramPresenceFlags: u8,
+  sampleBuffer: [MAX_NCHANNELS][MAX_BLOCKSIZE]i32,
+}
+
+struct BestOffset {
+  offset: i32,
+  bitcount: u32,
+  lsbBits: u8,
+  min: i32,
+  max: i32,
+}
+
+struct MlpBlock {
+  seqSize: usize,
+  channelParams: [MAX_CHANNELS]ChannelParams,
+  decodingParams: DecodingParams,
+  losslessCheckData: u32,
+  maxOutputBits: u32,
+  bestOffset: [MAX_CHANNELS][NUM_CODEBOOKS]BestOffset,
+  majorChannelParams: [MAX_CHANNELS]ChannelParams,
+  majorDecodingParams: DecodingParams,
+  majorParamsChanged: i32,
+  inoutBuffer: [MAX_NCHANNELS][MAX_BLOCKSIZE]i32,
+}
+
+struct SubstreamMeta {
+  restartHeader: RestartHeader,
+  majorCurSubblockIndex: usize,
+  majorFilterStateSubblock: usize,
+  coefs: [MAX_CHANNELS][MAX_LPC_ORDER][MAX_LPC_ORDER]i32,
+}
+
+struct PathCounter {
+  path: [MAX_HEADER_INTERVAL + 2]u8,
+  curIdx: usize,
+  bitcount: u32,
+}
+
+struct MlpEncOptions {
+  maxRestartInterval: i32,
+  lpcCoeffPrecision: i32,
+  lpcType: i32,
+  lpcPasses: i32,
+  maxCodebookSearch: i32,
+  predictionOrder: i32,
+  rematrixPrecision: i32,
+}
+
+const fn optInt(name: &'static [u8], help: &'static [u8], usual: i64, min: f64, max: f64, unit: &'static [u8], field: &'static [u8]) -> OptionDesc {
+  return {
+    .name = name, .help = help, .kind = .Int, .usual = .Number(usual), .min = min, .max = max, .unit = unit, .field = field,
+  }
+}
+
+const fn optConst(name: &'static [u8], value: i64, unit: &'static [u8]) -> OptionDesc {
+  return { .name = name, .kind = .Constant, .usual = .Number(value), .unit = unit }
+}
+
+const OPTIONS: [11]OptionDesc = {
+  optInt("max_interval", "Max number of frames between each new header", 16, @cast<f64>(MIN_HEADER_INTERVAL), @cast<f64>(MAX_HEADER_INTERVAL), "", "maxRestartInterval"),
+  optInt("lpc_coeff_precision", "LPC coefficient precision", 15, 0.0, 15.0, "", "lpcCoeffPrecision"),
+  optInt("lpc_type", "LPC algorithm", LPC_TYPE_LEVINSON, @cast<f64>(LPC_TYPE_LEVINSON), @cast<f64>(LPC_TYPE_CHOLESKY), "lpc_type", "lpcType"),
+  optConst("levinson", LPC_TYPE_LEVINSON, "lpc_type"),
+  optConst("cholesky", LPC_TYPE_CHOLESKY, "lpc_type"),
+  optInt("lpc_passes", "Number of passes to use for Cholesky factorization during LPC analysis", 2, 1.0, 2147483647.0, "", "lpcPasses"),
+  optInt("codebook_search", "Max number of codebook searches", 3, 1.0, 100.0, "", "maxCodebookSearch"),
+  optInt("prediction_order", "Search method for selecting prediction order", ORDER_METHOD_EST, @cast<f64>(ORDER_METHOD_EST), @cast<f64>(ORDER_METHOD_SEARCH), "predm", "predictionOrder"),
+  optConst("estimation", ORDER_METHOD_EST, "predm"),
+  optConst("search", ORDER_METHOD_SEARCH, "predm"),
+  optInt("rematrix_precision", "Rematrix coefficient precision", 1, 0.0, 14.0, "", "rematrixPrecision"),
+}
+
+owned struct MlpEncoder {
+  params: CodecParams,
+  unit: Rational,
+  crcs: MlpCrc,
+  maxRestartInterval: usize,
+  minRestartInterval: usize,
+  curRestartInterval: usize,
+  lpcCoeffPrecision: i32,
+  rematrixPrecision: i32,
+  lpcType: i32,
+  lpcPasses: i32,
+  predictionOrder: i32,
+  maxCodebookSearch: i32,
+  numSubstreams: usize,
+  numChannels: usize,
+  codedSampleFmt: [2]u32,
+  codedSampleRate: [2]u32,
+  codedPeakBitrate: u32,
+  flags: u32,
+  substreamInfo: u32,
+  thdSubstreamInfo: u32,
+  fs: u32,
+  wordlength: u32,
+  channelOccupancy: u32,
+  summaryInfo: u32,
+  lastFrames: i32,
+  lastFramesInit: bool,
+  majorNumberOfFrames: usize,
+  nextMajorNumberOfFrames: usize,
+  majorFrameSize: usize,
+  nextMajorFrameSize: usize,
+  frameIndex: usize,
+  frameNum: u64,
+  restartIntervals: usize,
+  outputTiming: u16,
+  inputTiming: u16,
+  noiseType: u8,
+  channelArrangement: u32,
+  channelArrangement8: u32,
+  ch2PresentationMod: u32,
+  ch6PresentationMod: u32,
+  ch8PresentationMod: u32,
+  sub: [2]SubstreamMeta,
+  blocks: Vec<MlpBlock>,
+  filterState: Vec<i32>,
+  lpcSampleBuffer: Vec<i32>,
+  queue: SampleQueue,
+  remainingSamples: i64,
+  numberOfFrames: usize,
+  numberOfSubblocks: usize,
+  shortenBy: i32,
+  lpc: Lpc,
+  restartCp: [MAX_CHANNELS]ChannelParams,
+  restartDp: DecodingParams,
+  restartBo: [NUM_CODEBOOKS]BestOffset,
+}
+
+fn clearChannelParams(cps: &mut [MAX_CHANNELS]ChannelParams, nb: usize) {
+  for (var ch: usize = 0; ch < nb; ch++) {
+    cps[ch].filterParams[FIR] = {}
+    cps[ch].filterParams[IIR] = {}
+    cps[ch].huffOffset = 0
+    cps[ch].codebook = 0
+    cps[ch].huffLsbs = 24
+  }
+}
+
+fn clearDecodingParams(dp: &mut DecodingParams) {
+  dp.paramPresenceFlags = 0xff
+  dp.blocksize = 0
+  dp.matrixParams = {}
+  for (var i: usize = 0; i < MAX_CHANNELS; i++) {
+    dp.quantStepSize[i] = 0
+    dp.outputShift[i] = 0
+    dp.maxOrder[i] = @cast<u8>(MAX_FIR_ORDER)
+  }
+  for (var ch: usize = 0; ch < MAX_NCHANNELS; ch++) {
+    for (var s: usize = 0; s < MAX_BLOCKSIZE; s++) dp.sampleBuffer[ch][s] = 0
+  }
+}
+
+fn defaultDecodingParams(dp: &mut DecodingParams) {
+  clearDecodingParams(dp)
+  dp.paramPresenceFlags = @cast<u8>(
+    PARAM_BLOCKSIZE | PARAM_MATRIX | PARAM_OUTSHIFT | PARAM_QUANTSTEP |
+    PARAM_FIR | PARAM_IIR | PARAM_HUFFOFFSET | PARAM_PRESENCE
+  )
+}
+
+fn numberSbits(n: i32) -> i32 {
+  const absN: u32 = n < 0 ? (0u32 - @cast<u32>(n)) : @cast<u32>(n)
+  return 33 - @cast<i32>(@clz(absN | 1u32)) - (n == 0 ? 1 : 0)
+}
+
+fn numberTrailingZeroes(sample: i32, maxVal: u32, defVal: u32) -> u32 {
+  if (sample == 0) return defVal
+  const z = @cast<u32>(@ctz(@cast<u32>(sample)))
+  return z < maxVal ? z : maxVal
+}
+
+fn mlpPeakBitrate(peak: i64, sampleRate: u32) -> u32 {
+  return @cast<u32>(((peak << 4) - 8) / @cast<i64>(sampleRate))
+}
+
+fn sampleMax(bits: u32) -> i32 { return (1 << (bits - 1)) - 1 }
+fn sampleMin(bits: u32) -> i32 { return ~sampleMax(bits) }
+fn msbMask(bits: u32) -> i32 { return @cast<i32>(0u32 - (1u32 << (bits & 31))) }
+
+fn compareFilterParams(prevCp: &ChannelParams, cp: &ChannelParams, filter: usize) -> bool {
+  const prev = &prevCp.filterParams[filter]
+  const fp = &cp.filterParams[filter]
+  if (prev.order != fp.order) return true
+  if (fp.order == 0) return false
+  if (prev.shift != fp.shift) return true
+  for (var i: usize = 0; i < @cast<usize>(fp.order); i++) {
+    if (prevCp.coeff[filter][i] != cp.coeff[filter][i]) return true
+  }
+  return false
+}
+
+fn compareMatrixParams(rh: &RestartHeader, prev: &MatrixParams, mp: &MatrixParams) -> bool {
+  if (prev.count != mp.count) return true
+  if (mp.count == 0) return false
+  for (var mat: usize = 0; mat < mp.count; mat++) {
+    if (prev.outch[mat] != mp.outch[mat]) return true
+    if (prev.fbits[mat] != mp.fbits[mat]) return true
+    if (prev.noiseShift[mat] != mp.noiseShift[mat]) return true
+    if (prev.lsbBypass[mat] != mp.lsbBypass[mat]) return true
+    for (var ch: usize = 0; ch <= rh.maxMatrixChannel; ch++) {
+      if (prev.coeff[mat][ch] != mp.coeff[mat][ch]) return true
+    }
+  }
+  return false
+}
+
+fn copyFilterParams(dstCp: &mut ChannelParams, srcCp: &ChannelParams, filter: usize) {
+  const ord = srcCp.filterParams[filter].order
+  dstCp.filterParams[filter].order = ord
+  if (ord != 0) {
+    dstCp.filterParams[filter].shift = srcCp.filterParams[filter].shift
+    dstCp.filterParams[filter].coeffShift = srcCp.filterParams[filter].coeffShift
+    dstCp.filterParams[filter].coeffBits = srcCp.filterParams[filter].coeffBits
+  }
+  for (var i: usize = 0; i < @cast<usize>(ord); i++) dstCp.coeff[filter][i] = srcCp.coeff[filter][i]
+}
+
+fn copyMatrixParams(dst: &mut MatrixParams, src: &MatrixParams) {
+  dst.count = src.count
+  if (dst.count == 0) return
+  for (var m: usize = 0; m < MAX_MATRICES; m++) {
+    dst.outch[m] = src.outch[m]
+    dst.fbits[m] = src.fbits[m]
+    dst.noiseShift[m] = src.noiseShift[m]
+    dst.lsbBypass[m] = src.lsbBypass[m]
+    for (var ch: usize = 0; ch < MAX_NCHANNELS; ch++) dst.coeff[m][ch] = src.coeff[m][ch]
+  }
+}
+
+fn open(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> {
+  var opts: MlpEncOptions = {}
+  try setOptions<MlpEncOptions>(o.alloc, &mut opts, OPTIONS[..], o.options)
+  if (opts.lpcCoeffPrecision == 0) return .Err(.InvalidArgument)
+  var params = o.params.share()
+  var fs: u32 = 0
+  var codedRate0: u32 = 0
+  var substreamInfo: u32 = 0
+  var frameSize: u32 = 0
+  const sr = params.sampleRate
+  if (sr == 44100) {
+    frameSize = 40
+    codedRate0 = 0x08
+    fs = 0x09
+  } else if (sr == 88200) {
+    frameSize = 80
+    codedRate0 = 0x09
+    fs = 0x0D
+  } else if (sr == 176400) {
+    substreamInfo |= SUBSTREAM_INFO_HIGH_RATE
+    frameSize = 160
+    codedRate0 = 0x0A
+    fs = 0x11
+  } else if (sr == 48000) {
+    frameSize = 40
+    codedRate0 = 0x00
+    fs = 0x0A
+  } else if (sr == 96000) {
+    frameSize = 80
+    codedRate0 = 0x01
+    fs = 0x0E
+  } else if (sr == 192000) {
+    substreamInfo |= SUBSTREAM_INFO_HIGH_RATE
+    frameSize = 160
+    codedRate0 = 0x02
+    fs = 0x12
+  } else {
+    return .Err(.InvalidArgument)
+  }
+
+  var codedFmt0: u32 = 0
+  var wordlength: u32 = 0
+  if (params.sampleFormat == .S16p) {
+    codedFmt0 = BITS_16
+    wordlength = 16
+    params.bitsPerRawSample = 16
+  } else if (params.sampleFormat == .S32p) {
+    codedFmt0 = BITS_24
+    wordlength = 24
+    params.bitsPerRawSample = 24
+  } else {
+    return .Err(.InvalidArgument)
+  }
+  params.frameSize = frameSize
+  const nbCh: usize = @cast<usize>(params.layout.channels)
+  substreamInfo |= SUBSTREAM_INFO_ALWAYS_SET
+  if (nbCh <= 2) substreamInfo |= SUBSTREAM_INFO_MAX_2_CHAN
+
+  const mask = params.layout.speakers()
+  var numSubstreams: usize = 1
+  var chArr: u32 = 0
+  var chArr8: u32 = 0
+  var flags: u32 = 0
+  var chOcc: u32 = 0
+  var sumInfo: u32 = 0
+  var thdSubInfo: u32 = 0
+  var mod2: u32 = 0
+  var mod6: u32 = 0
+  var mod8: u32 = 0
+  if (params.codec == .Mlp) {
+    var found = false
+    for (var i: usize = 0; i < 13; i++) {
+      if (LAYOUT_ARRANGEMENT[i] != 0 && mask == LAYOUT_ARRANGEMENT[i]) {
+        chArr = @cast<u32>(i)
+        found = true
+        break
+      }
+    }
+    if (!found) return .Err(.InvalidArgument)
+    flags = FLAGS_DVDA
+    chOcc = MLP_CH_INFO[@cast<usize>(chArr)].channelOccupancy
+    sumInfo = MLP_CH_INFO[@cast<usize>(chArr)].summaryInfo
+  } else {
+    numSubstreams = 1 + (nbCh > 2 ? 1 : 0)
+    if (mask == CH_LAYOUT_MONO) {
+      mod2 = 3
+      mod6 = 3
+      mod8 = 3
+      thdSubInfo = 0x14
+    } else if (mask == CH_LAYOUT_STEREO) {
+      mod2 = 1
+      mod6 = 1
+      mod8 = 1
+      thdSubInfo = 0x14
+    } else if (mask == CH_LAYOUT_2POINT1 || mask == CH_LAYOUT_SURROUND || mask == CH_LAYOUT_3POINT1 ||
+      mask == CH_LAYOUT_4POINT0 || mask == CH_LAYOUT_4POINT1 || mask == CH_LAYOUT_5POINT0 ||
+      mask == CH_LAYOUT_5POINT1) {
+      mod2 = 0
+      mod6 = 0
+      mod8 = 0
+      thdSubInfo = 0x3C
+    } else {
+      return .Err(.InvalidArgument)
+    }
+    chArr = layoutTruehd(mask)
+    chArr8 = chArr
+  }
+
+  const maxInt: usize = @cast<usize>(opts.maxRestartInterval)
+  var blocks = Vec<MlpBlock>.new(o.alloc.asAllocRef())
+  _ = try (blocks.pushRepeated({}, 2 * BLOCKS_PER_SUBSTR) |> Result.mapErr(noMemory))
+  for (var n: usize = 0; n < numSubstreams; n++) blocks.asMutSlice()[n * BLOCKS_PER_SUBSTR].seqSize = maxInt + 1
+
+  var filterState = Vec<i32>.new(o.alloc.asAllocRef())
+  _ = try (filterState.pushRepeated(0, NUM_FILTERS * MAX_HEADER_INTERVAL * MAX_BLOCKSIZE) |> Result.mapErr(noMemory))
+  var lpcBuf = Vec<i32>.new(o.alloc.asAllocRef())
+  _ = try (lpcBuf.pushRepeated(0, MAX_HEADER_INTERVAL * MAX_BLOCKSIZE) |> Result.mapErr(noMemory))
+
+  var sub: [2]SubstreamMeta = {}
+  if (params.codec == .Mlp) {
+    sub[0].restartHeader.minChannel = 0
+    sub[0].restartHeader.maxChannel = nbCh - 1
+    sub[0].restartHeader.maxMatrixChannel = nbCh - 1
+  } else {
+    sub[0].restartHeader.minChannel = 0
+    sub[0].restartHeader.maxChannel = (nbCh < 2 ? nbCh : 2) - 1
+    sub[0].restartHeader.maxMatrixChannel = sub[0].restartHeader.maxChannel
+    if (nbCh > 2) {
+      sub[1].restartHeader.minChannel = 2
+      sub[1].restartHeader.maxChannel = nbCh - 1
+      sub[1].restartHeader.maxMatrixChannel = nbCh - 1
+    }
+  }
+
+  const method: LpcMethod = opts.lpcType == LPC_TYPE_CHOLESKY ? .Cholesky : .Levinson
+  const lpc = try Lpc.new(o.alloc, (maxInt + 1) * @cast<usize>(frameSize), MLP_MAX_LPC_ORDER, method)
+  const crcs = try MlpCrc.new()
+  var restartCp: [MAX_CHANNELS]ChannelParams = {}
+  var restartDp: DecodingParams = {}
+  clearChannelParams(&mut restartCp, MAX_CHANNELS)
+  clearDecodingParams(&mut restartDp)
+
+  const inputTiming: u16 = @cast<u16>((0u32 - frameSize) & 0xFFFF)
+  return AnyEncoder.new<MlpEncoder>(o.alloc, {
+    .params = params, .unit = o.settings.timeUnit, .crcs = crcs,
+    .maxRestartInterval = maxInt, .minRestartInterval = maxInt, .curRestartInterval = maxInt,
+    .lpcCoeffPrecision = opts.lpcCoeffPrecision, .rematrixPrecision = opts.rematrixPrecision,
+    .lpcType = opts.lpcType, .lpcPasses = opts.lpcPasses, .predictionOrder = opts.predictionOrder,
+    .maxCodebookSearch = opts.maxCodebookSearch, .numSubstreams = numSubstreams, .numChannels = nbCh + 2,
+    .codedSampleFmt = { codedFmt0, 0xF }, .codedSampleRate = { codedRate0, 0xF },
+    .codedPeakBitrate = mlpPeakBitrate(9600000, sr), .flags = flags,
+    .substreamInfo = substreamInfo, .thdSubstreamInfo = thdSubInfo, .fs = fs, .wordlength = wordlength,
+    .channelOccupancy = chOcc, .summaryInfo = sumInfo, .lastFrames = 0, .lastFramesInit = false,
+    .majorNumberOfFrames = 0, .nextMajorNumberOfFrames = 0, .majorFrameSize = 0, .nextMajorFrameSize = 0,
+    .frameIndex = 0, .frameNum = 0, .restartIntervals = 1, .outputTiming = 0, .inputTiming = inputTiming,
+    .noiseType = 0, .channelArrangement = chArr, .channelArrangement8 = chArr8,
+    .ch2PresentationMod = mod2, .ch6PresentationMod = mod6, .ch8PresentationMod = mod8,
+    .sub = sub, .blocks = blocks, .filterState = filterState, .lpcSampleBuffer = lpcBuf,
+    .queue = SampleQueue.new(o.alloc, 0, sr, o.settings.timeUnit), .remainingSamples = 0,
+    .numberOfFrames = 0, .numberOfSubblocks = 0, .shortenBy = 0, .lpc = lpc,
+    .restartCp = restartCp, .restartDp = restartDp, .restartBo = {},
+  })
+}
+
+impl MlpEncoder {
+  fn blk(self: &Self, sIdx: usize, bIdx: usize) -> &MlpBlock {
+    return &self.blocks.asSlice()[sIdx * BLOCKS_PER_SUBSTR + bIdx]
+  }
+
+  fn blkMut(self: &mut Self, sIdx: usize, bIdx: usize) -> &mut MlpBlock {
+    return &mut self.blocks.asMutSlice()[sIdx * BLOCKS_PER_SUBSTR + bIdx]
+  }
+
+  fn compareDecodingParams(self: &Self, sIdx: usize, index: usize) -> i32 {
+    const rh = &self.sub[sIdx].restartHeader
+    const prevDp = index > 0 ? &self.blk(sIdx, index - 1).majorDecodingParams : &self.restartDp
+    const dp = &self.blk(sIdx, index).majorDecodingParams
+    var ret: i32 = 0
+    if (prevDp.paramPresenceFlags != dp.paramPresenceFlags) ret |= PARAM_PRESENCE_FLAGS
+    if (prevDp.blocksize != dp.blocksize) ret |= @cast<i32>(PARAM_BLOCKSIZE)
+    if (compareMatrixParams(rh, &prevDp.matrixParams, &dp.matrixParams)) ret |= @cast<i32>(PARAM_MATRIX)
+    for (var ch: usize = 0; ch <= rh.maxMatrixChannel; ch++) {
+      if (prevDp.outputShift[ch] != dp.outputShift[ch]) {
+        ret |= @cast<i32>(PARAM_OUTSHIFT)
+        break
+      }
+    }
+    for (var ch: usize = 0; ch <= rh.maxChannel; ch++) {
+      if (prevDp.quantStepSize[ch] != dp.quantStepSize[ch]) {
+        ret |= @cast<i32>(PARAM_QUANTSTEP)
+        break
+      }
+    }
+    for (var ch = rh.minChannel; ch <= rh.maxChannel; ch++) {
+      const prevCp = index > 0 ? &self.blk(sIdx, index - 1).majorChannelParams[ch] : &self.restartCp[ch]
+      const cp = &self.blk(sIdx, index).majorChannelParams[ch]
+      if ((ret & @cast<i32>(PARAM_FIR)) == 0 && compareFilterParams(prevCp, cp, FIR)) ret |= @cast<i32>(PARAM_FIR)
+      if ((ret & @cast<i32>(PARAM_IIR)) == 0 && compareFilterParams(prevCp, cp, IIR)) ret |= @cast<i32>(PARAM_IIR)
+      if (prevCp.huffOffset != cp.huffOffset) ret |= @cast<i32>(PARAM_HUFFOFFSET)
+      if (prevCp.codebook != cp.codebook || prevCp.huffLsbs != cp.huffLsbs) ret |= @cast<i32>(PARAM_PRESENCE)
+    }
+    return ret
+  }
+
+  fn writeMajorSync(self: &Self, dst: &mut [u8]) {
+    var bw = BitWriter<BigEndian>.new(dst)
+    bw.put(24, SYNC_MAJOR)
+    if (self.params.codec == .Mlp) {
+      bw.put(8, SYNC_MLP)
+      bw.put(4, self.codedSampleFmt[0])
+      bw.put(4, self.codedSampleFmt[1])
+      bw.put(4, self.codedSampleRate[0])
+      bw.put(4, self.codedSampleRate[1])
+      bw.put(4, 0)
+      bw.put(4, 0)
+      bw.put(3, 0)
+      bw.put(5, self.channelArrangement)
+    } else {
+      bw.put(8, SYNC_TRUEHD)
+      bw.put(4, self.codedSampleRate[0])
+      bw.put(1, 0)
+      bw.put(1, 0)
+      bw.put(2, 0)
+      bw.put(2, self.ch2PresentationMod)
+      bw.put(2, self.ch6PresentationMod)
+      bw.put(5, self.channelArrangement)
+      bw.put(2, self.ch8PresentationMod)
+      bw.put(13, self.channelArrangement8)
+    }
+    bw.put(16, MAJOR_SYNC_INFO_SIGNATURE)
+    bw.put(16, self.flags)
+    bw.put(16, 0)
+    bw.put(1, 1)
+    bw.put(15, self.codedPeakBitrate)
+    bw.put(4, self.numSubstreams)
+    bw.put(2, 0)
+    bw.put(2, 0)
+    if (self.params.codec == .Mlp) {
+      bw.put(8, self.substreamInfo)
+      bw.put(5, self.fs)
+      bw.put(5, self.wordlength)
+      bw.put(6, self.channelOccupancy)
+      bw.put(3, 0)
+      bw.put(10, 0)
+      bw.put(3, 0)
+      bw.put(16, 0x8080)
+      bw.put(7, 0)
+      bw.put(4, 0)
+      bw.put(5, self.summaryInfo)
+    } else {
+      bw.put(8, self.thdSubstreamInfo)
+      bw.put(6, 0)
+      bw.put(1, 0)
+      bw.put(1, 0)
+      bw.put(1, 0)
+      bw.put(1, 0)
+      bw.put(7, 0)
+      bw.put(6, 0)
+      bw.put(6, 0)
+      bw.put(5, 0)
+      bw.put(6, 0)
+      bw.put(5, 0)
+      bw.put(5, 0)
+      bw.put(6, 0)
+      bw.put(6, 0)
+      bw.put(1, 0)
+      bw.put(1, 0)
+    }
+    bw.flush()
+    const c16 = self.crcs.checksum16(dst[..26])
+    writeU16Le(dst, 26, c16)
+  }
+
+  fn writeRestartHeader(self: &Self, sIdx: usize, bw: &mut BitWriter<BigEndian>) {
+    const rh = &self.sub[sIdx].restartHeader
+    const losslessCheck = xor32To8(rh.losslessCheckData)
+    const startCount = bw.count()
+    bw.put(14, 0x31ea)
+    bw.put(16, self.outputTiming)
+    bw.put(4, rh.minChannel)
+    bw.put(4, rh.maxChannel)
+    bw.put(4, rh.maxMatrixChannel)
+    bw.put(4, rh.noiseShift)
+    bw.put(23, rh.noisegenSeed)
+    bw.put(4, @cast<u32>(@cast<u8>(rh.maxShift)) & 0xF)
+    bw.put(5, rh.maxHuffLsbs)
+    bw.put(5, rh.maxOutputBits)
+    bw.put(5, rh.maxOutputBits)
+    bw.put(1, rh.dataCheckPresent)
+    bw.put(8, losslessCheck)
+    bw.put(16, 0)
+    for (var ch: usize = 0; ch <= rh.maxMatrixChannel; ch++) bw.put(6, ch)
+    const bitCount: u32 = @cast<u32>(bw.count() - startCount)
+    const saved = bw.state()
+    bw.flush()
+    const sum = restartChecksum(bw.written(), bitCount)
+    bw.rewind(saved)
+    bw.put(8, sum)
+  }
+
+  fn writeMatrixParams(self: &Self, sIdx: usize, bIdx: usize, bw: &mut BitWriter<BigEndian>) {
+    const rh = &self.sub[sIdx].restartHeader
+    const mp = &self.blk(sIdx, bIdx).majorDecodingParams.matrixParams
+    var maxCh = rh.maxMatrixChannel
+    bw.put(4, mp.count)
+    if (self.noiseType == 0) maxCh += 2
+    for (var mat: usize = 0; mat < mp.count; mat++) {
+      bw.put(4, mp.outch[mat])
+      bw.put(4, mp.fbits[mat])
+      bw.put(1, mp.lsbBypass[mat])
+      const fbits: u32 = mp.fbits[mat]
+      for (var ch: usize = 0; ch <= maxCh; ch++) {
+        const c = mp.coeff[mat][ch]
+        if (c != 0) {
+          bw.put(1, 1)
+          bw.putSigned(fbits + 2, c >> (14 - fbits))
+        } else {
+          bw.put(1, 0)
+        }
+      }
+    }
+  }
+
+  fn writeFilterParams(cp: &ChannelParams, bw: &mut BitWriter<BigEndian>, filter: usize) {
+    const fp = &cp.filterParams[filter]
+    bw.put(4, fp.order)
+    if (fp.order > 0) {
+      bw.put(4, fp.shift)
+      bw.put(5, @cast<u32>(fp.coeffBits))
+      bw.put(3, @cast<u32>(fp.coeffShift))
+      const cb: u32 = @cast<u32>(fp.coeffBits)
+      const cs: u32 = @cast<u32>(fp.coeffShift)
+      for (var i: usize = 0; i < @cast<usize>(fp.order); i++) {
+        bw.putSigned(cb, cp.coeff[filter][i] >> cs)
+      }
+      bw.put(1, 0)
+    }
+  }
+
+  fn writeDecodingParams(self: &Self, sIdx: usize, bw: &mut BitWriter<BigEndian>, changed: i32, bIdx: usize) {
+    const rh = &self.sub[sIdx].restartHeader
+    const dp = &self.blk(sIdx, bIdx).majorDecodingParams
+    if (dp.paramPresenceFlags != PARAMS_DEFAULT && (changed & PARAM_PRESENCE_FLAGS) != 0) {
+      bw.put(1, 1)
+      bw.put(8, dp.paramPresenceFlags)
+    } else {
+      bw.put(1, 0)
+    }
+    const pf: u32 = dp.paramPresenceFlags
+    if ((pf & PARAM_BLOCKSIZE) != 0) {
+      if ((changed & @cast<i32>(PARAM_BLOCKSIZE)) != 0) {
+        bw.put(1, 1)
+        bw.put(9, dp.blocksize)
+      } else {
+        bw.put(1, 0)
+      }
+    }
+    if ((pf & PARAM_MATRIX) != 0) {
+      if ((changed & @cast<i32>(PARAM_MATRIX)) != 0) {
+        bw.put(1, 1)
+        self.writeMatrixParams(sIdx, bIdx, bw)
+      } else {
+        bw.put(1, 0)
+      }
+    }
+    if ((pf & PARAM_OUTSHIFT) != 0) {
+      if ((changed & @cast<i32>(PARAM_OUTSHIFT)) != 0) {
+        bw.put(1, 1)
+        for (var ch: usize = 0; ch <= rh.maxMatrixChannel; ch++) bw.putSigned(4, dp.outputShift[ch])
+      } else {
+        bw.put(1, 0)
+      }
+    }
+    if ((pf & PARAM_QUANTSTEP) != 0) {
+      if ((changed & @cast<i32>(PARAM_QUANTSTEP)) != 0) {
+        bw.put(1, 1)
+        for (var ch: usize = 0; ch <= rh.maxChannel; ch++) bw.put(4, dp.quantStepSize[ch])
+      } else {
+        bw.put(1, 0)
+      }
+    }
+    for (var ch = rh.minChannel; ch <= rh.maxChannel; ch++) {
+      const cp = &self.blk(sIdx, bIdx).majorChannelParams[ch]
+      if ((pf & 0xF) != 0) {
+        bw.put(1, 1)
+        if ((pf & PARAM_FIR) != 0) {
+          if ((changed & @cast<i32>(PARAM_FIR)) != 0) {
+            bw.put(1, 1)
+            Self.writeFilterParams(cp, bw, FIR)
+          } else {
+            bw.put(1, 0)
+          }
+        }
+        if ((pf & PARAM_IIR) != 0) {
+          if ((changed & @cast<i32>(PARAM_IIR)) != 0) {
+            bw.put(1, 1)
+            Self.writeFilterParams(cp, bw, IIR)
+          } else {
+            bw.put(1, 0)
+          }
+        }
+        if ((pf & PARAM_HUFFOFFSET) != 0) {
+          if ((changed & @cast<i32>(PARAM_HUFFOFFSET)) != 0) {
+            bw.put(1, 1)
+            bw.putSigned(15, cp.huffOffset)
+          } else {
+            bw.put(1, 0)
+          }
+        }
+        bw.put(2, cp.codebook)
+        bw.put(5, cp.huffLsbs)
+      } else {
+        bw.put(1, 0)
+      }
+    }
+  }
+
+  fn writeBlockData(self: &Self, sIdx: usize, bw: &mut BitWriter<BigEndian>, bIdx: usize) {
+    const rh = &self.sub[sIdx].restartHeader
+    const b = self.blk(sIdx, bIdx)
+    const dp = &b.majorDecodingParams
+    const mp = &dp.matrixParams
+    var signOff: [MAX_CHANNELS]i32 = {}
+    var cbIdx: [MAX_CHANNELS]i32 = {}
+    var lsbBits: [MAX_CHANNELS]i32 = {}
+    for (var ch = rh.minChannel; ch <= rh.maxChannel; ch++) {
+      const cp = &b.majorChannelParams[ch]
+      const lb: i32 = @cast<i32>(cp.huffLsbs) - @cast<i32>(dp.quantStepSize[ch])
+      lsbBits[ch] = lb
+      cbIdx[ch] = @cast<i32>(cp.codebook) - 1
+      var so: i32 = cp.huffOffset
+      const ss: i32 = lb + (cp.codebook != 0 ? 2 - @cast<i32>(cp.codebook) : -1)
+      if (cp.codebook > 0) so = @cast<i32>(@cast<u32>(so) - (7u32 << @cast<u32>(lb)))
+      if (ss >= 0) so = @cast<i32>(@cast<u32>(so) - (1u32 << @cast<u32>(ss)))
+      signOff[ch] = so
+    }
+    for (var i: usize = 0; i < dp.blocksize; i++) {
+      for (var mat: usize = 0; mat < mp.count; mat++) {
+        if (mp.lsbBypass[mat] != 0) bw.put(1, @cast<u64>(@cast<u8>(mp.bypassedLsbs[mat][i])) & 1)
+      }
+      for (var ch = rh.minChannel; ch <= rh.maxChannel; ch++) {
+        var sample: i32 = dp.sampleBuffer[ch][i] >> dp.quantStepSize[ch]
+        sample = @cast<i32>(@cast<u32>(sample) - @cast<u32>(signOff[ch]))
+        const lb: u32 = @cast<u32>(lsbBits[ch])
+        if (cbIdx[ch] >= 0) {
+          const ci: usize = @cast<usize>(cbIdx[ch])
+          const vlc: usize = @cast<usize>(sample >> lb)
+          bw.put(MLP_HUFFMAN_LENGTHS[ci][vlc], MLP_HUFFMAN_CODES[ci][vlc])
+          sample &= @cast<i32>((1u32 << lb) - 1)
+        }
+        if (lb > 0) bw.put(lb, @cast<u64>(@cast<u32>(sample)) & ((1u64 << lb) - 1))
+      }
+    }
+  }
+
+  fn writeSubstr(self: &mut Self, sIdx: usize, dst: &mut [u8], restartFrame: bool) -> usize {
+    const losslessDelta = self.blk(sIdx, self.frameIndex).losslessCheckData
+    var curIdx = self.sub[sIdx].majorCurSubblockIndex
+    const numSb = self.sub[sIdx].majorFilterStateSubblock
+    var substrRestart = restartFrame
+    var bw = BitWriter<BigEndian>.new(dst)
+
+    for (var sb: usize = 0; sb <= numSb; sb++) {
+      const bIdx = curIdx
+      curIdx++
+      const changed = self.blk(sIdx, bIdx).majorParamsChanged
+      if (substrRestart || changed != 0) {
+        bw.put(1, 1)
+        if (substrRestart) {
+          bw.put(1, 1)
+          self.writeRestartHeader(sIdx, &mut bw)
+          self.sub[sIdx].restartHeader.losslessCheckData = 0
+        } else {
+          bw.put(1, 0)
+        }
+        self.writeDecodingParams(sIdx, &mut bw, changed, bIdx)
+      } else {
+        bw.put(1, 0)
+      }
+      self.writeBlockData(sIdx, &mut bw, bIdx)
+      bw.put(1, substrRestart ? 0 : 1)
+      substrRestart = false
+    }
+
+    bw.put(@cast<u32>((0u32 - @cast<u32>(bw.count())) & 15), 0)
+    self.sub[sIdx].restartHeader.losslessCheckData ^= losslessDelta
+    if (self.lastFrames == 0 && self.shortenBy != 0) {
+      if (self.params.codec == .Truehd) {
+        bw.put(16, END_OF_STREAM & 0xFFFF)
+        bw.put(16, @cast<u64>((@cast<u32>(self.shortenBy) & 0x1FFF) | 0xE000))
+      } else {
+        bw.put(32, END_OF_STREAM)
+      }
+    }
+    bw.flush()
+    const written = bw.written()
+    const parity = calculateParity(written) ^ 0xa9
+    const checksum = self.crcs.checksum8(written)
+    bw.put(8, parity)
+    bw.put(8, checksum)
+    bw.flush()
+    self.sub[sIdx].majorCurSubblockIndex += self.sub[sIdx].majorFilterStateSubblock + 1
+    self.sub[sIdx].majorFilterStateSubblock = 0
+    return bw.bytes()
+  }
+
+  fn writeAccessUnit(self: &mut Self, dst: &mut [u8], restartFrame: bool) -> usize {
+    var pos: usize = 4
+    if (restartFrame) {
+      self.writeMajorSync(dst[pos..])
+      pos += 28
+    }
+    const subHdrPos = pos
+    pos += self.numSubstreams * 2
+    var subLen: [MAX_SUBSTREAMS]usize = {}
+    for (var n: usize = 0; n < self.numSubstreams; n++) {
+      const w = self.writeSubstr(n, dst[pos..], restartFrame)
+      subLen[n] = w
+      pos += w
+    }
+    const totalLen = pos
+    const lenWords: u32 = @cast<u32>(totalLen / 2)
+    var parityNibble: u32 = @cast<u32>(self.inputTiming) ^ lenWords
+    var subDataEnd: usize = 0
+    for (var n: usize = 0; n < self.numSubstreams; n++) {
+      subDataEnd += subLen[n]
+      var hdr: u32 = 0
+      if (!restartFrame) hdr |= 1 << 14
+      hdr |= 1 << 13
+      hdr |= @cast<u32>(subDataEnd / 2) & 0x0FFF
+      const hp = subHdrPos + n * 2
+      writeU16Be(dst, hp, @cast<u16>(hdr))
+      parityNibble ^= @cast<u32>(dst[hp]) ^ @cast<u32>(dst[hp + 1])
+    }
+    parityNibble ^= parityNibble >> 8
+    parityNibble ^= parityNibble >> 4
+    parityNibble &= 0xF
+    const auHdr: u16 = @cast<u16>(((parityNibble ^ 0xF) << 12) | (lenWords & 0xFFF))
+    writeU16Be(dst, 0, auHdr)
+    writeU16Be(dst, 2, self.inputTiming)
+    return totalLen
+  }
+
+  fn inputData(self: &mut Self, sIdx: usize, from: &AudioFrame) {
+    const is24 = self.params.sampleFormat == .S32p
+    const fi = self.frameIndex
+    const maxCh = self.sub[sIdx].restartHeader.maxChannel
+    const nb: usize = from.samples
+    const fs: usize = self.params.frameSize
+    var tempCheck: u32 = 0
+    var maxBits: u32 = 0
+    if (is24) {
+      if let .Some(planes) = from.samplePlanes<i32>() {
+        for (var i: usize = 0; i < nb; i++) {
+          for (var ch: usize = 0; ch <= maxCh; ch++) {
+            const sample: i32 = planes.row(ch)[i] >> 8
+            const b = @cast<u32>(numberSbits(sample))
+            if (b > maxBits) maxBits = b
+            tempCheck ^= (@cast<u32>(sample) & 0x00ffffffu32) << @cast<u32>(ch)
+            self.blkMut(sIdx, fi).inoutBuffer[ch][i] = sample
+          }
+        }
+      }
+    } else {
+      if let .Some(planes) = from.samplePlanes<i16>() {
+        for (var i: usize = 0; i < nb; i++) {
+          for (var ch: usize = 0; ch <= maxCh; ch++) {
+            const sample: i32 = @cast<i32>(planes.row(ch)[i]) * 256
+            const b = @cast<u32>(numberSbits(sample))
+            if (b > maxBits) maxBits = b
+            tempCheck ^= (@cast<u32>(sample) & 0x00ffffffu32) << @cast<u32>(ch)
+            self.blkMut(sIdx, fi).inoutBuffer[ch][i] = sample
+          }
+        }
+      }
+    }
+    for (var ch: usize = 0; ch <= maxCh; ch++) {
+      for (var i = nb; i < fs; i++) self.blkMut(sIdx, fi).inoutBuffer[ch][i] = 0
+    }
+    self.blkMut(sIdx, fi).maxOutputBits = maxBits
+    self.blkMut(sIdx, fi).losslessCheckData = tempCheck
+  }
+
+  fn inputToSampleBuffer(self: &mut Self, sIdx: usize) {
+    const maxCh = self.sub[sIdx].restartHeader.maxChannel
+    const fs: usize = self.params.frameSize
+    for (var index: usize = 0; index < self.numberOfFrames; index++) {
+      const curIdx = (self.frameIndex + index + 1) % self.curRestartInterval
+      const bs1 = self.blk(sIdx, index + 1).decodingParams.blocksize
+      var off: usize = 0
+      if (bs1 < fs) {
+        const bs0 = self.blk(sIdx, index).decodingParams.blocksize
+        for (var ch: usize = 0; ch <= maxCh; ch++) {
+          for (var i: usize = 0; i < bs0; i++) {
+            const v = self.blk(sIdx, curIdx).inoutBuffer[ch][i]
+            self.blkMut(sIdx, index).decodingParams.sampleBuffer[ch][i] = v
+          }
+        }
+        off = bs0
+      }
+      for (var ch: usize = 0; ch <= maxCh; ch++) {
+        for (var i: usize = 0; i < bs1; i++) {
+          const v = self.blk(sIdx, curIdx).inoutBuffer[ch][i + off]
+          self.blkMut(sIdx, index + 1).decodingParams.sampleBuffer[ch][i] = v
+        }
+      }
+    }
+  }
+
+  fn determineOutputShift(self: &mut Self, sIdx: usize) {
+    const maxMat = self.sub[sIdx].restartHeader.maxMatrixChannel
+    var sampleMask: [MAX_CHANNELS]i32 = {}
+    for (var j: usize = 0; j <= self.curRestartInterval; j++) {
+      const bs = self.blk(sIdx, j).decodingParams.blocksize
+      for (var ch: usize = 0; ch <= maxMat; ch++) {
+        for (var i: usize = 0; i < bs; i++) sampleMask[ch] |= self.blk(sIdx, j).decodingParams.sampleBuffer[ch][i]
+      }
+    }
+    for (var ch: usize = 0; ch <= maxMat; ch++) {
+      self.blkMut(sIdx, 1).decodingParams.outputShift[ch] = @cast<i8>(numberTrailingZeroes(sampleMask[ch], 7, 0))
+    }
+    for (var j: usize = 0; j <= self.curRestartInterval; j++) {
+      const bs = self.blk(sIdx, j).decodingParams.blocksize
+      for (var ch: usize = 0; ch <= maxMat; ch++) {
+        const sh: u32 = @cast<u32>(self.blk(sIdx, 1).decodingParams.outputShift[ch])
+        for (var i: usize = 0; i < bs; i++) self.blkMut(sIdx, j).decodingParams.sampleBuffer[ch][i] >>= sh
+      }
+    }
+  }
+
+  fn determineQuantStepSize(self: &mut Self, sIdx: usize) {
+    const maxCh = self.sub[sIdx].restartHeader.maxChannel
+    var sampleMask: [MAX_CHANNELS]i32 = {}
+    for (var j: usize = 0; j <= self.curRestartInterval; j++) {
+      const bs = self.blk(sIdx, j).decodingParams.blocksize
+      for (var ch: usize = 0; ch <= maxCh; ch++) {
+        for (var i: usize = 0; i < bs; i++) sampleMask[ch] |= self.blk(sIdx, j).decodingParams.sampleBuffer[ch][i]
+      }
+    }
+    for (var ch: usize = 0; ch <= maxCh; ch++) {
+      self.blkMut(sIdx, 1).decodingParams.quantStepSize[ch] = @cast<u8>(numberTrailingZeroes(sampleMask[ch], 15, 0))
+    }
+  }
+
+  fn setFilter(self: &mut Self, sIdx: usize, ch: usize, retry: bool) {
+    if (retry && self.blk(sIdx, 1).decodingParams.maxOrder[ch] > 0) {
+      self.blkMut(sIdx, 1).decodingParams.maxOrder[ch]--
+    }
+    const maxOrd: usize = self.blk(sIdx, 1).decodingParams.maxOrder[ch]
+    if (maxOrd == 0) {
+      self.blkMut(sIdx, 1).channelParams[ch].filterParams[FIR].order = 0
+      return
+    }
+    var nSamples: usize = 0
+    for (var j: usize = 0; j <= self.curRestartInterval; j++) {
+      const bs = self.blk(sIdx, j).decodingParams.blocksize
+      for (var i: usize = 0; i < bs; i++) {
+        const sv = self.blk(sIdx, j).decodingParams.sampleBuffer[ch][i]
+        self.lpcSampleBuffer.asMutSlice()[nSamples] = sv
+        nSamples++
+      }
+    }
+    var shifts: [MAX_LPC_ORDER]i32 = {}
+    const q: LpcQuantizer = {
+      .precision = @cast<u32>(self.lpcCoeffPrecision), .minShift = MLP_MIN_LPC_SHIFT, .maxShift = MLP_MAX_LPC_SHIFT, .zeroShift = 0,
+    }
+    const est = self.predictionOrder == ORDER_METHOD_EST
+    const order = self.lpc.coefficients(
+      self.lpcSampleBuffer.asSlice()[..nSamples], MLP_MIN_LPC_ORDER, @cast<u32>(self.lpcPasses),
+      est, q, &mut self.sub[sIdx].coefs[ch], &mut shifts
+    )
+    const fp = &mut self.blkMut(sIdx, 1).channelParams[ch].filterParams[FIR]
+    fp.order = @cast<u8>(order)
+    fp.shift = order > 0 ? @cast<u8>(shifts[order - 1]) : 0
+    var coeffMask: u32 = 0
+    var bits: i32 = 0
+    for (var i: usize = 0; i < order; i++) {
+      const c = self.sub[sIdx].coefs[ch][order - 1][i]
+      self.blkMut(sIdx, 1).channelParams[ch].coeff[FIR][i] = c
+      const nb = numberSbits(c)
+      if (nb > bits) bits = nb
+      coeffMask |= @cast<u32>(c)
+    }
+    var sh: i32 = coeffMask != 0 ? @cast<i32>(@ctz(coeffMask)) : 0
+    if (sh > 7) sh = 7
+    const cb = bits - sh > 1 ? bits - sh : 1
+    const fpMut = &mut self.blkMut(sIdx, 1).channelParams[ch].filterParams[FIR]
+    fpMut.coeffBits = cb
+    fpMut.coeffShift = sh < 16 - cb ? sh : 16 - cb
+  }
+
+  fn generate2NoiseChannels(self: &mut Self, sIdx: usize) {
+    var seed = self.sub[sIdx].restartHeader.noisegenSeed
+    const noiseSh: u32 = self.sub[sIdx].restartHeader.noiseShift
+    const c2 = self.numChannels - 2
+    const c1 = self.numChannels - 1
+    for (var j: usize = 0; j <= self.curRestartInterval; j++) {
+      const bs = self.blk(sIdx, j).decodingParams.blocksize
+      for (var i: usize = 0; i < bs; i++) {
+        const shr7: u32 = (seed >> 7) & 0xFFFF
+        const n2: i32 = @cast<i8>(@cast<u8>((seed >> 15) & 0xFF))
+        const n1: i32 = @cast<i8>(@cast<u8>(shr7 & 0xFF))
+        self.blkMut(sIdx, j).decodingParams.sampleBuffer[c2][i] = @cast<i32>(@cast<u32>(n2) << noiseSh)
+        self.blkMut(sIdx, j).decodingParams.sampleBuffer[c1][i] = @cast<i32>(@cast<u32>(n1) << noiseSh)
+        seed = (seed << 16) ^ shr7 ^ (shr7 << 5)
+      }
+    }
+    self.sub[sIdx].restartHeader.noisegenSeed = seed & 0xFFFFFFu32
+  }
+
+  fn losslessMatrixCoeffs(self: &mut Self, sIdx: usize) {
+    self.blkMut(sIdx, 1).decodingParams.matrixParams.count = 0
+    if (self.numChannels - 2 != 2) return
+    const ch0 = self.sub[sIdx].restartHeader.minChannel
+    const ch1 = self.sub[sIdx].restartHeader.maxChannel
+    const shift: u32 = @cast<u32>(14 - self.rematrixPrecision)
+    var maxl: i32 = -0x7FFFFFFF - 1
+    var maxr: i32 = -0x7FFFFFFF - 1
+    var minl: i32 = 0x7FFFFFFF
+    var minr: i32 = 0x7FFFFFFF
+    var summ: i64 = 0
+    var sums: i64 = 0
+    var suml: i64 = 0
+    var sumr: i64 = 0
+    var enl: i64 = 0
+    var enr: i64 = 0
+    for (var j: usize = 0; j <= self.curRestartInterval; j++) {
+      const bs = self.blk(sIdx, j).decodingParams.blocksize
+      for (var i: usize = 0; i < bs; i++) {
+        const lm = self.blk(sIdx, j).decodingParams.sampleBuffer[ch0][i]
+        const rm = self.blk(sIdx, j).decodingParams.sampleBuffer[ch1][i]
+        const al: i64 = lm < 0 ? -@cast<i64>(lm) : @cast<i64>(lm)
+        const ar: i64 = rm < 0 ? -@cast<i64>(rm) : @cast<i64>(rm)
+        enl += al
+        enr += ar
+        const sm: i64 = @cast<i64>(lm) + @cast<i64>(rm)
+        const ss: i64 = @cast<i64>(lm) - @cast<i64>(rm)
+        summ += sm < 0 ? -sm : sm
+        sums += ss < 0 ? -ss : ss
+        suml += @cast<i64>(lm)
+        sumr += @cast<i64>(rm)
+        if (lm > maxl) maxl = lm
+        if (rm > maxr) maxr = rm
+        if (lm < minl) minl = lm
+        if (rm < minr) minr = rm
+      }
+    }
+    const slr = suml + sumr
+    const dlr = suml - sumr
+    summ -= slr < 0 ? -slr : slr
+    sums -= dlr < 0 ? -dlr : dlr
+    const ml: i64 = @cast<i64>(maxl) - @cast<i64>(minl)
+    const mr: i64 = @cast<i64>(maxr) - @cast<i64>(minr)
+    if (summ == 0 && sums == 0) return
+    if (ml == 0 || mr == 0) return
+    const aml = ml < 0 ? -ml : ml
+    const amr = mr < 0 ? -mr : mr
+    if (aml + amr >= (1i64 << 24)) return
+    const mn = amr < aml ? amr : aml
+    const mx = aml > amr ? aml : amr
+    var cf0: i32 = @cast<i32>((mn * (1i64 << 14)) / mx)
+    cf0 = (cf0 >> shift) << shift
+    var cf1: i32 = -cf0
+    if (sums > summ) {
+      const t = cf0
+      cf0 = cf1
+      cf1 = t
+    }
+    const idx: usize = enl < enr ? 1 : 0
+    const notIdx: usize = idx ^ 1
+    var d: [2]i32 = {}
+    var e: [2]i32 = {}
+    d[notIdx] = cf0
+    d[idx] = 1 << 14
+    e[notIdx] = cf1
+    e[idx] = 1 << 14
+    const maxMat = self.sub[sIdx].restartHeader.maxMatrixChannel
+    const mp = &mut self.blkMut(sIdx, 1).decodingParams.matrixParams
+    mp.count = 1
+    mp.outch[0] = @cast<u8>(ch0 + idx)
+    mp.coeff[0][ch0] = clipSigned(d[0], 16)
+    mp.coeff[0][ch1] = clipSigned(d[1], 16)
+    mp.forco[0][ch0] = clipSigned(e[0], 16)
+    mp.forco[0][ch1] = clipSigned(e[1], 16)
+    var coeffMask: i32 = 0
+    for (var ch: usize = 0; ch <= maxMat; ch++) coeffMask |= mp.coeff[0][ch]
+    mp.fbits[0] = @cast<u8>(14 - numberTrailingZeroes(coeffMask, 14, 14))
+  }
+
+  fn rematrixChannels(self: &mut Self, sIdx: usize) {
+    const maxchan = self.sub[sIdx].restartHeader.maxMatrixChannel
+    const mpCount = self.blk(sIdx, 1).decodingParams.matrixParams.count
+    var outchArr: [MAX_MATRICES]usize = {}
+    var forcoArr: [MAX_MATRICES][MAX_NCHANNELS]i32 = {}
+    var coeffArr: [MAX_MATRICES][MAX_NCHANNELS]i32 = {}
+    for (var m: usize = 0; m < mpCount; m++) {
+      outchArr[m] = @cast<usize>(self.blk(sIdx, 1).decodingParams.matrixParams.outch[m])
+      forcoArr[m] = self.blk(sIdx, 1).decodingParams.matrixParams.forco[m]
+      coeffArr[m] = self.blk(sIdx, 1).decodingParams.matrixParams.coeff[m]
+    }
+    var lsbBypass: [MAX_MATRICES]u8 = {}
+    for (var j: usize = 0; j <= self.curRestartInterval; j++) {
+      const bs = self.blk(sIdx, j).decodingParams.blocksize
+      for (var i: usize = 0; i < bs; i++) {
+        var orig: [MAX_NCHANNELS]i32 = {}
+        var remat: [MAX_NCHANNELS]i32 = {}
+        for (var ch: usize = 0; ch <= maxchan; ch++) {
+          const v = self.blk(sIdx, j).decodingParams.sampleBuffer[ch][i]
+          orig[ch] = v
+          remat[ch] = v
+        }
+        for (var mat: usize = 0; mat < mpCount; mat++) {
+          var accum: i64 = 0
+          for (var ch: usize = 0; ch <= maxchan; ch++) accum += @cast<i64>(remat[ch]) * @cast<i64>(forcoArr[mat][ch])
+          remat[outchArr[mat]] = @cast<i32>(@cast<u32>(accum >> 14))
+        }
+        for (var ch: usize = 0; ch <= maxchan; ch++) self.blkMut(sIdx, j).decodingParams.sampleBuffer[ch][i] = remat[ch]
+        for (var mat: usize = 0; mat < mpCount; mat++) {
+          var accum: i64 = 0
+          for (var ch: usize = 0; ch <= maxchan; ch++) accum += @cast<i64>(remat[ch]) * @cast<i64>(coeffArr[mat][ch])
+          const outch = outchArr[mat]
+          remat[outch] = @cast<i32>(@cast<u32>(accum >> 14))
+          const bit: u8 = remat[outch] != orig[outch] ? 1 : 0
+          self.blkMut(sIdx, j).decodingParams.matrixParams.bypassedLsbs[mat][i] = @cast<i8>(bit)
+          lsbBypass[mat] |= bit
+        }
+      }
+    }
+    for (var mat: usize = 0; mat < mpCount; mat++) self.blkMut(sIdx, 1).decodingParams.matrixParams.lsbBypass[mat] = lsbBypass[mat]
+  }
+
+  fn applyFilter(self: &mut Self, sIdx: usize, ch: usize) -> bool {
+    const codebook = self.blk(sIdx, 1).channelParams[ch].codebook
+    const firOrd: usize = self.blk(sIdx, 1).channelParams[ch].filterParams[FIR].order
+    const iirOrd: usize = self.blk(sIdx, 1).channelParams[ch].filterParams[IIR].order
+    const filterShift: u32 = self.blk(sIdx, 1).channelParams[ch].filterParams[FIR].shift
+    const firCoeff = self.blk(sIdx, 1).channelParams[ch].coeff[FIR]
+    const iirCoeff = self.blk(sIdx, 1).channelParams[ch].coeff[IIR]
+    const mask = msbMask(self.blk(sIdx, 1).decodingParams.quantStepSize[ch])
+    const stride: usize = MAX_HEADER_INTERVAL * MAX_BLOCKSIZE
+    for (var t: usize = 0; t < 8; t++) {
+      const v = self.blk(sIdx, 0).decodingParams.sampleBuffer[ch][t]
+      self.filterState.asMutSlice()[t] = v
+      self.filterState.asMutSlice()[stride + t] = v
+    }
+    var i: usize = 8
+    var j: usize = 1
+    var k: usize = 0
+    const sMin = sampleMin(24)
+    const sMax = sampleMax(24)
+    while (true) {
+      const bs = self.blk(sIdx, j).decodingParams.blocksize
+      if (bs == 0) break
+      var accum: i64 = 0
+      const fsr = self.filterState.asSlice()
+      for (var ord: usize = 0; ord < firOrd; ord++) accum += @cast<i64>(fsr[i - 1 - ord]) * @cast<i64>(firCoeff[ord])
+      for (var ord: usize = 0; ord < iirOrd; ord++) accum += @cast<i64>(fsr[stride + i - 1 - ord]) * @cast<i64>(iirCoeff[ord])
+      const sample = self.blk(sIdx, j).decodingParams.sampleBuffer[ch][k]
+      accum >>= filterShift
+      const residual: i32 = @cast<i32>(@cast<u32>(sample) - (@cast<u32>(accum) & @cast<u32>(mask)))
+      if (codebook > 0 && (residual < sMin || residual > sMax)) return false
+      self.filterState.asMutSlice()[i] = sample
+      self.filterState.asMutSlice()[stride + i] = residual
+      i++
+      k++
+      if (k >= bs) {
+        k = 0
+        j++
+        if (j > self.curRestartInterval) break
+      }
+    }
+    var l: usize = 0
+    for (var jj: usize = 0; jj <= self.curRestartInterval; jj++) {
+      const bs = self.blk(sIdx, jj).decodingParams.blocksize
+      for (var ii: usize = 0; ii < bs; ii++) {
+        const fv = self.filterState.asSlice()[stride + l]
+        self.blkMut(sIdx, jj).decodingParams.sampleBuffer[ch][ii] = fv
+        l++
+      }
+    }
+    return true
+  }
+
+  fn applyFilters(self: &mut Self, sIdx: usize) {
+    const minCh = self.sub[sIdx].restartHeader.minChannel
+    const maxCh = self.sub[sIdx].restartHeader.maxChannel
+    for (var ch = minCh; ch <= maxCh; ch++) {
+      while (!self.applyFilter(sIdx, ch)) self.setFilter(sIdx, ch, true)
+    }
+  }
+
+  fn copyRestartFrameParams(self: &mut Self, sIdx: usize) {
+    const maxMat = self.sub[sIdx].restartHeader.maxMatrixChannel
+    const maxCh = self.sub[sIdx].restartHeader.maxChannel
+    const mp1 = self.blk(sIdx, 1).decodingParams.matrixParams
+    const os1 = self.blk(sIdx, 1).decodingParams.outputShift
+    const qs1 = self.blk(sIdx, 1).decodingParams.quantStepSize
+    const cp1 = self.blk(sIdx, 1).channelParams
+    for (var idx: usize = 0; idx < self.numberOfSubblocks; idx++) {
+      copyMatrixParams(&mut self.blkMut(sIdx, idx).decodingParams.matrixParams, &mp1)
+      for (var ch: usize = 0; ch <= maxMat; ch++) self.blkMut(sIdx, idx).decodingParams.outputShift[ch] = os1[ch]
+      for (var ch: usize = 0; ch <= maxCh; ch++) {
+        self.blkMut(sIdx, idx).decodingParams.quantStepSize[ch] = qs1[ch]
+        if (idx > 0) {
+          copyFilterParams(&mut self.blkMut(sIdx, idx).channelParams[ch], &cp1[ch], FIR)
+          copyFilterParams(&mut self.blkMut(sIdx, idx).channelParams[ch], &cp1[ch], IIR)
+        }
+      }
+    }
+  }
+
+  fn codebookBitsOffset(self: &Self, sIdx: usize, bIdx: usize, ch: usize, codebook: usize, sMinIn: i32, sMaxIn: i32, offset: i32) -> BestOffset {
+    const dp = &self.blk(sIdx, bIdx).decodingParams
+    const cbMin = CODEBOOK_EXTREMES[codebook][0]
+    const cbMax = CODEBOOK_EXTREMES[codebook][1]
+    const cbOff: i32 = 7 + (2 - @cast<i32>(codebook))
+    var sMin = sMinIn - offset
+    var sMax = sMaxIn - offset
+    var lsbBits: u32 = 0
+    while (sMin < cbMin || sMax > cbMax) {
+      lsbBits++
+      sMin >>= 1
+      sMax >>= 1
+    }
+    const unsign: i32 = 1 << lsbBits
+    const mask: i32 = unsign - 1
+    var unsignOff = offset
+    if (codebook == 2) {
+      unsignOff -= unsign
+      lsbBits++
+    }
+    var bitcount: u32 = 0
+    var offMin: i32 = 0x7FFFFFFF
+    var offMax: i32 = 0x7FFFFFFF
+    const qss: u32 = dp.quantStepSize[ch]
+    for (var i: usize = 0; i < dp.blocksize; i++) {
+      var sample: i32 = (dp.sampleBuffer[ch][i] >> qss) - unsignOff
+      const tMin = sample & mask
+      if (tMin < offMin) offMin = tMin
+      const tMax = unsign - tMin - 1
+      if (tMax < offMax) offMax = tMax
+      sample >>= lsbBits
+      const idx: usize = @cast<usize>(sample + cbOff)
+      bitcount += MLP_HUFFMAN_LENGTHS[codebook][idx]
+    }
+    const mn = offset - offMin
+    const mx = offset + offMax
+    return {
+      .offset = offset, .lsbBits = @cast<u8>(lsbBits),
+      .bitcount = lsbBits * @cast<u32>(dp.blocksize) + bitcount,
+      .min = mn > HUFF_OFFSET_MIN ? mn : HUFF_OFFSET_MIN,
+      .max = mx < HUFF_OFFSET_MAX ? mx : HUFF_OFFSET_MAX,
+    }
+  }
+
+  fn codebookBits(self: &Self, sIdx: usize, bIdx: usize, ch: usize, codebook: usize, offsetIn: i32, sMin: i32, sMax: i32, bo: &mut BestOffset, dirUp: bool) {
+    var prevCount: u32 = 0xFFFFFFFFu32
+    const offMin = sMin > HUFF_OFFSET_MIN ? sMin : HUFF_OFFSET_MIN
+    const offMax = sMax < HUFF_OFFSET_MAX ? sMax : HUFF_OFFSET_MAX
+    var offset = offsetIn
+    var isGreater: i32 = 0
+    while (offset <= offMax && offset >= offMin) {
+      const tmp = self.codebookBitsOffset(sIdx, bIdx, ch, codebook, sMin, sMax, offset)
+      if (tmp.bitcount < prevCount) {
+        if (tmp.bitcount < bo.bitcount) *bo = tmp
+        isGreater = 0
+      } else {
+        isGreater++
+        if (isGreater >= self.maxCodebookSearch) break
+      }
+      prevCount = tmp.bitcount
+      offset = dirUp ? tmp.max + 1 : tmp.min - 1
+    }
+  }
+
+  fn determineBits(self: &mut Self, sIdx: usize) {
+    const minCh = self.sub[sIdx].restartHeader.minChannel
+    const maxCh = self.sub[sIdx].restartHeader.maxChannel
+    for (var idx: usize = 0; idx < self.numberOfSubblocks; idx++) {
+      for (var ch = minCh; ch <= maxCh; ch++) {
+        const dp = &self.blk(sIdx, idx).decodingParams
+        const bs = dp.blocksize
+        const qss: u32 = dp.quantStepSize[ch]
+        var sMin: i32 = 0x7FFFFFFF
+        var sMax: i32 = -0x7FFFFFFF - 1
+        var avg: i32 = 0
+        for (var i: usize = 0; i < bs; i++) {
+          const sample: i32 = dp.sampleBuffer[ch][i] >> qss
+          if (sample < sMin) sMin = sample
+          if (sample > sMax) sMax = sample
+          avg += sample
+        }
+        avg /= @cast<i32>(bs)
+        const noFilters = self.blk(sIdx, idx).channelParams[ch].filterParams[FIR].order == 0
+        var offset: i32 = 0
+        if (noFilters) {
+          var mn = sMin
+          var mx = sMax
+          if (mn < HUFF_OFFSET_MIN) {
+            const c = 2 * HUFF_OFFSET_MIN - mn + 1
+            if (c > mx) mx = c
+          }
+          if (mx > HUFF_OFFSET_MAX) {
+            const c = 2 * HUFF_OFFSET_MAX - mx - 1
+            if (c < mn) mn = c
+          }
+          const b0 = numberSbits(mn)
+          const b1 = numberSbits(mx)
+          const lb: u32 = @cast<u32>(b0 > b1 ? b0 : b1)
+          const unsign: i32 = lb > 0 ? (1 << (lb - 1)) : 0
+          const off = mn + (mx - mn) / 2 + (lb > 0 ? 1 : 0)
+          const boMin = mx - unsign + 1
+          const boMax = mn + unsign
+          self.blkMut(sIdx, idx).bestOffset[ch][0] = {
+            .offset = off, .lsbBits = @cast<u8>(lb), .bitcount = lb * @cast<u32>(bs),
+            .min = boMin > HUFF_OFFSET_MIN ? boMin : HUFF_OFFSET_MIN,
+            .max = boMax < HUFF_OFFSET_MAX ? boMax : HUFF_OFFSET_MAX,
+          }
+          offset = clip(avg, HUFF_OFFSET_MIN, HUFF_OFFSET_MAX)
+        } else {
+          const mn = sMin
+          const mx = sMax
+          const b0 = numberSbits(mn)
+          const b1 = numberSbits(mx)
+          var lb = (b0 > b1 ? b0 : b1) - 1
+          if (lb != 0) lb++
+          const unsign: i32 = lb > 0 ? (1 << @cast<u32>(lb - 1)) : 0
+          self.blkMut(sIdx, idx).bestOffset[ch][0] = {
+            .offset = 0, .lsbBits = @cast<u8>(lb), .bitcount = @cast<u32>(lb) * @cast<u32>(bs),
+            .min = -unsign + 1, .max = unsign,
+          }
+        }
+        for (var i: usize = 1; i < NUM_CODEBOOKS; i++) {
+          var bo = self.codebookBitsOffset(sIdx, idx, ch, i - 1, sMin, sMax, offset)
+          if (noFilters) {
+            const offMax = bo.max
+            self.codebookBits(sIdx, idx, ch, i - 1, bo.min - 1, sMin, sMax, &mut bo, false)
+            self.codebookBits(sIdx, idx, ch, i - 1, offMax + 1, sMin, sMax, &mut bo, true)
+          }
+          self.blkMut(sIdx, idx).bestOffset[ch][i] = bo
+        }
+      }
+    }
+  }
+
+  fn setBestCodebook(self: &mut Self, sIdx: usize) {
+    const minCh = self.sub[sIdx].restartHeader.minChannel
+    const maxCh = self.sub[sIdx].restartHeader.maxChannel
+    for (var ch = minCh; ch <= maxCh; ch++) {
+      var pc: [NUM_CODEBOOKS + 1]PathCounter = {}
+      for (var index: usize = 0; index < self.numberOfSubblocks; index++) {
+        var bestBitcount: u32 = 0xFFFFFFFFu32
+        var bestCb: usize = 0
+        for (var cb: usize = 0; cb < NUM_CODEBOOKS; cb++) {
+          var prevBest: u32 = 0xFFFFFFFFu32
+          for (var lastBest: usize = 0; lastBest < 2; lastBest++) {
+            var srcPath: PathCounter = {}
+            if (lastBest != 0) {
+              srcPath = pc[NUM_CODEBOOKS]
+            } else {
+              const prevLsb = index > 0 ? self.blk(sIdx, index - 1).bestOffset[ch][cb].lsbBits : self.restartBo[cb].lsbBits
+              if (prevLsb != self.blk(sIdx, index).bestOffset[ch][cb].lsbBits) continue
+              srcPath = pc[cb]
+            }
+            const curIdx = srcPath.curIdx
+            const prevCb: usize = @cast<usize>(srcPath.path[curIdx])
+            const prevLsb2 = curIdx > 0 ? self.blk(sIdx, curIdx - 1).bestOffset[ch][prevCb].lsbBits : self.restartBo[prevCb].lsbBits
+            const curLsb2 = self.blk(sIdx, curIdx).bestOffset[ch][cb].lsbBits
+            var cost = srcPath.bitcount + self.blk(sIdx, curIdx).bestOffset[ch][cb].bitcount
+            if (prevCb != cb || prevLsb2 != curLsb2) cost += CODEBOOK_CHANGE_BITS
+            if (cost < bestBitcount) {
+              bestBitcount = cost
+              bestCb = cb
+            }
+            if (cost < prevBest) {
+              prevBest = cost
+              var dst = srcPath
+              if (dst.curIdx < MAX_HEADER_INTERVAL + 1) {
+                dst.curIdx++
+                dst.path[dst.curIdx] = @cast<u8>(cb)
+              }
+              dst.bitcount = cost
+              pc[cb] = dst
+            }
+          }
+        }
+        pc[NUM_CODEBOOKS] = pc[bestCb]
+      }
+      for (var index: usize = 0; index < self.numberOfSubblocks; index++) {
+        const bestCb: usize = @cast<usize>(pc[NUM_CODEBOOKS].path[index + 1])
+        const bo = self.blk(sIdx, index).bestOffset[ch][bestCb]
+        const qss = self.blk(sIdx, index).decodingParams.quantStepSize[ch]
+        const cp = &mut self.blkMut(sIdx, index).channelParams[ch]
+        cp.huffOffset = @cast<i16>(bo.offset)
+        cp.huffLsbs = bo.lsbBits + qss
+        cp.codebook = @cast<u8>(bestCb)
+      }
+    }
+  }
+
+  fn analyzeSampleBuffer(self: &mut Self, sIdx: usize) {
+    const fs: usize = self.params.frameSize
+    for (var i: usize = 0; i < self.numberOfFrames; i++) self.blkMut(sIdx, i + 1).decodingParams.blocksize = fs
+    self.blkMut(sIdx, 0).decodingParams.blocksize = 8
+    self.blkMut(sIdx, 1).decodingParams.blocksize = fs - 8
+    self.inputToSampleBuffer(sIdx)
+    self.determineOutputShift(sIdx)
+    self.generate2NoiseChannels(sIdx)
+    self.losslessMatrixCoeffs(sIdx)
+    self.rematrixChannels(sIdx)
+    self.determineQuantStepSize(sIdx)
+    const minCh = self.sub[sIdx].restartHeader.minChannel
+    const maxCh = self.sub[sIdx].restartHeader.maxChannel
+    for (var ch = minCh; ch <= maxCh; ch++) self.setFilter(sIdx, ch, false)
+    self.applyFilters(sIdx)
+    self.copyRestartFrameParams(sIdx)
+    self.determineBits(sIdx)
+    self.setBestCodebook(sIdx)
+  }
+
+  fn setMajorParams(self: &mut Self, sIdx: usize) {
+    const minCh = self.sub[sIdx].restartHeader.minChannel
+    const maxCh = self.sub[sIdx].restartHeader.maxChannel
+    const maxMat = self.sub[sIdx].restartHeader.maxMatrixChannel
+    const seqSz = self.blk(sIdx, self.restartIntervals - 1).seqSize
+    var maxHuff: u8 = 0
+    var maxBits: u8 = 0
+    var maxShift: i8 = 0
+    for (var idx: usize = 0; idx < seqSz; idx++) {
+      const dpCopy = self.blk(sIdx, idx).decodingParams
+      self.blkMut(sIdx, idx).majorDecodingParams = dpCopy
+      for (var ch: usize = 0; ch <= maxMat; ch++) {
+        if (dpCopy.outputShift[ch] > maxShift) maxShift = dpCopy.outputShift[ch]
+      }
+      for (var ch = minCh; ch <= maxCh; ch++) {
+        const cpCopy = self.blk(sIdx, idx).channelParams[ch]
+        if (cpCopy.huffLsbs > maxHuff) maxHuff = cpCopy.huffLsbs
+        self.blkMut(sIdx, idx).majorChannelParams[ch] = cpCopy
+      }
+    }
+    self.sub[sIdx].restartHeader.maxHuffLsbs = maxHuff
+    self.sub[sIdx].restartHeader.maxShift = maxShift
+    for (var idx: usize = 0; idx < self.numberOfFrames; idx++) {
+      const ob: u8 = @cast<u8>(self.blk(sIdx, idx).maxOutputBits)
+      if (ob > maxBits) maxBits = ob
+    }
+    self.sub[sIdx].restartHeader.maxOutputBits = maxBits
+    for (var idx: usize = 0; idx <= self.curRestartInterval; idx++) {
+      const changed = self.compareDecodingParams(sIdx, idx)
+      self.blkMut(sIdx, idx).majorParamsChanged = changed
+    }
+    self.sub[sIdx].majorFilterStateSubblock = 1
+    self.sub[sIdx].majorCurSubblockIndex = 0
+  }
+
+  fn stepFrame(self: &mut Self, env: &Env, fromOpt: Option<&AudioFrame>, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const isFlush = match fromOpt { .None => true, .Some(_) => false, }
+    const fs: u32 = self.params.frameSize
+    const firstFlush = isFlush && !self.lastFramesInit
+    if (firstFlush) {
+      self.lastFrames = @cast<i32>((self.remainingSamples + @cast<i64>(fs) - 1) / @cast<i64>(fs))
+      self.lastFramesInit = true
+    }
+    if (isFlush) {
+      if (self.lastFrames == 0) return .Ok()
+      self.lastFrames--
+    }
+    if let .Some(from) = fromOpt {
+      try self.queue.add(from)
+      self.remainingSamples += @cast<i64>(from.samples)
+    }
+
+    self.frameIndex = @cast<usize>(self.frameNum % @cast<u64>(self.curRestartInterval))
+    var bytesWritten: usize = 0
+    var p: Packet = try Packet.new(env.alloc, 87500 * (self.numChannels - 2))
+    const emit = self.frameNum >= @cast<u64>(self.curRestartInterval) || isFlush
+    if (emit) {
+      const restartFrame = self.frameIndex == 0
+      if (restartFrame) {
+        p.flags |= PACKET_KEY
+        for (var n: usize = 0; n < self.numSubstreams; n++) self.setMajorParams(n)
+      }
+      if let .Some(buf) = p.data.bytesMut() {
+        bytesWritten = self.writeAccessUnit(buf, restartFrame)
+      }
+      self.outputTiming = @cast<u16>(@cast<u32>(self.outputTiming) + fs)
+      self.inputTiming = @cast<u16>(@cast<u32>(self.inputTiming) + fs)
+    }
+
+    if let .Some(from) = fromOpt {
+      self.shortenBy = @cast<i32>(fs) - @cast<i32>(from.samples)
+      self.nextMajorFrameSize += @cast<usize>(fs)
+      self.nextMajorNumberOfFrames++
+      for (var n: usize = 0; n < self.numSubstreams; n++) self.inputData(n, from)
+    }
+
+    if ((self.frameIndex + 1) % self.minRestartInterval == 0) {
+      self.numberOfFrames = self.nextMajorNumberOfFrames
+      self.numberOfSubblocks = self.nextMajorNumberOfFrames + 1
+      const numSamples = @cast<usize>(fs) * self.numberOfFrames
+      const seqSize = self.blk(0, 0).seqSize
+      for (var n: usize = 0; n < self.numSubstreams; n++) {
+        for (var i: usize = 0; i < seqSize; i++) {
+          const nc = self.numChannels - 2
+          clearChannelParams(&mut self.blkMut(n, i).channelParams, nc)
+          defaultDecodingParams(&mut self.blkMut(n, i).decodingParams)
+        }
+      }
+      if (numSamples > 0) {
+        for (var n: usize = 0; n < self.numSubstreams; n++) self.analyzeSampleBuffer(n)
+      }
+      if (self.frameIndex == self.curRestartInterval - 1) {
+        self.majorFrameSize = self.nextMajorFrameSize
+        self.nextMajorFrameSize = 0
+        self.majorNumberOfFrames = self.nextMajorNumberOfFrames
+        self.nextMajorNumberOfFrames = 0
+      }
+    }
+
+    // Mirror FFmpeg 9.1 mlpenc.c:2240 plus encode.c:592 (which also bumps frame_num on avcodec_send_frame(NULL)).
+    if (!isFlush || self.lastFrames < @cast<i32>(self.curRestartInterval) - 1) self.frameNum++
+    if (firstFlush) self.frameNum++
+    if (bytesWritten > 0) {
+      try self.queue.take(env.alloc, fs, &mut p)
+      self.remainingSamples = self.remainingSamples > @cast<i64>(fs) ? self.remainingSamples - @cast<i64>(fs) : 0
+      p.data.shorten(bytesWritten)
+      try out.packet(p)
+    }
+    return .Ok()
+  }
+}
+
+impl Encoder for MlpEncoder {
+  fn params(self: &Self) -> &CodecParams { return &self.params }
+  fn encode(self: &mut Self, env: &Env, f: &Frame, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const from: &AudioFrame = match f {
+      .Audio(s) => s,
+      .Video(_) | .Subtitle(_) => { return .Err(.InvalidArgument) },
+    }
+    return self.stepFrame(env, .Some(from), out)
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> {
+    while (true) {
+      if (self.lastFramesInit && self.lastFrames == 0) break
+      try self.stepFrame(env, .None, out)
+    }
+    return .Ok()
+  }
+}
+
+const SAMPLE_FORMATS: [2]SampleFormat = { .S16p, .S32p }
+
+pub const MLP_ENCODER: EncoderDesc = {
+  .name = "mlp", .codec = .Mlp, .license = 0, .flags = ENCODER_DELAY | ENCODER_EXPERIMENTAL,
+  .options = OPTIONS[..], .sampleFormats = SAMPLE_FORMATS[..], .sampleRates = MLP_SAMPLE_RATES[..],
+  .layouts = MLP_CH_LAYOUTS[..], .open = open,
+}
+
+pub const TRUEHD_ENCODER: EncoderDesc = {
+  .name = "truehd", .codec = .Truehd, .license = 0, .flags = ENCODER_DELAY | ENCODER_SMALL_LAST_FRAME | ENCODER_EXPERIMENTAL,
+  .options = OPTIONS[..], .sampleFormats = SAMPLE_FORMATS[..], .sampleRates = MLP_SAMPLE_RATES[..],
+  .layouts = THD_ENC_LAYOUTS[..], .open = open,
+}
