@@ -1,0 +1,1357 @@
+/*
+ * OpenEXR (.exr) image decoder
+ * Copyright (c) 2006 Industrial Light & Magic, a division of Lucas Digital Ltd. LLC
+ * Copyright (c) 2009 Jimmy Christensen
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/exr.c (FFmpeg 9.1).
+//! OpenEXR image decoder (`exr`: RAW, RLE, ZIP1, ZIP16, PIZ, PXR24, B44, B44A, DWAA, DWAB).
+import av_bits { BigEndian, BitReader, Column, Inflate, Vlc }
+import av_core {
+  AnyDecoder, CodecParams, Decoder, DecoderDesc, DecoderOpening, Env, Error, FrameSink, noMemory, OptionDesc, Padded, Packet, PixelFormat,
+  setDefaults, setGiven, setPictureProperties, VideoFrame
+}
+import common {
+  EXR_B44, EXR_B44A, EXR_DWAA, EXR_DWAB, EXR_FLOAT, EXR_HALF, EXR_MAGIC, EXR_PIZ, EXR_PXR24, EXR_RAW, EXR_RLE, EXR_UINT, EXR_UNKN, EXR_UNKNOWN,
+  EXR_ZIP1, EXR_ZIP16, HalfTables, predictorDecode, rationalFromDouble, readLe16, readLe32, readLe64, reorderPixelsDecode, writeLe16, writeLe32,
+  ZIGZAG_DIRECT, zlibUncompress
+}
+import std.collections.vec { Vec }
+import std.math
+import std.mem.allocator { SyncAllocRef }
+import std.num { f32FromBits, f32ToBits }
+
+const USHORT_RANGE: usize = 65536
+const BITMAP_SIZE: usize = 8192
+const HUF_ENCSIZE: usize = 65537
+const SHORT_ZEROCODE_RUN: u32 = 59
+const LONG_ZEROCODE_RUN: u32 = 63
+const SHORTEST_LONG_RUN: u32 = 6
+const M_PI: f64 = 3.14159265358979323846
+const MAX_PIXELS_LIMIT: i64 = 1 << 30
+
+owned struct ExrDecOptions {
+  layer: Option<Vec<u8>>,
+  part: i32,
+}
+
+const OPTIONS: [2]OptionDesc = {
+  {
+    .name = "layer", .help = "Set the decoding layer", .kind = .Text, .usual = .Text(""), .field = "layer"
+  },
+  {
+    .name = "part", .help = "Set the decoding part", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 2147483647.0, .field = "part"
+  },
+}
+
+struct ExrChannel {
+  pixelType: u32,
+  xsub: u32,
+  ysub: u32,
+}
+
+struct HuffEntry {
+  len: u8,
+  sym: u16,
+  code: u32,
+}
+
+fn cstrLen(b: &[u8], pos: usize) -> Option<usize> {
+  var i = pos
+  while (i < b.len) {
+    if (b[i] == 0) return .Some(i - pos)
+    i++
+  }
+  return .None
+}
+
+fn asciiEq(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) return false
+  for (var i: usize = 0; i < a.len; i++) if (a[i] != b[i]) return false
+  return true
+}
+
+fn toUpper(c: u8) -> u8 { return (c >= 'a' && c <= 'z') ? c - 32 : c }
+
+fn asciiEqFold(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) return false
+  for (var i: usize = 0; i < a.len; i++) if (toUpper(a[i]) != toUpper(b[i])) return false
+  return true
+}
+
+fn asciiStartsWith(a: &[u8], prefix: &[u8]) -> bool {
+  if (a.len < prefix.len) return false
+  for (var i: usize = 0; i < prefix.len; i++) if (a[i] != prefix[i]) return false
+  return true
+}
+
+fn checkVar(bytes: &[u8], pos: &mut usize, name: &[u8], typ: &[u8], minLen: usize) -> Option<usize> {
+  const start = *pos
+  if (bytes.len - start < minLen) return .None
+  if (bytes.len - start < name.len + 1) return .None
+  if (!asciiEq(bytes[start..start + name.len], name) || bytes[start + name.len] != 0) return .None
+  const tPos = start + name.len + 1
+  if (bytes.len - tPos < typ.len + 1) return .None
+  if (!asciiEq(bytes[tPos..tPos + typ.len], typ) || bytes[tPos + typ.len] != 0) return .None
+  const sPos = tPos + typ.len + 1
+  if (bytes.len - sPos < 4) return .None
+  const vSize = @cast<usize>(readLe32(bytes, sPos))
+  *pos = sPos + 4
+  if (vSize > bytes.len - *pos) return .Some(0)
+  return .Some(vSize)
+}
+
+fn skipHeaderChunk(bytes: &[u8], pos: &mut usize) {
+  while (*pos < bytes.len) {
+    if (bytes[*pos] == 0) break
+    for (var i: usize = 0; i < 2; i++) {
+      while (*pos < bytes.len && bytes[*pos] != 0) (*pos)++
+      if (*pos < bytes.len) (*pos)++
+    }
+    if (bytes.len - *pos < 4) {
+      *pos = bytes.len
+      break
+    }
+    const sz = @cast<usize>(readLe32(bytes, *pos))
+    *pos += 4
+    if (sz > bytes.len - *pos) {
+      *pos = bytes.len
+      break
+    }
+    *pos += sz
+  }
+}
+
+fn rleDecode(dst: &mut [u8], src: &[u8]) -> Result<void, Error> {
+  var si: usize = 0
+  var di: usize = 0
+  const dLen = dst.len
+  while (si < src.len) {
+    const raw = @cast<i32>(@cast<i8>(src[si]))
+    si++
+    if (raw < 0) {
+      const cnt = @cast<usize>(-raw)
+      if (cnt > dLen - di || cnt > src.len - si) return .Err(.InvalidData)
+      for (var i: usize = 0; i < cnt; i++) dst[di + i] = src[si + i]
+      si += cnt
+      di += cnt
+    } else {
+      const cnt = @cast<usize>(raw + 1)
+      if (cnt > dLen - di || si >= src.len) return .Err(.InvalidData)
+      const val = src[si]
+      si++
+      for (var i: usize = 0; i < cnt; i++) dst[di + i] = val
+      di += cnt
+    }
+  }
+  if (di != dLen) return .Err(.InvalidData)
+  return .Ok()
+}
+
+fn reverseLut(bitmap: &[u8], lut: &mut [u16]) -> u16 {
+  var k: usize = 0
+  for (var i: usize = 0; i < USHORT_RANGE; i++) {
+    if (i == 0 || (bitmap[i >> 3] & (1u8 << @cast<u32>(i & 7))) != 0) {
+      lut[k] = @cast<u16>(i)
+      k++
+    }
+  }
+  for (var i = k; i < USHORT_RANGE; i++) lut[i] = 0
+  return @cast<u16>(k - 1)
+}
+
+fn hufCanonicalCodeTable(freq: &mut [u64]) {
+  var n: [59]u64 = {}
+  for (var i: usize = 0; i < HUF_ENCSIZE; i++) {
+    const l = @cast<usize>(freq[i])
+    if (l < 59) n[l]++
+  }
+  var c: u64 = 0
+  var i: usize = 58
+  while (i > 0) {
+    const nc = (c + n[i]) >> 1
+    n[i] = c
+    c = nc
+    i--
+  }
+  for (var j: usize = 0; j < HUF_ENCSIZE; j++) {
+    const l = @cast<usize>(freq[j])
+    if (l > 0 && l < 59) {
+      freq[j] = @cast<u64>(l) | (n[l] << 6)
+      n[l]++
+    }
+  }
+}
+
+struct WPair { a: u16, b: u16 }
+
+fn wdec14(l: u16, h: u16) -> WPair {
+  const ls = @cast<i32>(@cast<i16>(l))
+  const hs = @cast<i32>(@cast<i16>(h))
+  const ai = ls + (hs & 1) + (hs >> 1)
+  return { .a = @cast<u16>(ai & 0xFFFF), .b = @cast<u16>((ai - hs) & 0xFFFF) }
+}
+
+fn wdec16(l: u16, h: u16) -> WPair {
+  const m = @cast<i32>(l)
+  const d = @cast<i32>(h)
+  const bb = (m - (d >> 1)) & 0xFFFF
+  const aa = (d + bb - 32768) & 0xFFFF
+  return { .a = @cast<u16>(aa), .b = @cast<u16>(bb) }
+}
+
+fn wavDecode(buf: &mut [u16], base: usize, nx: usize, ox: usize, ny: usize, oy: usize, mx: u16) {
+  const w14 = mx < 16384
+  const n = nx < ny ? nx : ny
+  var p: usize = 1
+  while (p <= n) p <<= 1
+  p >>= 1
+  var p2 = p
+  p >>= 1
+  while (p >= 1) {
+    const oy1 = oy * p
+    const ox1 = ox * p
+    var py: usize = 0
+    while (py + p2 <= ny) {
+      var px: usize = 0
+      while (px + p2 <= nx) {
+        const p00 = base + py * oy + px * ox
+        const p01 = p00 + ox1
+        const p10 = p00 + oy1
+        const p11 = p10 + ox1
+        const a = w14 ? wdec14(buf[p00], buf[p10]) : wdec16(buf[p00], buf[p10])
+        const b = w14 ? wdec14(buf[p01], buf[p11]) : wdec16(buf[p01], buf[p11])
+        const c = w14 ? wdec14(a.a, b.a) : wdec16(a.a, b.a)
+        const d = w14 ? wdec14(a.b, b.b) : wdec16(a.b, b.b)
+        buf[p00] = c.a
+        buf[p01] = c.b
+        buf[p10] = d.a
+        buf[p11] = d.b
+        px += p2
+      }
+      if ((nx & p) != 0 && px < nx && py + p < ny) {
+        const p00 = base + py * oy + px * ox
+        const p10 = p00 + oy1
+        const a = w14 ? wdec14(buf[p00], buf[p10]) : wdec16(buf[p00], buf[p10])
+        buf[p00] = a.a
+        buf[p10] = a.b
+      }
+      py += p2
+    }
+    if ((ny & p) != 0 && py < ny) {
+      var px: usize = 0
+      while (px + p2 <= nx) {
+        const p00 = base + py * oy + px * ox
+        const p01 = p00 + ox1
+        const a = w14 ? wdec14(buf[p00], buf[p01]) : wdec16(buf[p00], buf[p01])
+        buf[p00] = a.a
+        buf[p01] = a.b
+        px += p2
+      }
+    }
+    p2 = p
+    p >>= 1
+  }
+}
+
+fn unpack14(b: &[u8], s: &mut [16]u16) {
+  const shift = @cast<u32>((b[2] >> 2) & 15)
+  const bias = @cast<u16>(0x20u32 << shift)
+  s[0] = (@cast<u16>(b[0]) << 8) | @cast<u16>(b[1])
+
+  s[4] = s[0] + @cast<u16>((((@cast<u32>(b[2]) << 4) | (@cast<u32>(b[3]) >> 4)) & 0x3F) << shift) - bias
+  s[8] = s[4] + @cast<u16>((((@cast<u32>(b[3]) << 2) | (@cast<u32>(b[4]) >> 6)) & 0x3F) << shift) - bias
+  s[12] = s[8] + @cast<u16>((@cast<u32>(b[4]) & 0x3F) << shift) - bias
+
+  s[1] = s[0] + @cast<u16>((@cast<u32>(b[5]) >> 2) << shift) - bias
+  s[5] = s[4] + @cast<u16>((((@cast<u32>(b[5]) << 4) | (@cast<u32>(b[6]) >> 4)) & 0x3F) << shift) - bias
+  s[9] = s[8] + @cast<u16>((((@cast<u32>(b[6]) << 2) | (@cast<u32>(b[7]) >> 6)) & 0x3F) << shift) - bias
+  s[13] = s[12] + @cast<u16>((@cast<u32>(b[7]) & 0x3F) << shift) - bias
+
+  s[2] = s[1] + @cast<u16>((@cast<u32>(b[8]) >> 2) << shift) - bias
+  s[6] = s[5] + @cast<u16>((((@cast<u32>(b[8]) << 4) | (@cast<u32>(b[9]) >> 4)) & 0x3F) << shift) - bias
+  s[10] = s[9] + @cast<u16>((((@cast<u32>(b[9]) << 2) | (@cast<u32>(b[10]) >> 6)) & 0x3F) << shift) - bias
+  s[14] = s[13] + @cast<u16>((@cast<u32>(b[10]) & 0x3F) << shift) - bias
+
+  s[3] = s[2] + @cast<u16>((@cast<u32>(b[11]) >> 2) << shift) - bias
+  s[7] = s[6] + @cast<u16>((((@cast<u32>(b[11]) << 4) | (@cast<u32>(b[12]) >> 4)) & 0x3F) << shift) - bias
+  s[11] = s[10] + @cast<u16>((((@cast<u32>(b[12]) << 2) | (@cast<u32>(b[13]) >> 6)) & 0x3F) << shift) - bias
+  s[15] = s[14] + @cast<u16>((@cast<u32>(b[13]) & 0x3F) << shift) - bias
+
+  for (var i: usize = 0; i < 16; i++) {
+    if ((s[i] & 0x8000) != 0) s[i] &= 0x7FFF
+    else s[i] = ~s[i]
+  }
+}
+
+fn unpack3(b: &[u8], s: &mut [16]u16) {
+  var v = (@cast<u16>(b[0]) << 8) | @cast<u16>(b[1])
+  if ((v & 0x8000) != 0) v &= 0x7FFF
+  else v = ~v
+  for (var i: usize = 0; i < 16; i++) s[i] = v
+}
+
+fn idct1d(blk: &mut [f32], base: usize, step: usize) {
+  const a: f32 = 0.5f32 * @cast<f32>(math.cos(M_PI / 4.0))
+  const b: f32 = 0.5f32 * @cast<f32>(math.cos(M_PI / 16.0))
+  const c: f32 = 0.5f32 * @cast<f32>(math.cos(M_PI / 8.0))
+  const d: f32 = 0.5f32 * @cast<f32>(math.cos(3.0 * M_PI / 16.0))
+  const e: f32 = 0.5f32 * @cast<f32>(math.cos(5.0 * M_PI / 16.0))
+  const f: f32 = 0.5f32 * @cast<f32>(math.cos(3.0 * M_PI / 8.0))
+  const g: f32 = 0.5f32 * @cast<f32>(math.cos(7.0 * M_PI / 16.0))
+
+  const x0 = blk[base]
+  const x1 = blk[base + step]
+  const x2 = blk[base + 2 * step]
+  const x3 = blk[base + 3 * step]
+  const x4 = blk[base + 4 * step]
+  const x5 = blk[base + 5 * step]
+  const x6 = blk[base + 6 * step]
+  const x7 = blk[base + 7 * step]
+
+  const a0 = c * x2
+  const a1 = f * x2
+  const a2 = c * x6
+  const a3 = f * x6
+  const b0 = b * x1 + d * x3 + e * x5 + g * x7
+  const b1 = d * x1 - g * x3 - b * x5 - e * x7
+  const b2 = e * x1 - b * x3 + g * x5 + d * x7
+  const b3 = g * x1 - e * x3 + d * x5 - b * x7
+  const t0 = a * (x0 + x4)
+  const t3 = a * (x0 - x4)
+  const t1 = a0 + a3
+  const t2 = a1 - a2
+  const g0 = t0 + t1
+  const g1 = t3 + t2
+  const g2 = t3 - t2
+  const g3 = t0 - t1
+
+  blk[base] = g0 + b0
+  blk[base + step] = g1 + b1
+  blk[base + 2 * step] = g2 + b2
+  blk[base + 3 * step] = g3 + b3
+  blk[base + 4 * step] = g3 - b3
+  blk[base + 5 * step] = g2 - b2
+  blk[base + 6 * step] = g1 - b1
+  blk[base + 7 * step] = g0 - b0
+}
+
+fn dctInverse(blk: &mut [f32]) {
+  for (var i: usize = 0; i < 8; i++) idct1d(blk, i, 8)
+  for (var i: usize = 0; i < 8; i++) idct1d(blk, i * 8, 1)
+}
+
+fn toLinear(x: f32) -> f32 {
+  const ax: f32 = x < 0.0f32 ? -x : x
+  const sgn: f32 = x < 0.0f32 ? -1.0f32 : (x > 0.0f32 ? 1.0f32 : 0.0f32)
+  const p22: f32 = 2.2f32
+  if (ax <= 1.0f32) return sgn * @cast<f32>(math.pow(@cast<f64>(ax), @cast<f64>(p22)))
+  const base: f32 = @cast<f32>(math.exp(@cast<f64>(p22)))
+  return sgn * @cast<f32>(math.pow(@cast<f64>(base), @cast<f64>(ax - 1.0f32)))
+}
+
+owned struct ExrDecoder {
+  alloc: SyncAllocRef,
+  params: CodecParams,
+  inflate: Inflate,
+  half: HalfTables,
+  layer: Vec<u8>,
+  selectedPart: i32,
+  maxPixels: i64,
+  compression: u32,
+  pixelType: u32,
+  channelOffsets: [4]i32,
+  w: usize,
+  h: usize,
+  sar: u32,
+  xmin: i32,
+  xmax: i32,
+  ymin: i32,
+  ymax: i32,
+  xdelta: usize,
+  ydelta: usize,
+  scanLinesPerBlock: usize,
+  tileXSize: i32,
+  tileYSize: i32,
+  isTile: bool,
+  isMultipart: bool,
+  isLuma: bool,
+  hasChannel: u32,
+  channels: Vec<ExrChannel>,
+  currentChannelOffset: usize,
+  tmp: Vec<u8>,
+  uncomp: Vec<u8>,
+  bitmap: Vec<u8>,
+  lut: Vec<u16>,
+  freq: Vec<u64>,
+  he: Vec<HuffEntry>,
+  acData: Vec<u8>,
+  dcData: Vec<u8>,
+  rleData: Vec<u8>,
+  rleRaw: Vec<u8>,
+}
+
+fn open(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  var cfg: ExrDecOptions = { .layer = .None, .part = 0 }
+  try setDefaults<ExrDecOptions>(o.alloc, &mut cfg, OPTIONS[..])
+  try setGiven<ExrDecOptions>(o.alloc, &mut cfg, OPTIONS[..], o.options)
+  var layer = Vec<u8>.new(o.alloc.asAllocRef())
+  if let .Some(l) = &cfg.layer {
+    for (var i: usize = 0; i < l.len(); i++) _ = try (layer.push(l.asSlice()[i]) |> Result.mapErr(noMemory))
+  }
+  const infl = try Inflate.new(o.alloc, true)
+  return AnyDecoder.new<ExrDecoder>(o.alloc, {
+    .alloc = o.alloc, .params = o.params.share(), .inflate = infl, .half = HalfTables.new(),
+    .layer = layer, .selectedPart = cfg.part, .maxPixels = o.settings.mostPixels > 0 ? o.settings.mostPixels : MAX_PIXELS_LIMIT,
+    .compression = EXR_UNKN, .pixelType = EXR_UNKNOWN, .channelOffsets = { -1, -1, -1, -1 },
+    .w = 0, .h = 0, .sar = 0, .xmin = -1, .xmax = -1, .ymin = -1, .ymax = -1, .xdelta = 0, .ydelta = 0,
+    .scanLinesPerBlock = 1, .tileXSize = -1, .tileYSize = -1, .isTile = false, .isMultipart = false,
+    .isLuma = false, .hasChannel = 0, .channels = Vec<ExrChannel>.new(o.alloc.asAllocRef()), .currentChannelOffset = 0,
+    .tmp = Vec<u8>.new(o.alloc.asAllocRef()), .uncomp = Vec<u8>.new(o.alloc.asAllocRef()),
+    .bitmap = Vec<u8>.new(o.alloc.asAllocRef()), .lut = Vec<u16>.new(o.alloc.asAllocRef()),
+    .freq = Vec<u64>.new(o.alloc.asAllocRef()), .he = Vec<HuffEntry>.new(o.alloc.asAllocRef()),
+    .acData = Vec<u8>.new(o.alloc.asAllocRef()), .dcData = Vec<u8>.new(o.alloc.asAllocRef()),
+    .rleData = Vec<u8>.new(o.alloc.asAllocRef()), .rleRaw = Vec<u8>.new(o.alloc.asAllocRef()),
+  })
+}
+
+impl ExrDecoder {
+  fn hufUncompress(self: &mut Self, src: &[u8], dst: &mut [u16]) -> Result<void, Error> {
+    if (src.len < 20) return .Err(.InvalidData)
+    const im = @cast<i32>(readLe32(src, 0))
+    const iM = @cast<i32>(readLe32(src, 4))
+    const nBits = readLe32(src, 12)
+    if (im < 0 || im >= @cast<i32>(HUF_ENCSIZE) || iM < 0 || iM >= @cast<i32>(HUF_ENCSIZE) || im > iM) return .Err(.InvalidData)
+    if (self.freq.len() < HUF_ENCSIZE) {
+      self.freq.clear()
+      _ = try (self.freq.pushRepeated(0u64, HUF_ENCSIZE) |> Result.mapErr(noMemory))
+    }
+    if (self.he.len() < HUF_ENCSIZE) {
+      self.he.clear()
+      _ = try (self.he.pushRepeated({ 0, 0, 0 }, HUF_ENCSIZE) |> Result.mapErr(noMemory))
+    }
+    const freq = self.freq.asMutSlice()
+    for (var i: usize = 0; i < HUF_ENCSIZE; i++) freq[i] = 0
+    const tableSlice = src[20..]
+    var tBuf = Vec<u8>.new(self.alloc.asAllocRef())
+    _ = try (tBuf.pushRepeated(0u8, tableSlice.len + 64) |> Result.mapErr(noMemory))
+    for (var i: usize = 0; i < tableSlice.len; i++) tBuf.asMutSlice()[i] = tableSlice[i]
+    const tPad = match Padded.from(tBuf.asSlice(), tableSlice.len) { .Some(p) => p, .None => { return .Err(.InvalidData) }, }
+    var gb = try BitReader<BigEndian>.new(tPad)
+    var cur = @cast<usize>(im)
+    const hi = @cast<usize>(iM)
+    while (cur <= hi) {
+      if (gb.left() < 6) return .Err(.InvalidData)
+      const l = gb.read(6)
+      freq[cur] = @cast<u64>(l)
+      if (l == LONG_ZEROCODE_RUN) {
+        if (gb.left() < 8) return .Err(.InvalidData)
+        const zerun = @cast<usize>(gb.read(8) + SHORTEST_LONG_RUN)
+        if (cur + zerun > hi + 1) return .Err(.InvalidData)
+        for (var k: usize = 0; k < zerun; k++) freq[cur + k] = 0
+        cur += zerun
+      } else if (l >= SHORT_ZEROCODE_RUN) {
+        const zerun = @cast<usize>(l - SHORT_ZEROCODE_RUN + 2)
+        if (cur + zerun > hi + 1) return .Err(.InvalidData)
+        for (var k: usize = 0; k < zerun; k++) freq[cur + k] = 0
+        cur += zerun
+      } else {
+        cur++
+      }
+    }
+    const tableBytes = @cast<usize>((gb.position() + 7) / 8)
+    if (tableBytes > tableSlice.len) return .Err(.InvalidData)
+    hufCanonicalCodeTable(freq)
+
+    const dataSlice = tableSlice[tableBytes..]
+    if (@cast<u64>(nBits) > @cast<u64>(dataSlice.len) * 8) return .Err(.InvalidData)
+    var runSym: i32 = -1
+    var j: usize = 0
+    const he = self.he.asMutSlice()
+    for (var i = @cast<usize>(im); i < hi; i++) {
+      const len = @cast<u8>(freq[i] & 63)
+      if (len > 32) return .Err(.PatchWelcome)
+      if (len > 0) {
+        he[j] = { .len = len, .sym = @cast<u16>(i), .code = @cast<u32>(freq[i] >> 6) }
+        j++
+      } else {
+        runSym = @cast<i32>(i)
+      }
+    }
+    if (im > 0) runSym = 0
+    else if (iM < 65535) runSym = 65535
+    if (runSym < 0) return .Err(.PatchWelcome)
+    const lastLen = @cast<u8>(freq[hi] & 63)
+    if (lastLen > 32) return .Err(.PatchWelcome)
+    he[j] = {
+      .len = lastLen, .sym = @cast<u16>(runSym), .code = @cast<u32>(freq[hi] >> 6)
+    }
+    j++
+
+    var lens = Vec<u8>.new(self.alloc.asAllocRef())
+    var codes = Vec<u32>.new(self.alloc.asAllocRef())
+    var syms = Vec<u16>.new(self.alloc.asAllocRef())
+    _ = try (lens.reserve(j) |> Result.mapErr(noMemory))
+    _ = try (codes.reserve(j) |> Result.mapErr(noMemory))
+    _ = try (syms.reserve(j) |> Result.mapErr(noMemory))
+    for (var i: usize = 0; i < j; i++) {
+      _ = try (lens.push(he[i].len) |> Result.mapErr(noMemory))
+      _ = try (codes.push(he[i].code) |> Result.mapErr(noMemory))
+      _ = try (syms.push(he[i].sym) |> Result.mapErr(noMemory))
+    }
+    const vlc = try Vlc.fromCodes(self.alloc, 12, Column.of<u8>(lens.asSlice()), Column.of<u32>(codes.asSlice()), Column.of<u16>(syms.asSlice()), 0)
+    var dBuf = Vec<u8>.new(self.alloc.asAllocRef())
+    _ = try (dBuf.pushRepeated(0u8, dataSlice.len + 64) |> Result.mapErr(noMemory))
+    for (var i: usize = 0; i < dataSlice.len; i++) dBuf.asMutSlice()[i] = dataSlice[i]
+    const dPad = match Padded.from(dBuf.asSlice(), dataSlice.len) { .Some(p) => p, .None => { return .Err(.InvalidData) }, }
+    var db = try BitReader<BigEndian>.new(dPad)
+    const bitLimit = @cast<usize>(nBits)
+    var oe: usize = 0
+    const no = dst.len
+    while (db.position() < bitLimit && oe < no) {
+      const sym = db.readVlc(vlc.table(), 12, 3)
+      if (sym < 0) return .Err(.InvalidData)
+      if (sym == runSym) {
+        if (db.position() + 8 > bitLimit) return .Err(.InvalidData)
+        const run = @cast<usize>(db.read(8))
+        if (oe == 0 || run > no - oe) return .Err(.InvalidData)
+        const fill = dst[oe - 1]
+        for (var k: usize = 0; k < run; k++) dst[oe + k] = fill
+        oe += run
+      } else {
+        dst[oe] = @cast<u16>(sym)
+        oe++
+      }
+    }
+    return .Ok()
+  }
+
+  fn pizUncompress(self: &mut Self, src: &[u8], xsize: usize, ysize: usize, dsize: usize) -> Result<void, Error> {
+    if (src.len < 8) return .Err(.InvalidData)
+    if (self.bitmap.len() < BITMAP_SIZE) {
+      self.bitmap.clear()
+      _ = try (self.bitmap.pushRepeated(0u8, BITMAP_SIZE) |> Result.mapErr(noMemory))
+    }
+    if (self.lut.len() < USHORT_RANGE) {
+      self.lut.clear()
+      _ = try (self.lut.pushRepeated(0u16, USHORT_RANGE) |> Result.mapErr(noMemory))
+    }
+    const minNz = @cast<usize>(readLe16(src, 0))
+    const maxNz = @cast<usize>(readLe16(src, 2))
+    if (maxNz >= BITMAP_SIZE) return .Err(.InvalidData)
+    var pos: usize = 4
+    const bm = self.bitmap.asMutSlice()
+    const zLim = minNz < BITMAP_SIZE ? minNz : BITMAP_SIZE
+    for (var i: usize = 0; i < zLim; i++) bm[i] = 0
+    if (minNz <= maxNz) {
+      const cnt = maxNz - minNz + 1
+      if (cnt > src.len - pos) return .Err(.InvalidData)
+      for (var i: usize = 0; i < cnt; i++) bm[minNz + i] = src[pos + i]
+      pos += cnt
+    }
+    for (var i = maxNz + 1; i < BITMAP_SIZE; i++) bm[i] = 0
+    if (src.len - pos < 4) return .Err(.InvalidData)
+    const maxVal = reverseLut(bm, self.lut.asMutSlice())
+    pos += 4
+    const nU16 = dsize / 2
+    var tmp16 = Vec<u16>.new(self.alloc.asAllocRef())
+    _ = try (tmp16.pushRepeated(0u16, nU16) |> Result.mapErr(noMemory))
+    try self.hufUncompress(src[pos..], tmp16.asMutSlice())
+    var ptr: usize = 0
+    const chs = self.channels.asSlice()
+    for (var i: usize = 0; i < chs.len; i++) {
+      const phs: usize = chs[i].pixelType == EXR_HALF ? 1 : 2
+      for (var j: usize = 0; j < phs; j++) wavDecode(tmp16.asMutSlice(), ptr + j, xsize, phs, ysize, xsize * phs, maxVal)
+      ptr += xsize * ysize * phs
+    }
+    const lut = self.lut.asSlice()
+    const t16 = tmp16.asMutSlice()
+    for (var i: usize = 0; i < nU16; i++) t16[i] = lut[@cast<usize>(t16[i])]
+    const out = self.uncomp.asMutSlice()
+    var outOff: usize = 0
+    for (var y: usize = 0; y < ysize; y++) {
+      var tmpOff: usize = 0
+      for (var c: usize = 0; c < chs.len; c++) {
+        const phs: usize = chs[c].pixelType == EXR_HALF ? 1 : 2
+        const inBase = tmpOff * xsize * ysize + y * xsize * phs
+        tmpOff += phs
+        for (var k: usize = 0; k < xsize * phs; k++) {
+          writeLe16(out, outOff, t16[inBase + k])
+          outOff += 2
+        }
+      }
+    }
+    return .Ok()
+  }
+
+  fn pxr24Uncompress(self: &mut Self, src: &[u8], xsize: usize, ysize: usize) -> Result<void, Error> {
+    var expected: usize = 0
+    const chs = self.channels.asSlice()
+    for (var i: usize = 0; i < chs.len; i++) {
+      const bpp: usize = chs[i].pixelType == EXR_FLOAT ? 3 : (chs[i].pixelType == EXR_HALF ? 2 : 4)
+      expected += xsize * ysize * bpp
+    }
+    if (expected > self.tmp.len()) {
+      self.tmp.clear()
+      _ = try (self.tmp.pushRepeated(0u8, expected) |> Result.mapErr(noMemory))
+    }
+    try zlibUncompress(&mut self.inflate, src, self.tmp.asMutSlice()[..expected], expected)
+    const inp = self.tmp.asSlice()
+    const out = self.uncomp.asMutSlice()
+    var inOff: usize = 0
+    var outOff: usize = 0
+    for (var y: usize = 0; y < ysize; y++) {
+      for (var c: usize = 0; c < chs.len; c++) {
+        var pixel: u32 = 0
+        const pt = chs[c].pixelType
+        if (pt == EXR_FLOAT) {
+          for (var x: usize = 0; x < xsize; x++) {
+            const diff = (@cast<u32>(inp[inOff + x]) << 24) | (@cast<u32>(inp[inOff + xsize + x]) << 16) | (@cast<u32>(inp[inOff + 2 * xsize + x]) << 8)
+            pixel += diff
+            writeLe32(out, outOff, pixel)
+            outOff += 4
+          }
+          inOff += 3 * xsize
+        } else if (pt == EXR_HALF) {
+          for (var x: usize = 0; x < xsize; x++) {
+            const diff = (@cast<u32>(inp[inOff + x]) << 8) | @cast<u32>(inp[inOff + xsize + x])
+            pixel += diff
+            writeLe16(out, outOff, @cast<u16>(pixel & 0xFFFF))
+            outOff += 2
+          }
+          inOff += 2 * xsize
+        } else if (pt == EXR_UINT) {
+          for (var x: usize = 0; x < xsize; x++) {
+            const diff = (@cast<u32>(inp[inOff + x]) << 24) | (@cast<u32>(inp[inOff + xsize + x]) << 16) | (@cast<u32>(inp[inOff + 2 * xsize + x]) << 8) | @cast<u32>(inp[inOff + 3 * xsize + x])
+            pixel += diff
+            writeLe32(out, outOff, pixel)
+            outOff += 4
+          }
+          inOff += 4 * xsize
+        } else {
+          return .Err(.InvalidData)
+        }
+      }
+    }
+    return .Ok()
+  }
+
+  fn b44Uncompress(self: &mut Self, src: &[u8], xsize: usize, ysize: usize, chLineSize: usize) -> Result<void, Error> {
+    var pos: usize = 0
+    const bw = (xsize + 3) / 4
+    const bh = (ysize + 3) / 4
+    var tmpBuf: [16]u16 = {}
+    var chOff: usize = 0
+    const chs = self.channels.asSlice()
+    const out = self.uncomp.asMutSlice()
+    for (var c: usize = 0; c < chs.len; c++) {
+      if (chs[c].pixelType == EXR_HALF) {
+        for (var iy: usize = 0; iy < bh; iy++) {
+          for (var ix: usize = 0; ix < bw; ix++) {
+            if (src.len - pos < 3) return .Err(.InvalidData)
+            if (src[pos + 2] == 0xFC) {
+              unpack3(src[pos..], &mut tmpBuf)
+              pos += 3
+            } else {
+              if (src.len - pos < 14) return .Err(.InvalidData)
+              unpack14(src[pos..], &mut tmpBuf)
+              pos += 14
+            }
+            const tlx = ix * 4
+            const tly = iy * 4
+            const yEnd = tly + 4 < ysize ? tly + 4 : ysize
+            const xEnd = tlx + 4 < xsize ? tlx + 4 : xsize
+            for (var y = tly; y < yEnd; y++) {
+              for (var x = tlx; x < xEnd; x++) {
+                const idx = chOff * xsize + y * chLineSize + 2 * x
+                writeLe16(out, idx, tmpBuf[(y - tly) * 4 + (x - tlx)])
+              }
+            }
+          }
+        }
+        chOff += 2
+      } else {
+        const need = ysize * xsize * 4
+        if (src.len - pos < need) return .Err(.InvalidData)
+        for (var y: usize = 0; y < ysize; y++) {
+          const idx = chOff * xsize + y * chLineSize
+          for (var i: usize = 0; i < xsize * 4; i++) out[idx + i] = src[pos + i]
+          pos += xsize * 4
+        }
+        chOff += 4
+      }
+    }
+    return .Ok()
+  }
+
+  fn dwaUncompress(self: &mut Self, src: &[u8], xsize: usize, ysize: usize, uncompSize: usize) -> Result<void, Error> {
+    if (src.len <= 88) return .Err(.InvalidData)
+    if (readLe64(src, 0) != 2) return .Err(.InvalidData)
+    const nbCh = self.channels.len()
+    if (nbCh < 3) return .Err(.PatchWelcome)
+    const loUsize = readLe64(src, 8)
+    const loSize = readLe64(src, 16)
+    const acSize = readLe64(src, 24)
+    const dcSize = readLe64(src, 32)
+    const rleCsize = readLe64(src, 40)
+    const rleUsize = readLe64(src, 48)
+    const rleRawSize = readLe64(src, 56)
+    const acCount = readLe64(src, 64)
+    const dcCount = readLe64(src, 72)
+    const acComp = readLe64(src, 80)
+    const compLen = @cast<u64>(src.len)
+    if (compLen < (loSize | acSize | dcSize | rleCsize) || acCount > 0x3FFFFFFF) return .Err(.InvalidData)
+    if (acSize == 0 || rleRawSize > 0x7FFFFFFF) return .Err(.InvalidData)
+    const skip = @cast<u64>(readLe16(src, 88))
+    if (skip < 2 || compLen < 88 + skip + loSize + acSize + dcSize + rleCsize) return .Err(.InvalidData)
+    var pos: usize = 88 + @cast<usize>(skip)
+    if (loSize > 0) {
+      if (loUsize > @cast<u64>(uncompSize)) return .Err(.InvalidData)
+      pos += @cast<usize>(loSize)
+    }
+    if (acCount > @cast<u64>(3 * xsize * self.scanLinesPerBlock)) return .Err(.InvalidData)
+    const acBytes = @cast<usize>(acCount) * 2
+    if (self.acData.len() < acBytes) {
+      self.acData.clear()
+      _ = try (self.acData.pushRepeated(0u8, acBytes) |> Result.mapErr(noMemory))
+    }
+    if (acComp == 0) {
+      var ac16 = Vec<u16>.new(self.alloc.asAllocRef())
+      _ = try (ac16.pushRepeated(0u16, @cast<usize>(acCount)) |> Result.mapErr(noMemory))
+      try self.hufUncompress(src[pos..pos + @cast<usize>(acSize)], ac16.asMutSlice())
+      for (var i: usize = 0; i < @cast<usize>(acCount); i++) writeLe16(self.acData.asMutSlice(), i * 2, ac16.asSlice()[i])
+    } else if (acComp == 1) {
+      try zlibUncompress(&mut self.inflate, src[pos..pos + @cast<usize>(acSize)], self.acData.asMutSlice()[..acBytes], acBytes)
+    } else {
+      return .Err(.InvalidData)
+    }
+    pos += @cast<usize>(acSize)
+
+    const dcW = (xsize + 7) >> 3
+    const dcH = (ysize + 7) >> 3
+    if (dcCount != @cast<u64>(dcW * dcH * 3)) return .Err(.InvalidData)
+    const dcBytes = @cast<usize>(dcCount) * 2
+    const dcStride = (dcBytes + 63) & ~63usize
+    if (self.dcData.len() < dcStride * 2) {
+      self.dcData.clear()
+      _ = try (self.dcData.pushRepeated(0u8, dcStride * 2) |> Result.mapErr(noMemory))
+    }
+    try zlibUncompress(&mut self.inflate, src[pos..pos + @cast<usize>(dcSize)], self.dcData.asMutSlice()[dcStride..dcStride + dcBytes], dcBytes)
+    predictorDecode(self.dcData.asMutSlice()[dcStride..dcStride + dcBytes], dcBytes)
+    var dcTmp = Vec<u8>.new(self.alloc.asAllocRef())
+    _ = try (dcTmp.pushRepeated(0u8, dcBytes) |> Result.mapErr(noMemory))
+    for (var i: usize = 0; i < dcBytes; i++) dcTmp.asMutSlice()[i] = self.dcData.asSlice()[dcStride + i]
+    reorderPixelsDecode(self.dcData.asMutSlice()[..dcBytes], dcTmp.asSlice(), dcBytes)
+    pos += @cast<usize>(dcSize)
+
+    var haveRle = false
+    if (rleRawSize > 0 && rleCsize > 0 && rleUsize > 0) {
+      if (@cast<u64>(2 * xsize * ysize) > rleRawSize) return .Err(.InvalidData)
+      const ru = @cast<usize>(rleUsize)
+      const rr = @cast<usize>(rleRawSize)
+      if (self.rleData.len() < ru) {
+        self.rleData.clear()
+        _ = try (self.rleData.pushRepeated(0u8, ru) |> Result.mapErr(noMemory))
+      }
+      if (self.rleRaw.len() < rr) {
+        self.rleRaw.clear()
+        _ = try (self.rleRaw.pushRepeated(0u8, rr) |> Result.mapErr(noMemory))
+      }
+      try zlibUncompress(&mut self.inflate, src[pos..pos + @cast<usize>(rleCsize)], self.rleData.asMutSlice()[..ru], ru)
+      try rleDecode(self.rleRaw.asMutSlice()[..rr], self.rleData.asSlice()[..ru])
+      haveRle = true
+    }
+
+    var acPos: usize = 0
+    const ac = self.acData.asSlice()
+    const dc = self.dcData.asSlice()
+    const out = self.uncomp.asMutSlice()
+    const oCh: usize = nbCh == 4 ? 1 : 0
+    var blk: [3][64]f32 = {}
+    var y: usize = 0
+    while (y < ysize) {
+      var x: usize = 0
+      while (x < xsize) {
+        const bw = xsize - x < 8 ? xsize - x : 8
+        const bh = ysize - y < 8 ? ysize - y : 8
+        for (var j: usize = 0; j < 3; j++) {
+          for (var k: usize = 0; k < 64; k++) blk[j][k] = 0.0
+          const dcIdx = ((x >> 3) + (y >> 3) * dcW + dcW * dcH * j) * 2
+          blk[j][0] = f32FromBits(self.half.halfToFloat(readLe16(dc, dcIdx)))
+          var n: usize = 1
+          while (n < 64 && acPos + 2 <= acBytes) {
+            const val = readLe16(ac, acPos)
+            acPos += 2
+            if (val == 0xFF00) {
+              n = 64
+            } else if ((val >> 8) == 0xFF) {
+              n += @cast<usize>(val & 0xFF)
+            } else {
+              blk[j][ZIGZAG_DIRECT[n]] = f32FromBits(self.half.halfToFloat(val))
+              n++
+            }
+          }
+          dctInverse(&mut blk[j])
+        }
+        for (var yy: usize = 0; yy < bh; yy++) {
+          for (var xx: usize = 0; xx < bw; xx++) {
+            const idx = xx + yy * 8
+            const cy = blk[0][idx]
+            const cu = blk[1][idx]
+            const cv = blk[2][idx]
+            const rf = toLinear(cy + 1.5747f32 * cv)
+            const gf = toLinear(cy - 0.1873f32 * cu - 0.4682f32 * cv)
+            const bf = toLinear(cy + 1.8556f32 * cu)
+            const base = (y + yy) * xsize * nbCh + x + xx
+            if (self.pixelType == EXR_HALF) {
+              writeLe16(out, (base + xsize * (oCh + 0)) * 2, self.half.floatToHalf(f32ToBits(bf)))
+              writeLe16(out, (base + xsize * (oCh + 1)) * 2, self.half.floatToHalf(f32ToBits(gf)))
+              writeLe16(out, (base + xsize * (oCh + 2)) * 2, self.half.floatToHalf(f32ToBits(rf)))
+            } else {
+              writeLe32(out, (base + xsize * (oCh + 0)) * 4, f32ToBits(bf))
+              writeLe32(out, (base + xsize * (oCh + 1)) * 4, f32ToBits(gf))
+              writeLe32(out, (base + xsize * (oCh + 2)) * 4, f32ToBits(rf))
+            }
+          }
+        }
+        x += 8
+      }
+      y += 8
+    }
+    if (nbCh >= 4 && haveRle) {
+      const rr = @cast<usize>(rleRawSize)
+      const rraw = self.rleRaw.asSlice()
+      for (var row: usize = 0; row < ysize; row++) {
+        for (var col: usize = 0; col < xsize; col++) {
+          const ha = @cast<u16>(rraw[row * xsize + col]) | (@cast<u16>(rraw[row * xsize + rr / 2 + col]) << 8)
+          const dstIdx = row * xsize * nbCh + col
+          if (self.pixelType == EXR_HALF) writeLe16(out, dstIdx * 2, ha)
+          else writeLe32(out, dstIdx * 4, self.half.halfToFloat(ha))
+        }
+      }
+    }
+    return .Ok()
+  }
+
+  fn decodeHeader(self: &mut Self, bytes: &[u8], f: &mut VideoFrame) -> Result<usize, Error> {
+    self.currentChannelOffset = 0
+    self.xmin = -1
+    self.xmax = -1
+    self.ymin = -1
+    self.ymax = -1
+    self.xdelta = 0
+    self.ydelta = 0
+    self.channelOffsets = { -1, -1, -1, -1 }
+    self.pixelType = EXR_UNKNOWN
+    self.compression = EXR_UNKN
+    self.channels.clear()
+    self.w = 0
+    self.h = 0
+    self.sar = 0
+    self.tileXSize = -1
+    self.tileYSize = -1
+    self.isTile = false
+    self.isMultipart = false
+    self.isLuma = false
+    self.hasChannel = 0
+    var currentPart: i32 = 0
+    var dupChannels: i32 = 0
+    var pos: usize = 0
+    if (bytes.len < 10) return .Err(.InvalidData)
+    if (readLe32(bytes, 0) != EXR_MAGIC) return .Err(.InvalidData)
+    const version = bytes[4]
+    if (version != 2) return .Err(.PatchWelcome)
+    const flags = @cast<u32>(bytes[5]) | (@cast<u32>(bytes[6]) << 8) | (@cast<u32>(bytes[7]) << 16)
+    if ((flags & 0x02) != 0) self.isTile = true
+    if ((flags & 0x10) != 0) self.isMultipart = true
+    if ((flags & 0x08) != 0) return .Err(.PatchWelcome)
+    pos = 8
+
+    while (pos < bytes.len) {
+      while (self.isMultipart && currentPart < self.selectedPart && pos < bytes.len) {
+        if (bytes[pos] != 0) skipHeaderChunk(bytes, &mut pos)
+        else {
+          pos++
+          if (pos < bytes.len && bytes[pos] == 0) break
+        }
+        if (pos < bytes.len) pos++
+        currentPart++
+      }
+      if (pos >= bytes.len) break
+      if (bytes[pos] == 0) {
+        if (!self.isMultipart) break
+        pos++
+        if (currentPart == self.selectedPart) {
+          while (pos < bytes.len) {
+            if (bytes[pos] != 0) skipHeaderChunk(bytes, &mut pos)
+            else {
+              pos++
+              if (pos < bytes.len && bytes[pos] == 0) break
+            }
+          }
+        }
+        if (pos < bytes.len && bytes[pos] == 0) break
+        currentPart++
+        continue
+      }
+      if let .Some(vSize) = checkVar(bytes, &mut pos, "channels", "chlist", 38) {
+        if (vSize == 0) return .Err(.InvalidData)
+        const chEnd = pos + vSize
+        var cp = pos
+        while (chEnd - cp >= 19) {
+          const nameLen = match cstrLen(bytes[..chEnd], cp) { .Some(n) => n, .None => { return .Err(.InvalidData) }, }
+          var chName = bytes[cp..cp + nameLen]
+          var layerMatch = true
+          if (self.layer.len() != 0) {
+            if (asciiStartsWith(chName, self.layer.asSlice())) {
+              chName = chName[self.layer.len()..]
+              if (chName.len > 0 && chName[0] == '.') chName = chName[1..]
+            } else {
+              layerMatch = false
+            }
+          }
+          var chIdx: i32 = -1
+          if (layerMatch) {
+            if (chName.len == 1) {
+              const up = toUpper(chName[0])
+              if (up >= 'A' && up <= 'Z') self.hasChannel |= 1u32 << @cast<u32>(up - 'A')
+            }
+            if (asciiEqFold(chName, "R") || asciiEqFold(chName, "X") || asciiEqFold(chName, "U")) chIdx = 0
+            else if (asciiEqFold(chName, "G") || asciiEqFold(chName, "V") || asciiEqFold(chName, "Y")) chIdx = 1
+            else if (asciiEqFold(chName, "B") || asciiEqFold(chName, "Z") || asciiEqFold(chName, "W")) chIdx = 2
+            else if (asciiEqFold(chName, "A")) chIdx = 3
+          }
+          cp += nameLen + 1
+          if (chEnd - cp < 16) return .Err(.InvalidData)
+          const pt = readLe32(bytes, cp)
+          if (pt >= EXR_UNKNOWN) return .Err(.PatchWelcome)
+          const xsub = readLe32(bytes, cp + 8)
+          const ysub = readLe32(bytes, cp + 12)
+          cp += 16
+          if (xsub != 1 || ysub != 1) return .Err(.PatchWelcome)
+          if (chIdx >= 0 && self.channelOffsets[@cast<usize>(chIdx)] == -1) {
+            if (self.pixelType != EXR_UNKNOWN && self.pixelType != pt) return .Err(.InvalidData)
+            self.pixelType = pt
+            self.channelOffsets[@cast<usize>(chIdx)] = @cast<i32>(self.currentChannelOffset)
+          } else if (chIdx >= 0) {
+            dupChannels++
+            if (dupChannels > 10) return .Err(.InvalidData)
+          }
+          _ = try (self.channels.push({ .pixelType = pt, .xsub = xsub, .ysub = ysub }) |> Result.mapErr(noMemory))
+          self.currentChannelOffset += pt == EXR_HALF ? 2 : 4
+        }
+        const mRGB: u32 = (1u32 << ('R' - 'A')) | (1u32 << ('G' - 'A')) | (1u32 << ('B' - 'A'))
+        const mXYZ: u32 = (1u32 << ('X' - 'A')) | (1u32 << ('Y' - 'A')) | (1u32 << ('Z' - 'A'))
+        const mYUV: u32 = (1u32 << ('Y' - 'A')) | (1u32 << ('U' - 'A')) | (1u32 << ('V' - 'A'))
+        const mY: u32 = 1u32 << ('Y' - 'A')
+        const mOthers: u32 = mRGB | (1u32 << ('U' - 'A')) | (1u32 << ('V' - 'A')) | (1u32 << ('X' - 'A')) | (1u32 << ('Z' - 'A'))
+        if ((mRGB & ~self.hasChannel) == 0 || (mXYZ & ~self.hasChannel) == 0 || (mYUV & ~self.hasChannel) == 0) {
+          self.isLuma = false
+        } else if ((mY & ~self.hasChannel) == 0 && (mOthers & self.hasChannel) == 0) {
+          self.isLuma = true
+        } else {
+          return .Err(.PatchWelcome)
+        }
+        if (!self.isLuma && (self.channelOffsets[0] < 0 || self.channelOffsets[1] < 0 || self.channelOffsets[2] < 0)) {
+          return .Err(.InvalidData)
+        }
+        pos = chEnd
+        continue
+      } else if let .Some(vSize) = checkVar(bytes, &mut pos, "dataWindow", "box2i", 31) {
+        if (vSize < 16) return .Err(.InvalidData)
+        const xmin = @cast<i32>(readLe32(bytes, pos))
+        const ymin = @cast<i32>(readLe32(bytes, pos + 4))
+        const xmax = @cast<i32>(readLe32(bytes, pos + 8))
+        const ymax = @cast<i32>(readLe32(bytes, pos + 12))
+        pos += vSize
+        if (xmin > xmax || ymin > ymax || xmax == 0x7FFFFFFF || ymax == 0x7FFFFFFF) return .Err(.InvalidData)
+        const dx = @cast<i64>(xmax) - @cast<i64>(xmin)
+        const dy = @cast<i64>(ymax) - @cast<i64>(ymin)
+        if (dx >= 0x7FFFFFFF || dy >= 0x7FFFFFFF) return .Err(.InvalidData)
+        self.xmin = xmin
+        self.xmax = xmax
+        self.ymin = ymin
+        self.ymax = ymax
+        self.xdelta = @cast<usize>(dx + 1)
+        self.ydelta = @cast<usize>(dy + 1)
+        continue
+      } else if let .Some(vSize) = checkVar(bytes, &mut pos, "displayWindow", "box2i", 34) {
+        if (vSize < 16) return .Err(.InvalidData)
+        const sx = @cast<i32>(readLe32(bytes, pos))
+        const sy = @cast<i32>(readLe32(bytes, pos + 4))
+        const dx = @cast<i32>(readLe32(bytes, pos + 8))
+        const dy = @cast<i32>(readLe32(bytes, pos + 12))
+        pos += vSize
+        const ww = @cast<i64>(dx) - @cast<i64>(sx) + 1
+        const hh = @cast<i64>(dy) - @cast<i64>(sy) + 1
+        if (ww <= 0 || hh <= 0 || ww > 0x7FFFFFFF || hh > 0x7FFFFFFF) return .Err(.InvalidData)
+        self.w = @cast<usize>(ww)
+        self.h = @cast<usize>(hh)
+        continue
+      } else if let .Some(vSize) = checkVar(bytes, &mut pos, "lineOrder", "lineOrder", 25) {
+        if (vSize < 1) return .Err(.InvalidData)
+        if (bytes[pos] > 2) return .Err(.InvalidData)
+        pos += vSize
+        continue
+      } else if let .Some(vSize) = checkVar(bytes, &mut pos, "pixelAspectRatio", "float", 31) {
+        if (vSize < 4) return .Err(.InvalidData)
+        self.sar = readLe32(bytes, pos)
+        pos += vSize
+        continue
+      } else if let .Some(vSize) = checkVar(bytes, &mut pos, "compression", "compression", 29) {
+        if (vSize < 1) return .Err(.InvalidData)
+        if (self.compression == EXR_UNKN) self.compression = @cast<u32>(bytes[pos])
+        pos += vSize
+        continue
+      } else if let .Some(vSize) = checkVar(bytes, &mut pos, "tiles", "tiledesc", 22) {
+        if (vSize < 9) return .Err(.InvalidData)
+        self.tileXSize = @cast<i32>(readLe32(bytes, pos))
+        self.tileYSize = @cast<i32>(readLe32(bytes, pos + 4))
+        const tl = bytes[pos + 8]
+        if ((tl & 0x0F) >= 3 || (tl >> 4) >= 2) return .Err(.PatchWelcome)
+        pos += vSize
+        continue
+      } else if let .Some(vSize) = checkVar(bytes, &mut pos, "writer", "string", 1) {
+        const keep = vSize < 255 ? vSize : 255
+        try f.metadata.set(self.alloc, "writer", bytes[pos..pos + keep], 0)
+        pos += vSize
+        continue
+      } else if let .Some(vSize) = checkVar(bytes, &mut pos, "framesPerSecond", "rational", 33) {
+        if (vSize < 8) return .Err(.InvalidData)
+        const num = @cast<i32>(readLe32(bytes, pos))
+        const den = @cast<i32>(readLe32(bytes, pos + 4))
+        self.params.frameRate = .Some({ num, den })
+        pos += vSize
+        continue
+      } else if let .Some(vSize) = checkVar(bytes, &mut pos, "chunkCount", "int", 23) {
+        pos += vSize
+        continue
+      } else if let .Some(vSize) = checkVar(bytes, &mut pos, "type", "string", 16) {
+        const v = bytes[pos..pos + vSize]
+        if (!asciiEq(v, "scanlineimage") && !asciiEq(v, "tiledimage")) return .Err(.PatchWelcome)
+        pos += vSize
+        continue
+      } else if let .Some(vSize) = checkVar(bytes, &mut pos, "preview", "preview", 16) {
+        if (vSize < 8) return .Err(.InvalidData)
+        const pw = @cast<u64>(readLe32(bytes, pos))
+        const ph = @cast<u64>(readLe32(bytes, pos + 4))
+        if (pw * ph > (@cast<u64>(bytes.len - pos - 8)) / 4) return .Err(.InvalidData)
+        pos += vSize
+        continue
+      }
+      if (bytes.len - pos <= 9) return .Err(.InvalidData)
+      const nLen = match cstrLen(bytes, pos) { .Some(n) => n, .None => { return .Err(.InvalidData) }, }
+      const name = bytes[pos..pos + nLen]
+      pos += nLen + 1
+      const tLen = match cstrLen(bytes, pos) { .Some(n) => n, .None => { return .Err(.InvalidData) }, }
+      const typ = bytes[pos..pos + tLen]
+      pos += tLen + 1
+      if (bytes.len - pos < 4) return .Err(.InvalidData)
+      const sz = @cast<usize>(readLe32(bytes, pos))
+      pos += 4
+      if (sz > bytes.len - pos) return .Err(.InvalidData)
+      if (asciiEq(typ, "string") && name.len > 0) {
+        const keep = sz < 8191 ? sz : 8191
+        try f.metadata.set(self.alloc, name, bytes[pos..pos + keep], 0)
+      }
+      pos += sz
+    }
+    if (self.compression == EXR_UNKN) return .Err(.InvalidData)
+    if (self.isTile && (self.tileXSize < 1 || self.tileYSize < 1)) return .Err(.InvalidData)
+    if (pos >= bytes.len) return .Err(.InvalidData)
+    return .Ok(pos + 1)
+  }
+
+  fn decodeBlock(self: &mut Self, bytes: &[u8], lineOffset: u64, f: &mut VideoFrame) -> Result<void, Error> {
+    var srcOff: usize = 0
+    var dataSize: usize = 0
+    var line: i32 = 0
+    var col: i32 = 0
+    var xsize: usize = 0
+    var ysize: usize = 0
+    const bLen = @cast<u64>(bytes.len)
+    if (self.isTile) {
+      if (bytes.len < 20 || lineOffset > bLen - 20) return .Err(.InvalidData)
+      var hOff = @cast<usize>(lineOffset)
+      if (self.isMultipart) {
+        if (bytes.len - hOff < 24) return .Err(.InvalidData)
+        hOff += 4
+      }
+      const tx = @cast<u64>(readLe32(bytes, hOff))
+      const ty = @cast<u64>(readLe32(bytes, hOff + 4))
+      const tlx = readLe32(bytes, hOff + 8)
+      const tly = readLe32(bytes, hOff + 12)
+      dataSize = @cast<usize>(readLe32(bytes, hOff + 16))
+      srcOff = hOff + 20
+      if (dataSize == 0 || dataSize > bytes.len - srcOff) return .Err(.InvalidData)
+      if (tlx != 0 || tly != 0) return .Err(.PatchWelcome)
+      const txSz = @cast<u64>(self.tileXSize)
+      const tySz = @cast<u64>(self.tileYSize)
+      if (tx != 0 && txSz + @cast<u64>(self.xmin > 0 ? self.xmin : 0) >= 0x7FFFFFFF / tx) return .Err(.InvalidData)
+      if (ty != 0 && tySz + @cast<u64>(self.ymin > 0 ? self.ymin : 0) >= 0x7FFFFFFF / ty) return .Err(.InvalidData)
+      line = self.ymin + @cast<i32>(tySz * ty)
+      col = @cast<i32>(txSz * tx)
+      if (line < self.ymin || line > self.ymax || @cast<i64>(self.xmin) + @cast<i64>(col) < @cast<i64>(self.xmin) || @cast<i64>(self.xmin) + @cast<i64>(col) > @cast<i64>(self.xmax)) return .Err(.InvalidData)
+      const remY = self.ydelta - @cast<usize>(ty * tySz)
+      const remX = self.xdelta - @cast<usize>(tx * txSz)
+      ysize = @cast<usize>(self.tileYSize) < remY ? @cast<usize>(self.tileYSize) : remY
+      xsize = @cast<usize>(self.tileXSize) < remX ? @cast<usize>(self.tileXSize) : remX
+    } else {
+      if (bytes.len < 8 || lineOffset > bLen - 8) return .Err(.InvalidData)
+      var hOff = @cast<usize>(lineOffset)
+      if (self.isMultipart) {
+        if (bytes.len - hOff < 12) return .Err(.InvalidData)
+        hOff += 4
+      }
+      line = @cast<i32>(readLe32(bytes, hOff))
+      if (line < self.ymin || line > self.ymax) return .Err(.InvalidData)
+      dataSize = @cast<usize>(readLe32(bytes, hOff + 4))
+      srcOff = hOff + 8
+      if (dataSize == 0 || dataSize > bytes.len - srcOff) return .Err(.InvalidData)
+      const remY = @cast<usize>(@cast<i64>(self.ymax) - @cast<i64>(line) + 1)
+      ysize = self.scanLinesPerBlock < remY ? self.scanLinesPerBlock : remY
+      xsize = self.xdelta
+    }
+    if (@cast<u64>(xsize) * @cast<u64>(self.currentChannelOffset) > 0x7FFFFFFF) return .Err(.InvalidData)
+    if (@cast<i64>(xsize) * @cast<i64>(ysize) > self.maxPixels) return .Err(.InvalidData)
+    const chLineSize = xsize * self.currentChannelOffset
+    const uncompSize = chLineSize * ysize
+    if (self.maxPixels > 0 && @cast<i64>(uncompSize) > self.maxPixels * 16) return .Err(.InvalidData)
+    if (!self.isTile) {
+      if (self.compression == EXR_RAW && dataSize != uncompSize) return .Err(.InvalidData)
+      if (self.compression != EXR_RAW && dataSize > uncompSize) return .Err(.InvalidData)
+    }
+
+    const wI = @cast<i32>(self.w)
+    const hI = @cast<i32>(self.h)
+    const x0 = @cast<i64>(self.xmin) + @cast<i64>(col)
+    const x1 = x0 + @cast<i64>(xsize)
+    const winXmin = @cast<usize>(x0 < 0 ? 0 : (x0 > @cast<i64>(wI) ? @cast<i64>(wI) : x0))
+    const winXmax = @cast<usize>(x1 < 0 ? 0 : (x1 > @cast<i64>(wI) ? @cast<i64>(wI) : x1))
+    const winYmin = @cast<usize>(line < 0 ? 0 : (line > hI ? hI : line))
+    const y1 = @cast<i64>(line) + @cast<i64>(ysize)
+    const winYmax = @cast<usize>(y1 < 0 ? 0 : (y1 > @cast<i64>(hI) ? @cast<i64>(hI) : y1))
+    if (winXmax <= winXmin || winYmax <= winYmin) return .Ok()
+    const outW = winXmax - winXmin
+    const outH = winYmax - winYmin
+
+    var useUncomp = false
+    if (dataSize < uncompSize) {
+      if (self.tmp.len() < uncompSize) {
+        self.tmp.clear()
+        _ = try (self.tmp.pushRepeated(0u8, uncompSize) |> Result.mapErr(noMemory))
+      }
+      if (self.uncomp.len() < uncompSize + 64) {
+        self.uncomp.clear()
+        _ = try (self.uncomp.pushRepeated(0u8, uncompSize + 64) |> Result.mapErr(noMemory))
+      }
+      const cSrc = bytes[srcOff..srcOff + dataSize]
+      if (self.compression == EXR_ZIP1 || self.compression == EXR_ZIP16) {
+        try zlibUncompress(&mut self.inflate, cSrc, self.tmp.asMutSlice()[..uncompSize], uncompSize)
+        predictorDecode(self.tmp.asMutSlice(), uncompSize)
+        reorderPixelsDecode(self.uncomp.asMutSlice(), self.tmp.asSlice(), uncompSize)
+      } else if (self.compression == EXR_RLE) {
+        try rleDecode(self.tmp.asMutSlice()[..uncompSize], cSrc)
+        predictorDecode(self.tmp.asMutSlice(), uncompSize)
+        reorderPixelsDecode(self.uncomp.asMutSlice(), self.tmp.asSlice(), uncompSize)
+      } else if (self.compression == EXR_PIZ) {
+        try self.pizUncompress(cSrc, xsize, ysize, uncompSize)
+      } else if (self.compression == EXR_PXR24) {
+        try self.pxr24Uncompress(cSrc, xsize, ysize)
+      } else if (self.compression == EXR_B44 || self.compression == EXR_B44A) {
+        try self.b44Uncompress(cSrc, xsize, ysize, chLineSize)
+      } else if (self.compression == EXR_DWAA || self.compression == EXR_DWAB) {
+        try self.dwaUncompress(cSrc, xsize, ysize, uncompSize)
+      } else {
+        return .Err(.PatchWelcome)
+      }
+      useUncomp = true
+    }
+    const blkBytes = useUncomp ? self.uncomp.asSlice()[..uncompSize] : bytes[srcOff..srcOff + uncompSize]
+    const bpp: usize = self.pixelType == EXR_HALF ? 2 : 4
+    const dataXoff = (x0 < 0 ? @cast<usize>(-x0) : 0) * bpp
+    const dataYoff = line < 0 ? @cast<usize>(-line) : 0
+    const dwOff = dataYoff * chLineSize + dataXoff
+    const hasAlpha = self.channelOffsets[3] >= 0
+    const dstXstart = col == 0 ? 0 : winXmin
+    const winXoff = (col == 0 && self.xmin > 0) ? @cast<usize>(self.xmin) : 0
+    const padRightStart = winXoff + outW
+    const padRight = (col + @cast<i32>(xsize) == @cast<i32>(self.xdelta) && self.xmax + 1 < wI) ? @cast<usize>(wI - (self.xmax + 1)) : 0
+
+    if (self.pixelType == EXR_HALF || self.pixelType == EXR_FLOAT) {
+      const nComp: usize = self.isLuma ? (hasAlpha ? 2 : 1) : (hasAlpha ? 4 : 3)
+      // EXR planar float order: G, B, R, A (GBRP/GBRAP), or Y, A (GRAY/YA).
+      var chIdxMap: [4]usize = { 1, 2, 0, 3 }
+      if (self.isLuma) chIdxMap = { 1, 3, 0, 0 }
+      for (var c: usize = 0; c < nComp; c++) {
+        const chOff = @cast<usize>(self.channelOffsets[chIdxMap[c]]) * xsize + dwOff
+        const isPackedYa = self.isLuma && hasAlpha
+        const planeIdx = isPackedYa ? 0 : c
+        const step = isPackedYa ? bpp * 2 : bpp
+        const cOffBytes = isPackedYa ? c * bpp : 0
+        var pl = match f.planeMut<u8>(planeIdx) { .Some(p) => p, .None => { return .Err(.InvalidData) }, }
+        for (var i: usize = 0; i < outH; i++) {
+          const dstRow = pl.row(winYmin + i)
+          if (!isPackedYa || c == 0) {
+            for (var px: usize = 0; px < winXoff * step; px++) dstRow[dstXstart * step + px] = 0
+          }
+          const sBase = chOff + i * chLineSize
+          for (var x: usize = 0; x < outW; x++) {
+            const dx = (dstXstart + winXoff + x) * step + cOffBytes
+            for (var k: usize = 0; k < bpp; k++) dstRow[dx + k] = blkBytes[sBase + x * bpp + k]
+          }
+          if (!isPackedYa || c == 0) {
+            for (var px: usize = 0; px < padRight * step; px++) dstRow[(dstXstart + padRightStart) * step + px] = 0
+          }
+        }
+      }
+    } else {
+      const nComp: usize = self.isLuma ? (hasAlpha ? 2 : 1) : (hasAlpha ? 4 : 3)
+      var chIdxMap: [4]usize = { 0, 1, 2, 3 }
+      if (self.isLuma) chIdxMap = { 1, 3, 0, 0 }
+      const step = nComp * 2
+      var pl = match f.planeMut<u8>(0) { .Some(p) => p, .None => { return .Err(.InvalidData) }, }
+      for (var i: usize = 0; i < outH; i++) {
+        const dstRow = pl.row(winYmin + i)
+        for (var px: usize = 0; px < winXoff * step; px++) dstRow[dstXstart * step + px] = 0
+        for (var x: usize = 0; x < outW; x++) {
+          for (var c: usize = 0; c < nComp; c++) {
+            const chOff = @cast<usize>(self.channelOffsets[chIdxMap[c]]) * xsize + dwOff + i * chLineSize + x * 4
+            const hi16 = @cast<u16>(readLe32(blkBytes, chOff) >> 16)
+            writeLe16(dstRow, (dstXstart + winXoff + x) * step + c * 2, hi16)
+          }
+        }
+        for (var px: usize = 0; px < padRight * step; px++) dstRow[(dstXstart + padRightStart) * step + px] = 0
+      }
+    }
+    return .Ok()
+  }
+}
+
+impl Decoder for ExrDecoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const bytes = data.bytes()
+    var tmpFrame = try VideoFrame.new(env.alloc, .Gray16le, 1, 1)
+    const tablePos = try self.decodeHeader(bytes, &mut tmpFrame)
+    if (self.compression == EXR_DWAA || self.compression == EXR_DWAB) {
+      const chs = self.channels.asSlice()
+      for (var i: usize = 0; i < chs.len; i++) {
+        if (chs[i].pixelType != self.pixelType) return .Err(.PatchWelcome)
+      }
+    }
+    const hasAlpha = self.channelOffsets[3] >= 0
+    var pixFmt: PixelFormat = .Gbrpf32le
+    if (self.pixelType == EXR_HALF) {
+      pixFmt = self.isLuma ? (hasAlpha ? .Yaf16le : .Grayf16le) : (hasAlpha ? .Gbrapf16le : .Gbrpf16le)
+    } else if (self.pixelType == EXR_FLOAT) {
+      pixFmt = self.isLuma ? (hasAlpha ? .Yaf32le : .Grayf32le) : (hasAlpha ? .Gbrapf32le : .Gbrpf32le)
+    } else if (self.pixelType == EXR_UINT) {
+      pixFmt = self.isLuma ? (hasAlpha ? .Ya16le : .Gray16le) : (hasAlpha ? .Rgba64le : .Rgb48le)
+    } else {
+      return .Err(.InvalidData)
+    }
+    if (self.compression == EXR_RAW || self.compression == EXR_RLE || self.compression == EXR_ZIP1) {
+      self.scanLinesPerBlock = 1
+    } else if (self.compression == EXR_PXR24 || self.compression == EXR_ZIP16) {
+      self.scanLinesPerBlock = 16
+    } else if (self.compression == EXR_PIZ || self.compression == EXR_B44 || self.compression == EXR_B44A || self.compression == EXR_DWAA) {
+      self.scanLinesPerBlock = 32
+    } else if (self.compression == EXR_DWAB) {
+      self.scanLinesPerBlock = 256
+    } else {
+      return .Err(.PatchWelcome)
+    }
+    if (self.xmin > self.xmax || self.ymin > self.ymax || self.xdelta == 0 || self.ydelta == 0 || self.w == 0 || self.h == 0) {
+      return .Err(.InvalidData)
+    }
+    if (@cast<i64>(self.w) * @cast<i64>(self.h) > self.maxPixels) return .Err(.InvalidData)
+    self.params.pixelFormat = pixFmt
+    self.params.width = @cast<u32>(self.w)
+    self.params.height = @cast<u32>(self.h)
+    self.params.color.transfer = .Linear
+    if (hasAlpha) self.params.color.alpha = .Premultiplied
+    const sarF = @cast<f64>(f32FromBits(self.sar))
+    self.params.sampleAspect = .Some(rationalFromDouble(sarF, 255))
+
+    var nbBlocks: usize = 0
+    if (self.isTile) {
+      const tx = @cast<usize>(self.tileXSize)
+      const ty = @cast<usize>(self.tileYSize)
+      nbBlocks = ((self.xdelta + tx - 1) / tx) * ((self.ydelta + ty - 1) / ty)
+    } else {
+      nbBlocks = (self.ydelta + self.scanLinesPerBlock - 1) / self.scanLinesPerBlock
+    }
+    if ((bytes.len - tablePos) / 8 < nbBlocks) return .Err(.InvalidData)
+
+    var offsets = Vec<u64>.new(env.alloc.asAllocRef())
+    _ = try (offsets.reserve(nbBlocks) |> Result.mapErr(noMemory))
+    if (!self.isTile && readLe64(bytes, tablePos) == 0) {
+      var nextOff = @cast<u64>(tablePos + nbBlocks * 8)
+      for (var y: usize = 0; y < nbBlocks; y++) {
+        if (nextOff + 8 > @cast<u64>(bytes.len)) return .Err(.InvalidData)
+        _ = try (offsets.push(nextOff) |> Result.mapErr(noMemory))
+        const sz = @cast<u64>(readLe32(bytes, @cast<usize>(nextOff) + 4))
+        nextOff += sz + 8
+      }
+    } else {
+      for (var i: usize = 0; i < nbBlocks; i++) _ = try (offsets.push(readLe64(bytes, tablePos + i * 8)) |> Result.mapErr(noMemory))
+    }
+
+    var pic = try VideoFrame.new(env.alloc, pixFmt, @cast<u32>(self.w), @cast<u32>(self.h))
+    try setPictureProperties(&mut pic, env.alloc, &self.params, .Some(packet))
+    pic.metadata = tmpFrame.metadata.share()
+    pic.kind = .I
+    pic.isKey = true
+
+    const topZero: usize = self.ymin > 0 ? (@cast<usize>(self.ymin) < self.h ? @cast<usize>(self.ymin) : self.h) : 0
+    if (topZero > 0) {
+      const pCnt: usize = (self.pixelType == EXR_UINT || (self.isLuma && hasAlpha)) ? 1 : (self.isLuma ? 1 : (hasAlpha ? 4 : 3))
+      for (var p: usize = 0; p < pCnt; p++) {
+        var pl = match pic.planeMut<u8>(p) { .Some(v) => v, .None => { break }, }
+        for (var y: usize = 0; y < topZero; y++) {
+          const row = pl.row(y)
+          for (var x: usize = 0; x < row.len; x++) row[x] = 0
+        }
+      }
+    }
+    for (var i: usize = 0; i < nbBlocks; i++) try self.decodeBlock(bytes, offsets.asSlice()[i], &mut pic)
+    const botStart: usize = self.ymax + 1 > 0 ? @cast<usize>(self.ymax + 1) : 0
+    if (botStart < self.h) {
+      const pCnt: usize = (self.pixelType == EXR_UINT || (self.isLuma && hasAlpha)) ? 1 : (self.isLuma ? 1 : (hasAlpha ? 4 : 3))
+      for (var p: usize = 0; p < pCnt; p++) {
+        var pl = match pic.planeMut<u8>(p) { .Some(v) => v, .None => { break }, }
+        for (var y = botStart; y < self.h; y++) {
+          const row = pl.row(y)
+          for (var x: usize = 0; x < row.len; x++) row[x] = 0
+        }
+      }
+    }
+    try out.frame(.Video(pic))
+    return .Ok(bytes.len)
+  }
+
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn flush(self: &mut Self) {}
+}
+
+pub const EXR_DECODER: DecoderDesc = {
+  .name = "exr", .codec = .Exr, .license = 0, .flags = 0, .options = OPTIONS[..], .filters = "", .open = open,
+}
