@@ -1,0 +1,492 @@
+/*
+ * HEVC video decoder
+ *
+ * Copyright (C) 2012 - 2013 Guillaume Martres
+ * Copyright (C) 2013 Seppo Tomperi
+ * Copyright (C) 2013 Wassim Hamidouche
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/hevc/filter.c (FFmpeg 9.1).
+//! The quantizer of coding units, how strong edges are filtered, and the deblocking filter and SAO of tree blocks as soon as what they read is there.
+import av_core { ALL_ROWS, PictureWriter, Waiter }
+import av_dsp { copyRow, rowAt, rowAtMut }
+import context {
+  Cells, Frame, FROM_BOTH, LEFT_SLICE, LEFT_TILE, Motion, mvX, mvY, PREDICTED_INTRA, RefList, Sao, SAO_APPLIED, SAO_BAND, SAO_EDGE, samplesOf, Slice, UPPER_SLICE,
+  UPPER_TILE, Worker
+}
+import dsp_tables { BETA, TC }
+import loop_filters { EDGE_ACROSS, LoopFilters, Sides }
+
+/// `DEFAULT_INTRA_TC_OFFSET`.
+const INTRA_OFFSET: i32 = 2
+const CHROMA_QP: [14]i32 = { 29, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36, 37, 37 }
+
+pub fn _clip(v: i32, low: i32, high: i32) -> i32 { return v < low ? low : v > high ? high : v }
+
+/// `ff_hevc_set_qPy`: the quantizer of the coding unit at `x`, `y`.
+pub fn updateQp(f: &Frame, s: &Slice, w: &mut Worker, x: u32, y: u32) {
+  const q = f.sequence
+  const ctbMask = (1u32 << q.log2Ctb) - 1
+  const groupMask = (1u32 << (q.log2Ctb - f.set.qpDeltaDepth)) - 1
+  const groupX = x & ~groupMask
+  const groupY = y & ~groupMask
+  const at = (groupY >> q.log2MinCb) * q.minCbWidth + (groupX >> q.log2MinCb)
+  var before = w.predictedQp
+  if (w.isFirstQpGroup || (groupX | groupY) == 0) {
+    w.isFirstQpGroup = !w.isQpDeltaCoded
+    before = s.qp
+  }
+  const left = (groupX & ctbMask) != 0 ? @cast<i32>(f.qp.get(at - 1)) : before
+  const up = (groupY & ctbMask) != 0 ? @cast<i32>(f.qp.get(at - q.minCbWidth)) : before
+  const qp = left + up + 1 >> 1
+  const offset = q.qpOffset
+  w.qp = w.qpDelta == 0 ? qp : @cast<i32>(@cast<u32>(qp + w.qpDelta + 52 + 2 * offset) % @cast<u32>(52 + offset)) - offset
+}
+
+[[gnu::always_inline]]
+fn isFar(a: u32, b: u32) -> bool {
+  const x = mvX(a) - mvX(b)
+  const y = mvY(a) - mvY(b)
+  return x >= 4 || x <= -4 || y >= 4 || y <= -4
+}
+
+/// `boundary_strength`: 1 when two blocks that are not intra have different motion. `own` are the lists of `c` and `other` those of `n`.
+fn strengthOf(c: &Motion, n: &Motion, own: &[2]RefList, other: &[2]RefList) -> u8 {
+  if (c.flags == FROM_BOTH && n.flags == FROM_BOTH) {
+    const c0 = own[0].poc[c.refs[0] & 15]
+    const c1 = own[1].poc[c.refs[1] & 15]
+    const n0 = other[0].poc[n.refs[0] & 15]
+    const n1 = other[1].poc[n.refs[1] & 15]
+    const isStraight = isFar(n.mv[0], c.mv[0]) || isFar(n.mv[1], c.mv[1])
+    const isCrossed = isFar(n.mv[1], c.mv[0]) || isFar(n.mv[0], c.mv[1])
+    if (c0 == n0 && c0 == c1 && n0 == n1) return isStraight && isCrossed ? 1u8 : 0u8
+    if (n0 == c0 && n1 == c1) return isStraight ? 1u8 : 0u8
+    if (n1 == c0 && n0 == c1) return isCrossed ? 1u8 : 0u8
+    return 1
+  }
+  if (c.flags == FROM_BOTH || n.flags == FROM_BOTH) return 1
+  const i: usize = (c.flags & 1) != 0 ? 0 : 1
+  const k: usize = (n.flags & 1) != 0 ? 0 : 1
+  if (own[i].poc[c.refs[i] & 15] != other[k].poc[n.refs[k] & 15]) return 1
+  return isFar(c.mv[i], n.mv[k]) ? 1u8 : 0u8
+}
+
+/// `ff_hevc_get_ref_list`: the lists of the slice with the luma sample `x`, `y`.
+fn listsAt(f: &Frame, x: u32, y: u32) -> &'static [2]RefList {
+  const q = f.sequence
+  return &f.own.lists.all()[f.own.slices.get((y >> q.log2Ctb) * q.ctbWidth + (x >> q.log2Ctb))]
+}
+
+/// The strength of `n` pieces of 4 samples of the edge between the block at `x`, `y` and the one above, or to the left with `isDown`.
+fn edgeStrength(f: &Frame, x: u32, y: u32, n: u32, isDown: bool, own: &[2]RefList, other: &[2]RefList) {
+  const q = f.sequence
+  const motion = f.own.motion.all()
+  const coded = f.coded.all()
+  const to = isDown ? f.downBs.all() : f.acrossBs.all()
+  const at = (y >> 2) * f.bsWidth + (x >> 2)
+  const pu = q.log2MinPu
+  const tb = q.log2MinTb
+  for (var i: u32 = 0; i < n; i++) {
+    const ownX = isDown ? x : x + 4 * i
+    const ownY = isDown ? y + 4 * i : y
+    const otherX = isDown ? x - 1 : ownX
+    const otherY = isDown ? ownY : y - 1
+    const c = &motion[(ownY >> pu) * q.minPuWidth + (ownX >> pu)]
+    const o = &motion[(otherY >> pu) * q.minPuWidth + (otherX >> pu)]
+    var strength: u8 = 2
+    if (c.flags != PREDICTED_INTRA && o.flags != PREDICTED_INTRA) {
+      if ((coded[(ownY >> tb) * q.minTbWidth + (ownX >> tb)] | coded[(otherY >> tb) * q.minTbWidth + (otherX >> tb)]) != 0) strength = 1
+      else strength = strengthOf(c, o, own, other)
+    }
+    to[at + i * (isDown ? f.bsWidth : 1u32)] = strength
+  }
+}
+
+/// `ff_hevc_deblocking_boundary_strengths`: for the edges of a transform block, and of the prediction blocks in it.
+pub fn findStrengths(f: &Frame, s: &Slice, w: &Worker, x: u32, y: u32, log2Size: u32) {
+  const q = f.sequence
+  const size = 1u32 << log2Size
+  const mask = (1u32 << q.log2Ctb) - 1
+  const own = &f.own.lists.all()[s.lists]
+  const leavesTiles = !f.set.filtersTiles || w.isTile
+  if (y > 0 && (y & 7) == 0) {
+    const isLeft = (y & mask) == 0 && (!s.filtersSlices && (w.boundaries & UPPER_SLICE) != 0 || leavesTiles && (w.boundaries & UPPER_TILE) != 0)
+    if (!isLeft) edgeStrength(f, x, y, size >> 2, false, own, (w.boundaries & UPPER_SLICE) != 0 ? listsAt(f, x, y - 1) : own)
+  }
+  if (x > 0 && (x & 7) == 0) {
+    const isLeft = (x & mask) == 0 && (!s.filtersSlices && (w.boundaries & LEFT_SLICE) != 0 || leavesTiles && (w.boundaries & LEFT_TILE) != 0)
+    if (!isLeft) edgeStrength(f, x, y, size >> 2, true, own, (w.boundaries & LEFT_SLICE) != 0 ? listsAt(f, x - 1, y) : own)
+  }
+  const pu = q.log2MinPu
+  const motion = f.own.motion.all()
+  if (log2Size <= pu || motion[(y >> pu) * q.minPuWidth + (x >> pu)].flags == PREDICTED_INTRA) return
+  const across = f.acrossBs.all()
+  const down = f.downBs.all()
+  for (var j: u32 = 8; j < size; j += 8) {
+    const to = (y + j >> 2) * f.bsWidth
+    for (var i: u32 = 0; i < size; i += 4) {
+      const column = x + i >> pu
+      const c = &motion[(y + j >> pu) * q.minPuWidth + column]
+      const o = &motion[(y + j - 1 >> pu) * q.minPuWidth + column]
+      across[to + (x + i >> 2)] = strengthOf(c, o, own, own)
+    }
+  }
+  for (var j: u32 = 0; j < size; j += 4) {
+    const to = (y + j >> 2) * f.bsWidth
+    const row = (y + j >> pu) * q.minPuWidth
+    for (var i: u32 = 8; i < size; i += 8) {
+      down[to + (x + i >> 2)] = strengthOf(&motion[row + (x + i >> pu)], &motion[row + (x + i - 1 >> pu)], own, own)
+    }
+  }
+}
+
+/// `ff_hevc_tile_boundary_bs`: the edges of a tree block that `isTile` left out.
+pub fn findTileStrengths(f: &Frame, s: &Slice, w: &Worker, x: u32, y: u32) {
+  const q = f.sequence
+  const size = 1u32 << q.log2Ctb
+  const own = &f.own.lists.all()[s.lists]
+  if ((w.boundaries & UPPER_TILE) != 0 && y > 0) {
+    const n = size < q.width - x ? size : q.width - x
+    edgeStrength(f, x, y, n + 3 >> 2, false, own, (w.boundaries & UPPER_SLICE) != 0 ? listsAt(f, x, y - 1) : own)
+  }
+  if ((w.boundaries & LEFT_TILE) != 0 && x > 0) {
+    const n = size < q.height - y ? size : q.height - y
+    edgeStrength(f, x, y, n + 3 >> 2, true, own, (w.boundaries & LEFT_SLICE) != 0 ? listsAt(f, x - 1, y) : own)
+  }
+}
+
+/// `chroma_tc`.
+pub fn _chromaTc(f: &Frame, qp: i32, plane: u32, offset: i32) -> i32 {
+  const i = _clip(qp + f.set.chromaOffset[plane - 1], 0, 57)
+  var v = i > 51 ? 51 : i
+  if (f.sequence.chromaFormat == 1) v = i < 30 ? i : i > 43 ? i - 6 : CHROMA_QP[i - 30]
+  return TC[_clip(v + INTRA_OFFSET + offset, 0, 53)]
+}
+pub fn _lumaTc(qp: i32, strength: u8, offset: i32) -> i32 {
+  return strength == 0 ? 0i32 : TC[_clip(qp + INTRA_OFFSET * (@cast<i32>(strength) - 1) + (offset & -2), 0, 53)]
+}
+
+/// The mean quantizer of the two coding blocks at these luma samples.
+pub fn _meanQp(f: &Frame, x: u32, y: u32, otherX: u32, otherY: u32) -> i32 {
+  const q = f.sequence
+  const all = f.qp.all()
+  const shift = q.log2MinCb
+  return @cast<i32>(all[(y >> shift) * q.minCbWidth + (x >> shift)]) + all[(otherY >> shift) * q.minCbWidth + (otherX >> shift)] + 1 >> 1
+}
+/// `get_pcm`.
+pub fn _isExempt(f: &Frame, x: u32, y: u32) -> bool {
+  const q = f.sequence
+  const column = x >> q.log2MinPu
+  const row = y >> q.log2MinPu
+  return column >= q.minPuWidth || row >= q.minPuHeight || f.exempt.get(row * q.minPuWidth + column) != 0
+}
+
+/// `deblocking_filter_CTB`. The last 8 samples of a row of edges that go across belong to the next block, since its first edge changes them.
+pub fn _deblock<P>(f: &Frame, d: &LoopFilters<P>, x0: u32, y0: u32) {
+  const q = f.sequence
+  const size = 1u32 << q.log2Ctb
+  const block = (y0 >> q.log2Ctb) * q.ctbWidth + (x0 >> q.log2Ctb)
+  const own = f.edges.get(block)
+  const ownTc = @cast<i32>(own.tc)
+  const ownBeta = @cast<i32>(own.beta)
+  const left = x0 == 0 ? own : f.edges.get(block - 1)
+  const endX = x0 + size < q.width ? x0 + size : q.width
+  const endY = y0 + size < q.height ? y0 + size : q.height
+  const isLast = endX == q.width
+  const hasExempt = f.hasExempt
+  const down = f.downBs.all()
+  const across = f.acrossBs.all()
+  const luma = f.pixels.plane<P>(0)
+  const stride = f.pixels.stride[0]
+  for (var y = y0; y < endY; y += 8) {
+    const bs = (y >> 2) * f.bsWidth
+    for (var x = x0 == 0 ? 8u32 : x0; x < endX; x += 8) {
+      const b0 = down[bs + (x >> 2)]
+      const b1 = down[bs + f.bsWidth + (x >> 2)]
+      if ((b0 | b1) == 0) continue
+      const qp = _meanQp(f, x, y, x - 1, y)
+      const tc: [2]i32 = { _lumaTc(qp, b0, ownTc), _lumaTc(qp, b1, ownTc) }
+      var keepsP: [2]bool = {}
+      var keepsQ: [2]bool = {}
+      if (hasExempt) {
+        keepsP = { _isExempt(f, x - 1, y), _isExempt(f, x - 1, y + 4) }
+        keepsQ = { _isExempt(f, x, y), _isExempt(f, x, y + 4) }
+      }
+      d.lumaDownEdge(luma, @cast<usize>(y) * stride + x, stride, BETA[_clip(qp + ownBeta, 0, 51)], &tc, &keepsP, &keepsQ)
+    }
+    if (y == 0) continue
+    for (var x = x0 == 0 ? 0u32 : x0 - 8; x < (isLast ? endX : endX - 8); x += 8) {
+      const b0 = across[bs + (x >> 2)]
+      const b1 = across[bs + (x >> 2) + 1]
+      if ((b0 | b1) == 0) continue
+      const qp = _meanQp(f, x, y, x, y - 1)
+      const tcOffset = x >= x0 ? ownTc : @cast<i32>(left.tc)
+      const betaOffset = x >= x0 ? ownBeta : @cast<i32>(left.beta)
+      const tc: [2]i32 = { _lumaTc(qp, b0, tcOffset), _lumaTc(qp, b1, tcOffset) }
+      var keepsP: [2]bool = {}
+      var keepsQ: [2]bool = {}
+      if (hasExempt) {
+        keepsP = { _isExempt(f, x, y - 1), _isExempt(f, x + 4, y - 1) }
+        keepsQ = { _isExempt(f, x, y), _isExempt(f, x + 4, y) }
+      }
+      d.lumaAcrossEdge(luma, @cast<usize>(y) * stride + x, stride, BETA[_clip(qp + betaOffset, 0, 51)], &tc, &keepsP, &keepsQ)
+    }
+  }
+  if (q.chromaFormat == 0) return
+  const h = 1u32 << q.shiftX
+  const v = 1u32 << q.shiftY
+  for (var plane: u32 = 1; plane <= 2; plane++) {
+    const samples = f.pixels.plane<P>(plane)
+    const step = f.pixels.stride[plane]
+    for (var y = y0; y < endY; y += 8 * v) {
+      const bs = (y >> 2) * f.bsWidth
+      for (var x = x0 == 0 ? 8 * h : x0; x < endX; x += 8 * h) {
+        const b0 = down[bs + (x >> 2)]
+        const b1 = down[bs + v * f.bsWidth + (x >> 2)]
+        if (b0 != 2 && b1 != 2) continue
+        const tc: [2]i32 = {
+          b0 == 2 ? _chromaTc(f, _meanQp(f, x, y, x - 1, y), plane, ownTc) : 0i32,
+          b1 == 2 ? _chromaTc(f, _meanQp(f, x, y + 4 * v, x - 1, y + 4 * v), plane, ownTc) : 0i32
+        }
+        var keepsP: [2]bool = {}
+        var keepsQ: [2]bool = {}
+        if (hasExempt) {
+          keepsP = { _isExempt(f, x - 1, y), _isExempt(f, x - 1, y + 4 * v) }
+          keepsQ = { _isExempt(f, x, y), _isExempt(f, x, y + 4 * v) }
+        }
+        d.chromaDownEdge(samples, @cast<usize>(y >> q.shiftY) * step + (x >> q.shiftX), step, &tc, &keepsP, &keepsQ)
+      }
+      if (y == 0) continue
+      const end = isLast ? endX : endX - 8 * h
+      // With blocks of 16 luma samples and half as many chroma samples nothing is left before the last 8.
+      for (var x = x0 == 0 ? 0u32 : x0 - 8 * h; x < end; x += 8 * h) {
+        const b0 = across[bs + (x >> 2)]
+        const b1 = across[bs + (x >> 2) + h]
+        if (b0 != 2 && b1 != 2) continue
+        const offset = x >= x0 ? ownTc : @cast<i32>(left.tc)
+        const tc: [2]i32 = {
+          b0 == 2 ? _chromaTc(f, _meanQp(f, x, y, x, y - 1), plane, offset) : 0i32,
+          b1 == 2 ? _chromaTc(f, _meanQp(f, x + 4 * h, y, x + 4 * h, y - 1), plane, offset) : 0i32
+        }
+        var keepsP: [2]bool = {}
+        var keepsQ: [2]bool = {}
+        if (hasExempt) {
+          keepsP = { _isExempt(f, x, y - 1), _isExempt(f, x + 4 * h, y - 1) }
+          keepsQ = { _isExempt(f, x, y), _isExempt(f, x + 4 * h, y) }
+        }
+        d.chromaAcrossEdge(samples, @cast<usize>(y >> q.shiftY) * step + (x >> q.shiftX), step, &tc, &keepsP, &keepsQ)
+      }
+    }
+  }
+}
+
+/// `restore_tqb_pixels`: what the filters must leave alone gets its old samples, `src`.
+pub fn _restoreExempt<P>(
+  f: &Frame, dst: &mut [P], to: usize, dstStride: usize, src: &[P], from: usize, stride: usize, x0: u32, y0: u32, width: u32, height: u32, plane: u32
+) {
+  if (!f.hasExempt) return
+  const q = f.sequence
+  const shiftX: u32 = plane == 0 ? 0 : q.shiftX
+  const shiftY: u32 = plane == 0 ? 0 : q.shiftY
+  const pu = q.log2MinPu
+  const n: usize = 1u32 << pu >> shiftX
+  for (var y = y0 >> pu; y < y0 + height >> pu; y++) {
+    for (var x = x0 >> pu; x < x0 + width >> pu; x++) {
+      if (f.exempt.get(y * q.minPuWidth + x) == 0) continue
+      const down: usize = (y << pu) - y0 >> shiftY
+      const across: usize = (x << pu) - x0 >> shiftX
+      for (var i: usize = 0; i < 1u32 << pu >> shiftY; i++) {
+        copyRow(rowAtMut(dst, to + (down + i) * dstStride + across, n), rowAt(src, from + (down + i) * stride + across, n))
+      }
+    }
+  }
+}
+
+/// `copy_CTB_to_hv`: keeps the first and last rows and columns of a block for its neighbours.
+pub fn _keepBorders<P>(f: &Frame, src: &[P], from: usize, stride: usize, x: u32, y: u32, width: u32, height: u32, plane: u32, blockX: u32, blockY: u32) {
+  const q = f.sequence
+  const w: usize = plane == 0 ? q.width : q.width >> q.shiftX
+  const h: usize = plane == 0 ? q.height : q.height >> q.shiftY
+  const rows = f.saoRows[plane].typed<P>()
+  copyRow(rowAtMut(rows, @cast<usize>(2 * blockY) * w + x, width), rowAt(src, from, width))
+  copyRow(rowAtMut(rows, @cast<usize>(2 * blockY + 1) * w + x, width), rowAt(src, from + stride * (height - 1), width))
+  const columns = f.saoColumns[plane].typed<P>()
+  const first = columns[@cast<usize>(2 * blockX) * h + y..][..height]
+  for (var i: usize = 0; i < height; i++) first[i] = src[from + i * stride]
+  const last = columns[@cast<usize>(2 * blockX + 1) * h + y..][..height]
+  for (var i: usize = 0; i < height; i++) last[i] = src[from + i * stride + width - 1]
+}
+
+/// `sao_filter_CTB`.
+pub fn _offsetSamples<P>(f: &Frame, w: &mut Worker, d: &LoopFilters<P>, x0: u32, y0: u32) {
+  const q = f.sequence
+  const blockX = x0 >> q.log2Ctb
+  const blockY = y0 >> q.log2Ctb
+  const width = q.ctbWidth
+  const rs = blockY * width + blockX
+  const sao = &mut f.sao.all()[rs]
+  if (sao.kinds[0] != SAO_BAND && sao.kinds[0] != SAO_EDGE && sao.kinds[1] != SAO_BAND && sao.kinds[1] != SAO_EDGE && sao.kinds[2] != SAO_BAND &&
+    sao.kinds[2] != SAO_EDGE) return
+  const t = f.tiles
+  const isEdge: [4]bool = { blockX == 0, blockY == 0, blockX == width - 1, blockY == q.ctbHeight - 1 }
+  const crosses = f.filterEdges.get(rs) != 0
+  const keepsTiles = f.set.hasTiles && !f.set.filtersTiles
+  var sides: Sides = {
+    .isBorder = isEdge, .isDivided = keepsTiles || !crosses, .across = {}, .down = {}, .corner = {}
+  }
+  if (sides.isDivided) {
+    const slices = f.addresses.all()
+    const slice = slices[rs]
+    const tiles = t.tile.asSlice()
+    const toStream = t.toStream.asSlice()
+    const tile = tiles[toStream[rs]]
+    // Another tile starts there: left, top, right, bottom.
+    var other: [4]bool = {}
+    if (!isEdge[0]) {
+      other[0] = keepsTiles && tile != tiles[toStream[rs - 1]]
+      sides.across[0] = !crosses && slice != slices[rs - 1] || other[0]
+    }
+    if (!isEdge[2]) {
+      other[2] = keepsTiles && tile != tiles[toStream[rs + 1]]
+      sides.across[1] = !crosses && slice != slices[rs + 1] || other[2]
+    }
+    if (!isEdge[1]) {
+      other[1] = keepsTiles && tile != tiles[toStream[rs - width]]
+      sides.down[0] = !crosses && slice != slices[rs - width] || other[1]
+    }
+    if (!isEdge[3]) {
+      other[3] = keepsTiles && tile != tiles[toStream[rs + width]]
+      sides.down[1] = !crosses && slice != slices[rs + width] || other[3]
+    }
+    if (!isEdge[0] && !isEdge[1]) sides.corner[0] = !crosses && slice != slices[rs - width - 1] || other[0] || other[1]
+    if (!isEdge[1] && !isEdge[2]) sides.corner[1] = !crosses && slice != slices[rs - width + 1] || other[2] || other[1]
+    if (!isEdge[2] && !isEdge[3]) sides.corner[2] = !crosses && slice != slices[rs + width + 1] || other[2] || other[3]
+    if (!isEdge[0] && !isEdge[3]) sides.corner[3] = !crosses && slice != slices[rs + width - 1] || other[0] || other[3]
+  }
+  const size = 1u32 << q.log2Ctb
+  for (var plane: u32 = 0; plane < (q.chromaFormat == 0 ? 1u32 : 3u32); plane++) {
+    const kind = sao.kinds[plane]
+    if (kind != SAO_BAND && kind != SAO_EDGE) continue
+    const shiftX: u32 = plane == 0 ? 0 : q.shiftX
+    const shiftY: u32 = plane == 0 ? 0 : q.shiftY
+    const x = x0 >> shiftX
+    const y = y0 >> shiftY
+    const planeW = q.width >> shiftX
+    const planeH = q.height >> shiftY
+    const wide = size >> shiftX < planeW - x ? size >> shiftX : planeW - x
+    const high = size >> shiftY < planeH - y ? size >> shiftY : planeH - y
+    const samples = f.pixels.plane<P>(plane)
+    const stride = f.pixels.stride[plane]
+    const at = @cast<usize>(y) * stride + x
+    // The block as it was, with a border of one sample.
+    const old = samplesOf<P>(w.edges[0][..])
+    const oldStride: usize = 80
+    const start = oldStride + 8
+    if (kind == SAO_BAND) {
+      _keepBorders<P>(f, samples, at, stride, x, y, wide, high, plane, blockX, blockY)
+      for (var i: usize = 0; i < high; i++) copyRow(rowAtMut(old, start + i * oldStride, wide), rowAt(samples, at + i * stride, wide))
+      d.band(samples, at, stride, old, start, oldStride, &sao.values[plane], sao.bands[plane], wide, high)
+    } else {
+      const all = f.sao.all()
+      const lessLeft: usize = isEdge[0] ? 0 : 1
+      const lessRight: usize = isEdge[2] ? 0 : 1
+      const rows = f.saoRows[plane].typed<P>()
+      const columns = f.saoColumns[plane].typed<P>()
+      // Above and below, from the picture, or from what was kept when the neighbour has gone through the filter already.
+      for (var k: u32 = 0; k < 2; k++) {
+        if (isEdge[1 + 2 * k]) continue
+        const near = k == 0 ? rs - width : rs + width
+        const to = k == 0 ? start - oldStride : start + high * oldStride
+        const from = k == 0 ? at - stride : at + high * stride
+        const kept = @cast<usize>(k == 0 ? 2 * blockY - 1 : 2 * blockY + 2) * planeW + x
+        if (lessLeft != 0) old[to - 1] = all[near - 1].kinds[plane] == SAO_APPLIED ? rows[kept - 1] : samples[from - 1]
+        if (all[near].kinds[plane] == SAO_APPLIED) copyRow(rowAtMut(old, to, wide), rowAt(rows, kept, wide))
+        else copyRow(rowAtMut(old, to, wide), rowAt(samples, from, wide))
+        if (lessRight != 0) old[to + wide] = all[near + 1].kinds[plane] == SAO_APPLIED ? rows[kept + wide] : samples[from + wide]
+      }
+      var moreLeft: usize = 0
+      var moreRight: usize = 0
+      if (lessLeft != 0) {
+        if (all[rs - 1].kinds[plane] == SAO_APPLIED) {
+          const kept = columns[@cast<usize>(2 * blockX - 1) * planeH + y..][..high]
+          for (var i: usize = 0; i < high; i++) old[start + i * oldStride - 1] = kept[i]
+        } else moreLeft = 1
+      }
+      if (lessRight != 0) {
+        if (all[rs + 1].kinds[plane] == SAO_APPLIED) {
+          const kept = columns[@cast<usize>(2 * blockX + 2) * planeH + y..][..high]
+          for (var i: usize = 0; i < high; i++) old[start + i * oldStride + wide] = kept[i]
+        } else moreRight = 1
+      }
+      const n = wide + moreLeft + moreRight
+      for (var i: usize = 0; i < high; i++) {
+        copyRow(rowAtMut(old, start + i * oldStride - moreLeft, n), rowAt(samples, at + i * stride - moreLeft, n))
+      }
+      _keepBorders<P>(f, samples, at, stride, x, y, wide, high, plane, blockX, blockY)
+      d.edge(samples, at, stride, old, start, oldStride, &sao.values[plane], sao.classes[plane], wide, high)
+      d.restore(samples, at, stride, old, start, oldStride, sao.values[plane][0], sao.classes[plane], &sides, wide, high)
+    }
+    _restoreExempt<P>(f, samples, at, stride, old, start, oldStride, x0, y0, wide, high, plane)
+    sao.kinds[plane] = SAO_APPLIED
+  }
+}
+
+/// What tells other pictures how far this one is. Without a writer nobody waits.
+pub struct Reporter<'a> { pub writer: Option<&'a PictureWriter>, pub waiter: &'a dyn Waiter }
+impl<'a> Reporter<'a> {
+  pub fn report(self: &Self, rows: u32) { if let .Some(w) = self.writer { w.report(rows, self.waiter) } }
+}
+
+/// `ff_hevc_hls_filter`: deblocks the tree block at `x`, `y`, and offsets the one before the last of the row above, which nothing changes any more.
+pub fn filterBlock<P>(f: &Frame, s: &Slice, w: &mut Worker, d: &LoopFilters<P>, x: u32, y: u32, r: &Reporter) {
+  const q = f.sequence
+  const size = 1u32 << q.log2Ctb
+  const isEndX = x + size >= q.width
+  if (!s.skipsFilters) _deblock<P>(f, d, x, y)
+  if (!q.hasSao || s.skipsFilters) {
+    if (isEndX) r.report(y + size - 4)
+    return
+  }
+  const isEndY = y + size >= q.height
+  // The last 8 samples of a chroma row can be a whole block of 16 luma samples.
+  const delay = size == 16 && q.shiftX != 0 ? 2 * size : size
+  if (x >= delay) {
+    if (y != 0) _offsetSamples<P>(f, w, d, x - delay, y - size)
+    if (isEndY) _offsetSamples<P>(f, w, d, x - delay, y)
+  }
+  if (!isEndX) return
+  const start = x + size >= delay ? x + size - delay : 0
+  if (y != 0) {
+    for (var i = start; i <= x; i += size) _offsetSamples<P>(f, w, d, i, y - size)
+    r.report(y)
+  }
+  if (isEndY) {
+    for (var i = start; i <= x; i += size) _offsetSamples<P>(f, w, d, i, y)
+    r.report(y + size)
+  }
+}
+
+/// `ff_hevc_hls_filters`: what can be filtered when the tree block at `x`, `y` is decoded.
+pub fn filterBlocks<P>(f: &Frame, s: &Slice, w: &mut Worker, d: &LoopFilters<P>, x: u32, y: u32, r: &Reporter) {
+  const q = f.sequence
+  const size = 1u32 << q.log2Ctb
+  if (y != 0 && x != 0) filterBlock<P>(f, s, w, d, x - size, y - size, r)
+  if (y != 0 && x + size >= q.width) filterBlock<P>(f, s, w, d, x, y - size, r)
+  if (x != 0 && y + size >= q.height) filterBlock<P>(f, s, w, d, x - size, y, r)
+}

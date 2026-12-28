@@ -47,6 +47,8 @@ python3 -I "$here/resample.py" "$1" "$here/../../packages/core/resample/src"
 silk fmt "$here"/../../packages/core/resample/src/noise_table.silk
 
 python3 -I "$here/h264.py" "$1" "$here/../../packages/codecs/h264/src"
+python3 -I "$here/hevc.py" "$1" "$here/../../packages/codecs/hevc/src"
 silk fmt "$here"/../../packages/codecs/h264/src/{cabac_init,cavlc_codes,data_tables}.silk
-python3 -I "$here/h274.py" "$1" "$here/../../packages/core/headers/src/film_grain_tables.silk"
-silk fmt "$here/../../packages/core/headers/src/film_grain_tables.silk"
+silk fmt "$here"/../../packages/codecs/hevc/src/{cabac_tables,dsp_tables,set_tables}.silk
+python3 -I "$here/h274.py" "$1" "$here/../../packages/core/headers/src"
+silk fmt "$here"/../../packages/core/headers/src/{film_grain_tables,aom_grain_table}.silk

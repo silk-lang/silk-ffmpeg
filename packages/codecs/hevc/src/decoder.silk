@@ -1,0 +1,900 @@
+/*
+ * HEVC video Decoder
+ *
+ * Copyright (C) 2012 - 2013 Guillaume Martres
+ * Copyright (C) 2012 - 2013 Mickael Raulet
+ * Copyright (C) 2012 - 2013 Gildas Cocherel
+ * Copyright (C) 2012 - 2013 Wassim Hamidouche
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of the frames and packets of libavcodec/hevc/hevcdec.c (FFmpeg 9.1).
+//! The decoder. `begin` reads the headers of a packet, finds the references and says which pictures are shown. Everything else is in a `PictureJob`.
+import av_bits { readUeLong }
+import av_core {
+  AnyDecoder, AnyTask, Buffer, ChromaLocation, CodecParams, ColorPrimaries, ColorSpace, ColorTransfer, DecodeSettings, DECODER_DELAY, DECODER_EXPORTS_CROPPING, DECODER_KEEPS_PICTURES,
+  DECODER_SETS_DTS, DECODER_SKIP_FILLS_PARAMS, DecoderDesc, DecoderOpening, DETECT_CHECKSUMS, DETECT_EXPLODE, DolbyVisionConfig, Env, Error, EXPORT_FILM_GRAIN, FramePool, FrameSides, isSaneAspect, noMemory,
+  OptionDesc, Packet, Padded, Picture, PictureType, PictureWriter, PixelFormat, Rational, reduce, setDefaults, setGiven, setPicturePropertiesWith, StepDecoder, StepSink,
+  Stereo3d, VideoFrame, Views
+}
+import av_headers {
+  AomGrain, DolbyVision, FilmGrain, GrainPatterns, HEVC_NAL_BLA_W_LP, HEVC_NAL_CRA_NUT, HEVC_NAL_EOB_NUT, HEVC_NAL_EOS_NUT, HEVC_NAL_PPS, HEVC_NAL_RADL_N, HEVC_NAL_RADL_R,
+  HEVC_NAL_RASL_N, HEVC_NAL_RASL_R, HEVC_NAL_SEI_PREFIX, HEVC_NAL_SEI_SUFFIX, HEVC_NAL_SPS, HEVC_NAL_STSA_N, HEVC_NAL_TRAIL_N, HEVC_NAL_TSA_N, HEVC_NAL_VPS,
+  NAL_IN_PLACE, NAL_LENGTHS, NalUnits
+}
+import context {
+  Cells, EdgeOffsets, NO_PARENT, noRows, Parent, Pixels, Sao, Saved, SLICE_B, SLICE_I, SLICE_P
+}
+import grain { aomGrainFor, grainOf, GrainJob, isGrainFor, isGrainKnown }
+import messages { FIELD_BOTTOM, FIELD_TOP, Messages, Stream }
+import output { addSides, addViewSides, Dolby }
+import parameter_sets {
+  Bits, ParameterSets, PictureSet, PictureValues, ScalingLists, Sequence, SequenceValues, Tiles, VideoValues
+}
+import picture_job { LayerJob, PictureJob, Shared, SliceWork }
+import references {
+  CORRUPT, Maker, MOST_LAYERS, NOBODY, RECOVERY_END, RECOVERY_UNKNOWN, References, SHORT_REF, Shower, Stored, Tables, TO_SHOW
+}
+import slice_header { Before, isBlaKind, isIdrKind, isIrapKind, readHeader, SliceHeader }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { take }
+import std.sync.arc { Arc }
+
+struct Options { usesDefaultWindow: bool, viewIds: Option<Vec<u8>> }
+const OPTIONS: [3]OptionDesc = {
+  {
+    .name = "apply_defdispwin", .help = "Apply default display window from VUI", .kind = .Bool, .usual = .Number(0), .min = 0.0, .max = 1.0, .field = "usesDefaultWindow"
+  }, {
+    .name = "strict-displaywin", .help = "strictly apply default display window size", .kind = .Bool, .usual = .Number(0), .min = 0.0, .max = 1.0,
+    .field = "usesDefaultWindow"
+  }, {
+    .name = "view_ids", .help = "Array of view IDs that should be decoded and output; a single -1 to decode all views", .kind = .Text,
+    .field = "viewIds"
+  }
+}
+
+// `AVDISCARD_*`.
+const SKIP_NONREF: i8 = 8
+const SKIP_BIDIR: i8 = 16
+const SKIP_NONINTRA: i8 = 24
+const SKIP_NONKEY: i8 = 32
+const SKIP_ALL: i8 = 48
+
+const PROFILE_SCREEN: u32 = 9
+/// `HEVC_NAL_UNSPEC62`.
+const DOLBY_UNIT: u32 = 62
+/// `HEVC_SCALABILITY_AUXILIARY`.
+const AUXILIARY: u32 = 1 << 12
+
+/// `HEVCContext`.
+owned struct Decoder {
+  params: CodecParams,
+  settings: DecodeSettings,
+  stream: Stream,
+  messages: Messages,
+  /// `decoded_side_data`: what the extradata says about all frames.
+  sides: FrameSides,
+  dolby: Dolby,
+  units: NalUnits,
+  frames: FramePool,
+  refs: References,
+  header: SliceHeader,
+  /// `entry_point_offset`.
+  offsets: Vec<u32>,
+  shared: [2]Option<Arc<Shared>>,
+  /// The layers of the packet so far.
+  job: Option<PictureJob>,
+  viewIds: Vec<i32>,
+  /// `DecoderPriv.view_map`: who gets the pictures of each layer.
+  takers: [2]u32,
+  /// `layers_active_decode` and `layers_active_output`, one bit for each.
+  decoded: u32,
+  shown: u32,
+  unitKind: u32,
+  layerId: u32,
+  temporalId: u32,
+  firstKind: u32,
+  isAtEnd: bool,
+  wasAtEnd: bool,
+  isReady: bool,
+  isSkipping: bool,
+  hasNoRasl: bool,
+  sliceIndex: u32,
+  /// Which lists the blocks have that refer to other pictures.
+  lists: u16,
+  patterns: Arc<GrainPatterns>,
+  /// The packet has a picture with grain that nobody can add.
+  failsGrain: bool,
+}
+
+fn isAlphaVideo(v: &VideoValues) -> bool { return v.layerCount == 2 && v.secondLayerId != 0 && (v.scalability & AUXILIARY) != 0 }
+
+/// `map_to_alpha_format`.
+fn alphaFormat(f: PixelFormat) -> Option<PixelFormat> {
+  return match f {
+    .Yuv420p => .Some(.Yuva420p), .Yuvj420p => .Some(.Yuva420p), .Yuv420p10le => .Some(.Yuva420p10le), .Yuv444p => .Some(.Yuva444p), .Yuv422p => .Some(.Yuva422p),
+    .Yuv422p10le => .Some(.Yuva422p10le), .Yuv444p10le => .Some(.Yuva444p10le), .Yuv444p12le => .Some(.Yuva444p12le), .Yuv422p12le => .Some(.Yuva422p12le),
+    _ => .None,
+  }
+}
+
+/// The numbers of `-view_ids`.
+fn readViewIds(a: SyncAllocRef, text: &[u8]) -> Result<Vec<i32>, Error> {
+  var all = Vec<i32>.new(a.asAllocRef())
+  var i: usize = 0
+  while (i < text.len) {
+    const isNegative = text[i] == '-'
+    if (isNegative) i++
+    var v: i64 = 0
+    const from = i
+    while (i < text.len && text[i] >= '0' && text[i] <= '9' && v < 0x80000000i64) v = 10 * v + (text[i++] - '0')
+    if (i == from || i < text.len && text[i] != ',' || v > 0x7FFFFFFF || isNegative && v != 1) return .Err(.InvalidArgument)
+    _ = try (all.push(isNegative ? -1 : @cast<i32>(v)) |> Result.mapErr(noMemory))
+    i++
+  }
+  return .Ok(all)
+}
+
+pub fn openDecoder(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  const a = o.alloc
+  var options: Options = { false, .None }
+  try setDefaults(a, &mut options, OPTIONS[..])
+  try setGiven(a, &mut options, OPTIONS[..], o.options)
+  const s = o.settings
+  var ids = Vec<i32>.new(a.asAllocRef())
+  if let .Some(t) = &options.viewIds { ids = try readViewIds(a, t.asSlice()) }
+  var c: Decoder = {
+    .params = o.params.share(), .settings = s,
+    .stream = {
+      .sets = try ParameterSets.new(a), .hasLengths = false, .lengthSize = 0, .rules = {
+        .usesDefaultWindow = options.usesDefaultWindow, .ignoresCrop = false, .isExact = (s.detect & DETECT_EXPLODE) != 0, .isStrict = s.strictness >= 1
+      }
+    },
+    .messages = Messages.new(a), .sides = FrameSides.new(), .dolby = { DolbyVision.new(a), .None }, .units = try NalUnits.new(a), .frames = FramePool.new(), .refs = try References.new(a), .header = {},
+    .offsets = Vec<u32>.new(a.asAllocRef()), .shared = { .None, .None }, .job = .None, .viewIds = ids, .takers = { 0, 0 }, .decoded = 0, .shown = 0, .unitKind = 0, .layerId = 0,
+    .temporalId = 0, .firstKind = 0, .isAtEnd = true, .wasAtEnd = false, .isReady = false, .isSkipping = false, .hasNoRasl = false, .sliceIndex = 0, .lists = 0,
+    .patterns = try (Arc.new(a, GrainPatterns.new(a)) |> Result.mapErr(noMemory)), .failsGrain = false,
+  }
+  c.params.views = Views.none()
+  c.messages.common.packetSides = s.packetSides
+  if let .Some(b) = o.params.side.get(.DoviConf) { c.configureDolby(b) }
+  c.messages.common.isStrict = s.strictness >= 1
+  if let .Some(e) = &o.params.extradata {
+    if (e.len() != 0) {
+      try c.readExtradata(a, e.padded(), true)
+      try c.messages.addStreamSides(a, &mut c.sides)
+    }
+  }
+  return AnyDecoder.steps<Decoder>(a, c)
+}
+
+fn fill<P>(p: &mut [P], v: P) {
+  for (var i: usize = 0; i < p.len; i++) p[i] = v
+}
+
+/// Where the samples of a frame are.
+fn pixelsOf(f: &VideoFrame, isWide: bool) -> Pixels {
+  const size: usize = isWide ? 2 : 1
+  var p = Pixels.none()
+  for (var i: usize = 0; i < 3; i++) p = withPlane(p, i, f, i, size)
+  return p
+}
+fn withPlane(from: Pixels, i: usize, f: &VideoFrame, plane: usize, size: usize) -> Pixels {
+  var p = from
+  const l = f.planes[plane]
+  if (l.height == 0) return p
+  const n = @cast<usize>(l.stride) * l.height
+  // SAFETY: the pool has just given the buffer to nobody else, and from now on only the jobs of the picture write to it, each its own rows.
+  p.start[i] = unsafe { @cast<*u8>(f.data.bytes()[l.first..][..n].ptr) }
+  p.len[i] = n / size
+  p.stride[i] = @cast<usize>(l.stride) / size
+  return p
+}
+
+/// Values of a set that the job of a picture keeps.
+// SAFETY: the job has a share of the set, and drops it only when nothing reads the values any more.
+fn kept<T>(v: &T) -> &'static T { return unsafe { &*@cast<*const T>(v) } }
+
+owned struct Made { stored: Stored, writer: PictureWriter }
+
+/// What makes pictures in a layer, apart from the references.
+struct Studio<'a> {
+  env: &'a Env<'a>, packet: &'a Packet, params: &'a CodecParams, frames: &'a mut FramePool, sequence: &'a Arc<Sequence>, messages: &'a mut Messages, sides: &'a FrameSides, isAlpha: bool, takers: u32,
+  sliceCount: usize, skipsPixels: bool
+}
+impl<'a> Studio<'a> {
+  /// `alloc_frame`.
+  fn start(self: &mut Self, r: &mut References) -> Result<Made, Error> {
+    const a = self.env.alloc
+    const q = &self.sequence.get().v
+    var f = try self.frames.get(a, self.params.pixelFormat, q.width, q.height)
+    const video = &self.sequence.get().video.get().v
+    try self.messages.common.addLcevc(a, &mut f)
+    if (!self.isAlpha && (video.layerCount > 1 || video.viewId[r.layer] != 0)) try addViewSides(a, &mut f, video.viewId[r.layer], self.messages.displayViews())
+    try setPicturePropertiesWith(&mut f, a, self.params, .Some(self.packet), self.sides)
+    f.views = self.takers
+    f.isKey = false
+    f.kind = PictureType.None
+    if (self.messages.structure == FIELD_TOP) f.isTopFieldFirst = true
+    if (self.messages.structure == FIELD_TOP || self.messages.structure == FIELD_BOTTOM) f.isInterlaced = true
+    const size: usize = q.bitDepth > 8 ? 2 : 1
+    var pixels = pixelsOf(&f, q.bitDepth > 8)
+    // `Picture.info` does not say where the planes are.
+    const alpha = withPlane(Pixels.none(), 0, &f, 3, size)
+    var holder: Option<Picture> = .None
+    if (r.layer != 0 && self.isAlpha) {
+      const base = match r.layers[0].at(r.layers[0].current) { .Some(b) => b, .None => { return .Err(.InvalidData) } }
+      if (base.alpha.len[0] == 0) return .Err(.InvalidData)
+      pixels.start[0] = base.alpha.start[0]
+      pixels.len[0] = base.alpha.len[0]
+      pixels.stride[0] = base.alpha.stride[0]
+      holder = .Some(base.picture.share())
+    }
+    const layer = r.layer
+    const tables = try r.newTables(a, layer, self.sequence.get(), self.sliceCount)
+    const n = try Picture.start(a, f)
+    return .Ok({
+      .stored = {
+        .picture = n.picture, .pixels = pixels, .tables = tables, .poc = 0, .flags = 0, .base = NOBODY, .holder = holder, .alpha = alpha, .grain = .None
+      },
+      .writer = n.writer,
+    })
+  }
+}
+impl<'a> Maker for Studio<'a> {
+  fn make(self: &mut Self, r: &mut References) -> Result<Stored, Error> {
+    const m = try self.start(r)
+    if (!self.skipsPixels) {
+      const q = &self.sequence.get().v
+      for (var i: u32 = 0; i < (q.chromaFormat != 0 ? 3u32 : 1u32); i++) {
+        if (q.bitDepth > 8) fill<u16>(m.stored.pixels.plane<u16>(i), @cast<u16>(1u32 << (q.bitDepth - 1)))
+        else fill<u8>(m.stored.pixels.plane<u8>(i), 0x80)
+      }
+    }
+    return .Ok(m.stored)
+  }
+}
+
+/// Gives pictures to the driver with the time of the packet that brought them out.
+struct Giver<'a> { out: &'a mut dyn StepSink, dts: Option<i64> }
+impl<'a> Shower for Giver<'a> {
+  fn show(self: &mut Self, p: &Stored, layer: usize) -> Result<void, Error> {
+    var picture = match &p.grain { .Some(g) => g.share(), .None => p.picture.share(), }
+    if ((p.flags & CORRUPT) != 0) picture.info.isCorrupt = true
+    picture.info.dts = self.dts
+    return self.out.picture(picture)
+  }
+}
+
+/// `slice_substreams_init`: where the parts of the slice begin in its data. Without them it is decoded as a whole.
+fn addParts(offsets: &[u32], units: &NalUnits, i: usize, h: &SliceHeader, set: &PictureSet, starts: &mut Vec<usize>) -> Result<usize, Error> {
+  const q = &set.sequence.get().v
+  const v = &set.v
+  const n = offsets.len
+  if (n == 0) return .Ok(0)
+  const isWhole = v.columns == 1 && v.rows == 1
+  if (isWhole) {
+    if (!v.isSynchronized || h.first % q.ctbWidth != 0 || h.first + @cast<u64>(n) * q.ctbWidth >= @cast<u64>(q.ctbWidth) * q.ctbHeight) return .Ok(0)
+  } else if (!v.hasTiles || v.isSynchronized || !h.isFirst || n + 1 != v.columns * v.rows) return .Ok(0)
+  const skipped = units.skipped(i)
+  const size: u64 = units.units()[i].len
+  const first = starts.len()
+  _ = try (starts.push(0) |> Result.mapErr(noMemory))
+  var at: u64 = h.start
+  var k: usize = 0
+  for (var j: usize = 0; j < n; j++) {
+    var end = at + offsets[j]
+    const from = at
+    while (k < skipped.len && skipped[k] < from) k++
+    while (k < skipped.len && skipped[k] < end) {
+      end--
+      k++
+    }
+    at = end
+    if (at > size) {
+      while (starts.len() > first) _ = starts.pop()
+      return .Ok(0)
+    }
+    _ = try (starts.push(@cast<usize>(at - h.start)) |> Result.mapErr(noMemory))
+  }
+  return .Ok(n + 1)
+}
+
+impl Decoder {
+  fn isExact(self: &Self) -> bool { return self.stream.rules.isExact }
+  fn showsDamage(self: &Self) -> bool { return self.settings.showsCorrupt || self.settings.showsAll }
+  /// `HEVC_IS_RECOVERING`.
+  fn isRecovering(self: &Self) -> bool { return self.refs.recoveryPoc != RECOVERY_UNKNOWN && self.refs.recoveryPoc != RECOVERY_END }
+
+  /// `export_stream_params`.
+  fn describe(self: &mut Self, sequence: &Sequence) {
+    const q = &sequence.v
+    const p = &mut self.params
+    const v = &q.vui
+    p.pixelFormat = q.format
+    p.codedWidth = q.width
+    p.codedHeight = q.height
+    p.width = q.width - q.shown.left - q.shown.right
+    p.height = q.height - q.shown.top - q.shown.bottom
+    p.videoDelay = @cast<u32>(q.layers[q.maxSubLayers - 1].reorderCount)
+    p.reorderFrames = .Some(p.videoDelay)
+    p.profile = .Some(@cast<i32>(q.general.profile))
+    p.level = .Some(@cast<i32>(q.general.level))
+    p.sampleAspect = isSaneAspect(p.width, p.height, v.aspect) ? .Some(v.aspect) : .None
+    const c = &mut p.color
+    c.range = v.hasSignalType && (v.isFullRange |> Option.unwrapOr(false)) ? .Jpeg : .Mpeg
+    c.primaries = .Unspecified
+    c.transfer = .Unspecified
+    c.space = .Unspecified
+    if (v.hasColors) {
+      c.primaries = Type.enumFrom<ColorPrimaries>(v.primaries) |> Option.unwrapOr(ColorPrimaries.Unspecified)
+      c.transfer = Type.enumFrom<ColorTransfer>(v.transfer) |> Option.unwrapOr(ColorTransfer.Unspecified)
+      c.space = Type.enumFrom<ColorSpace>(v.matrix) |> Option.unwrapOr(ColorSpace.Unspecified)
+    }
+    c.location = .Unspecified
+    if (q.chromaFormat == 1) c.location = !q.hasVui ? .Left : (Type.enumFrom<ChromaLocation>(v.location) |> Option.unwrapOr(ChromaLocation.Unspecified))
+    const video = &sequence.video.get().v
+    const units = video.hasTiming ? video.unitsInTick : q.hasTiming ? q.unitsInTick : 0u32
+    const scale = video.hasTiming ? video.timeScale : q.hasTiming ? q.timeScale : 0u32
+    if (units > 0 && scale > 0) {
+      const r = reduce(units, scale, 1 << 30)
+      p.frameRate = .Some({ r.value.den, r.value.num })
+    }
+  }
+  /// `export_stream_params_from_sei`.
+  fn describeTransfer(self: &mut Self) {
+    const n = match self.messages.common.transfer { .Some(n) => n, .None => { return } }
+    if let .Some(t) = Type.enumFrom<ColorTransfer>(n) { if (t != ColorTransfer.Unspecified && n != 0 && n != 3) self.params.color.transfer = t }
+  }
+
+  /// `hevc_decode_extradata`.
+  fn readExtradata(self: &mut Self, a: SyncAllocRef, data: Padded, isFirst: bool) -> Result<void, Error> {
+    try self.stream.readExtradata(a, data, &mut self.messages)
+    if (isFirst) {
+      if let .Some(q) = self.stream.sets.firstSequence() {
+        self.describe(q.get())
+        self.exportViews(&q.get().video.get().v)
+      }
+    }
+    self.describeTransfer()
+    return .Ok()
+  }
+
+  /// `export_stream_params_from_slice`: with `-skip_frame all`, no picture is started that would do it.
+  fn describeFromSlice(self: &mut Self, i: usize, data: Padded) -> bool {
+    const u = self.units.units()[i]
+    if (u.kind > HEVC_NAL_RASL_R && (u.kind < HEVC_NAL_BLA_W_LP || u.kind > HEVC_NAL_CRA_NUT) || u.layerId != 0) return false
+    var id: u32 = 0xFFFFFFFF
+    if let .Ok(first) = Bits.ofBits(self.units.data(i, data), u.bits) {
+      var r = first
+      r.skip(u.kind >= HEVC_NAL_BLA_W_LP ? 18u32 : 17u32)
+      id = readUeLong(&mut r)
+    }
+    const set = match self.stream.sets.picture(id) { .Some(s) => s, .None => { return false } }
+    const q = set.get().sequence.get()
+    self.describe(q)
+    if (isAlphaVideo(&q.video.get().v)) { if let .Some(f) = alphaFormat(q.v.format) { self.params.pixelFormat = f } }
+    return true
+  }
+
+  /// `set_sps`.
+  fn setSequence(self: &mut Self, a: SyncAllocRef, layer: usize, q: Option<&Arc<Sequence>>) -> Result<void, Error> {
+    self.refs.layers[layer].sequence = .None
+    self.shared[layer] = .None
+    self.refs.startPool(layer)
+    const own = match q { .Some(q) => q, .None => { return .Ok() } }
+    self.shared[layer] = .Some(try (Arc.new(a, try Shared.new(a, own.get().v.bitDepth, self.isExact())) |> Result.mapErr(noMemory)))
+    self.refs.layers[layer].sequence = .Some(own.clone())
+    self.refs.video = .Some(own.get().video.clone())
+    return .Ok()
+  }
+
+  /// `export_multilayer`.
+  fn exportViews(self: &mut Self, v: &VideoValues) {
+    const to = &mut self.params.views
+    to.count = 0
+    to.hasPositions = false
+    to.positions = { 3, 3 }
+    if (v.layerCount >= 2 || v.viewId[0] != 0) {
+      to.count = v.layerCount
+      to.ids = v.viewId
+      if let .Some(d) = self.messages.displayViews() {
+        to.hasPositions = true
+        for (var i: usize = 0; i < 2; i++) to.positions[i] = v.viewId[i] == d[0] ? 1 : v.viewId[i] == d[1] ? 2 : 3
+      }
+    }
+  }
+
+  /// `get_format` and `setup_multilayer`.
+  fn chooseLayers(self: &mut Self, q: &Sequence) -> Result<void, Error> {
+    const v = &q.video.get().v
+    self.exportViews(v)
+    // `get_format`: what the program wants.
+    self.takers = { 0, 0 }
+    if (self.params.views.isAsked()) self.takers = try self.params.views.choose()
+    self.decoded = 1
+    self.shown = 1
+    if (isAlphaVideo(v)) {
+      if let .Some(f) = alphaFormat(q.v.format) {
+        self.params.pixelFormat = f
+        self.decoded = 3
+      }
+      return .Ok()
+    }
+    const ids = self.viewIds.asSlice()
+    if (ids.len == 0 && !self.params.views.isAsked()) return .Ok()
+    var shown: u32 = 0
+    if (ids.len == 0) shown = (self.takers[0] != 0 ? 1 : 0) | (self.takers[1] != 0 ? 2 : 0)
+    else if (ids.len == 1 && ids[0] == -1) shown = (1u32 << v.layerCount) - 1
+    else {
+      for (var i: usize = 0; i < ids.len; i++) {
+        if (ids[i] < 0) return .Err(.InvalidArgument)
+        var isKnown = false
+        for (var l: u32 = 0; l < v.layerCount && !isKnown; l++) {
+          if (v.viewId[l] != @cast<u32>(ids[i])) continue
+          shown |= 1u32 << l
+          isKnown = true
+        }
+        if (!isKnown) return .Err(.InvalidArgument)
+      }
+    }
+    self.shown = shown
+    self.decoded = (shown & 2) != 0 ? 3 : 1
+    return .Ok()
+  }
+
+  /// The part of `hevc_frame_start` for a new sequence.
+  fn startSequence(self: &mut Self, a: SyncAllocRef, set: &PictureSet) -> Result<void, Error> {
+    const l = self.refs.layer
+    const q = &set.sequence.get().v
+    if (l != 0) {
+      const base = match &self.refs.layers[0].sequence { .Some(b) => &b.get().v, .None => { return .Err(.InvalidData) } }
+      var format = q.format
+      // Files of a well-known headset lack the range of the second layer.
+      if (base.format == PixelFormat.Yuvj420p && format == PixelFormat.Yuv420p && !q.vui.hasSignalType) format = base.format
+      if (isAlphaVideo(&set.sequence.get().video.get().v) && base.format == PixelFormat.Yuv420p && format == PixelFormat.Yuvj420p) format = base.format
+      if (format != base.format || q.width != base.width || q.height != base.height) return .Err(.Io(38))
+    } else try self.setSequence(a, 1, .None)
+    try self.refs.clear(l)
+    try self.setSequence(a, l, .Some(&set.sequence))
+    if (l != 0) return .Ok()
+    self.describe(set.sequence.get())
+    if let .Err(e) = self.chooseLayers(set.sequence.get()) {
+      try self.setSequence(a, 0, .None)
+      return .Err(e)
+    }
+    return .Ok()
+  }
+
+  /// `hevc_frame_start`.
+  fn startFrame(self: &mut Self, env: &Env, packet: &Packet, set: &Arc<PictureSet>, out: &mut dyn StepSink) -> Result<void, Error> {
+    const l = self.refs.layer
+    const sequence = &set.get().sequence
+    const q = &sequence.get().v
+    const kind = self.unitKind
+    const isIdr = isIdrKind(kind)
+    const isIrap = isIrapKind(kind)
+    var isNew = l == 0 && (isIdr || isBlaKind(kind) || self.wasAtEnd)
+    const decoded = self.decoded
+    const shown = self.shown
+    const isSameVideo = match &self.refs.video { .Some(v) => Arc.ptrEq(v, &sequence.get().video), .None => false, }
+    if (l != 0 && !isSameVideo) {
+      try self.setSequence(env.alloc, l, .None)
+      return .Err(.InvalidData)
+    }
+    if (l != 0 && isAlphaVideo(&sequence.get().video.get().v) && self.refs.layers[0].current == NOBODY) return .Err(.InvalidData)
+    self.refs.pictureSet = .Some(set.clone())
+    const isSame = match &self.refs.layers[l].sequence { .Some(o) => Arc.ptrEq(o, sequence), .None => false, }
+    if (!isSame) {
+      try self.startSequence(env.alloc, set.get())
+      if (l == 0) isNew = true
+    }
+    if (isIdr) try self.refs.clear(l)
+    self.sliceIndex = 0
+    self.lists = 0
+    self.firstKind = kind
+    const poc = self.header.poc
+    self.refs.poc = poc
+    if (isIrap) {
+      self.hasNoRasl = isIdr || isBlaKind(kind) || kind == HEVC_NAL_CRA_NUT && self.wasAtEnd
+      self.refs.recoveryPoc = RECOVERY_END
+    }
+    if (self.refs.recoveryPoc != RECOVERY_END) {
+      if let .Some(count) = self.messages.recoveryCount {
+        if (self.refs.recoveryPoc == RECOVERY_UNKNOWN) self.refs.recoveryPoc = poc + count
+        else if (poc >= self.refs.recoveryPoc) self.refs.recoveryPoc = RECOVERY_END
+      }
+    }
+    if (self.temporalId == 0 && kind != HEVC_NAL_TRAIL_N && kind != HEVC_NAL_TSA_N && kind != HEVC_NAL_STSA_N && kind != HEVC_NAL_RADL_N && kind != HEVC_NAL_RADL_R &&
+      kind != HEVC_NAL_RASL_N && kind != HEVC_NAL_RASL_R) self.refs.pocTid0 = poc
+    var giver: Giver = { out, packet.dts }
+    if (isNew) try self.refs.output(decoded, shown, 0, 0, self.header.dropsPrevious, &mut giver)
+    self.describeTransfer()
+    const r = self.startPicture(env, packet, set, &mut giver)
+    if let .Err(_) = r {
+      const current = self.refs.layers[l].current
+      if (current != NOBODY) try self.refs.release(l, @cast<usize>(current), 0xFFFFFFFF)
+      self.refs.layers[l].current = NOBODY
+      self.refs.hasCurrent = false
+      self.refs.collocated = NOBODY
+      const isStarted = match &self.job {
+        .Some(j) => j.layers.len() > 0 && j.layers.at(j.layers.len() - 1).layer == l, .None => false,
+      }
+      if (isStarted) { if let .Some(j) = &mut self.job { _ = j.layers.pop() } }
+    }
+    return r
+  }
+
+  /// The part of `hevc_frame_start` from `ff_hevc_set_new_ref` on.
+  fn startPicture(self: &mut Self, env: &Env, packet: &Packet, set: &Arc<PictureSet>, giver: &mut Giver) -> Result<void, Error> {
+    const a = env.alloc
+    const l = self.refs.layer
+    const poc = self.refs.poc
+    const q = &set.get().sequence.get().v
+    const isIrap = isIrapKind(self.unitKind)
+    if (self.refs.has(l, poc)) return .Err(.InvalidData)
+    const place = match self.refs.findPlace(l) { .Some(i) => i, .None => { return .Err(.OutOfMemory) } }
+    const isAlpha = isAlphaVideo(&set.get().sequence.get().video.get().v)
+    const showsDamage = self.showsDamage()
+    const isHidden = !isIrap && poc < self.refs.recoveryPoc && self.isRecovering() && !showsDamage
+    var studio: Studio = {
+      .env = env, .packet = packet, .params = &self.params, .frames = &mut self.frames, .sequence = &set.get().sequence, .messages = &mut self.messages, .sides = &self.sides, .isAlpha = isAlpha, .takers = self.takers[l],
+      .sliceCount = self.units.units().len, .skipsPixels = self.settings.skipsPixels()
+    }
+    var made = try studio.start(&mut self.refs)
+    made.stored.poc = poc
+    made.stored.flags = self.header.isShown && !isHidden ? TO_SHOW | SHORT_REF : SHORT_REF
+    made.stored.base = l != 0 ? self.refs.layers[0].current : NOBODY
+    made.stored.picture.info.crop = {
+      .left = q.shown.left, .top = q.shown.top, .right = q.shown.right, .bottom = q.shown.bottom
+    }
+    self.refs.layers[l].pictures.asMutSlice()[place] = .Some(made.stored)
+    self.refs.layers[l].current = @cast<i32>(place)
+    self.refs.hasCurrent = true
+    self.refs.collocated = NOBODY
+    try self.refs.findAll(&self.header, q.log2MaxPocLsb, isIrap, showsDamage, &mut studio)
+    if (isIrap && self.hasNoRasl) {
+      // So these stay for the whole sequence.
+      const m = &mut self.messages.common
+      if (m.displayCount > 0) m.displayCount--
+      if (m.lightCount > 0) m.lightCount--
+    }
+    // Read before the messages are used up.
+    var grain: Option<FilmGrain> = .None
+    const all = self.messages.common.grain.asSlice()
+    const wants = (self.settings.exports & EXPORT_FILM_GRAIN) == 0 && !self.settings.skipsPixels()
+    if (wants && all.len != 0 && all[0].isPresent) grain = .Some(all[0])
+    var aom: Option<AomGrain> = .None
+    const kind: PictureType = self.header.kind == SLICE_I ? .I : self.header.kind == SLICE_P ? .P : .B
+    var writer: Option<PictureWriter> = .None
+    var to = Pixels.none()
+    if let .Some(s) = self.refs.currentMut() {
+      const f = &mut s.picture.info
+      f.isKey = isIrap
+      try addSides(a, f, &mut self.messages, &mut self.dolby, q, @cast<u32>(poc), self.settings.exports, self.params.frameRate |> Option.unwrapOr(Rational { .num = 0, .den = 1 }))
+      if (wants) if let .Some(sets) = &self.messages.common.aomGrain { aom = aomGrainFor(sets.asSlice(), q, f) }
+      const isKnown = match &grain {
+        .Some(g) => isGrainFor(g, q, f), .None => match &aom { .Some(_) => true, .None => false, },
+      }
+      var isUnknown = false
+      if let .Some(g) = &grain { isUnknown = !isGrainKnown(g, f) }
+      // C finds out late when the grain is for this frame alone, and then the packet has an error.
+      if (isKnown && isUnknown && !(grain |> Option.unwrapOr(FilmGrain {})).isPersistent) self.failsGrain = true
+      if (isKnown && !isUnknown) {
+        var other = try self.frames.get(a, self.params.pixelFormat, q.width, q.height)
+        other.takeProperties(f)
+        other.crop = f.crop
+        to = pixelsOf(&other, q.bitDepth > 8)
+        const n = try Picture.start(a, other)
+        s.grain = .Some(n.picture)
+        writer = .Some(n.writer)
+      }
+      f.kind = kind
+    }
+    try self.addLayer(a, packet, set, made.writer, isAlpha)
+    if let .Some(w) = take(&mut writer) {
+      if let .Some(j) = &mut self.job {
+        const i = j.layers.len() - 1
+        const s = match self.refs.current() { .Some(s) => s, .None => { return .Err(.InvalidArgument) } }
+        const g = grain |> Option.unwrapOr(FilmGrain {})
+        const x: GrainJob = {
+          .from = s.picture.share(), .pixels = s.pixels, .to = to, .writer = w, .grain = try grainOf(a, &g), .aom = aom, .aomAt = {
+            .width = q.width, .height = q.height, .subX = q.shiftX, .subY = q.shiftY, .depth = q.bitDepth, .isRgb = s.picture.info.color.space == .Rgb,
+            .stride = { to.stride[0], to.stride[1], to.stride[2] },
+          }, .seed = @cast<u32>(poc), .patterns = self.patterns.clone(),
+        }
+        j.layers.asMutSlice()[i].grain = .Some(x)
+      }
+    }
+    const b = &q.layers[q.maxSubLayers - 1]
+    return self.refs.output(self.decoded, self.shown, @cast<u32>(b.reorderCount), @cast<u32>(b.mostPictures), false, giver)
+  }
+
+  /// All that the slices of the picture have in common.
+  fn addLayer(self: &mut Self, a: SyncAllocRef, packet: &Packet, set: &Arc<PictureSet>, writer: PictureWriter, isAlpha: bool) -> Result<void, Error> {
+    const l = self.refs.layer
+    const shared = match &self.shared[l] { .Some(s) => s.clone(), .None => { return .Err(.InvalidArgument) } }
+    const p = set.get()
+    const q = &p.sequence.get().v
+    const references = try self.refs.numberParents(a)
+    var parents = Vec<Parent>.new(a.asAllocRef())
+    var pictures = Vec<Option<Picture>>.new(a.asAllocRef())
+    var held = Vec<Picture>.new(a.asAllocRef())
+    var tables = Vec<Arc<Tables>>.new(a.asAllocRef())
+    const own = match self.refs.current() { .Some(s) => s, .None => { return .Err(.InvalidArgument) } }
+    _ = try (parents.push({ own.pixels }) |> Result.mapErr(noMemory))
+    _ = try (pictures.push(.None) |> Result.mapErr(noMemory))
+    _ = try (held.push(own.picture.share()) |> Result.mapErr(noMemory))
+    if let .Some(h) = &own.holder { _ = try (held.push(h.share()) |> Result.mapErr(noMemory)) }
+    _ = try (tables.push(own.tables.clone()) |> Result.mapErr(noMemory))
+    for (var i: usize = 0; i < references.len(); i++) {
+      const r = references.at(i)
+      const s = match self.refs.layers[@cast<usize>(r[0])].at(r[1]) { .Some(s) => s, .None => { return .Err(.InvalidArgument) } }
+      _ = try (parents.push({ s.pixels }) |> Result.mapErr(noMemory))
+      _ = try (pictures.push(.Some(s.picture.share())) |> Result.mapErr(noMemory))
+      _ = try (tables.push(s.tables.clone()) |> Result.mapErr(noMemory))
+      if let .Some(h) = &s.holder { _ = try (held.push(h.share()) |> Result.mapErr(noMemory)) }
+    }
+    const nothing = Cells<u8>.none()
+    var j: LayerJob = {
+      .layer = l, .shared = shared, .isWide = q.bitDepth > 8, .slices = Vec<SliceWork>.new(a.asAllocRef()), .writer = writer, .parents = parents, .pictures = pictures, .held = held,
+      .tables = tables, .pictureSet = set.clone(), .isHeld = isAlpha && l == 0 && (self.decoded & 2) != 0, .hash = .None, .grain = .None,
+      .frame = {
+        .sequence = kept<SequenceValues>(q), .set = kept<PictureValues>(&p.v), .tiles = kept<Tiles>(&p.tiles), .scaling = .None, .poc = own.poc,
+        .hasExempt = q.hasPcm && q.isPcmUnfiltered || p.v.hasBypass, .pixels = own.pixels, .parents = {}, .own = own.tables.get().cells(own.poc),
+        .skipped = nothing, .depths = nothing, .qp = Cells<i8>.none(), .modes = nothing, .exempt = nothing, .coded = nothing, .acrossBs = nothing, .downBs = nothing,
+        .bsWidth = (q.width >> 2) + 1, .sao = Cells<Sao>.none(), .edges = Cells<EdgeOffsets>.none(), .filterEdges = nothing, .addresses = Cells<i32>.none(),
+        .saoRows = { Cells<u16>.none(), Cells<u16>.none(), Cells<u16>.none() }, .saoColumns = { Cells<u16>.none(), Cells<u16>.none(), Cells<u16>.none() },
+        .saved = Cells<Saved>.none(), .rows = noRows(), .waits = self.settings.hasFrameThreads,
+      },
+    }
+    const lists = p.v.hasScaling ? p.scaling.get(0) : p.sequence.get().scaling.get(0)
+    if let .Some(s) = lists { if (q.hasScaling) j.frame.scaling = .Some(kept<ScalingLists>(s)) }
+    const all = j.parents.asSlice()
+    // SAFETY: the job keeps them, and nothing is added any more.
+    j.frame.parents = unsafe { { .ptr = all.ptr, .len = all.len } }
+    if let .None = self.job {
+      self.job = .Some({
+        .layers = Vec<LayerJob>.new(a.asAllocRef()), .packet = packet.data.share(), .data = self.units.clean().share(), .dataLen = self.units.cleanLen(), .starts = Vec<usize>.new(a.asAllocRef())
+      })
+    }
+    if let .Some(job) = &mut self.job { _ = try (job.layers.push(j) |> Result.mapErr(noMemory)) }
+    return .Ok()
+  }
+
+  /// `decode_slice_data` without the blocks.
+  fn addSlice(self: &mut Self, a: SyncAllocRef, i: usize, set: &PictureSet) -> Result<void, Error> {
+    const h = &self.header
+    if (!h.isFirst && !h.isDependent) self.sliceIndex++
+    const hasLists = !h.isDependent && h.kind != SLICE_I
+    var built: Result<void, Error> = .Ok()
+    if (hasLists) {
+      if (self.sliceIndex >= self.units.units().len || self.sliceIndex > 0xFFFF) return .Err(.InvalidData)
+      self.lists = @cast<u16>(self.sliceIndex)
+      const t = match self.refs.current() { .Some(s) => s.tables.clone(), .None => { return .Err(.InvalidArgument) } }
+      // The job has not begun, so nobody reads them.
+      built = self.refs.buildLists(h, set, &mut t.get().cells(0).lists.all()[self.sliceIndex])
+    }
+    const isBroken = match built { .Ok(_) => false, .Err(_) => true, }
+    if (!isBroken) self.isReady = true
+    const isScreen = (self.params.profile |> Option.unwrapOr(0)) == PROFILE_SCREEN
+    const job = match &mut self.job { .Some(j) => j, .None => { return .Err(.InvalidArgument) } }
+    const n = job.layers.len()
+    const u = self.units.units()[i]
+    const starts = &mut job.starts
+    const firstPart = starts.len()
+    var count: usize = 0
+    const isDecoded = !isBroken && !self.settings.skipsPixels() && !isScreen
+    if (isDecoded && !self.settings.hasFrameThreads) count = try addParts(self.offsets.asSlice(), &self.units, i, h, set, starts)
+    const v = &set.v
+    const skip = self.settings.skipLoopFilter
+    const c = self.refs.collocated
+    const j = &mut job.layers.asMutSlice()[n - 1]
+    const end = (@cast<usize>(u.bits) + 7) / 8
+    const s: SliceWork = {
+      .slice = {
+        .kind = h.kind, .address = @cast<i32>(h.address), .first = h.first, .isFirst = h.isFirst, .isDependent = h.isDependent, .hasSao = h.hasSao, .refCount = h.refCount,
+        .hasTemporalMvp = h.hasTemporalMvp, .isMvdL1Zero = h.isMvdL1Zero, .cabacInit = h.cabacInit, .isFromList1 = h.collocatedList == 1, .mostMerge = h.mostMerge, .qp = h.qp,
+        .chromaOffset = h.chromaOffset, .hasCuOffsets = h.hasCuOffsets, .isUnfiltered = h.isUnfiltered, .edges = { @cast<i8>(h.betaOffset), @cast<i8>(h.tcOffset) },
+        .filtersSlices = h.filtersSlices, .isWeighted = v.isWeighted && h.kind == SLICE_P || v.isBiweighted && h.kind == SLICE_B,
+        .skipsFilters = skip >= SKIP_ALL || skip >= SKIP_NONKEY && !isIdrKind(self.unitKind) || skip >= SKIP_NONINTRA && h.kind != SLICE_I ||
+          skip >= SKIP_BIDIR && h.kind == SLICE_B || skip >= SKIP_NONREF && isNonReference(self.unitKind),
+        .lists = self.lists, .collocated = .None, .collocatedParent = NO_PARENT, .weights = h.weights,
+      }, .hasLists = hasLists, .isDecoded = isDecoded, .isInPlace = u.isInPlace, .at = u.at + h.start, .len = end > h.start ? end - h.start : 0, .firstPart = firstPart, .partCount = count,
+    }
+    _ = try (j.slices.push(s) |> Result.mapErr(noMemory))
+    if (c != NOBODY) {
+      const o = &mut j.slices.asMutSlice()[j.slices.len() - 1].slice
+      o.collocated = .Some(j.tables.at(@cast<usize>(c)).get().cells(self.refs.pocOfParent(c)))
+      o.collocatedParent = @cast<u8>(c)
+    }
+    try built
+    return isScreen && !self.settings.skipsPixels() ? .Err(.PatchWelcome) : .Ok()
+  }
+
+  /// `decode_slice`.
+  fn readSlice(self: &mut Self, env: &Env, packet: &Packet, i: usize, out: &mut dyn StepSink) -> Result<void, Error> {
+    const u = self.units.units()[i]
+    var layer: i32 = 0
+    if let .Some(v) = &self.refs.video { layer = v.get().v.layerOf(u.layerId) }
+    if (layer < 0 || u.layerId > 0 && (self.decoded >> @cast<u32>(layer) & 1) == 0) return .Ok()
+    var used: Option<Arc<PictureSet>> = .None
+    {
+      const data = self.units.data(i, packet.data.padded())
+      var r = try Bits.ofBits(data, u.bits)
+      r.skip(16)
+      if (self.isSkipping && (data.len() < 3 || (data.bytes()[2] & 0x80) == 0)) return .Ok()
+      const b: Before = {
+        .kind = u.kind, .layerId = u.layerId, .isAfterEnd = self.wasAtEnd, .pocTid0 = self.refs.pocTid0, .isReady = self.isReady, .isExact = self.isExact(),
+        .pictureSet = match &self.refs.pictureSet { .Some(s) => .Some(s), .None => .None, },
+      }
+      const read = readHeader(&mut r, &mut self.header, &mut self.offsets, &self.stream.sets, &b)
+      self.isReady = false
+      used = .Some(try read)
+    }
+    const set = match take(&mut used) { .Some(s) => s, .None => { return .Err(.InvalidArgument) } }
+    const h = &self.header
+    const skip = self.settings.skipFrame
+    const isFirst = h.isFirst
+    if (skip >= SKIP_BIDIR && h.kind == SLICE_B || skip >= SKIP_NONINTRA && h.kind != SLICE_I || skip >= SKIP_NONKEY && !isIrapKind(u.kind) ||
+      (u.kind == HEVC_NAL_RASL_R || u.kind == HEVC_NAL_RASL_N) && self.hasNoRasl) {
+      if (isFirst) self.isSkipping = true
+      return .Ok()
+    }
+    if (isFirst) self.isSkipping = false
+    const l = @cast<usize>(layer)
+    const before = self.refs.layer
+    if (isFirst) {
+      if (self.refs.layers[l].current != NOBODY) return .Err(.InvalidData)
+      self.refs.layer = l
+      if let .Err(e) = self.startFrame(env, packet, &set, out) {
+        if (self.refs.hasCurrent) self.refs.layer = before
+        return .Err(e)
+      }
+    } else if (self.refs.layers[l].current == NOBODY || !self.refs.hasCurrent || before != l) return .Err(.InvalidData)
+    if (u.kind != self.firstKind) return .Err(.InvalidData)
+    return self.addSlice(env.alloc, i, set.get())
+  }
+
+  /// `decode_nal_unit`.
+  fn readUnit(self: &mut Self, env: &Env, packet: &Packet, i: usize, out: &mut dyn StepSink) -> Result<void, Error> {
+    const u = self.units.units()[i]
+    self.unitKind = u.kind
+    self.layerId = u.layerId
+    self.temporalId = u.temporalId
+    const isSlice = u.kind <= HEVC_NAL_RASL_R || u.kind >= HEVC_NAL_BLA_W_LP && u.kind <= HEVC_NAL_CRA_NUT
+    const r = isSlice ? self.readSlice(env, packet, i, out) : self.stream.addUnit(env.alloc, &u, self.units.data(i, packet.data.padded()), &mut self.messages)
+    if let .Err(e) = r { if (self.isExact() || !e.isKind(.InvalidData)) return .Err(e) }
+    return .Ok()
+  }
+
+  fn restartRecovery(self: &mut Self) {
+    self.refs.recoveryPoc = RECOVERY_UNKNOWN
+    self.messages.recoveryCount = .None
+  }
+
+  fn configureDolby(self: &mut Self, bytes: &[u8]) {
+    if let .Some(c) = DolbyVisionConfig.fromBytes(bytes) { self.dolby.state.config = c }
+  }
+
+  /// The metadata of Dolby Vision is in a unit of type 62 behind the others.
+  fn readDolby(self: &mut Self, a: SyncAllocRef, data: Padded) -> Result<void, Error> {
+    const all = self.units.units()
+    var i = all.len
+    while (i > 1) {
+      const u = &all[--i]
+      if (u.kind != DOLBY_UNIT || u.len <= 2 || u.layerId != 0 || u.temporalId != 0) continue
+      self.dolby.message = .Some(try Buffer.from(a, data.bytes()[u.rawAt + 2..u.rawAt + u.rawLen]))
+      match self.dolby.state.read(a, self.units.data(i, data).bytes()[2..], self.settings.detect) { .Ok(_) => {}, .Err(_) => { self.dolby.message = .None }, }
+      break
+    }
+    return .Ok()
+  }
+
+  /// `decode_nal_units`.
+  fn readUnits(self: &mut Self, env: &Env, packet: &Packet, out: &mut dyn StepSink) -> Result<void, Error> {
+    self.refs.hasCurrent = false
+    self.refs.collocated = NOBODY
+    self.wasAtEnd = self.isAtEnd
+    self.isAtEnd = false
+    self.isReady = false
+    if (self.wasAtEnd) self.restartRecovery()
+    for (var i: usize = 0; i < MOST_LAYERS; i++) self.refs.layers[i].current = NOBODY
+    const data = packet.data.padded()
+    try self.units.split(env.alloc, data, self.stream.lengthSize, .Hevc, NAL_IN_PLACE | (self.stream.hasLengths ? NAL_LENGTHS : 0))
+    const n = self.units.units().len
+    var isAtStart = true
+    for (var i: usize = 0; i < n; i++) {
+      const kind = self.units.units()[i].kind
+      if (kind != HEVC_NAL_EOB_NUT && kind != HEVC_NAL_EOS_NUT) isAtStart = false
+      else if (isAtStart) {
+        self.wasAtEnd = true
+        self.restartRecovery()
+      } else self.isAtEnd = true
+    }
+    try self.readDolby(env.alloc, data)
+    const skip = self.settings.skipFrame
+    var isDescribed = false
+    for (var i: usize = 0; i < n; i++) {
+      const kind = self.units.units()[i].kind
+      if (skip >= SKIP_ALL) {
+        if (kind != HEVC_NAL_VPS && kind != HEVC_NAL_SPS && kind != HEVC_NAL_PPS && kind != HEVC_NAL_SEI_PREFIX && kind != HEVC_NAL_SEI_SUFFIX) {
+          const hasSequence = match &self.refs.layers[0].sequence { .Some(_) => true, .None => false, }
+          if (!hasSequence && !isDescribed) isDescribed = self.describeFromSlice(i, data)
+          continue
+        }
+      } else if (skip >= SKIP_NONREF && isNonReference(kind)) continue
+      try self.readUnit(env, packet, i, out)
+    }
+    if (isDescribed) self.describeTransfer()
+    return .Ok()
+  }
+
+  /// `hevc_receive_frame` for a packet.
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, out: &mut dyn StepSink) -> Result<void, Error> {
+    if let .Some(e) = packet.side.get(.NewExtradata) {
+      if (e.len > 0) {
+        const all = try Buffer.from(env.alloc, e)
+        try self.readExtradata(env.alloc, all.padded(), false)
+      }
+    }
+    if let .Some(b) = packet.side.get(.DoviConf) { self.configureDolby(b) }
+    self.job = .None
+    self.failsGrain = false
+    var r = self.readUnits(env, packet, out)
+    var job = match take(&mut self.job) { .Some(j) => j, .None => { return r } }
+    const isGood = match &r { .Ok(_) => true, .Err(_) => false, }
+    if (isGood && self.failsGrain) r = .Err(.PatchWelcome)
+    if (isGood) {
+      if ((self.settings.detect & (DETECT_CHECKSUMS | DETECT_EXPLODE)) == (DETECT_CHECKSUMS | DETECT_EXPLODE)) job.layers.asMutSlice()[0].hash = self.messages.hash
+      self.messages.hash = .None
+    }
+    const count = job.layers.len()
+    var grains: [2]Option<GrainJob> = { .None, .None }
+    for (var i: usize = 0; i < count && i < 2; i++) grains[i] = take(&mut job.layers.asMutSlice()[i].grain)
+    try out.task(try AnyTask.new<PictureJob>(env.alloc, job))
+    for (var i: usize = 0; i < 2; i++) if let .Some(g) = take(&mut grains[i]) { try out.task(try AnyTask.new<GrainJob>(env.alloc, g)) }
+    return r
+  }
+}
+
+/// `ff_hevc_nal_is_nonref`.
+fn isNonReference(kind: u32) -> bool { return kind <= 14 && kind % 2 == 0 }
+
+impl StepDecoder for Decoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn begin(self: &mut Self, env: &Env, packet: &Packet, out: &mut dyn StepSink) -> Result<void, Error> { return self.decode(env, packet, out) }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn StepSink) -> Result<void, Error> {
+    var giver: Giver = { out, .None }
+    return self.refs.output(self.decoded, self.shown, 0, 0, false, &mut giver)
+  }
+  fn flush(self: &mut Self) {
+    self.refs.flush()
+    self.messages.reset()
+    self.dolby.state.flush()
+    self.dolby.message = .None
+    self.isAtEnd = true
+    self.isSkipping = false
+  }
+}
+
+pub const HEVC_DECODER: DecoderDesc = {
+  .name = "hevc", .codec = .Hevc, .license = 0, .flags = DECODER_DELAY | DECODER_EXPORTS_CROPPING | DECODER_SETS_DTS | DECODER_SKIP_FILLS_PARAMS | DECODER_KEEPS_PICTURES, .options = OPTIONS[..],
+  .filters = "", .open = openDecoder,
+}
