@@ -14,6 +14,10 @@ cc -I"$1" -I"$2" "$here/container_tags.c" -o "$work/tags" "$2"/libavformat/libav
 python3 "$here/container_tags.py" "$work/taglist" "$1" "$here/../../packages/core/tags/src"
 silk fmt "$here"/../../packages/core/tags/src/{riff_tags,iso_tags,isom_table,language_table,genre_table}.silk
 
+charsets=$here/../../packages/codecs/text_subtitles/src/charset_tables.silk
+python3 -I "$here/charsets.py" "$charsets"
+silk fmt "$charsets"
+
 # The C file prints Silk.
 cc -I"$1" -I"$2" "$here/names.c" -o "$work/names" "$2"/libavformat/libavformat.a "${libraries[@]}"
 names=$here/../../packages/cli/ffprobe/src/names_table.silk
@@ -75,4 +79,4 @@ python3 -I "$here/vpx.py" "$1" "$here/../../packages"
 silk fmt "$here"/../../packages/codecs/{vp9/src/tables,vp8_webp/src/vp8_tables}.silk "$here/../../packages/cbs/av1_vpx/src/vp8_update_probs.silk"
 
 python3 -I "$here/xiph.py" "$1" "$here/../../packages/codecs"
-silk fmt "$here"/../../packages/codecs/vorbis/src/tables.silk
+silk fmt "$here"/../../packages/codecs/{opus/src/tables,vorbis/src/tables,vorbis/src/encoder_tables}.silk

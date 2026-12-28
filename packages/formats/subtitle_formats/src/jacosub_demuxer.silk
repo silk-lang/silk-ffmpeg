@@ -1,0 +1,194 @@
+/*
+ * Copyright (c) 2012 Clément Bœsch
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/jacosubdec.c (FFmpeg 9.1).
+//! The demuxer `jacosub`. Two directives change all times of the file, wherever they are.
+import av_core {
+  AnyDemuxer, CodecParams, DemuxerDesc, Env, Error, FileOpening, isSpace, parseInteger, Probing, Reader, toUpper
+}
+import av_text_subtitles { byteAt, Scan, startsWithAnyCase, TextOut }
+import queue { addStream, EventQueue, openQueue, setHeader }
+import text_reader { behindMark, nextLine, TextLine }
+
+/// `JSS_MAX_LINESIZE`.
+const LINE: usize = 512
+const COMMANDS: [10]&'static [u8] = {
+  "CLOCKPAUSE", "DIRECTIVE", "FONT", "HRES", "INCLUDE", "PALETTE", "QUANTIZE", "RAMP", "SHIFT", "TIMERES"
+}
+
+fn behindSpace(s: &[u8], from: usize) -> usize {
+  var at = from
+  while (isSpace(byteAt(s, at))) at++
+  return at
+}
+
+/// `%u:%u:%u.%u`: a time in units of `1 / rate` seconds.
+fn readClock(s: &mut Scan, rate: u32) -> u32 {
+  const hour = s.natural(0)
+  s.word(":")
+  const minute = s.natural(0)
+  s.word(":")
+  const second = s.natural(0)
+  s.word(".")
+  return (hour * 3600 + minute * 60 + second) * rate + s.natural(0)
+}
+
+/// `timed_line`.
+fn isTimed(text: &[u8]) -> bool {
+  var s = Scan.new(text)
+  _ = readClock(&mut s, 1)
+  s.word(" ")
+  _ = readClock(&mut s, 1)
+  s.word(" ")
+  _ = s.byte()
+  if (s.good == 9) return true
+  s = Scan.new(text)
+  s.word("@")
+  const start = @cast<i32>(s.natural(0))
+  s.word(" @")
+  const end = @cast<i32>(s.natural(0))
+  s.word(" ")
+  _ = s.byte()
+  return s.good == 3 && start < end
+}
+
+/// `jacosub_probe`.
+fn probe(p: &Probing) -> u32 {
+  const b = p.head
+  var at = behindMark(b)
+  while (at < b.len) {
+    at = behindSpace(b, at)
+    if (byteAt(b, at) != '#' && byteAt(b, at) != '\n') return at < b.len && isTimed(b[at..]) ? 51 : 0
+    at += nextLine(b[at..])
+  }
+  return 0
+}
+
+/// `read_ts`: the start and the length in hundredths of a second.
+fn readTimes(text: &[u8], rate: u32, shift: i32) -> Option<[2]i64> {
+  var s = Scan.new(text)
+  var start = readClock(&mut s, rate)
+  s.word(" ")
+  var end = readClock(&mut s, rate)
+  if (s.good != 8) {
+    s = Scan.new(text)
+    s.word("@")
+    start = s.natural(0)
+    s.word(" @")
+    end = s.natural(0)
+    if (s.good != 2) return .None
+  }
+  const from = (@cast<i64>(@cast<i32>(start)) + shift) * 100 / rate
+  const to = (@cast<i64>(@cast<i32>(end)) + shift) * 100 / rate
+  return .Some({ from, to - from })
+}
+
+fn magnitude(v: i64) -> i64 { return v < 0 ? -v : v }
+
+/// `get_shift`: `HH:MM:SS.UU`, where the first parts can be missing.
+fn readShift(rate: u32, text: &[u8]) -> i32 {
+  var s = Scan.new(text)
+  var p: [4]i32 = {}
+  for (var i: usize = 0; i < 4; i++) {
+    if (i != 0) {
+      _ = s.oneOf(".:")
+      s.uncount()
+    }
+    const v = s.whole(0)
+    if (s.good == i + 1) p[i] = v
+  }
+  if (p[0] == -0x7FFFFFFF - 1) return 0
+  var sign: i64 = 1
+  if (byteAt(text, 0) == '-' || p[0] < 0) {
+    sign = -1
+    if (p[0] < 0) p[0] = -p[0]
+  }
+  if (s.good == 1) p[0] = 0
+  if (s.good == 1 || s.good == 2) p = { 0, p[0], p[1], p[3] }
+  if (s.good >= 1 && s.good <= 3) p = { 0, p[0], p[1], p[2] }
+  const seconds = @cast<i64>(p[0]) * 3600 + @cast<i64>(p[1]) * 60 + p[2]
+  if (magnitude(seconds) > (0x7FFFFFFFFFFFFFFF - magnitude(p[3])) / rate) return 0
+  const all = sign * (seconds * rate + p[3])
+  const cut = @cast<i32>(all)
+  return cut == all ? cut : 0
+}
+
+/// `get_jss_cmd`.
+fn commandOf(c: u8) -> Option<usize> {
+  for (var i: usize = 0; i < COMMANDS[..].len; i++) if (toUpper(c) == COMMANDS[i][0]) return .Some(i)
+  return .None
+}
+
+/// `jacosub_read_header`.
+fn open(env: &Env, io: &mut Reader, o: &mut FileOpening) -> Result<AnyDemuxer, Error> {
+  var q = EventQueue.new(env.alloc)
+  var header = TextOut.new(env.alloc, 4096)
+  var line = TextLine.new()
+  var rate: u32 = 30
+  var shift: Option<i32> = .None
+  var goesOn = false
+  while (!io.isEnd()) {
+    const position = @cast<i64>(io.position())
+    const n = line.read(io, LINE)
+    const text = line.asSlice()
+    var at = behindSpace(text, 0)
+    if (goesOn || isTimed(text[at..])) {
+      const e = try q.insert(text, goesOn)
+      e.position = position
+      goesOn = n > 1 && text[n - 2] == '\\' && text[n - 1] == '\n'
+      continue
+    }
+    if (byteAt(text, at) != '#') continue
+    at++
+    const command = match commandOf(byteAt(text, at)) { .Some(i) => COMMANDS[i], .None => { continue }, }
+    at = behindSpace(text, startsWithAnyCase(text[at..], command) ? at + command.len : at + 1)
+    const rest = text[at..]
+    if (command[0] == 'S') {
+      // Only the first one counts, and only with the unit that was given before it.
+      if let .None = shift { shift = .Some(readShift(rate, rest)) }
+      header.text("#S ")
+      header.text(rest)
+    } else if (command[0] == 'T') {
+      const v = parseInteger(rest, 10).value
+      if (v <= 0 || v > 0xFFFFFFFF) rate = 30
+      else {
+        rate = @cast<u32>(v)
+        header.text("#T ")
+        header.text(rest)
+      }
+    }
+  }
+  var p = CodecParams.new(.Jacosub)
+  try setHeader(env, &mut p, &header)
+  try addStream(o, p, 1, 100)
+  const all = q.events()
+  for (var i: usize = 0; i < all.len; i++) {
+    if let .Some(t) = readTimes(all[i].text.asSlice(), rate, shift |> Option.unwrapOr(0i32)) {
+      all[i].pts = t[0]
+      all[i].duration = t[1]
+    }
+  }
+  try q.finish()
+  return openQueue(env, q)
+}
+
+pub const JACOSUB_DEMUXER: DemuxerDesc = {
+  .name = "jacosub", .license = 0, .flags = 0, .extensions = "", .probe = .Some(probe), .open = open
+}

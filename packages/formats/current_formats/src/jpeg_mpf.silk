@@ -1,0 +1,320 @@
+/*
+ * JPEG Multi-Picture Format demuxer
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/jpegmpfdec.c and jpegmpf.h (FFmpeg 9.1).
+//! Several pictures of JPEG in one file, such as one with its gain map, or those of a camera with two lenses.
+import av_bits { ByteReader }
+import av_core {
+  AnyDemuxer, CodecId, CodecParams, Container, copyBytes, Demuxer, DEMUXER_ID3, DemuxerDesc, DETECT_EXPLODE, DISPOSITION_DEFAULT, DISPOSITION_DEPENDENT, Env, Error,
+  FileOpening, GroupEntry, GroupKind, hasExtension, LayeredVideo, noMemory, OptionDesc, Packet, PACKET_CORRUPT, PACKET_KEY, PROBE_UNDECIDED, Probing,
+  Rational, Reader, SeekMode, setOptions, startsWith, Stream, StreamGroup
+}
+import av_headers { Exif, GAIN_MAP_NAME }
+import std.collections.vec { Vec }
+import std.mem.ops { replace }
+
+// `JpegMarker`.
+const APP2: u32 = 0xE2
+/// `MPF`, with its zero.
+const MARK: [4]u8 = "MPF\0"
+// `MPFTag`, of the tree that lists the pictures.
+const COUNT: u16 = 0xB001
+const ENTRIES: u16 = 0xB002
+const ENTRY_SIZE: u64 = 16
+// `MPFAttribute` and `MPFType`.
+const IS_CHILD: u32 = 0x40000000
+const FORMAT: u32 = 0x07000000
+const TYPE: u32 = 0x00FFFFFF
+const THUMBNAIL: u32 = 1
+const ORIGINAL: u32 = 4
+const GAIN_MAP: u32 = 5
+const MOST_BYTES: u64 = 0x7FFFFFFF - 64
+
+struct Settings { framerate: Rational, loop: bool }
+const OPTIONS: [2]OptionDesc = {
+  {
+    .name = "framerate", .help = "set the video framerate", .kind = .Rate, .usual = .Text("25"), .min = 0.0, .max = 2147483647.0, .field = "framerate"
+  },
+  {
+    .name = "loop", .help = "loop over the images in the file", .kind = .Bool, .usual = .Number(0), .min = 0.0, .max = 1.0, .field = "loop"
+  },
+}
+
+/// `MPFDemuxImage`: `index` counts the entries of the file.
+struct Image { stream: u32, start: u64, size: u64, kind: u32, index: u32, isChild: bool }
+
+/// `MPFDemuxContext`: `images` go by their place.
+owned struct Mpf {
+  images: Vec<Image>,
+  now: usize,
+  time: i64,
+  loop: bool,
+  /// It is not such a file, and nobody knows how long the picture is.
+  isPlain: bool,
+  /// What was read for the headers, until the first packet takes it.
+  head: Option<Vec<u8>>,
+  start: u64,
+}
+
+/// Whether the marker is one without a length, or the one in front of the picture: SOS, TEM, RST0 to EOI.
+fn isEnd(marker: u32) -> bool { return marker == 0xDA || marker == 1 || marker >= 0xD0 && marker <= 0xD9 }
+
+/// `mpf_probe`.
+fn probe(p: &Probing) -> u32 {
+  var r = ByteReader.new(p.head)
+  if (r.be16() != 0xFFD8) return 0
+  while (r.left() >= 4) {
+    if (r.byte() != 0xFF) return 0
+    var marker = r.byte()
+    while (marker == 0xFF && r.left() > 0) marker = r.byte()
+    if (isEnd(marker)) return 0
+    if (marker == 0xFF || r.left() < 2) break
+    const size = r.be16()
+    if (size < 2) return 0
+    const n: usize = size - 2
+    if (n > r.left()) break
+    const s = r.take(n)
+    // The first picture of a file with a gain map has no more than the versions of ISO 21496-1.
+    if (marker == APP2 && (startsWith(s, MARK[..]) || startsWith(s, GAIN_MAP_NAME[..]) && n == GAIN_MAP_NAME[..].len + 4)) return 60
+  }
+  return hasExtension(p.name, "mpo") ? 55 : PROBE_UNDECIDED
+}
+
+/// `grow_header`: where the new bytes start.
+fn grow(io: &mut Reader, head: &mut Vec<u8>, size: usize) -> Result<usize, Error> {
+  const at = head.len()
+  _ = try (head.pushRepeated(0, size) |> Result.mapErr(noMemory))
+  const n = io.read(head.asMutSlice()[at..])
+  if (n == 0 && size != 0) {
+    try io.check()
+    return .Err(.EndOfFile)
+  }
+  return n < size ? .Err(.InvalidData) : .Ok(at)
+}
+
+/// `parse_mp_index`: `base` is where the tree starts in the file. The place of the first picture is the result, if it is there.
+fn readIndex(env: &Env, data: &[u8], base: u64, start: u64, explodes: bool, images: &mut Vec<Image>) -> Result<Option<u32>, Error> {
+  if (data.len < 2) return .Err(.InvalidData)
+  const isLe = data[0] == 'I' && data[1] == 'I'
+  const tree = try Exif.parse(env.alloc, data, .Tiff)
+  const all = tree.entries.asSlice()
+  const c = match tree.find(COUNT) { .Some(i) => &all[i], .None => { return .Err(.InvalidData) }, }
+  const e = match tree.find(ENTRIES) { .Some(i) => &all[i], .None => { return .Err(.InvalidData) }, }
+  if (c.kind != .Long || c.count != 1 || e.kind != .Undefined) return .Err(.InvalidData)
+  const count = match &c.value { .Integers(v) => @cast<u64>(v.asSlice()[0]), _ => 0u64, }
+  // More bytes than the pictures need are fine: someone may have taken one away.
+  if (count == 0 || count * ENTRY_SIZE > e.count) return .Err(.InvalidData)
+  var first: Option<u32> = .None
+  var r = ByteReader.new(match &e.value { .Bytes(b) => b.asSlice(), _ => { return .Err(.InvalidData) }, })
+  for (var i: u32 = 0; i < count; i++) {
+    const attributes = isLe ? r.le32() : r.be32()
+    const size = isLe ? r.le32() : r.be32()
+    const offset = isLe ? r.le32() : r.be32()
+    r.skip(4)
+    if ((attributes & FORMAT) != 0) {
+      if (offset == 0 || explodes) return .Err(.InvalidData)
+      continue
+    }
+    if (offset == 0) {
+      if let .Some(_) = first { return .Err(.InvalidData) }
+      first = .Some(@cast<u32>(images.len()))
+    }
+    _ = try (images.push({
+      .stream = 0, .start = offset != 0 ? base + offset : start, .size = size, .kind = attributes & TYPE, .index = i,
+      .isChild = (attributes & IS_CHILD) != 0
+    }) |> Result.mapErr(noMemory))
+  }
+  return .Ok(first)
+}
+
+fn isBefore(a: &Image, b: &Image) -> bool { return a.start != b.start ? a.start < b.start : a.index < b.index }
+
+/// `mpf_read_header`.
+fn open(env: &Env, io: &mut Reader, o: &mut FileOpening) -> Result<AnyDemuxer, Error> {
+  var s: Settings = { .framerate = { 25, 1 } }
+  try setOptions<Settings>(env.alloc, &mut s, OPTIONS[..], o.options)
+  const a = env.alloc.asAllocRef()
+  const explodes = (o.detect & DETECT_EXPLODE) != 0
+  const start = io.position()
+  var head = Vec<u8>.new(a)
+  var images = Vec<Image>.new(a)
+  var first: Option<u32> = .None
+  var hasGainMap = false
+  _ = try grow(io, &mut head, 2)
+  if (head.asSlice()[0] != 0xFF || head.asSlice()[1] != 0xD8) return .Err(.InvalidData)
+  while (true) {
+    var at = try grow(io, &mut head, 1)
+    if (head.asSlice()[at] != 0xFF) return .Err(.InvalidData)
+    var marker: u32 = 0xFF
+    while (marker == 0xFF) {
+      at = try grow(io, &mut head, 1)
+      marker = head.asSlice()[at]
+    }
+    if (isEnd(marker)) break
+    at = try grow(io, &mut head, 2)
+    const size = @cast<usize>(head.asSlice()[at]) << 8 | head.asSlice()[at + 1]
+    if (size < 2) return .Err(.InvalidData)
+    at = try grow(io, &mut head, size - 2)
+    if (marker != APP2) continue
+    // `parse_app2`.
+    const part = head.asSlice()[at..]
+    if (startsWith(part, GAIN_MAP_NAME[..])) hasGainMap = true
+    else if (startsWith(part, MARK[..])) {
+      if (images.len() != 0) {
+        if (explodes) return .Err(.InvalidData)
+        continue
+      }
+      first = try readIndex(env, part[MARK[..].len..], start + at + MARK[..].len, start, explodes, &mut images)
+      // No entry without an offset is an error, and so is a list without any entry that can be used.
+      if (images.len() == 0) return .Err(.InvalidData)
+    }
+  }
+  var isPlain = false
+  if (images.len() == 0) {
+    const total = io.size() |> Option.unwrapOr(0u64)
+    isPlain = total <= start
+    first = .Some(0)
+    _ = try (images.push({
+      .stream = 0, .start = start, .size = isPlain ? @cast<u64>(head.len()) : total - start, .kind = 3 << 16, .index = 0, .isChild = false
+    }) |> Result.mapErr(noMemory))
+  }
+  const main = match first { .Some(i) => i, .None => { return .Err(.InvalidData) }, }
+  const all = images.asMutSlice()
+  // Files of libultrahdr do not say that the second picture is a gain map.
+  if (o.compliance < 1 && hasGainMap && all.len == 2 && all[1 - main].kind == 0) all[1 - main].kind = GAIN_MAP << 16
+
+  for (var i: u32 = 0; i < all.len; i++) {
+    const m = &mut all[i]
+    if (o.file.streams.len() >= o.mostStreams) return .Err(.OutOfMemory)
+    var t = Stream.new(CodecParams.new(CodecId.Mjpeg), { s.framerate.den, s.framerate.num })
+    t.id = @cast<i32>(m.index)
+    const kind = m.kind >> 16
+    if (i == main) t.disposition |= DISPOSITION_DEFAULT
+    // `mpf_type_is_child`.
+    if (m.isChild || kind == THUMBNAIL || kind == ORIGINAL || kind == GAIN_MAP) t.disposition |= DISPOSITION_DEPENDENT
+    t.averageRate = s.framerate
+    t.realRate = s.framerate
+    if (isPlain) t.parsing = .Full
+    m.stream = @cast<u32>(try o.file.add(t))
+  }
+  for (var i: u32 = 0; i < all.len; i++) {
+    if (all[i].kind >> 16 != GAIN_MAP) continue
+    // `add_gain_map_group`.
+    if (i == main) return .Err(.InvalidData)
+    var g = StreamGroup.new(env.alloc, 0, GroupKind.GainMap({ .layer = 1, .width = 0, .height = 0 }))
+    _ = try (g.entries.push(GroupEntry.Stream(all[main].stream)) |> Result.mapErr(noMemory))
+    _ = try (g.entries.push(GroupEntry.Stream(all[i].stream)) |> Result.mapErr(noMemory))
+    _ = try (o.file.groups.push(g) |> Result.mapErr(noMemory))
+  }
+
+  for (var i: usize = 1; i < all.len; i++) {
+    const m = all[i]
+    var k = i
+    while (k > 0 && isBefore(&m, &all[k - 1])) {
+      all[k] = all[k - 1]
+      k--
+    }
+    all[k] = m
+  }
+  for (var i: usize = 0; i + 1 < all.len; i++) {
+    if (all[i + 1].start >= all[i].start + all[i].size) continue
+    if (explodes) return .Err(.InvalidData)
+    all[i].size = all[i + 1].start - all[i].start
+  }
+  return AnyDemuxer.new<Mpf>(env.alloc, {
+    .images = images, .now = 0, .time = 0, .loop = s.loop, .isPlain = isPlain, .head = .Some(head), .start = start
+  })
+}
+
+impl Demuxer for Mpf {
+  /// `mpf_read_packet`.
+  fn next(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader) -> Result<Option<Packet>, Error> {
+    if (self.now >= self.images.len() && self.loop && !self.isPlain) {
+      self.now = 0
+      self.time++
+    }
+    if (self.now >= self.images.len()) {
+      if (!self.isPlain) return .Ok(.None)
+      match io.packet(env.alloc, 4096) {
+        .Ok(got) => {
+          var p = got
+          p.flags &= ~PACKET_CORRUPT
+          return .Ok(.Some(p))
+        },
+        .Err(e) => { return e.isKind(.EndOfFile) ? .Ok(.None) : .Err(e) },
+      }
+    }
+    const m = self.images.asSlice()[self.now]
+    self.now++
+    if (m.size > MOST_BYTES) return .Err(.OutOfRange)
+    const size = @cast<usize>(m.size)
+    var p = try Packet.new(env.alloc, 0)
+    match replace(&mut self.head, Option<Vec<u8>>.None) {
+      .Some(h) => {
+        const have = h.asSlice()
+        const n = have.len < size ? have.len : size
+        // The rest of the file is no more than its size.
+        var room = size
+        if let .Some(total) = io.size() {
+          const left = total > io.position() ? total - io.position() : 0
+          if (left < size - n) room = n + @cast<usize>(left)
+        }
+        p = try Packet.new(env.alloc, room)
+        var got = n
+        if let .Some(to) = p.data.bytesMut() {
+          copyBytes(to[..n], have[..n])
+          got += io.read(to[n..])
+        }
+        p.data.shorten(got)
+        p.position = .Some(self.start)
+        if (got < size) p.flags |= PACKET_CORRUPT
+      },
+      .None => {
+        if (!io.trySeek(m.start)) return .Err(.NotSeekable)
+        if (size != 0) match io.packet(env.alloc, size) {
+          .Ok(got) => { p = got },
+          .Err(e) => { return e.isKind(.EndOfFile) ? .Ok(.None) : .Err(e) },
+        }
+      },
+    }
+    p.stream = m.stream
+    p.pts = .Some(self.time)
+    p.dts = p.pts
+    p.duration = 1
+    p.flags |= PACKET_KEY
+    return .Ok(.Some(p))
+  }
+
+  /// `mpf_read_seek`.
+  fn seek(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader, stream: u32, time: i64, mode: SeekMode) -> Result<Option<i64>, Error> {
+    if (self.isPlain || time < 0 || !self.loop && time > 0) return .Err(.NotSeekable)
+    const isPending = match &self.head { .Some(_) => true, .None => false, }
+    if (!isPending) {
+      if (!io.trySeek(self.images.asSlice()[0].start)) return .Err(.NotSeekable)
+    }
+    self.now = 0
+    self.time = time
+    return .Ok(.None)
+  }
+}
+
+pub const JPEG_MPF_DEMUXER: DemuxerDesc = {
+  .name = "jpeg_mpf", .license = 0, .flags = DEMUXER_ID3, .options = OPTIONS[..], .extensions = "mpo", .probe = .Some(probe), .open = open,
+}

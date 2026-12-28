@@ -1,0 +1,423 @@
+/**
+ * JPEG XL parser
+ * Copyright (c) 2023 Leo Izen <leo.izen@gmail.com>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/jpegxl_parser.c (FFmpeg 9.1), without its entropy decoder.
+//! Finds the end of pictures and animations of JPEG XL, bare or in boxes, and reads what they look like.
+import av_bits { ByteReader }
+import av_codec { Joiner }
+import av_core {
+  AlphaMode, AnyParser, CodecId, CodecParams, Color, ColorPrimaries, ColorSpace, ColorTransfer, Error, PADDING, Padded, Parsed, Parser, ParserDesc,
+  ParserState, PixelFormat
+}
+import av_headers {
+  collectJpegxlHeader, JPEGXL_CONTAINER, JPEGXL_GAMMA, JPEGXL_GRAY, JPEGXL_RGB, JPEGXL_SIGNATURE, JPEGXL_XYB, JpegxlHeader, readJpegxlHeader
+}
+import jpegxl_entropy { Bits, Entropy, number, number64 }
+import std.encoding.endian { readU64Le }
+import std.mem.allocator { SyncAllocRef }
+
+/// `JXL_FLAG_USE_LF_FRAME`.
+const USES_LOW_FRAME: u64 = 32
+const HEADER_ROOM: usize = 4096
+
+/// `FFJXLFrameType`.
+const REGULAR: u32 = 0
+const LOW: u32 = 1
+const REFERENCE: u32 = 2
+const SKIPS: u32 = 3
+
+/// `JXLFrame`: lengths are in bits.
+struct FrameHead { isLast: bool, total: u32, body: u32 }
+
+/// What `JXLParseContext` knows about the picture that comes now.
+struct Search {
+  header: JpegxlHeader,
+  isContainer: bool,
+  skip: i64,
+  copied: usize,
+  /// `codestream_length`, in bits.
+  length: u64,
+  hasProfile: bool,
+  /// 0 while it is not known, and -1 when the boxes make no sense.
+  next: i64,
+}
+
+/// `JXLParseContext`.
+owned struct JpegxlParser { joiner: Joiner, search: Search, room: [HEADER_ROOM + PADDING]u8 }
+
+fn open(a: SyncAllocRef, p: &CodecParams) -> Result<AnyParser, Error> { return AnyParser.new<JpegxlParser>(a, { Joiner.new(a), {}, {} }) }
+
+fn isCut(b: &Bits) -> bool { return b.left() < 0 }
+/// `div_ceil`, which wraps for 0.
+fn divided(x: u32, by: u32) -> u32 { return (x - 1) / by + 1 }
+/// `unpack_signed`: the division has no sign in C, so an odd number does not get below zero.
+fn unpacked(x: u32) -> u32 { return ((x & 1) != 0 ? 0 - x - 1 : x) / 2 }
+fn size(b: &mut Bits) -> u32 { return number(b, { 0, 256, 2304, 18688 }, { 8, 11, 14, 30 }) }
+
+/// `icc_context`.
+fn profileContext(at: u64, last: u32, before: u32) -> u32 {
+  if (at <= 128) return 0
+  var a: u32 = 7
+  var b: u32 = 4
+  if (isLetter(last)) a = 0
+  else if (isOfNumber(last)) a = 1
+  else if (last <= 1) a = last + 2
+  else if (last < 16) a = 4
+  else if (last > 240 && last < 255) a = 5
+  else if (last == 255) a = 6
+  if (isLetter(before)) b = 0
+  else if (isOfNumber(before)) b = 1
+  else if (before < 16) b = 2
+  else if (before > 240) b = 3
+  return 1 + a + b * 8
+}
+fn isLetter(c: u32) -> bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+fn isOfNumber(c: u32) -> bool { return c >= '0' && c <= '9' || c == '.' || c == ',' }
+
+/// `skip_icc_profile`.
+fn skipProfile(a: SyncAllocRef, b: &mut Bits) -> Result<void, Error> {
+  const count = number64(b)
+  if (count == 0 || count > 1 << 22) return .Err(.InvalidData)
+  var e = try Entropy.new(a, b, 41)
+  if (isCut(b)) return .Err(.EndOfFile)
+  var last: u32 = 0
+  var before: u32 = 0
+  var total: u64 = 0
+  var shift: u32 = 0
+  for (var i: u64 = 0; i < count; i++) {
+    const v = try e.read(b, profileContext(i, last, before))
+    if (v > 255) return .Err(.InvalidData)
+    if (isCut(b)) return .Err(.EndOfFile)
+    before = last
+    last = v
+    if (shift < 63) {
+      total += @cast<u64>(v & 0x7F) << shift
+      if ((v & 0x80) == 0) shift = 63
+      else {
+        shift += 7
+        if (shift > 56) return .Err(.InvalidData)
+      }
+    } else if (total < 132) return .Err(.InvalidData)
+  }
+  return .Ok()
+}
+
+/// `skip_extensions`.
+fn skipExtensions(b: &mut Bits) -> Result<void, Error> {
+  const which = number64(b)
+  if (isCut(b)) return .Err(.EndOfFile)
+  if (which == 0) return .Ok()
+  var bits: u64 = 0
+  for (var i: u32 = 0; i < 64; i++) {
+    if ((which >> i & 1) != 0) bits += number64(b)
+    if (isCut(b)) return .Err(.EndOfFile)
+  }
+  if (bits > 0x7FFFFFFF || @cast<u64>(b.left()) < bits) return .Err(.EndOfFile)
+  b.move (@cast<i32>(bits))
+  return .Ok()
+}
+
+/// `toc_context`.
+fn contentsContext(x: u32) -> u32 {
+  const n: u32 = x == 0 ? 0 : 32 - @cast<u32>(@clz(x))
+  return n < 7 ? n : 7
+}
+
+/// `parse_frame_header`.
+fn readFrame(a: SyncAllocRef, h: &JpegxlHeader, b: &mut Bits) -> Result<FrameHead, Error> {
+  const start = b.position()
+  var isLast = true
+  var kind = REGULAR
+  var isModular = false
+  var passes: u32 = 1
+  var groupShift: u32 = 1
+  var level: u32 = 0
+  var by: u32 = 1
+  var width = h.codedWidth
+  var height = h.codedHeight
+  if (b.readBit() == 0) {
+    kind = b.read(2)
+    isModular = b.readBit() != 0
+    const flags = number64(b)
+    const isYuv = !h.isXyb && b.readBit() != 0
+    if ((flags & USES_LOW_FRAME) == 0) {
+      if (isYuv) b.skip(6)
+      by = number(b, { 1, 2, 4, 8 }, { 0, 0, 0, 0 })
+      b.move (@cast<i32>(2 * h.extraChannels))
+      if (isCut(b)) return .Err(.EndOfFile)
+    }
+    if (isModular) groupShift = b.read(2)
+    else if (h.isXyb) b.skip(6)
+    if (kind != REFERENCE) {
+      passes = number(b, { 1, 2, 3, 4 }, { 0, 0, 0, 3 })
+      if (passes != 1) {
+        const n = number(b, { 0, 1, 2, 3 }, { 0, 0, 0, 1 })
+        b.skip(2 * (passes - 1))
+        b.skip(2 * n)
+        for (var i: u32 = 0; i < n; i++) _ = number(b, { 0, 1, 2, 0 }, { 0, 0, 0, 3 })
+      }
+    }
+    var isCropped = false
+    if (kind == LOW) level = 1 + b.read(2)
+    else isCropped = b.readBit() != 0
+    var isFull = true
+    if (isCropped) {
+      var x: u32 = 0
+      var y: u32 = 0
+      if (kind != REFERENCE) {
+        x = unpacked(size(b))
+        y = unpacked(size(b))
+      }
+      width = size(b)
+      height = size(b)
+      isFull = @cast<i32>(x) <= 0 && @cast<i32>(y) <= 0 && width + x >= h.codedWidth && height + y >= h.codedHeight
+    }
+    if (isCut(b)) return .Err(.EndOfFile)
+    var resets = true
+    var duration: u32 = 0
+    if (kind == REGULAR || kind == SKIPS) {
+      for (var i: u32 = 0; i <= h.extraChannels; i++) {
+        // 0 replaces, 2 blends, 3 is `MULADD` and 4 `MUL`.
+        const mode = number(b, { 0, 1, 2, 3 }, { 0, 0, 0, 2 })
+        if (h.extraChannels != 0 && (mode == 2 || mode == 3)) _ = number(b, { 0, 1, 2, 3 }, { 0, 0, 0, 2 })
+        if (h.extraChannels != 0 && mode >= 2 && mode <= 4) b.skip(1)
+        if (i == 0) resets = mode == 0 && isFull
+        if (!resets) b.skip(2)
+        if (isCut(b)) return .Err(.EndOfFile)
+      }
+      if (h.isAnimated) duration = number(b, { 0, 1, 0, 0 }, { 0, 0, 8, 32 })
+      if (h.hasTimecodes) b.move (32)
+      isLast = b.readBit() != 0
+    } else isLast = false
+    const saves = kind != LOW && !isLast ? b.read(2) : 0
+    if (kind == REFERENCE || resets && !isLast && (duration == 0 || saves != 0) && kind != LOW) b.skip(1)
+    const name = 8 * number(b, { 0, 0, 16, 48 }, { 0, 4, 5, 10 })
+    // C compares without a sign.
+    if (b.left() >= 0 && @cast<u32>(b.left()) < name) return .Err(.EndOfFile)
+    b.move (@cast<i32>(name))
+    try skipFilters(b, isModular)
+  }
+
+  width = divided(divided(width, by), 1u32 << 3 * level)
+  height = divided(divided(height, by), 1u32 << 3 * level)
+  const group = 128u32 << groupShift
+  const groups = divided(width, group) * divided(height, group)
+  const lowGroups = divided(width, group << 3) * divided(height, group << 3)
+  const count = groups == 1 && passes == 1 ? 1u32 : 2 + lowGroups + groups * passes
+  if (@cast<i64>(count) * 12 > b.left()) return .Err(.EndOfFile)
+  if (b.readBit() != 0) {
+    // A parser does not want to work through a table that is far too large.
+    if (width > h.codedWidth * 8 || height > h.codedHeight * 8) return .Err(.InvalidData)
+    var e = try Entropy.new(a, b, 8)
+    if (isCut(b)) return .Err(.EndOfFile)
+    const end = try e.read(b, contentsContext(count))
+    if (end > count) return .Err(.InvalidData)
+    var last: u32 = 0
+    for (var i: u32 = 0; i < end; i++) {
+      last = try e.read(b, contentsContext(last))
+      if (isCut(b)) return .Err(.EndOfFile)
+    }
+  }
+  _ = b.align()
+  var body: u32 = 0
+  for (var i: u32 = 0; i < count; i++) {
+    body += 8 * number(b, { 0, 1024, 17408, 4211712 }, { 10, 14, 22, 30 })
+    if (isCut(b)) return .Err(.EndOfFile)
+  }
+  _ = b.align()
+  return .Ok({ .isLast = isLast, .total = body + b.position() - start, .body = body })
+}
+
+/// The restoration filters and the extensions of a frame.
+fn skipFilters(b: &mut Bits, isModular: bool) -> Result<void, Error> {
+  const isUsual = b.readBit() != 0
+  const isSmooth = isUsual || b.readBit() != 0
+  if (isSmooth && !isUsual && b.readBit() != 0) b.move (16 * 6)
+  if (isCut(b)) return .Err(.EndOfFile)
+  if (!isUsual) {
+    if (b.read(2) != 0) {
+      if (!isModular && b.readBit() != 0) {
+        b.move (16 * 8)
+        if (isCut(b)) return .Err(.EndOfFile)
+      }
+      if (b.readBit() != 0) {
+        b.move (3 * 16 + 32)
+        if (isCut(b)) return .Err(.EndOfFile)
+      }
+      if (b.readBit() != 0) {
+        if (!isModular) b.skip(16)
+        b.move (16 * 3)
+        if (isCut(b)) return .Err(.EndOfFile)
+      }
+      if (isModular) b.skip(16)
+    }
+    try skipExtensions(b)
+  }
+  return skipExtensions(b)
+}
+
+/// `populate_fields`.
+fn describe(state: &mut ParserState, color: &mut Color, h: &JpegxlHeader) {
+  state.width = h.width
+  state.height = h.height
+  color.space = h.space == JPEGXL_RGB || h.space == JPEGXL_XYB ? ColorSpace.Rgb : ColorSpace.Unspecified
+  // White points: 1 is D65, and 11 DCI. Primaries: 1 is sRGB, 9 is BT.2100, and 11 P3.
+  color.primaries = match h.white {
+    1 => match h.primaries {
+      1 => ColorPrimaries.Bt709, 11 => ColorPrimaries.Smpte432, 9 => ColorPrimaries.Bt2020, _ => ColorPrimaries.Unspecified,
+    },
+    11 => h.primaries == 11 ? ColorPrimaries.Smpte431 : ColorPrimaries.Unspecified,
+    _ => ColorPrimaries.Unspecified,
+  }
+  const t = h.transfer
+  if (t > JPEGXL_GAMMA) {
+    color.transfer = match t - JPEGXL_GAMMA {
+      1 => ColorTransfer.Bt709,
+      8 => ColorTransfer.Linear,
+      13 => ColorTransfer.Iec6196621,
+      16 => ColorTransfer.Smpte2084,
+      17 => ColorTransfer.Smpte428,
+      18 => ColorTransfer.AribStdB67,
+      _ => ColorTransfer.Unspecified,
+    }
+  } else color.transfer = t > 45355 && t < 45555 ? ColorTransfer.Gamma22 : t > 35614 && t < 35814 ? ColorTransfer.Gamma28 : ColorTransfer.Unspecified
+  const depth = @cast<i32>(h.bitDepth)
+  const has = h.hasAlpha
+  if (h.space == JPEGXL_GRAY) {
+    state.format = depth <= 8 ? (has ? PixelFormat.Ya8 : PixelFormat.Gray) : depth <= 16 ? (has ? PixelFormat.Ya16le : PixelFormat.Gray16le) :
+      has ? PixelFormat.None : PixelFormat.Grayf32le
+  } else {
+    state.format = depth <= 8 ? (has ? PixelFormat.Rgba : PixelFormat.Rgb24) : depth <= 16 ? (has ? PixelFormat.Rgba64le : PixelFormat.Rgb48le) :
+      has ? PixelFormat.Rgbaf32le : PixelFormat.Rgbf32le
+  }
+  if (has) color.alpha = h.isAssociated ? AlphaMode.Premultiplied : AlphaMode.Straight
+}
+
+impl Search {
+  /// `try_parse`: where the picture ends, or where the boxes behind the header start.
+  fn look(self: &mut Self, a: SyncAllocRef, room: &mut [HEADER_ROOM + PADDING]u8, state: &mut ParserState, color: &mut Color, data: Padded) -> Result<i64, Error> {
+    if (self.skip > @cast<i64>(data.len())) return .Err(.EndOfFile)
+    const s = data.after(@cast<usize>(self.skip))
+    var rest: i64 = 0
+    var head = s
+    if (self.isContainer || readU64Le(s.withPadding(), 0) == JPEGXL_CONTAINER) {
+      self.isContainer = true
+      const n = try collectJpegxlHeader(s.bytes(), room[..HEADER_ROOM], &mut self.copied)
+      if (n < 0) return .Err(.InvalidData)
+      rest = n
+      if (self.copied == 0) {
+        self.skip += n
+        return .Err(.EndOfFile)
+      }
+      // SAFETY: `room` has `PADDING` more bytes.
+      head = unsafe { Padded.assume(room[..self.copied]) }
+    }
+    if (self.length == 0) {
+      self.length = try readJpegxlHeader(head.withPadding(), head.len(), &mut self.header, false)
+      describe(state, color, &self.header)
+    }
+    if (self.isContainer) return .Ok(rest)
+    var b = try Bits.new(head)
+    b.move (@cast<i32>(self.length))
+    if (!self.hasProfile && self.header.hasProfile) {
+      try skipProfile(a, &mut b)
+      self.hasProfile = true
+      _ = b.align()
+      self.length = b.position()
+    }
+    if (b.left() <= 0) return .Err(.EndOfFile)
+    while (true) {
+      const f = try readFrame(a, &self.header, &mut b)
+      self.length += f.total
+      if (f.isLast) return .Ok(@cast<i64>(self.length / 8))
+      if (b.left() >= 0 && @cast<u32>(b.left()) <= f.body) return .Err(.EndOfFile)
+      b.move (@cast<i32>(f.body))
+    }
+    return .Err(.EndOfFile)
+  }
+
+  /// `skip_boxes`: goes on until something looks like the next picture.
+  fn skipBoxes(self: &mut Self, s: &[u8]) -> Result<void, Error> {
+    if (self.skip > @cast<i64>(s.len)) return .Err(.EndOfFile)
+    var r = ByteReader.new(s[@cast<usize>(self.skip)..])
+    while (r.peekLe16() != JPEGXL_SIGNATURE && r.peekLe64() != JPEGXL_CONTAINER) {
+      if (r.left() < 8) return .Err(.EndOfFile)
+      var n: u64 = r.be32()
+      r.skip(4)
+      var head: u64 = 8
+      if (n == 1) {
+        if (r.left() < 8) return .Err(.EndOfFile)
+        n = r.be64()
+        head = 16
+      }
+      if (n <= head || n > @cast<u64>(0x7FFFFFFF - self.skip)) return .Err(.InvalidData)
+      self.skip += @cast<i64>(n)
+      r.skip(@cast<usize>(n - head))
+      if (r.left() == 0) return .Err(.EndOfFile)
+    }
+    return .Ok()
+  }
+
+  /// `jpegxl_parse` until `flush`. `before` is how many bytes of `data` came with earlier calls.
+  fn end(
+    self: &mut Self, a: SyncAllocRef, room: &mut [HEADER_ROOM + PADDING]u8, state: &mut ParserState, color: &mut Color, data: Padded, before: usize
+  ) -> Result<Option<i64>, Error> {
+    if ((!self.isContainer || self.length == 0) && self.next == 0) {
+      match self.look(a, room, state, color, data) {
+        .Ok(n) => { self.next = n },
+        .Err(e) => { return e.isKind(.OutOfMemory) ? .Err(e) : .Ok(.None) },
+      }
+      if (self.isContainer) self.skip += self.next
+    }
+    if (self.isContainer && self.next >= 0) {
+      if let .Err(e) = self.skipBoxes(data.bytes()) {
+        if (e.isKind(.InvalidData)) self.next = -1
+        return .Ok(.None)
+      }
+      self.next = self.skip
+    }
+    return .Ok(self.next >= 0 ? .Some(self.next - @cast<i64>(before)) : .None)
+  }
+}
+
+impl Parser for JpegxlParser {
+  /// `jpegxl_parse`.
+  fn parse<'a>(self: &'a mut Self, a: SyncAllocRef, state: &mut ParserState, params: &mut CodecParams, data: Padded<'a>) -> Result<Parsed<'a>, Error> {
+    const before = self.joiner.len()
+    var found: Option<i64> = .None
+    if (before != 0) found = try self.search.end(a, &mut self.room, state, &mut params.color, self.joiner.waiting(), before)
+    else if (self.joiner.tail().isEmpty()) found = try self.search.end(a, &mut self.room, state, &mut params.color, data, 0)
+    var next: Option<i32> = .None
+    // -100 is `END_NOT_FOUND`, also when it is a place.
+    if let .Some(n) = found {
+      if (n <= @cast<i64>(data.len()) && n != -100) next = .Some(@cast<i32>(n))
+    }
+    const joined = try self.joiner.join(next, data)
+    const frame = match joined {
+      .Some(f) => f, .None => { return .Ok({ .used = @cast<i32>(data.len()), .frame = Padded.empty() }) },
+    }
+    self.search = {}
+    return .Ok({ .used = next |> Option.unwrapOr(-100i32), .frame = frame })
+  }
+}
+
+const CODECS: [2]CodecId = { .Jpegxl, .JpegxlAnim }
+pub const JPEGXL_PARSER: ParserDesc = { .name = "jpegxl", .codecs = CODECS[..], .license = 0, .open = open }

@@ -1,0 +1,251 @@
+/*
+ * Direct Stream Transfer (DST) decoder
+ * Copyright (c) 2014 Peter Ross <pross@xvid.org>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/dstdec.c (FFmpeg 9.1).
+//! DST: DSD without loss, with a filter that guesses each bit and an arithmetic coder. Super Audio CDs have it.
+import av_bits { BigEndian, BitReader, readRiceJpegls }
+import av_core {
+  AnyDecoder, AudioFrame, CodecParams, copyBytes, Decoder, DecoderDesc, DecoderOpening, Env, Error, FrameSink, log2, noMemory, Packet, Padded, SampleFormat
+}
+import av_resample { Resampling }
+import dsd { convertDsd, reversed, toFloats }
+import std.collections.vec { Vec }
+
+type Bits = BitReader<BigEndian>
+
+/// `DST_MAX_CHANNELS` and `DST_MAX_ELEMENTS`.
+const CHANNELS: usize = 6
+const ELEMENTS: usize = 12
+
+struct Guess { count: usize, factors: [3]i32 }
+const FILTER_GUESS: [3]Guess = { { 1, { -8 } }, { 2, { -16, 8 } }, { 3, { -9, -5, 6 } } }
+const CHANCE_GUESS: [3]Guess = { { 1, { -8 } }, { 2, { -16, 8 } }, { 3, { -24, 24, -8 } } }
+
+[[zeroable]]
+struct Table { elements: usize, length: [12]usize, values: [12][128]i32 }
+
+owned struct State {
+  filters: Table,
+  chances: Table,
+  /// What each byte of the bits before adds to the guess, for each filter and each place of the byte.
+  sums: Vec<[16][256]i16>,
+}
+owned struct DstDecoder { params: CodecParams, state: State, floats: Option<Resampling> }
+
+/// `DST_SAMPLES_PER_FRAME`.
+fn samplesPerFrame(rate: u32) -> u64 { return 588 * (@cast<u64>(rate) * 8 / 44100) }
+
+/// `decode_init`.
+fn openDecoder(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  var p = o.params.share()
+  if (p.layout.channels > 6) return .Err(.PatchWelcome)
+  if (p.sampleRate > 512 * 44100) return .Err(.InvalidData)
+  if ((samplesPerFrame(p.sampleRate) & 7) != 0) return .Err(.PatchWelcome)
+  p.sampleFormat = o.settings.sampleFormat == SampleFormat.Dsd ? .Dsd : .Flt
+  var sums = Vec<[16][256]i16>.new(o.alloc.asAllocRef())
+  for (var i: usize = 0; i < ELEMENTS; i++) _ = try (sums.push({}) |> Result.mapErr(noMemory))
+  return AnyDecoder.new<DstDecoder>(o.alloc, { .params = p, .state = { {}, {}, sums }, .floats = .None })
+}
+
+/// `read_map`: which element each channel has.
+fn readMap(r: &mut Bits, t: &mut Table, map: &mut [6]usize, channels: usize) -> Result<void, Error> {
+  t.elements = 1
+  for (var i: usize = 0; i < CHANNELS; i++) (*map)[i] = 0
+  if (r.readBit() != 0) return .Ok()
+  for (var c: usize = 1; c < channels; c++) {
+    const v: usize = r.read(log2(@cast<u32>(t.elements)) + 1)
+    (*map)[c] = v
+    if (v == t.elements) {
+      t.elements++
+      if (t.elements >= ELEMENTS) return .Err(.InvalidData)
+    } else if (v > t.elements) return .Err(.InvalidData)
+  }
+  return .Ok()
+}
+
+/// `get_sr_golomb_dst`.
+fn readSigned(r: &mut Bits, k: u32) -> i32 {
+  const left = r.left()
+  const v = @cast<i32>(readRiceJpegls(r, k, left > 0 ? @cast<u32>(left) : 0, 0))
+  return v != 0 && r.readBit() != 0 ? -v : v
+}
+
+/// `read_table`.
+fn readTable(r: &mut Bits, t: &mut Table, guesses: &[3]Guess, lengthBits: u32, bits: u32, isSigned: bool, offset: i32) -> Result<void, Error> {
+  for (var i: usize = 0; i < t.elements; i++) {
+    const n: usize = r.read(lengthBits) + 1
+    t.length[i] = n
+    const row = &mut t.values[i]
+    const isPlain = r.readBit() == 0
+    const method: usize = isPlain ? 0 : r.read(2)
+    if (method == 3) return .Err(.InvalidData)
+    for (var j: usize = 0; j < (isPlain ? n : method + 1); j++) (*row)[j] = (isSigned ? r.readSigned(bits) : @cast<i32>(r.read(bits))) + offset
+    if (isPlain) continue
+    const g = &(*guesses)[method]
+    const k = r.read(3)
+    for (var j = method + 1; j < n; j++) {
+      var x: i32 = 0
+      for (var m: usize = 0; m < g.count; m++) x += g.factors[m] * (*row)[j - m - 1]
+      var c = readSigned(r, k)
+      if (x >= 0) c -= (x + 4) / 8
+      else c += (3 - x) / 8
+      if (!isSigned && (c < offset || c >= offset + (1i32 << bits))) return .Err(.InvalidData)
+      (*row)[j] = c
+    }
+  }
+  return .Ok()
+}
+
+/// `build_filter`.
+fn buildSums(s: &mut State) -> Result<void, Error> {
+  const all = s.sums.asMutSlice()
+  for (var i: usize = 0; i < s.filters.elements; i++) {
+    const length = s.filters.length[i]
+    for (var j: usize = 0; j < 16; j++) {
+      const total: usize = length <= j * 8 ? 0 : length - j * 8 > 8 ? 8 : length - j * 8
+      for (var k: usize = 0; k < 256; k++) {
+        var v: i64 = 0
+        for (var l: usize = 0; l < total; l++) {
+          const f: i64 = s.filters.values[i][j * 8 + l]
+          v += (k >> l & 1) != 0 ? f : -f
+        }
+        if (v < -0x8000 || v > 0x7FFF) return .Err(.InvalidData)
+        all[i][j][k] = @cast<i16>(v)
+      }
+    }
+  }
+  return .Ok()
+}
+
+/// `ArithCoder`.
+struct Coder { a: u32, c: u32 }
+impl Coder {
+  /// `ac_get`: whether the guess was wrong, with a chance of `p`.
+  [[gnu::always_inline]]
+  fn bit(self: &mut Self, r: &mut Bits, p: u32) -> u32 {
+    const q = (self.a >> 8 | self.a >> 7 & 1) * p
+    const rest = self.a - q
+    const e = self.c < rest
+    if (e) self.a = rest
+    else {
+      self.a = q
+      self.c -= rest
+    }
+    if (self.a < 2048) {
+      const n = 11 - log2(self.a)
+      self.a <<= n
+      self.c = self.c << n | r.read(n)
+    }
+    return e ? 1 : 0
+  }
+}
+
+/// The part of `decode_frame` that is behind the first bit.
+fn decodeBits(s: &mut State, r: &mut Bits, dsd: &mut [u8], channels: usize) -> Result<void, Error> {
+  // Segments of filters and chances that differ between channels or inside of a frame are not in FFmpeg.
+  for (var i: usize = 0; i < 3; i++) if (r.readBit() == 0) return .Err(.PatchWelcome)
+  const isSame = r.readBit() != 0
+  var filterOf: [6]usize = {}
+  var chanceOf: [6]usize = {}
+  try readMap(r, &mut s.filters, &mut filterOf, channels)
+  if (isSame) {
+    s.chances.elements = s.filters.elements
+    chanceOf = filterOf
+  } else try readMap(r, &mut s.chances, &mut chanceOf, channels)
+  var isHalf: [6]bool = {}
+  for (var c: usize = 0; c < channels; c++) isHalf[c] = r.readBit() != 0
+  try readTable(r, &mut s.filters, &FILTER_GUESS, 7, 9, true, 0)
+  try readTable(r, &mut s.chances, &CHANCE_GUESS, 6, 7, false, 1)
+  if (r.readBit() != 0) return .Err(.InvalidData)
+  var coder: Coder = { 4095, r.read(12) }
+  try buildSums(s)
+
+  // The last 128 bits of each channel, the newest one lowest.
+  var low: [6]u64 = {}
+  var high: [6]u64 = {}
+  for (var c: usize = 0; c < CHANNELS; c++) {
+    low[c] = 0xAAAAAAAAAAAAAAAA
+    high[c] = 0xAAAAAAAAAAAAAAAA
+  }
+  // `prob_dst_x_bit`.
+  _ = coder.bit(r, (@cast<u32>(reversed(@cast<u8>(s.filters.values[0][0] & 127))) >> 1) + 1)
+  const count = dsd.len / channels * 8
+  for (var i: usize = 0; i < count; i++) for (var c: usize = 0; c < channels; c++) {
+    const at = filterOf[c]
+    const sums = &s.sums.asSlice()[at]
+    var sum: i32 = 0
+    for (var k: usize = 0; k < 8; k++) {
+      const shift = @cast<u32>(8 * k)
+      sum += (*sums)[k][@cast<usize>(low[c] >> shift & 0xFF)]
+      sum += (*sums)[k + 8][@cast<usize>(high[c] >> shift & 0xFF)]
+    }
+    const guess: i32 = @cast<i16>(sum << 16 >> 16)
+    var chance: u32 = 128
+    if (!isHalf[c] || i >= s.filters.length[at]) {
+      const e = chanceOf[c]
+      const index = @cast<usize>(guess < 0 ? -guess : guess) >> 3
+      const last = s.chances.length[e] - 1
+      chance = @cast<u32>(s.chances.values[e][index < last ? index : last])
+    }
+    const v = (guess < 0 ? 1u32 : 0) ^ coder.bit(r, chance)
+    dsd[(i >> 3) * channels + c] |= @cast<u8>(v << @cast<u32>(7 - (i & 7)))
+    high[c] = high[c] << 1 | low[c] >> 63
+    low[c] = low[c] << 1 | v
+  }
+  return .Ok()
+}
+
+impl Decoder for DstDecoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  /// `decode_frame`.
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, padded: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const data = padded.bytes()
+    if (data.len <= 1) return .Err(.InvalidData)
+    const p = &self.params
+    const channels: usize = p.layout.channels
+    const samples = @cast<u32>(samplesPerFrame(p.sampleRate) / 8)
+    if (samples == 0 || channels == 0 || channels > CHANNELS) return .Err(.InvalidArgument)
+    var f = try AudioFrame.new(env.alloc, .Dsd, p.layout, p.sampleRate, samples)
+    if (p.sampleFormat != SampleFormat.Dsd) if let .None = self.floats { self.floats = .Some(try toFloats(env.alloc, p)) }
+    if let .Some(dsd) = f.planeMut(0) {
+      var r = try Bits.new(padded)
+      if (r.readBit() == 0) {
+        r.skip(1)
+        if (r.read(6) != 0) return .Err(.InvalidData)
+        // A frame that is too short ends in silence.
+        const n = data.len - 1 < dsd.len ? data.len - 1 : dsd.len
+        copyBytes(dsd[..n], data[1..][..n])
+        for (var i = n; i < dsd.len; i++) dsd[i] = 0x69
+      } else {
+        try decodeBits(&mut self.state, &mut r, dsd, channels)
+      }
+    }
+    if let .Some(c) = &mut self.floats { f = try convertDsd(c, env, p, &f) }
+    try out.frame(.Audio(f))
+    return .Ok(data.len)
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn flush(self: &mut Self) {}
+}
+
+pub const DST_DECODER: DecoderDesc = {
+  .name = "dst", .codec = .Dst, .license = 0, .flags = 0, .filters = "", .open = openDecoder
+}

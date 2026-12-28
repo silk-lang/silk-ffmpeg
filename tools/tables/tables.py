@@ -55,6 +55,7 @@ write(
     "Port of libavcodec/codec_id.h, the names of codec_desc.c and av_get_bits_per_sample of utils.c",
     f"""\
 //! Codec numbers. The numbers and names are FFmpeg's, since files, tests and the command line show them.
+import text {{ sameText }}
 
 /// `AVMediaType`. A demuxer that does not know what a stream is says `Unknown`.
 pub enum MediaKind : u8 {{ Video = 0, Audio = 1, Data = 2, Subtitle = 3, Attachment = 4, Unknown = 255 }}
@@ -114,6 +115,12 @@ pub fn codecInfo(id: CodecId) -> Option<&'static CodecInfo> {{
     .Some(i) => .Some(&CODECS[i]),
     .None => .None,
   }}
+}}
+
+/// `avcodec_descriptor_get_by_name`.
+pub fn codecOfName(name: &[u8]) -> CodecId {{
+  for (var i: usize = 0; i < NAMES[..].len; i++) if (sameText(NAMES[i], name)) return CODECS[i].id
+  return .None
 }}
 
 /// `avcodec_get_type`. A codec that nobody knows is data.

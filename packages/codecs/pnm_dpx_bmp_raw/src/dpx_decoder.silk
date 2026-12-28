@@ -1,0 +1,358 @@
+/*
+ * DPX (.dpx) image decoder
+ * Copyright (c) 2009 Jimmy Christensen
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/dpx.c (FFmpeg 9.1).
+//! The decoder of DPX.
+//!
+//! What differs from C: samples with 32 bits are refused at the same place, so the code that nothing reaches there is not here. The
+//! hardware that C can use is not here either.
+import av_core {
+  addFrameSide, AnyDecoder, Buffer, CodecParams, copyBytes, Decoder, DECODER_SKIP_FILLS_PARAMS, DecoderDesc, DecoderOpening, describeSmpte, Env, Error,
+  FrameSink, isSaneAspect, Line, Packet, Padded, PixelFormat, PlaneMut, Rational, reduce, startsWith, toRational, VideoFrame
+}
+import std.encoding.endian { readU16Be, readU16Le, readU32Be, readU32Le, writeU32Le }
+import std.mem.allocator { SyncAllocRef }
+
+owned struct DpxDecoder { params: CodecParams, skipFrame: i8, mostPixels: i64 }
+
+fn open(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  return AnyDecoder.new<DpxDecoder>(o.alloc, { o.params.share(), o.settings.skipFrame, o.settings.mostPixels })
+}
+
+/// The bytes of a file in their order. What is behind the end is 0.
+struct Words<'a> { bytes: &'a [u8], at: usize, isBig: bool, rest: u32, count: u32 }
+impl<'a> Words<'a> {
+  fn half(self: &mut Self) -> u32 {
+    self.at += 2
+    if (self.at > self.bytes.len) return 0
+    return self.isBig ? readU16Be(self.bytes, self.at - 2) : readU16Le(self.bytes, self.at - 2)
+  }
+  fn word(self: &mut Self) -> u32 {
+    self.at += 4
+    if (self.at > self.bytes.len) return 0
+    return self.isBig ? readU32Be(self.bytes, self.at - 4) : readU32Le(self.bytes, self.at - 4)
+  }
+  fn wordAt(self: &Self, at: usize) -> u32 { return self.isBig ? readU32Be(self.bytes, at) : readU32Le(self.bytes, at) }
+
+  /// A new word when the old one is used up. `count` is how many samples come after the first one.
+  fn refill(self: &mut Self, count: u32) {
+    if (self.count != 0) self.count--
+    else {
+      self.rest = self.word()
+      self.count = count
+    }
+  }
+
+  /// `read10in32_gray`: from the lowest bits up.
+  fn grayTen(self: &mut Self, shift: u32) -> u16 {
+    self.refill(2)
+    const v = self.rest >> shift & 0x3FF
+    self.rest >>= 10
+    return @cast<u16>(v)
+  }
+  /// `read10in32`: from the highest bits down.
+  fn ten(self: &mut Self, shift: u32) -> u16 {
+    self.refill(2)
+    self.rest = self.rest << 10 | (self.rest >> shift & 0x3FFFFF)
+    return @cast<u16>(self.rest & 0x3FF)
+  }
+  /// `read12in32`: 8 samples in 3 words, without a gap.
+  fn twelve(self: &mut Self) -> u16 {
+    self.refill(7)
+    const v = match self.count {
+      7 => self.rest,
+      6 => self.rest >> 12,
+      5 => self.over(24),
+      4 => self.rest >> 4,
+      3 => self.rest >> 16,
+      2 => self.over(28),
+      1 => self.rest >> 8,
+      _ => self.rest >> 20,
+    }
+    return @cast<u16>(v & 0xFFF)
+  }
+  /// A sample that begins in one word and ends in the next one.
+  fn over(self: &mut Self, shift: u32) -> u32 {
+    const low = self.rest >> shift
+    self.rest = self.word()
+    return low | self.rest << (32 - shift)
+  }
+}
+
+/// What `DPXDecContext` has of the picture.
+struct Layout { components: usize, stride: usize, fill: usize, packing: u32, isUnpadded: bool }
+
+/// `unpack_frame` for samples of 10 and 12 bits, which come as red, green, blue and alpha.
+fn unpack(f: &mut VideoFrame, w: &mut Words, l: &Layout, bits: u32) {
+  const count = l.components
+  const shift: u32 = bits == 12 ? (l.packing == 1 ? 4 : 0) : (count > 1 ? 20u32 : 0) + (l.packing == 1 ? 2u32 : 0)
+  for (var y: usize = 0; y < f.height; y++) {
+    for (var x: usize = 0; x < f.width; x++) {
+      for (var c: usize = 0; c < count; c++) {
+        const v: u16 = bits == 10 ? (count == 1 ? w.grayTen(shift) : w.ten(shift)) : l.packing != 0 ? @cast<u16>(w.half() >> shift & 0xFFF) : w.twelve()
+        const plane: u32 = count < 3 ? @cast<u32>(c) : c == 0 ? 2 : c == 3 ? 3 : @cast<u32>(c) - 1
+        if let .Some(q) = f.planeMut<u16>(plane) {
+          var to = q
+          to.row(y)[x] = v
+        }
+      }
+    }
+    if (bits == 12 || !l.isUnpadded) w.count = 0
+    if (bits == 12) w.at += l.fill
+  }
+}
+
+/// `av_strlcpy` with room for `size` bytes and the zero.
+fn textAt(s: &[u8], at: usize, size: usize) -> &[u8] {
+  var n: usize = 0
+  while (n < size && s[at + n] != 0) n++
+  return s[at..][..n]
+}
+
+impl DpxDecoder {
+  /// The rate in a header, when there is one.
+  fn takeRate(self: &mut Self, bits: u32) {
+    if (bits == 0 || bits == 0xFFFFFFFF) return
+    const q = toRational(@bitcast<f32>(bits), 4096)
+    if (q.num > 0 && q.den > 0) self.params.frameRate = .Some(q)
+  }
+
+  /// The part of the header about television and films.
+  fn readTimes(self: &mut Self, a: SyncAllocRef, w: &Words, start: usize, f: &mut VideoFrame) -> Result<void, Error> {
+    var last: u32 = 0
+    if (start >= 1728) {
+      last = w.wordAt(1724)
+      self.takeRate(last)
+    }
+    const old = self.params.frameRate |> Option.unwrapOr(Rational { .num = 0, .den = 1 })
+    if (start >= 1944 && (old.num == 0 || old.den == 0)) {
+      last = w.wordAt(1940)
+      self.takeRate(last)
+    }
+    // As in C, it is the rate that says whether there is a timecode.
+    if (start >= 1924 && last != 0xFFFFFFFF) {
+      const tc = @bswap(w.wordAt(1920))
+      var words: [16]u8 = {}
+      writeU32Le(words[..], 0, 1)
+      writeU32Le(words[..], 4, tc)
+      try addFrameSide(&mut f.side, a, .S12mTimecode, try Buffer.from(a, words[..]), .Only)
+      var line = Line.new()
+      describeSmpte(self.params.frameRate |> Option.unwrapOr(Rational { .num = 0, .den = 1 }), tc, false, false, &mut line)
+      try f.metadata.set(a, "timecode", line.asBytes(), 0)
+    }
+    if (start >= 1968) {
+      const bits = self.params.bitsPerRawSample
+      const low = w.wordAt(1952)
+      const high = w.wordAt(1964)
+      if (low != 0xFFFFFFFF && high != 0xFFFFFFFF) {
+        const least = @bitcast<f32>(low)
+        const most = @bitcast<f32>(high)
+        if (bits >= 1 && least == 0.0f32 && most == @cast<f32>((1u32 << bits) - 1)) self.params.color.range = .Jpeg
+        else if (bits >= 8 && least == @cast<f32>(@cast<i32>(1u32 << (bits - 4))) && most == @cast<f32>(@cast<i32>(235u32 << (bits - 8)))) {
+          self.params.color.range = .Mpeg
+        }
+      }
+    }
+    return .Ok()
+  }
+
+  fn readColors(self: &mut Self, transfer: u8, colors: u8, isYuv: bool) {
+    const c = &mut self.params.color
+    match transfer {
+      2 => { c.transfer = .Linear },
+      5 | 6 => { c.transfer = .Bt709 },
+      7 | 8 | 9 => { c.transfer = .Smpte170m },
+      10 => { c.transfer = .Gamma28 },
+      _ => {},
+    }
+    match colors {
+      5 | 6 => { c.primaries = .Bt709 },
+      7 | 10 => { c.primaries = .Bt470bg },
+      8 | 9 => { c.primaries = .Smpte170m },
+      _ => {},
+    }
+    if (!isYuv) c.space = .Rgb
+    else match colors {
+      5 | 6 => { c.space = .Bt709 },
+      7 | 10 => { c.space = .Bt470bg },
+      8 | 9 => { c.space = .Smpte170m },
+      _ => {},
+    }
+  }
+
+  /// `decode_frame`. `None` when only the header was asked for.
+  fn picture(self: &mut Self, env: &Env, s: &[u8]) -> Result<Option<VideoFrame>, Error> {
+    const a = env.alloc
+    if (s.len <= 1634) return .Err(.InvalidData)
+    const magic = readU32Be(s, 0)
+    if (magic != 0x53445058 && magic != 0x58504453) return .Err(.InvalidData)
+    var w: Words = { s, 0, magic == 0x53445058, 0, 0 }
+    const start: usize = w.wordAt(4)
+    if (s.len <= start) return .Err(.InvalidData)
+    const p = &mut self.params
+    try p.setSize(w.wordAt(772), w.wordAt(776), 0, self.mostPixels)
+    const descriptor: u32 = s[800]
+    const bits: u32 = s[803]
+    p.bitsPerRawSample = bits
+    w.at = 804
+    const packing = w.half()
+    if (w.half() != 0) return .Err(.PatchWelcome)
+    if (bits > 31) return .Err(.InvalidData)
+    const num = @cast<i32>(w.wordAt(1628))
+    const den = @cast<i32>(w.wordAt(1632))
+    p.sampleAspect = num > 0 && den > 0 ? .Some(reduce(num, den, 0x10000).value) : .None
+
+    // The properties of the picture come before the picture.
+    var side = try VideoFrame.new(a, .Gray, 1, 1)
+    try self.readTimes(a, &w, start, &mut side)
+    const components: usize = match descriptor {
+      1 | 2 | 3 | 4 | 6 => 1,
+      50 | 102 => 3,
+      51 | 52 | 103 => 4,
+      100 => 2,
+      _ => { return .Err(.PatchWelcome) },
+    }
+    const isYuv = descriptor < 50 || descriptor >= 100
+    const width: usize = self.params.width
+    const height: usize = self.params.height
+    const all = width * components
+    var l: Layout = { components, 0, 0, packing, false }
+    match bits {
+      8 => { l.stride = all },
+      10 => {
+        if (packing == 0) return .Err(.InvalidData)
+        l.stride = (all + 2) / 3 * 4
+      },
+      12 => { l.stride = packing != 0 ? all * 2 : (all * 3 + 7) / 8 * 8 / 2 },
+      16 => { l.stride = 2 * all },
+      1 => { return .Err(.PatchWelcome) },
+      _ => { return .Err(.InvalidData) },
+    }
+    self.readColors(s[801], s[802], isYuv)
+    const creator = textAt(s, 160, 99)
+    const device = textAt(s, 1556, 31)
+    try side.metadata.set(a, "Creator", creator, 0)
+    try side.metadata.set(a, "Input Device", device, 0)
+    // Some devices do not fill a row of samples with 10 bits up to a whole word.
+    l.isUnpadded = bits == 10 && (startsWith(device, "Scanity") || startsWith(creator, "Lasergraphics Inc."))
+    // Rows begin at a multiple of 4 bytes, but not in the files of an old encoder.
+    const filled = l.stride + 3 & ~3usize
+    if (filled * height + start > s.len && (!l.isUnpadded || (width * height * components + 2) / 3 * 4 + start > s.len)) {
+      if (l.stride * height + start > s.len || l.isUnpadded) return .Err(.InvalidData)
+    } else {
+      l.fill = filled - l.stride
+      l.stride = filled
+    }
+    self.params.pixelFormat = try formatFor(descriptor, bits, w.isBig)
+    if (self.skipFrame >= 48) return .Ok(.None)
+
+    var f = try VideoFrame.new(a, self.params.pixelFormat, self.params.width, self.params.height)
+    f.side = side.side
+    f.metadata = side.metadata
+    f.kind = .I
+    f.isKey = true
+    if (bits == 10 || bits == 12) {
+      w.at = start
+      unpack(&mut f, &mut w, &l, bits)
+      return .Ok(.Some(f))
+    }
+    if (descriptor > 100) splitPixels(&mut f, s[start..], components)
+    else if let .Some(plane) = f.planeMut<u8>(0) {
+      var to = plane
+      for (var y: usize = 0; y < height; y++) {
+        const row = to.row(y)
+        copyBytes(row, s[start + y * l.stride..][..row.len])
+      }
+    }
+    return .Ok(.Some(f))
+  }
+}
+
+/// Bytes of the second, the first and the third plane, and of alpha. As in C, there is no gap between rows.
+fn splitPixels(f: &mut VideoFrame, s: &[u8], components: usize) {
+  const width: usize = f.width
+  const height: usize = f.height
+  for (var c: usize = 0; c < components; c++) {
+    if let .Some(q) = f.planeMut<u8>(c == 0 ? 1 : c == 1 ? 0 : @cast<u32>(c)) {
+      var to = q
+      for (var y: usize = 0; y < height; y++) {
+        const row = to.row(y)
+        for (var x: usize = 0; x < width; x++) row[x] = s[(y * width + x) * components + c]
+      }
+    }
+  }
+}
+
+fn formatFor(descriptor: u32, bits: u32, isBig: bool) -> Result<PixelFormat, Error> {
+  match bits {
+    8 => {
+      match descriptor {
+        1 | 2 | 3 | 4 | 6 => { return .Ok(PixelFormat.Gray) },
+        50 => { return .Ok(PixelFormat.Rgb24) },
+        51 => { return .Ok(PixelFormat.Rgba) },
+        52 => { return .Ok(PixelFormat.Abgr) },
+        100 => { if (isBig) return .Ok(PixelFormat.Uyvy422) },
+        102 => { if (isBig) return .Ok(PixelFormat.Yuv444p) },
+        103 => { if (isBig) return .Ok(PixelFormat.Yuva444p) },
+        _ => {},
+      }
+    },
+    10 => {
+      match descriptor {
+        6 => { return .Ok(PixelFormat.Gray10le) },
+        50 => { return .Ok(PixelFormat.Gbrp10le) },
+        51 => { return .Ok(PixelFormat.Gbrap10le) },
+        _ => {},
+      }
+    },
+    12 => {
+      match descriptor {
+        6 => { return .Ok(PixelFormat.Gray12le) },
+        50 => { return .Ok(PixelFormat.Gbrp12le) },
+        51 => { return .Ok(PixelFormat.Gbrap12le) },
+        _ => {},
+      }
+    },
+    _ => {
+      match descriptor {
+        6 => { return .Ok(isBig ? PixelFormat.Gray16be : PixelFormat.Gray16le) },
+        50 => { return .Ok(isBig ? PixelFormat.Rgb48be : PixelFormat.Rgb48le) },
+        51 => { return .Ok(isBig ? PixelFormat.Rgba64be : PixelFormat.Rgba64le) },
+        _ => {},
+      }
+    },
+  }
+  return .Err(.PatchWelcome)
+}
+
+impl Decoder for DpxDecoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    if let .Some(f) = try self.picture(env, data.bytes()) { try out.frame(.Video(f)) }
+    return .Ok(data.len())
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn flush(self: &mut Self) {}
+}
+
+pub const DPX_DECODER: DecoderDesc = {
+  .name = "dpx", .codec = .Dpx, .license = 0, .flags = DECODER_SKIP_FILLS_PARAMS, .options = {}, .filters = "", .open = open
+}
