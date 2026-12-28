@@ -57,7 +57,7 @@ code. The numbers of lines are those of the C source that belongs to a package, 
 | av_aiff_caf | packages/formats/aiff_caf | 1 | LGPL | 3878 | wav-aiff-caf | 2 |
 | av_audio_es_formats | packages/formats/audio_es_formats | 1 | LGPL | 5228 | audio-es-formats | 1 |
 | av_current_formats | packages/formats/current_formats | 1 | LGPL | 3121 | current-formats |  |
-| av_framehash | packages/formats/framehash | 1 | LGPL |  | framecrcenc.c, framehash.c and hashenc.c |  |
+| av_framehash | packages/formats/framehash | 1 | LGPL |  | framecrcenc.c, framehash.c, hashenc.c and uncodedframecrcenc.c |  |
 | av_matroska_demux | packages/formats/matroska_demux | 1 | LGPL | 4570 | matroska-demux |  |
 | av_matroska_mux | packages/formats/matroska_mux | 1 | LGPL | 3784 | matroska-mux |  |
 | av_mp4_demux | packages/formats/mp4_demux | 1 | LGPL | 10850 | mov-demux-1, mov-demux-2 |  |
