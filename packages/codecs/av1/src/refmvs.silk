@@ -1,0 +1,774 @@
+/*
+ * Copyright © 2020-2025, VideoLAN and dav1d authors
+ * Copyright © 2020, Two Orioles, LLC
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice, this
+ *    list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ *    this list of conditions and the following disclaimer in the documentation
+ *    and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+ * WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
+ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ */
+
+// Port of dav1d 1.5.3 src/refmvs.h and src/refmvs.c (single-threaded tile/frame layout).
+import av_core { Error, noMemory }
+import dec_headers { FrameHeader, SequenceHeader }
+import env { fixMvPrecision, getGmv2d, getPocDiff }
+import levels { applySign, EDGE_I444_TOP_HAS_RIGHT, iclip, imax, imin, INVALID_MV, Mv, WM_TYPE_TRANSLATION }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import tables { BLOCK_DIMENSIONS }
+
+const INVALID_REF2CUR: i8 = -32
+
+[[zeroable]]
+pub struct RefmvsTemporalBlock {
+  pub mv: Mv,
+  pub ref: u8,
+}
+
+[[zeroable]]
+pub struct RefmvsBlock {
+  pub mv: [2]Mv,
+  pub ref: [2]i8,
+  pub bs: u8,
+  pub mf: u8,
+}
+
+[[zeroable]]
+pub struct RefmvsCandidate {
+  pub mv: [2]Mv,
+  pub weight: i32,
+}
+
+const DIV_MULT: [32]u16 = {
+  0, 16384, 8192, 5461, 4096, 3276, 2730, 2340,
+  2048, 1820, 1638, 1489, 1365, 1260, 1170, 1092,
+  1024, 963, 910, 862, 819, 780, 744, 712,
+  682, 655, 630, 606, 585, 564, 546, 528,
+}
+
+fn iabs(v: i32) -> i32 { return v < 0 ? -v : v }
+
+fn mvProjection(m: Mv, num: i32, den: i32) -> Mv {
+  const frac = num * @cast<i32>(DIV_MULT[@cast<usize>(den)])
+  const y = @cast<i32>(m.y) * frac
+  const x = @cast<i32>(m.x) * frac
+  return {
+    .y = @cast<i16>(iclip((y + 8192 + (y >> 31)) >> 14, -0x3fff, 0x3fff)),
+    .x = @cast<i16>(iclip((x + 8192 + (x >> 31)) >> 14, -0x3fff, 0x3fff)),
+  }
+}
+
+fn mvpairEq(a: &[2]Mv, b: &[2]Mv) -> bool {
+  return a[0].eq(b[0]) && a[1].eq(b[1])
+}
+
+pub owned struct RefmvsFrame {
+  pub iw4: i32,
+  pub ih4: i32,
+  pub iw8: i32,
+  pub ih8: i32,
+  pub sbsz: i32,
+  pub useRefFrameMvs: bool,
+  pub signBias: [7]u8,
+  pub mfmvSign: [7]u8,
+  pub pocdiff: [7]i8,
+  pub mfmvRef: [3]u8,
+  pub mfmvRef2cur: [3]i8,
+  pub mfmvRef2ref: [3][7]u8,
+  pub nMfmvs: usize,
+  pub rpStride: usize,
+  pub nBlocks: usize,
+  /// Spatial 4x4 MV buffer: 35 rows of `rStride` (= rpStride * 2).
+  pub rBuf: Vec<RefmvsBlock>,
+  /// Projected temporal MVs: 16 rows of `rpStride`.
+  pub rpProj: Vec<RefmvsTemporalBlock>,
+  /// Row base indices into `rBuf` for current sbrow (32 + 5 = 37 slots).
+  pub rRow: [37]i32,
+  pub tileColStart: i32,
+  pub tileColEnd: i32,
+  pub tileRowStart: i32,
+  pub tileRowEnd: i32,
+}
+
+impl RefmvsFrame {
+  pub fn new(a: AllocRef) -> Self {
+    return {
+      .iw4 = 0, .ih4 = 0, .iw8 = 0, .ih8 = 0, .sbsz = 0, .useRefFrameMvs = false,
+      .signBias = {}, .mfmvSign = {}, .pocdiff = {}, .mfmvRef = {}, .mfmvRef2cur = {}, .mfmvRef2ref = {},
+      .nMfmvs = 0, .rpStride = 0, .nBlocks = 0,
+      .rBuf = Vec<RefmvsBlock>.new(a), .rpProj = Vec<RefmvsTemporalBlock>.new(a),
+      .rRow = {}, .tileColStart = 0, .tileColEnd = 0, .tileRowStart = 0, .tileRowEnd = 0,
+    }
+  }
+
+  pub fn initFrame(
+    self: &mut Self, a: AllocRef, seq: &SequenceHeader, hdr: &FrameHeader,
+    refPoc: &[7]u8, refRefPoc: &[7][7]u8, rpRefValid: &[7]bool,
+  ) -> Result<void, Error> {
+    const rpStride = @cast<usize>(((hdr.width[0] + 127) & ~127) >> 3)
+    const nBlocks = rpStride
+    self.sbsz = 16 << seq.sb128
+    self.iw8 = (hdr.width[0] + 7) >> 3
+    self.ih8 = (hdr.height + 7) >> 3
+    self.iw4 = self.iw8 << 1
+    self.ih4 = self.ih8 << 1
+    self.rpStride = rpStride
+    if (nBlocks != self.nBlocks) {
+      self.rBuf = try (Vec<RefmvsBlock>.zeroed(a, 35 * 2 * nBlocks) |> Result.mapErr(noMemory))
+      self.rpProj = try (Vec<RefmvsTemporalBlock>.zeroed(a, 16 * nBlocks) |> Result.mapErr(noMemory))
+      self.nBlocks = nBlocks
+    }
+    const poc: i32 = hdr.frameOffset
+    for (var i: usize = 0; i < 7; i++) {
+      const pd = getPocDiff(seq.orderHintNBits, refPoc[i], poc)
+      self.signBias[i] = pd > 0 ? 1 : 0
+      self.mfmvSign[i] = pd < 0 ? 1 : 0
+      self.pocdiff[i] = @cast<i8>(iclip(getPocDiff(seq.orderHintNBits, poc, refPoc[i]), -31, 31))
+    }
+    self.nMfmvs = 0
+    if (hdr.useRefFrameMvs != 0 && seq.orderHintNBits != 0) {
+      var total: usize = 2
+      if (rpRefValid[0] && refRefPoc[0][6] != refPoc[3]) {
+        self.mfmvRef[self.nMfmvs] = 0
+        self.nMfmvs++
+        total = 3
+      }
+      if (rpRefValid[4] && getPocDiff(seq.orderHintNBits, refPoc[4], poc) > 0) {
+        self.mfmvRef[self.nMfmvs] = 4
+        self.nMfmvs++
+      }
+      if (rpRefValid[5] && getPocDiff(seq.orderHintNBits, refPoc[5], poc) > 0) {
+        self.mfmvRef[self.nMfmvs] = 5
+        self.nMfmvs++
+      }
+      if (self.nMfmvs < total && rpRefValid[6] && getPocDiff(seq.orderHintNBits, refPoc[6], poc) > 0) {
+        self.mfmvRef[self.nMfmvs] = 6
+        self.nMfmvs++
+      }
+      if (self.nMfmvs < total && rpRefValid[1]) {
+        self.mfmvRef[self.nMfmvs] = 1
+        self.nMfmvs++
+      }
+      for (var n: usize = 0; n < self.nMfmvs; n++) {
+        const mr = @cast<usize>(self.mfmvRef[n])
+        const rpoc: i32 = refPoc[mr]
+        const diff1 = getPocDiff(seq.orderHintNBits, rpoc, poc)
+        if (iabs(diff1) > 31) {
+          self.mfmvRef2cur[n] = INVALID_REF2CUR
+        } else {
+          self.mfmvRef2cur[n] = @cast<i8>(mr < 4 ? -diff1 : diff1)
+          for (var m: usize = 0; m < 7; m++) {
+            const diff2 = getPocDiff(seq.orderHintNBits, rpoc, refRefPoc[mr][m])
+            self.mfmvRef2ref[n][m] = @cast<u32>(diff2) > 31 ? 0 : @cast<u8>(diff2)
+          }
+        }
+      }
+    }
+    self.useRefFrameMvs = self.nMfmvs > 0
+    return .Ok()
+  }
+
+  pub fn tileSbrowInit(self: &mut Self, colStart4: i32, colEnd4: i32, rowStart4: i32, rowEnd4: i32, sby: i32) {
+    const rStride = @cast<i32>(self.rpStride * 2)
+    var r: i32 = 0
+    const sbsz = @cast<usize>(self.sbsz)
+    const off = @cast<usize>((self.sbsz * sby)&16)
+    for (var i: usize = 0; i < sbsz; i++) {
+      self.rRow[off + 5 + i] = r
+      r += rStride
+    }
+    self.rRow[off + 0] = r
+    r += rStride
+    self.rRow[off + 1] = -1
+    self.rRow[off + 2] = r
+    r += rStride
+    self.rRow[off + 3] = -1
+    self.rRow[off + 4] = r
+    if ((sby & 1) != 0) {
+      var t = self.rRow[off + 0]
+      self.rRow[off + 0] = self.rRow[off + sbsz + 0]
+      self.rRow[off + sbsz + 0] = t
+      t = self.rRow[off + 2]
+      self.rRow[off + 2] = self.rRow[off + sbsz + 2]
+      self.rRow[off + sbsz + 2] = t
+      t = self.rRow[off + 4]
+      self.rRow[off + 4] = self.rRow[off + sbsz + 4]
+      self.rRow[off + sbsz + 4] = t
+    }
+    self.tileRowStart = rowStart4
+    self.tileRowEnd = imin(rowEnd4, self.ih4)
+    self.tileColStart = colStart4
+    self.tileColEnd = imin(colEnd4, self.iw4)
+  }
+
+  pub fn splatMv(self: &mut Self, by4: i32, bx4: i32, bw4: i32, bh4: i32, rmv: &RefmvsBlock) {
+    const rb = self.rBuf.asMutSlice()
+    const row0 = @cast<usize>((by4 & 31) + 5)
+    for (var y: i32 = 0; y < bh4; y++) {
+      const base = @cast<usize>(self.rRow[row0 + @cast<usize>(y)]) + @cast<usize>(bx4)
+      for (var x: i32 = 0; x < bw4; x++) rb[base + @cast<usize>(x)] = *rmv
+    }
+  }
+
+  pub fn saveTmvs(self: &Self, rp: &mut [RefmvsTemporalBlock], colStart8: i32, colEnd8In: i32, rowStart8: i32, rowEnd8In: i32) {
+    const rowEnd8 = imin(rowEnd8In, self.ih8)
+    const colEnd8 = imin(colEnd8In, self.iw8)
+    const stride = self.rpStride
+    const rb = self.rBuf.asSlice()
+    for (var y = rowStart8; y < rowEnd8; y++) {
+      const rbase = @cast<usize>(self.rRow[@cast<usize>(((y & 15) * 2) + 6)])
+      const rpBase = @cast<usize>(y) * stride
+      var x = colStart8
+      while (x < colEnd8) {
+        const cand = &rb[rbase + @cast<usize>(x * 2 + 1)]
+        const bw8 = (@cast<i32>(BLOCK_DIMENSIONS[@cast<usize>(cand.bs)][0]) + 1) >> 1
+        if (cand.ref[1] > 0 && self.mfmvSign[@cast<usize>(cand.ref[1] - 1)] != 0 && (iabs(cand.mv[1].y) | iabs(cand.mv[1].x)) < 4096) {
+          for (var n: i32 = 0; n < bw8; n++) {
+            rp[rpBase + @cast<usize>(x)] = { .mv = cand.mv[1], .ref = @cast<u8>(cand.ref[1]) }
+            x++
+          }
+        } else if (cand.ref[0] > 0 && self.mfmvSign[@cast<usize>(cand.ref[0] - 1)] != 0 && (iabs(cand.mv[0].y) | iabs(cand.mv[0].x)) < 4096) {
+          for (var n: i32 = 0; n < bw8; n++) {
+            rp[rpBase + @cast<usize>(x)] = { .mv = cand.mv[0], .ref = @cast<u8>(cand.ref[0]) }
+            x++
+          }
+        } else {
+          for (var n: i32 = 0; n < bw8; n++) {
+            rp[rpBase + @cast<usize>(x)] = { .mv = { 0, 0 }, .ref = 0 }
+            x++
+          }
+        }
+      }
+    }
+  }
+
+  pub fn loadTmvs(self: &mut Self, rpRef: &[7]&[RefmvsTemporalBlock], colStart8: i32, colEnd8: i32, rowStart8: i32, rowEnd8In: i32) {
+    const rowEnd8 = imin(rowEnd8In, self.ih8)
+    const colStart8i = imax(colStart8 - 8, 0)
+    const colEnd8i = imin(colEnd8 + 8, self.iw8)
+    const stride = self.rpStride
+    const proj = self.rpProj.asMutSlice()
+    for (var y = rowStart8; y < rowEnd8; y++) {
+      const pBase = @cast<usize>(y & 15) * stride
+      for (var x = colStart8; x < colEnd8; x++) {
+        proj[pBase + @cast<usize>(x)].mv = Mv.invalid()
+      }
+    }
+    for (var n: usize = 0; n < self.nMfmvs; n++) {
+      const ref2cur: i32 = self.mfmvRef2cur[n]
+      if (ref2cur == INVALID_REF2CUR) continue
+      const rIdx = @cast<usize>(self.mfmvRef[n])
+      const refSign: i32 = @cast<i32>(rIdx) - 4
+      const refPlane = rpRef[rIdx]
+      for (var y = rowStart8; y < rowEnd8; y++) {
+        const ySb = y & ~7
+        const yProjStart = imax(ySb, rowStart8)
+        const yProjEnd = imin(ySb + 8, rowEnd8)
+        const rBase = @cast<usize>(y) * stride
+        var x = colStart8i
+        while (x < colEnd8i) {
+          const blk = refPlane[rBase + @cast<usize>(x)]
+          const bRef = blk.ref
+          if (bRef == 0) {
+            x++
+            continue
+          }
+          const ref2ref: i32 = self.mfmvRef2ref[n][@cast<usize>(bRef - 1)]
+          if (ref2ref == 0) {
+            x++
+            continue
+          }
+          const bMv = blk.mv
+          const offset = mvProjection(bMv, ref2cur, ref2ref)
+          var posX = x + applySign(iabs(offset.x) >> 6, @cast<i32>(offset.x) ^ refSign)
+          const posY = y + applySign(iabs(offset.y) >> 6, @cast<i32>(offset.y) ^ refSign)
+          if (posY >= yProjStart && posY < yProjEnd) {
+            const pBase = @cast<usize>(posY & 15) * stride
+            while (true) {
+              const xSb = x & ~7
+              if (posX >= imax(xSb - 8, colStart8) && posX < imin(xSb + 16, colEnd8)) {
+                proj[pBase + @cast<usize>(posX)] = { .mv = bMv, .ref = @cast<u8>(ref2ref) }
+              }
+              x++
+              if (x >= colEnd8i) break
+              const next = refPlane[rBase + @cast<usize>(x)]
+              if (next.ref != bRef || !next.mv.eq(bMv)) break
+              posX++
+            }
+          } else {
+            while (true) {
+              x++
+              if (x >= colEnd8i) break
+              const next = refPlane[rBase + @cast<usize>(x)]
+              if (next.ref != bRef || !next.mv.eq(bMv)) break
+            }
+          }
+        }
+      }
+    }
+  }
+
+  fn addSpatialCandidate(
+    mvstack: &mut [8]RefmvsCandidate, cnt: &mut usize, weight: i32,
+    b: &RefmvsBlock, refPair: &[2]i8, gmv: &[2]Mv,
+    haveNewmv: &mut i32, haveRefmv: &mut i32,
+  ) {
+    if (b.mv[0].isInvalid()) return
+    if (refPair[1] == -1) {
+      for (var n: usize = 0; n < 2; n++) {
+        if (b.ref[n] == refPair[0]) {
+          const candMv = ((b.mf & 1) != 0 && !gmv[0].isInvalid()) ? gmv[0] : b.mv[n]
+          *haveRefmv = 1
+          *haveNewmv |= @cast<i32>(b.mf >> 1)
+          const last = *cnt
+          for (var m: usize = 0; m < last; m++) {
+            if (mvstack[m].mv[0].eq(candMv)) {
+              mvstack[m].weight += weight
+              return
+            }
+          }
+          if (last < 8) {
+            mvstack[last].mv[0] = candMv
+            mvstack[last].weight = weight
+            *cnt = last + 1
+          }
+          return
+        }
+      }
+    } else if (b.ref[0] == refPair[0] && b.ref[1] == refPair[1]) {
+      const cm: [2]Mv = {
+        ((b.mf & 1) != 0 && !gmv[0].isInvalid()) ? gmv[0] : b.mv[0],
+        ((b.mf & 1) != 0 && !gmv[1].isInvalid()) ? gmv[1] : b.mv[1],
+      }
+      *haveRefmv = 1
+      *haveNewmv |= @cast<i32>(b.mf >> 1)
+      const last = *cnt
+      for (var n: usize = 0; n < last; n++) {
+        if (mvpairEq(&mvstack[n].mv, &cm)) {
+          mvstack[n].weight += weight
+          return
+        }
+      }
+      if (last < 8) {
+        mvstack[last].mv = cm
+        mvstack[last].weight = weight
+        *cnt = last + 1
+      }
+    }
+  }
+
+  fn scanRow(
+    rb: &[RefmvsBlock], base: usize, mvstack: &mut [8]RefmvsCandidate, cnt: &mut usize,
+    refPair: &[2]i8, gmv: &[2]Mv, bw4: i32, w4: i32, maxRows: i32, step: i32,
+    haveNewmv: &mut i32, haveRefmv: &mut i32,
+  ) -> u32 {
+    const first = &rb[base]
+    const bd = &BLOCK_DIMENSIONS[@cast<usize>(first.bs)]
+    const candBw4: i32 = bd[0]
+    var len = imax(step, imin(bw4, candBw4))
+    if (bw4 <= candBw4) {
+      const weight = bw4 == 1 ? 2 : imax(2, imin(2 * maxRows, bd[1]))
+      Self.addSpatialCandidate(mvstack, cnt, len * weight, first, refPair, gmv, haveNewmv, haveRefmv)
+      return @cast<u32>(weight >> 1)
+    }
+    var x: i32 = 0
+    while (true) {
+      const cand = &rb[base + @cast<usize>(x)]
+      Self.addSpatialCandidate(mvstack, cnt, len * 2, cand, refPair, gmv, haveNewmv, haveRefmv)
+      x += len
+      if (x >= w4) return 1
+      const cbw: i32 = BLOCK_DIMENSIONS[@cast<usize>(rb[base + @cast<usize>(x)].bs)][0]
+      len = imax(step, cbw)
+    }
+  }
+
+  fn scanCol(
+    self: &Self, rowIdx: usize, bx4: i32, mvstack: &mut [8]RefmvsCandidate, cnt: &mut usize,
+    refPair: &[2]i8, gmv: &[2]Mv, bh4: i32, h4: i32, maxCols: i32, step: i32,
+    haveNewmv: &mut i32, haveRefmv: &mut i32,
+  ) -> u32 {
+    const rb = self.rBuf.asSlice()
+    const firstIdx = @cast<usize>(self.rRow[rowIdx]) + @cast<usize>(bx4)
+    const first = &rb[firstIdx]
+    const bd = &BLOCK_DIMENSIONS[@cast<usize>(first.bs)]
+    const candBh4: i32 = bd[1]
+    var len = imax(step, imin(bh4, candBh4))
+    if (bh4 <= candBh4) {
+      const weight = bh4 == 1 ? 2 : imax(2, imin(2 * maxCols, bd[0]))
+      Self.addSpatialCandidate(mvstack, cnt, len * weight, first, refPair, gmv, haveNewmv, haveRefmv)
+      return @cast<u32>(weight >> 1)
+    }
+    var y: i32 = 0
+    while (true) {
+      const cIdx = @cast<usize>(self.rRow[rowIdx + @cast<usize>(y)]) + @cast<usize>(bx4)
+      Self.addSpatialCandidate(mvstack, cnt, len * 2, &rb[cIdx], refPair, gmv, haveNewmv, haveRefmv)
+      y += len
+      if (y >= h4) return 1
+      const ny = @cast<usize>(self.rRow[rowIdx + @cast<usize>(y)]) + @cast<usize>(bx4)
+      const cbh: i32 = BLOCK_DIMENSIONS[@cast<usize>(rb[ny].bs)][1]
+      len = imax(step, cbh)
+    }
+  }
+
+  fn addTemporalCandidate(
+    self: &Self, hdr: &FrameHeader, mvstack: &mut [8]RefmvsCandidate, cnt: &mut usize,
+    rb: &RefmvsTemporalBlock, refPair: &[2]i8, hasGmvCtx: bool, globalmvCtx: &mut i32, tgmv: &[2]Mv,
+  ) {
+    if (rb.mv.isInvalid()) return
+    var m0 = mvProjection(rb.mv, self.pocdiff[@cast<usize>(refPair[0] - 1)], rb.ref)
+    fixMvPrecision(hdr, &mut m0)
+    const last = *cnt
+    if (refPair[1] == -1) {
+      if (hasGmvCtx) *globalmvCtx = (iabs(m0.x - tgmv[0].x) | iabs(m0.y - tgmv[0].y)) >= 16 ? 1 : 0
+      for (var n: usize = 0; n < last; n++) {
+        if (mvstack[n].mv[0].eq(m0)) {
+          mvstack[n].weight += 2
+          return
+        }
+      }
+      if (last < 8) {
+        mvstack[last].mv[0] = m0
+        mvstack[last].weight = 2
+        *cnt = last + 1
+      }
+    } else {
+      var m1 = mvProjection(rb.mv, self.pocdiff[@cast<usize>(refPair[1] - 1)], rb.ref)
+      fixMvPrecision(hdr, &mut m1)
+      const mvp: [2]Mv = { m0, m1 }
+      for (var n: usize = 0; n < last; n++) {
+        if (mvpairEq(&mvstack[n].mv, &mvp)) {
+          mvstack[n].weight += 2
+          return
+        }
+      }
+      if (last < 8) {
+        mvstack[last].mv = mvp
+        mvstack[last].weight = 2
+        *cnt = last + 1
+      }
+    }
+  }
+
+  fn addCompoundExtended(
+    mvstack: &mut [8]RefmvsCandidate, base: usize, sameCnt: &mut [4]i32,
+    candB: &RefmvsBlock, sign0: u8, sign1: u8, refPair: &[2]i8, signBias: &[7]u8,
+  ) {
+    for (var n: usize = 0; n < 2; n++) {
+      const candRef = candB.ref[n]
+      if (candRef <= 0) break
+      const sb = signBias[@cast<usize>(candRef - 1)]
+      var cm = candB.mv[n]
+      if (candRef == refPair[0]) {
+        if (sameCnt[0] < 2) {
+          mvstack[base + @cast<usize>(sameCnt[0])].mv[0] = cm
+          sameCnt[0]++
+        }
+        if (sameCnt[3] < 2) {
+          if ((sign1 ^ sb) != 0) cm = { .y = -cm.y, .x = -cm.x }
+          mvstack[base + 2 + @cast<usize>(sameCnt[3])].mv[1] = cm
+          sameCnt[3]++
+        }
+      } else if (candRef == refPair[1]) {
+        if (sameCnt[1] < 2) {
+          mvstack[base + @cast<usize>(sameCnt[1])].mv[1] = cm
+          sameCnt[1]++
+        }
+        if (sameCnt[2] < 2) {
+          if ((sign0 ^ sb) != 0) cm = { .y = -cm.y, .x = -cm.x }
+          mvstack[base + 2 + @cast<usize>(sameCnt[2])].mv[0] = cm
+          sameCnt[2]++
+        }
+      } else {
+        const icm: Mv = { .y = -cm.y, .x = -cm.x }
+        if (sameCnt[2] < 2) {
+          mvstack[base + 2 + @cast<usize>(sameCnt[2])].mv[0] = (sign0 ^ sb) != 0 ? icm : cm
+          sameCnt[2]++
+        }
+        if (sameCnt[3] < 2) {
+          mvstack[base + 2 + @cast<usize>(sameCnt[3])].mv[1] = (sign1 ^ sb) != 0 ? icm : cm
+          sameCnt[3]++
+        }
+      }
+    }
+  }
+
+  fn addSingleExtended(mvstack: &mut [8]RefmvsCandidate, cnt: &mut usize, candB: &RefmvsBlock, sign: u8, signBias: &[7]u8) {
+    for (var n: usize = 0; n < 2; n++) {
+      const candRef = candB.ref[n]
+      if (candRef <= 0) break
+      var cm = candB.mv[n]
+      if ((sign ^ signBias[@cast<usize>(candRef - 1)]) != 0) cm = { .y = -cm.y, .x = -cm.x }
+      const last = *cnt
+      var found = false
+      for (var m: usize = 0; m < last; m++) {
+        if (cm.eq(mvstack[m].mv[0])) {
+          found = true
+          break
+        }
+      }
+      if (!found && last < 8) {
+        mvstack[last].mv[0] = cm
+        mvstack[last].weight = 2
+        *cnt = last + 1
+      }
+    }
+  }
+
+  pub fn find(
+    self: &Self, hdr: &FrameHeader, mvstack: &mut [8]RefmvsCandidate, cnt: &mut usize, ctx: &mut i32,
+    refPair: &[2]i8, bs: usize, edgeFlags: u8, by4: i32, bx4: i32,
+  ) {
+    const bd = &BLOCK_DIMENSIONS[bs]
+    const bw4: i32 = bd[0]
+    const bh4: i32 = bd[1]
+    const w4 = imin(imin(bw4, 16), self.tileColEnd - bx4)
+    const h4 = imin(imin(bh4, 16), self.tileRowEnd - by4)
+    var gmv: [2]Mv = { Mv.invalid(), Mv.invalid() }
+    var tgmv: [2]Mv = {}
+    *cnt = 0
+    if (refPair[0] > 0) {
+      const gm = &hdr.gmv[@cast<usize>(refPair[0] - 1)]
+      tgmv[0] = getGmv2d(gm, bx4, by4, bw4, bh4, hdr)
+      gmv[0] = gm.kind > WM_TYPE_TRANSLATION ? tgmv[0] : Mv.invalid()
+    }
+    if (refPair[1] > 0) {
+      const gm = &hdr.gmv[@cast<usize>(refPair[1] - 1)]
+      tgmv[1] = getGmv2d(gm, bx4, by4, bw4, bh4, hdr)
+      gmv[1] = gm.kind > WM_TYPE_TRANSLATION ? tgmv[1] : Mv.invalid()
+    }
+
+    var haveNewmv: i32 = 0
+    var haveColMvs: i32 = 0
+    var haveRowMvs: i32 = 0
+    var maxRows: u32 = 0
+    var nRows: u32 = 0xFFFFFFFF
+    const rb = self.rBuf.asSlice()
+    var bTopBase: usize = 0
+    if (by4 > self.tileRowStart) {
+      maxRows = @cast<u32>(imin((by4 - self.tileRowStart + 1) >> 1, 2 + (bh4 > 1 ? 1 : 0)))
+      bTopBase = @cast<usize>(self.rRow[@cast<usize>((by4 & 31) + 4)]) + @cast<usize>(bx4)
+      nRows = Self.scanRow(rb, bTopBase, mvstack, cnt, refPair, &gmv, bw4, w4, @cast<i32>(maxRows), bw4 >= 16 ? 4 : 1, &mut haveNewmv, &mut haveRowMvs)
+    }
+
+    var maxCols: u32 = 0
+    var nCols: u32 = 0xFFFFFFFF
+    const bLeftRow0 = @cast<usize>((by4 & 31) + 5)
+    if (bx4 > self.tileColStart) {
+      maxCols = @cast<u32>(imin((bx4 - self.tileColStart + 1) >> 1, 2 + (bw4 > 1 ? 1 : 0)))
+      nCols = self.scanCol(bLeftRow0, bx4 - 1, mvstack, cnt, refPair, &gmv, bh4, h4, @cast<i32>(maxCols), bh4 >= 16 ? 4 : 1, &mut haveNewmv, &mut haveColMvs)
+    }
+
+    if (nRows != 0xFFFFFFFF && (edgeFlags & EDGE_I444_TOP_HAS_RIGHT) != 0 && imax(bw4, bh4) <= 16 && bw4 + bx4 < self.tileColEnd) {
+      Self.addSpatialCandidate(mvstack, cnt, 4, &rb[bTopBase + @cast<usize>(bw4)], refPair, &gmv, &mut haveNewmv, &mut haveRowMvs)
+    }
+
+    const nearestMatch = haveColMvs + haveRowMvs
+    const nearestCnt = *cnt
+    for (var n: usize = 0; n < nearestCnt; n++) mvstack[n].weight += 640
+
+    var globalmvCtx: i32 = hdr.useRefFrameMvs != 0 ? 1 : 0
+    if (self.useRefFrameMvs) {
+      const stride = self.rpStride
+      const by8 = by4 >> 1
+      const bx8 = bx4 >> 1
+      const proj = self.rpProj.asSlice()
+      const rbi = @cast<usize>(by8 & 15) * stride + @cast<usize>(bx8)
+      const stepH: i32 = bw4 >= 16 ? 2 : 1
+      const stepV: i32 = bh4 >= 16 ? 2 : 1
+      const w8 = imin((w4 + 1) >> 1, 8)
+      const h8 = imin((h4 + 1) >> 1, 8)
+      for (var y: i32 = 0; y < h8; y += stepV) {
+        const rbRow = rbi + @cast<usize>(y) * stride
+        for (var x: i32 = 0; x < w8; x += stepH) {
+          self.addTemporalCandidate(hdr, mvstack, cnt, &proj[rbRow + @cast<usize>(x)], refPair, x == 0 && y == 0, &mut globalmvCtx, &tgmv)
+        }
+      }
+      if (imin(bw4, bh4) >= 2 && imax(bw4, bh4) < 16) {
+        const bh8 = bh4 >> 1
+        const bw8 = bw4 >> 1
+        const rbh = rbi + @cast<usize>(bh8) * stride
+        const hasBottom = by8 + bh8 < imin(self.tileRowEnd >> 1, (by8 & ~7) + 8)
+        if (hasBottom && bx8 - 1 >= imax(self.tileColStart >> 1, bx8 & ~7)) {
+          self.addTemporalCandidate(hdr, mvstack, cnt, &proj[rbh - 1], refPair, false, &mut globalmvCtx, &tgmv)
+        }
+        if (bx8 + bw8 < imin(self.tileColEnd >> 1, (bx8 & ~7) + 8)) {
+          if (hasBottom) self.addTemporalCandidate(hdr, mvstack, cnt, &proj[rbh + @cast<usize>(bw8)], refPair, false, &mut globalmvCtx, &tgmv)
+          if (by8 + bh8 - 1 < imin(self.tileRowEnd >> 1, (by8 & ~7) + 8)) {
+            self.addTemporalCandidate(hdr, mvstack, cnt, &proj[rbh + @cast<usize>(bw8) - stride], refPair, false, &mut globalmvCtx, &tgmv)
+          }
+        }
+      }
+    }
+
+    var dummyNew: i32 = 0
+    if ((nRows | nCols) != 0xFFFFFFFF) {
+      Self.addSpatialCandidate(mvstack, cnt, 4, &rb[bTopBase - 1], refPair, &gmv, &mut dummyNew, &mut haveRowMvs)
+    }
+    for (var n: u32 = 2; n <= 3; n++) {
+      if (n > nRows && n <= maxRows) {
+        const ry = @cast<usize>((((by4 & 31) - @cast<i32>(2 * n) + 1) | 1) + 5)
+        const base = @cast<usize>(self.rRow[ry]) + @cast<usize>(bx4 | 1)
+        nRows += Self.scanRow(rb, base, mvstack, cnt, refPair, &gmv, bw4, w4, 1 + @cast<i32>(maxRows - n), bw4 >= 16 ? 4 : 2, &mut dummyNew, &mut haveRowMvs)
+      }
+      if (n > nCols && n <= maxCols) {
+        const ry = @cast<usize>(((by4 & 31) | 1) + 5)
+        const cx = (bx4 - @cast<i32>(n * 2) + 1) | 1
+        nCols += self.scanCol(ry, cx, mvstack, cnt, refPair, &gmv, bh4, h4, 1 + @cast<i32>(maxCols - n), bh4 >= 16 ? 4 : 2, &mut dummyNew, &mut haveColMvs)
+      }
+    }
+
+    const refMatchCount = haveColMvs + haveRowMvs
+    var refmvCtx: i32 = 0
+    var newmvCtx: i32 = 0
+    if (nearestMatch == 0) {
+      refmvCtx = imin(2, refMatchCount)
+      newmvCtx = refMatchCount > 0 ? 1 : 0
+    } else if (nearestMatch == 1) {
+      refmvCtx = imin(refMatchCount * 3, 4)
+      newmvCtx = 3 - haveNewmv
+    } else {
+      refmvCtx = 5
+      newmvCtx = 5 - haveNewmv
+    }
+
+    // sort nearest
+    var len = nearestCnt
+    while (len > 0) {
+      var last: usize = 0
+      for (var n: usize = 1; n < len; n++) {
+        if (mvstack[n - 1].weight < mvstack[n].weight) {
+          const tmp = mvstack[n - 1]
+          mvstack[n - 1] = mvstack[n]
+          mvstack[n] = tmp
+          last = n
+        }
+      }
+      len = last
+    }
+    // sort secondary
+    len = *cnt
+    while (len > nearestCnt) {
+      var last = nearestCnt
+      for (var n = nearestCnt + 1; n < len; n++) {
+        if (mvstack[n - 1].weight < mvstack[n].weight) {
+          const tmp = mvstack[n - 1]
+          mvstack[n - 1] = mvstack[n]
+          mvstack[n] = tmp
+          last = n
+        }
+      }
+      len = last
+    }
+
+    const left = -(bx4 + bw4 + 4) * 32
+    const right = (self.iw4 - bx4 + 4) * 32
+    const top = -(by4 + bh4 + 4) * 32
+    const bottom = (self.ih4 - by4 + 4) * 32
+
+    if (refPair[1] > 0) {
+      if (*cnt < 2) {
+        const sign0 = self.signBias[@cast<usize>(refPair[0] - 1)]
+        const sign1 = self.signBias[@cast<usize>(refPair[1] - 1)]
+        const sz4 = imin(w4, h4)
+        const base = *cnt
+        var sameCnt: [4]i32 = {}
+        if (nRows != 0xFFFFFFFF) {
+          var x: i32 = 0
+          while (x < sz4) {
+            const cb = &rb[bTopBase + @cast<usize>(x)]
+            Self.addCompoundExtended(mvstack, base, &mut sameCnt, cb, sign0, sign1, refPair, &self.signBias)
+            x += BLOCK_DIMENSIONS[@cast<usize>(cb.bs)][0]
+          }
+        }
+        if (nCols != 0xFFFFFFFF) {
+          var y: i32 = 0
+          while (y < sz4) {
+            const cIdx = @cast<usize>(self.rRow[bLeftRow0 + @cast<usize>(y)]) + @cast<usize>(bx4 - 1)
+            const cb = &rb[cIdx]
+            Self.addCompoundExtended(mvstack, base, &mut sameCnt, cb, sign0, sign1, refPair, &self.signBias)
+            y += BLOCK_DIMENSIONS[@cast<usize>(cb.bs)][1]
+          }
+        }
+        for (var n: usize = 0; n < 2; n++) {
+          var m = sameCnt[n]
+          if (m >= 2) continue
+          const l = sameCnt[2 + n]
+          if (l > 0) {
+            mvstack[base + @cast<usize>(m)].mv[n] = mvstack[base + 2].mv[n]
+            m++
+            if (m == 2) continue
+            if (l == 2) {
+              mvstack[base + 1].mv[n] = mvstack[base + 3].mv[n]
+              continue
+            }
+          }
+          while (m < 2) {
+            mvstack[base + @cast<usize>(m)].mv[n] = tgmv[n]
+            m++
+          }
+        }
+        if (*cnt == 1 && mvpairEq(&mvstack[0].mv, &mvstack[base].mv)) {
+          mvstack[1].mv = mvstack[2].mv
+        }
+        for (var n = *cnt; n < 2; n++) mvstack[n].weight = 2
+        *cnt = 2
+      }
+      for (var n: usize = 0; n < *cnt; n++) {
+        mvstack[n].mv[0].x = @cast<i16>(iclip(mvstack[n].mv[0].x, left, right))
+        mvstack[n].mv[0].y = @cast<i16>(iclip(mvstack[n].mv[0].y, top, bottom))
+        mvstack[n].mv[1].x = @cast<i16>(iclip(mvstack[n].mv[1].x, left, right))
+        mvstack[n].mv[1].y = @cast<i16>(iclip(mvstack[n].mv[1].y, top, bottom))
+      }
+      const rm = refmvCtx >> 1
+      if (rm == 0) *ctx = imin(newmvCtx, 1)
+      else if (rm == 1) *ctx = 1 + imin(newmvCtx, 3)
+      else *ctx = iclip(3 + newmvCtx, 4, 7)
+      return
+    } else if (*cnt < 2 && refPair[0] > 0) {
+      const sign = self.signBias[@cast<usize>(refPair[0] - 1)]
+      const sz4 = imin(w4, h4)
+      if (nRows != 0xFFFFFFFF) {
+        var x: i32 = 0
+        while (x < sz4 && *cnt < 2) {
+          const cb = &rb[bTopBase + @cast<usize>(x)]
+          Self.addSingleExtended(mvstack, cnt, cb, sign, &self.signBias)
+          x += BLOCK_DIMENSIONS[@cast<usize>(cb.bs)][0]
+        }
+      }
+      if (nCols != 0xFFFFFFFF) {
+        var y: i32 = 0
+        while (y < sz4 && *cnt < 2) {
+          const cIdx = @cast<usize>(self.rRow[bLeftRow0 + @cast<usize>(y)]) + @cast<usize>(bx4 - 1)
+          const cb = &rb[cIdx]
+          Self.addSingleExtended(mvstack, cnt, cb, sign, &self.signBias)
+          y += BLOCK_DIMENSIONS[@cast<usize>(cb.bs)][1]
+        }
+      }
+    }
+
+    for (var n: usize = 0; n < *cnt; n++) {
+      mvstack[n].mv[0].x = @cast<i16>(iclip(mvstack[n].mv[0].x, left, right))
+      mvstack[n].mv[0].y = @cast<i16>(iclip(mvstack[n].mv[0].y, top, bottom))
+    }
+    for (var n = *cnt; n < 2; n++) mvstack[n].mv[0] = tgmv[0]
+    *ctx = (refmvCtx << 4) | (globalmvCtx << 3) | newmvCtx
+  }
+}
