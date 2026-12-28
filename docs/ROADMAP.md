@@ -18,9 +18,12 @@ From [inventory/work.json](inventory/work.json), which splits all of FFmpeg 9.1 
 
 One more item, `compat/`, is not ported. Lines are without comments and blank lines. They say what is large, not how long it takes.
 
-**These work items have all their components**, but for those of tier 4, with the differences that the `lib.silk` of each package lists: `h264-dec`, `h264-parse`, `cbs-core`, `cbs-h264`, `aac-dec-core`, `aac-enc`, `mjpeg`, `mjpeg-enc`,
-`png-gif`, `ffv1`, `matroska-demux`, `matroska-mux`, `mov-demux-1` and `-2`, `filter-essential-video-1` to `-3`, `filter-essential-audio-1` and `-2`, and the scaler and the resampler. Parts of these are done: `mov-mux-1` and `-2` (no TTML), `bsf-annexb-extradata` (no `dts2pts` for HEVC), `bsf-other`,
-`raw-image-formats`, `format-mux-core`, `audio-es-formats`, `pcm`, `wav-aiff-caf`, `flac-alac-tta`, `pnm-dpx-bmp-raw`, and the command line. `python3 -I tools/scaffold/scaffold.py --status` lists the packages that have code.
+**560 of the 2,219 components are here**: 274 of the 314 of tier 1, 206 of tier 2, 74 of tier 3, and 6 of tier 4 that came with others. `python3 -I tools/scaffold/scaffold.py --status` lists the packages that have code.
+
+**These work items have all their components**, but for those of tier 4, with the differences that the `lib.silk` of each package lists: `h264-dec`, `h264-parse`, `hevc-dec`, `hevc-parse`, `vp9-dec`, `vp8-webp`, `cbs-core`, `cbs-h264`, `aac-dec-core`,
+`aac-enc`, `mpegaudio`, `opus`, `vorbis`, `flac-alac-tta`, `pcm`, `mjpeg`, `mjpeg-enc`, `png-gif`, `pnm-dpx-bmp-raw`, `current-codecs`, `ffv1`, `text-subtitles`, `bitmap-subtitles`, `subtitle-formats`, `matroska-demux`, `matroska-mux`, `mov-demux-1` and `-2`,
+`mov-mux-1` and `-2`, `mpegts`, `ogg`, `iamf`, `format-tags`, `bsf-annexb-extradata`, `filter-essential-video-1` to `-3`, `filter-essential-audio-1` and `-2`, and the scaler and the resampler.
+Parts of these are done: `bsf-other`, `raw-image-formats` (no AV1), `format-mux-core`, `format-io-core`, `audio-es-formats`, `current-formats`, `dv-video`, `wav-aiff-caf` (only WAV), and the command line.
 
 **Legacy is last also inside of a work item.** An item follows the C files, and some files have old and new components side by side: 183 of the 506 components of tier 4 are in 38 items of
 earlier tiers, such as 69 ADPCM decoders for games, VP7 beside VP8, and AMV beside JPEG. The column `tier` of `components.tsv` decides, not the tier of the item: these 183 are ported in milestone 7.
@@ -67,6 +70,16 @@ play MP4 with WebCodecs or with a module of 1.4 MB. The package is not published
 HEVC, VP8, VP9, VVC, Opus, Vorbis, MP3, MPEG-TS, Ogg, WebP, GIF, subtitles, scaling, essential filters, HTTP. **AV1** runs beside it as its own track. After milestone 1, packages of milestones 2 and 3 can be ported side by side.
 
 Done when the 1,623 cases of tier 1, the 57 encoder cases and the 18 AV1 cases in `tests/fate` pass. The first full release.
+
+**State:** not reached. HEVC, VP8, VP9, Opus, Vorbis, MP3, MPEG-TS, Ogg, WebP, GIF, subtitles, scaling and the essential filters are here, and 1,952 of the 1,953 FATE cases whose components are here pass, natively and in wasm;
+[TESTING.md](TESTING.md#results-of-milestone-3) has the results. Missing for this milestone:
+
+- **AV1**: the decoder, the parser, the raw demuxers and muxer and four bitstream filters. 27 cases wait for them, and the 18 of `cases-av1.json`.
+- **VVC**: its decoder and its parser. It is copied.
+- **HTTP**, TLS, TCP and UDP, and the local protocols `concat`, `concatf`, `subfile`, `crypto`, `cache`, `async`, `data`, `md5` and `fd`. Pages read by HTTP through the browser.
+- The 14 demuxers for raw PCM, `framehash`, `hash`, `streamhash` and `uncodedframecrc`.
+- `-print_graphs` and its relatives, for which one case fails.
+- A small module for WebM in the package for pages, whose `mp4.wasm` has only MP4, H.264 and AAC.
 
 ### 4. Speed
 

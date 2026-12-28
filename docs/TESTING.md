@@ -16,6 +16,103 @@ The reference is FFmpeg 9.1, built in plain C. Where C gives exact output, the p
 
 ## Results of milestone 3
 
+HEVC, VP8, VP9, WebP, Opus, Vorbis, MP3, MPEG-TS, Ogg, subtitles and the filters together, by somebody who had not written them. Compiler 13080-67ce11dc902f, x86-64 Linux, node 22.24, Chromium 159. The reference for whole files is FFmpeg 9.1 in plain C
+with only the components of the port and with new memory set to 0, since both decide between all formats that they know.
+
+| Check | Result |
+| --- | --- |
+| `silk test` with `-O0`, with `-O3 --no-cache`, with `--backend=llvm --leak-check --no-cache` | 39 in `av_native`, 37 in `av_all_gpl`, 76 in `conformance`, no failure, no leak |
+| FATE: native `-O0`, Direct `-O3` with and without checks of bounds, LLVM `-O3`; wasm from Direct, and without SIMD | 1,952 of 1,953 for each of the six |
+| FATE: wasm from LLVM | 1,294 of 1,953. All others but one fail since its stack is too small ([`wasm_llvm_stack`](COMPILER.md)). With a stack of 1 MiB, put into the finished module, 1,952 |
+| `test.mjs` for the three modules and `player.wasm`, `browser_test.mjs` of `apps/web` and `apps/npm` | 38 samples for each of the three; 4 of 4 in a worker and 4 of 4 with JSPI; no difference in the second |
+
+**The case that fails:** `ffmpeg-print-graphs-compact` asks for `-print_graphs_file`, which is not ported.
+
+**The 58 cases that do not run**, of 2,011, need a component that is not here:
+
+| Component | Cases |
+| --- | -: |
+| AV1: decoder 16, parser 4, `av1_metadata` 3, `av1_frame_merge` and `av1_frame_split` 2, the raw demuxer 1, that of OBUs 1 | 27 |
+| Demuxers of raw PCM | 11 |
+| The protocol `md5` | 6 |
+| The demuxers of VobSub, 3, and of IFF, 3 | 6 |
+| The device `lavfi` with a `movie` of MPEG-2 for closed captions. It is here, the decoder of MPEG-2 is not | 3 |
+| The protocol `concat` | 2 |
+| `fifo`, `streamhash`, and the decoder of DTS | 3 |
+
+**Whole files**, success and all of the output, on Direct `-O3`. 126 files made with many settings of x265, libvpx, libopus, libvorbis, LAME and FFmpeg's own encoders, in each container that takes them, and the files of FATE, up to 6 MB each. Each was decoded with one thread, with frame threads and
+slice threads, sought, copied to 14 formats, scaled, resampled, encoded and shown with `ffprobe`. No run is left out:
+
+| Files | Compared | Equal | Fail in both | Different |
+| --- | -: | -: | -: | -: |
+| Made files of HEVC, VP8, VP9, Opus, Vorbis, MP1 to MP3 | 8,344 | 5,097 | 3,218 | 29 |
+| FATE: all containers and codecs of the port | 10,800 | 6,370 | 4,423 | 7 |
+| Encoders of sound, with options | 1,152 | 1,152 | 0 | 0 |
+| Subtitles: every reader with every encoder and muxer | 992 | 509 | 483 | 0 |
+| Random filters with random options | 3,240 | 2,026 | 1,207 | 7 |
+| All extensions of the muxers | 588 | 72 | 516 | 0 |
+| 223 files in 71 codecs that are not here, copied and sought | 2,453 | 1,516 | 902 | 35 |
+| `ffprobe` with all sections on all of these | 4,138 | 3,875 | 259 | 4 |
+
+Most that fail in both are copies into a container that cannot hold the codec. The 82 that differ:
+
+- 33 runs where both fail and FFmpeg leaves the start of a WAV header behind, and one that both end with an error, with another number of packets before.
+- 6 where FFmpeg gives another result from run to run or for another number of threads: `h264_intra_first-small.ts`, `empty_edit_5s.mp4` and `mov-frag-encrypted.mp4`, which are damaged.
+- 7 with more than 50 outputs of `split`, where FFmpeg fails by a race.
+- 4 decode MP3 with the decoder of MP2, 1 is a copy to `ismv` that stops FFmpeg, 28 are Dirac without its parser: see [below](#known-differences). 2 copy AV1 to IVF, which needs `av1_metadata`, and say so.
+
+2,100 of the runs again without `bitexact`: they differ only in the numbers that both choose at random, in Matroska and Ogg. This found that `now` was no date and that encrypted files always began with the same counter.
+
+**Damaged files.** Files with bytes changed, taken out, doubled or cut off, and random bytes, through the new demuxers, parsers, decoders, bitstream filters, filters, readers of subtitles, and `ffprobe`, with one thread and with several:
+
+| Build | Runs |
+| --- | -: |
+| Direct `-O3 -fbounds-checks` | 55,400 |
+| Direct `-O3` | 10,879 |
+| LLVM `-O3` | 7,514 |
+| wasm: Direct, without SIMD, LLVM with a larger stack | 3,325, 1,546 and 1,449 |
+
+- No crash, no trap, no failed check of bounds, no run that does not end, and none that needs more than 3 GB.
+- With one thread all are equal to C, but for one that shows the headers of AV1. One more was different and is repaired: side data of a stream whose decoder cannot be opened.
+- With several threads FFmpeg's result for damaged VP9 and H.264 depends on how many there are.
+
+**Memory and state.** 83 runs of the LLVM program under Valgrind lost nothing. One instance of `av.wasm` that ran 210 commands four times gave each time what a new one gives, with 26.9 MB from the first round on. The only global variable is the last error in `apps/web`, `apps/npm` and
+`apps/player`.
+
+**The package for pages**, packed (617 KB) and installed in an empty project: node and Chromium open, seek, play, pause and close files with its own decoder and with WebCodecs. The page was looked at in light and dark, wide and as a telephone, empty and with an error.
+
+### Sizes of milestone 3
+
+In bytes: `ffmpeg` 20,492,104 with `-O3`, 16,045,544 with `-O3 --backend=llvm`. `av.wasm` 11,806,980 (3,453,448 with gzip), without SIMD 11,082,611, from LLVM 13,014,832. These have everything.
+
+`apps/player`, Direct with `-Os`, and the same with other lines in `LINKED`. None grows with the packages beside it:
+
+| Module | Bytes | gzip | Before the merge |
+| --- | -: | -: | -: |
+| MP3: its demuxer, parser and `mp3float` alone | 286,722 | 137,479 | |
+| MP3: all of `av_mpegaudio` and `av_audio_es_formats` | 462,730 | 198,552 | |
+| **WebM with VP9 and Opus** | 834,307 | 321,222 | |
+| **MP4 with HEVC** | 939,195 | 360,639 | |
+| MP4 with HEVC and AAC | 1,426,435 | 576,253 | |
+| MP4 with H.264 and AAC | 1,481,834 | 562,706 | 1,423,964 |
+| MP4 demuxer alone | 467,113 | 197,339 | 437,143 |
+| Matroska demuxer, FFV1 | 423,770 | 185,781 | 429,383 |
+| `apps/player`: WAV demuxer, PCM decoders | 216,213 | 94,442 | 144,680 |
+| `apps/npm/mp4.wasm` | 1,492,756 | 568,641 | 1,434,946 |
+
+What grew did so by its own parts: groups of streams and more pictures of HEIF in the MP4 demuxer, and the options of the WAV demuxer, which bring the parser of options, with DVD, Blu-ray and other PCM decoders.
+
+### Speed of milestone 3
+
+Measured as in [milestone 2](#speed), with nothing else of the port running. C is without assembly and without vectors that the compiler could make.
+
+| | C | Direct | LLVM | wasm, Direct | wasm, no SIMD | wasm, LLVM |
+| --- | -: | -: | -: | -: | -: | -: |
+| HEVC in MP4, 854x480, 10 s | 0.92 | 0.80 | 0.74 | 1.37 | 2.24 | 1.26 |
+| VP9 in WebM, 854x480, 10 s | 1.30 | 1.12 | 0.92 | 1.93 | 2.50 | 1.77 |
+| Opus in WebM, 7,800 packets | 0.75 | 0.35 | 0.29 | 0.68 | 0.71 | 0.69 |
+| MP3, 6,500 frames | 0.43 | 0.22 | 0.18 | 0.52 | 0.55 | 0.49 |
+
 ### Silk 13080
 
 The port of milestone 2 built with 12960, the same with 13080, and without the detours that 13080 makes unnecessary. x86-64 Linux, node 22.24.
@@ -547,10 +644,6 @@ Those that belong to one package stand in its `src/lib.silk`. These are of the d
 | Where | C | The port | Why |
 | --- | --- | --- | --- |
 | Float samples to integers that do not fit | `lrintf` gives the smallest number or 0 | the largest or smallest number | Undefined in C. The port checks the range first, so it is the same on all targets. The smallest value that differed was 65,569.3 for 16 bits, where the limit is 65,536 |
-| `-c copy` of a codec that is not PCM to WAV | written | refused | The header of such a file is not ported. To `framecrc` it is copied, with other packets where C has a parser |
-| Metadata of WAV: a chunk with ID3 | read | ignored | ID3 is not ported |
-| An ID3 tag in front of a FLAC file | its metadata is read | skipped | ID3 is not ported |
-| `ffprobe` of a stream with the private data of HEVC, VP9, AV1, AC-3 or MPEG-4 | shows it | an error | Their headers are not ported |
 | `pad`, `overlay` and `nullsrc` | depends on memory and threads | does not | `packages/filters/video/src/lib.silk` |
 | A cover beside sound, with `-frames:v`, `-shortest` or a copy to `framecrc` | the number of sound packets and the place of the cover change from run to run | the cover comes first, and the sound ends soon after it | Threads: it depends on how far the sound is when the cover ends |
 | Graph with several inputs, one of which has no frame behind `-ss` | mostly an empty stream, sometimes 234, from run to run | mostly 234 | Threads: it depends on which input ends first |
@@ -559,13 +652,18 @@ Those that belong to one package stand in its `src/lib.silk`. These are of the d
 | More than 64 channels in a file of which no frame can be decoded | refused, 234 | an output without frames | FFmpeg sets up the conversion from the header; the port sees it with the first frame. With frames both refuse it |
 | WAV output of a codec that WAV cannot hold | leaves 20 bytes or an empty file, 218 | leaves nothing, 218 | |
 | Output that is the input under another name, `./a.wav` for `a.wav` | replaces it while it is read | refused | The input would be lost |
-| Damaged files that another demuxer of FFmpeg takes | H.263, VVC, JPEG XL and others | `InvalidData` | Not ported |
+| Damaged files that another demuxer of FFmpeg takes | AVI, raw PCM, AC-4 and others | `InvalidData` | Not ported |
 | An option that fails after the output was opened | leaves an empty file | leaves none | |
 | "Last message repeated 5 times", and reasons of a command that failed | printed | each message is printed, and only the kind of an error | |
 | `-xerror` with damage that the decoder of H.264 conceals | ends with an error | goes on | A frame does not say yet that a part of it was concealed |
 | `-stats_enc_*` of two streams into one file | the order of lines depends on threads | by time | |
 | Channel layouts with more than 72 channels, or with names for channels, `FL@left` | kept | only the number of channels, or an error | |
-| `-print_graphs` and its relatives, `-stats`, `-profile`, `-muxpreload`, `-drop_changed`, `-discard` with other words than `none`, `default` and `all` | do what they say | an error | Not ported |
+| `-print_graphs` and its relatives, `-profile`, `-muxpreload`, `-drop_changed`, `-discard` with other words than `none`, `default` and `all` | do what they say | an error | Not ported |
+| Dirac and VC-2, copied | key frames and exact sizes from the parser | no packet is a key frame, so a copy is empty | The parser comes with `av_dirac_vc2` |
+| A decoder that is not for the codec of the stream, `-c:a mp2` for an MP3 file | the samples that the encoder added at the start come out | they are cut off | |
+| Damaged VP9 and H.264 with frame threads | another result for each number of threads, and for H.264 from run to run | VP9 always the same, H.264 as in C | What a damaged picture shows depends on how far the one before it is. With one thread both are equal to C |
+| `split` with more than 50 outputs of which one ends early | fails in some runs | does not | Threads |
+| Copy of one raw HEVC file to `ismv`, whose times go too far apart | stops at an assertion | is written | |
 | Options | many | an error for each that is not ported | See rule 2 in [AGENTS.md](../AGENTS.md) |
 
 ## Mathematics

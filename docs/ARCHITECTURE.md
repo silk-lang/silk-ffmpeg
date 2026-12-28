@@ -24,7 +24,7 @@ The drawback of the choice: on the main thread of a page a module can only be us
 
 | Question | Decision |
 | --- | --- |
-| Unit of work | One package for each component family: 150 packages. All exist from the start, as stubs that contain nothing |
+| Unit of work | One package for each component family: 153 packages. All exist from the start, as stubs that contain nothing |
 | Registry | None. `components()` of each package is constant data; a program lists what it wants. `av_all` and `av_all_gpl` list everything |
 | Component and driver | A component does what its C file does. What FFmpeg does around it for all of them (`decode.c`, `demux.c`, `mux.c`, `avfiltergraph.c`) is in a driver, once: `av_codec`, `av_demux`, `av_mux`, `av_graph` |
 | Decoder | `decode` gives frames to a sink and returns the bytes that it used; `drain` and `flush`. No codec is asked twice for the same thing. One that can work on several packets at once is a `StepDecoder`, see section 5 |
@@ -162,7 +162,7 @@ So there is no second decoder context for each thread and no `update_thread_cont
 A picture is only writable through its writer, and only readable through `plane(i, rows, waiter)`, which waits first. When a writer goes away, after an error too, the picture counts as finished, as with
 `ff_thread_report_progress(INT_MAX)`.
 
-How the four large codecs fit. This was read from their C code. Programs with the shape of the H.264 and the HEVC row, without the codecs, were run ([section 10](#10-signatures-of-the-shared-packages)); VP9 and VVC were not tried:
+How the four large codecs fit. This was read from their C code. Programs with the shape of the H.264 and the HEVC row, without the codecs, were run ([section 10](#10-signatures-of-the-shared-packages)). H.264, HEVC and VP9 have since been ported in this way; VVC was not tried:
 
 | Codec | How C does it | Here |
 | --- | --- | --- |
@@ -180,9 +180,9 @@ Threads inside one picture are `forEach(env.jobs, n, &job)`, in both kinds of de
 carried real components that were compared with C, and what the comparison found was repaired in drivers and not in the interfaces. A field with a default can be added to a descriptor at any time.
 
 `StepDecoder` was left open until H.264 decoded with several threads. It does, with frame threads, slice threads and one thread, needed no change of the interface, and gave the pictures of C in every whole file, so it is frozen since
-milestone 2. HEVC, VP9 and VVC have not been tried with it: a change that one of them needs is a commit of its own like any other.
+milestone 2. HEVC and VP9 use it too, with frame threads and slice threads, and needed no change of it. VVC has not been tried: a change that it needs is a commit of its own like any other.
 
-Frozen but tried little: `TimeFinder` has one real user, the demuxer of FLAC. `check` of a muxer is used by MP4, Matroska, LATM and raw H.264, the index and `makeRoom` by MP4 and Matroska with their index in front.
+Frozen but tried little: `TimeFinder` has one real user, the demuxer of FLAC. `check` of a muxer is used by MP4, Matroska, LATM, IVF, MCC and raw H.264 and HEVC, the index and `makeRoom` by MP4 and Matroska with their index in front.
 
 ### What is still open
 
@@ -190,7 +190,7 @@ The end of [section 10](#10-signatures-of-the-shared-packages) lists what is mis
 
 ## 6. WebAssembly
 
-`apps/web` builds three modules from one source: the default one, one without SIMD, and one from LLVM for comparison only: its stack is too small for large pictures ([`wasm_llvm_stack`](COMPILER.md)). All import eight functions: open, close, list, size, read, write, rewrite and log. They were run in node and in Chrome.
+`apps/web` builds three modules from one source: the default one, one without SIMD, and one from LLVM for comparison only: its stack is too small for large pictures ([`wasm_llvm_stack`](COMPILER.md)). All import ten functions: open, close, list, size, read, write, rewrite, log, the time, and random bits, which a muxer needs for `creation_time=now`, the numbers of segments, and the first counters of encrypted tracks (`Moment` of `av_media`). They were run in node and in Chrome.
 `apps/player` builds one that only plays, and only WAV. `apps/web/av.mjs` loads all of them.
 
 - `Module.run(args, inputs)` is the command line on files in memory or behind a URL. `Module.open(input)` gives a `Player` that returns pictures as planes of bytes and sound as `Float32Array`s, and seeks.
@@ -228,11 +228,11 @@ Bindings and hardware have no packages yet. They are in `inventory/work.json` wi
 
 | Risk | What we do |
 | --- | --- |
-| The interfaces fit small codecs but not HEVC, VP9 or VVC | Section 5 says how each of them fits. H.264 in milestone 2 was the test of `StepDecoder`, and passed |
+| The interfaces fit small codecs but not VVC | Section 5 says how it fits. H.264 in milestone 2, HEVC and VP9 in milestone 3 were the tests of `StepDecoder`, and passed |
 | More than about 6 workers gain nothing while each waits for its dependencies | Freeze signatures of `core` first; give codecs recorded packets instead of a demuxer |
 | A codec passes FATE and is wrong elsewhere | Comparison with the C function on random and damaged input; many components have no case in FATE at all |
-| Speed of a whole decoder with vectors is unknown | FFV1 and FLAC are as fast as C without assembly ([TESTING.md](TESTING.md#speed-of-decoding-whole-files)). H.264 and AAC need 0.7 to 1.3 times the time of C, also without assembly. How far vectors go is for milestone 4 |
-| Browser modules grow without anybody noticing | Known now: 1.6 MB for MP4 with H.264 and AAC, 0.6 MB with gzip. The largest part is `av_dsp.h264_qpel`, 405 KB in a build with LLVM, with functions of its own for each depth from 8 to 14 bits. A limit for each published module |
+| Speed of a whole decoder with vectors is unknown | FFV1 and FLAC are as fast as C without assembly ([TESTING.md](TESTING.md#speed-of-decoding-whole-files)). H.264 and AAC need 0.7 to 1.3 times the time of C, also without assembly, and [HEVC, VP9, Opus and MP3](TESTING.md#speed-of-milestone-3) 0.5 to 0.9 times. How far vectors go is for milestone 4 |
+| Browser modules grow without anybody noticing | Known now: 1.5 MB for MP4 with H.264 and AAC, 0.6 MB with gzip, and 0.8 MB for WebM with VP9 and Opus. The largest part is `av_dsp.h264_qpel`, 405 KB in a build with LLVM, with functions of its own for each depth from 8 to 14 bits. A limit for each published module |
 | Changes of Silk break the port | One compiler version for everybody, updated on purpose |
 | AArch64, macOS, Windows, Firefox and Safari | Nothing here ran there yet |
 
@@ -246,8 +246,7 @@ What still has to wait for something else:
 
 - **Core.** `av_core`, `av_bits`, `av_dsp`, `av_tx`, `av_hash`, `av_codec`, `av_demux`, `av_mux`, `av_graph`, `av_resample`, `av_scale` and the tags of `av_riff` have code, and [section 10](#10-signatures-of-the-shared-packages) has their signatures.
   The rest of `packages/core` is empty, `scaffold.py --status` says which. A family that needs one of those waits for it.
-- **Other families.** These packages of tier 1 are not started and need nothing that is missing: `av_hevc`, `av_vp9`, `av_vorbis`, `av_mpegaudio`, `av_dca`, `av_text_subtitles`, `av_current_codecs`, `av_cbs_h265`, `av_cbs_h266`,
-  `av_aiff_caf`, `av_lavfi` and `av_net_http`. The others wait for one of them or for other packages.
+- **Other families.** These packages of tier 1 are not started and need nothing that is missing: `av_av1`, `av_vvc`, `av_dca`, `av_cbs_h266`, `av_aiff_caf` and `av_net_http`. The others wait for one of them or for other packages.
 - **Shared samples.** `tools/reference/samples.py` and `tests/samples/index` are one list for all formats. Use cases of FATE instead of new samples there.
 
 ## 10. Signatures of the shared packages
@@ -611,9 +610,7 @@ An encoder that takes pictures of any size has `ENCODER_ANY_SIZE`. All others re
 
 | Missing | How it fits |
 | --- | --- |
-| Commands to a filter (`process_command`, `sendcmd`) | An interface of its own and `AnyFilter.withCommands`, as `AnyDemuxer.withFinder` |
 | Muxers with an order of packets of their own (`interleave_packet`), and flushing one | A field in `MuxerDesc` with a default, and an interface of its own |
 | What an encoder takes, when that depends on its other options (MJPEG with `-strict`, chroma locations of MPEG-2) | `EncoderDesc` has fixed lists. A function in it with a default that is asked first |
-| Statistics of a first pass for encoders (`-pass`) | Text in `EncodeSettings`, and side data of a packet |
 | Sound frames from a pool, pictures with room around them | `BufferPool` and `VideoFrame.over` exist; a pool on top of them |
 | Pictures of hardware | Not planned before tier 3 |

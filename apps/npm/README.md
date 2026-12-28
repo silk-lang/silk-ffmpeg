@@ -1,7 +1,7 @@
 # silk-ffmpeg
 
 Reads and plays MP4 with H.264 and AAC, in a page or in Node.js. The demuxer and the decoders are those of [FFmpeg](https://ffmpeg.org) 9.1, ported to Silk, in a WebAssembly
-module of 1.4 MB (0.55 MB with gzip) that is loaded when the first file is opened. Where the browser has a decoder for the stream, WebCodecs does the work. No dependencies.
+module of 1.5 MB (0.57 MB with gzip) that is loaded when the first file is opened. Where the browser has a decoder for the stream, WebCodecs does the work. No dependencies.
 
 ## Play a file
 

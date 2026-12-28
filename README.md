@@ -2,25 +2,25 @@
 
 A port of [FFmpeg](https://ffmpeg.org) 9.1 to [Silk](https://github.com/silk-lang/silk): the same formats, in packages that can be used one by one, natively and in WebAssembly.
 
-**Early work, but files of today run through it.** It reads and writes MP4, MOV, Matroska and WebM, decodes H.264, AAC, JPEG, PNG, GIF, FFV1, FLAC and PCM, encodes all of these but H.264, scales, resamples and filters, natively and in a page.
-It has no HEVC, VP8, VP9, AV1, Opus, Vorbis or MP3 yet, and no subtitles but as copies, and it says so when asked.
-A page plays MP4 with the package in [apps/npm](apps/npm/README.md), through WebCodecs or a module of 1.4 MB.
+**Early work, but files of today run through it.** It reads and writes MP4, MOV, Matroska, WebM, MPEG-TS and Ogg, decodes H.264, HEVC, VP8, VP9, AAC, MP3, Opus, Vorbis, FLAC, JPEG, PNG, GIF and WebP, reads and writes subtitles,
+scales, resamples and filters, natively and in a page. **It has no AV1 and no VVC decoder, no encoder for H.264, HEVC, VP9 or MP3**, which FFmpeg does not have itself either, and no network, and it says so when asked.
+A page plays MP4 with the package in [apps/npm](apps/npm/README.md), through WebCodecs or a module of 1.5 MB.
 What works gives what FFmpeg gives, bit for bit; [docs/TESTING.md](docs/TESTING.md) says how that was compared, and what differs.
 
 ## What works
 
 | | |
 | --- | --- |
-| Demuxers | MP4 and MOV with HEIF and AVIF, Matroska and WebM, FLAC, ADTS and LOAS, WAV, APNG, GIF, 33 kinds of pictures one by one or as a sequence, Y4M, IVF, raw H.264, HEVC and other raw video. What has no decoder yet can be copied. Seeking where FFmpeg has it |
-| Muxers | MP4, MOV and their relatives with fragments, Matroska and WebM, ADTS, LATM, FLAC, WAV, pictures and sequences, APNG, GIF, Y4M, IVF, 54 raw streams; `framecrc`, `crc`, `md5`, `framemd5` |
-| Decoders | H.264, AAC with HE-AAC, xHE-AAC and LATM, JPEG, JPEG-LS, PNG, APNG, GIF, FFV1, FLAC, raw video, 33 PCM formats |
-| Encoders | AAC, JPEG, lossless JPEG, JPEG-LS, PNG, APNG, GIF, FFV1, FLAC, raw video, 29 PCM formats. **None for H.264**, as in FFmpeg without x264 |
-| Parsers, bitstream filters | 8 parsers and 40 filters, among them `h264_mp4toannexb`, `h264_metadata`, `aac_adtstoasc`, `trace_headers`, `setts`, `trim`, `dts2pts` |
+| Demuxers | 104: MP4 and MOV with HEIF and AVIF, Matroska and WebM, MPEG-TS, Ogg, IAMF, WAV, FLAC, MP3, ADTS and LOAS, AC-3, TTA, DSF, APNG, GIF, WebP, 30 kinds of pictures one by one or as a sequence, Y4M, IVF, raw H.264, HEVC and other raw video, 23 formats of subtitles, `concat`. What has no decoder can be copied. Seeking where FFmpeg has it |
+| Muxers | 109: MP4, MOV and their relatives with fragments, Matroska and WebM with chunks for DASH, MPEG-TS, Ogg, IAMF, WAV, FLAC, MP3, ADTS, LATM, TTA, pictures and sequences, APNG, GIF, WebP, Y4M, IVF, raw streams, 11 formats of subtitles; `framecrc`, `crc`, `md5`, `framemd5` |
+| Decoders | 108: H.264, HEVC, VP8, VP9, FFV1, JPEG, JPEG-LS, PNG, APNG, GIF, WebP and other pictures, raw video; AAC with HE-AAC, xHE-AAC and LATM, MP1, MP2, MP3, Opus, Vorbis, FLAC, ALAC, TTA, DSD, 36 PCM formats; text and bitmap subtitles, closed captions |
+| Encoders | 76: FFV1, JPEG, lossless JPEG, JPEG-LS, PNG, APNG, GIF and other pictures, raw video; AAC, MP2, Opus, Vorbis, FLAC, ALAC, TTA, PCM; text and bitmap subtitles. **None for H.264, HEVC, VP8, VP9, MP3 and WebP**: FFmpeg takes those from other libraries |
+| Parsers, bitstream filters | 25 parsers and 44 filters, among them `h264_mp4toannexb`, `hevc_mp4toannexb`, `h264_metadata`, `hevc_metadata`, `vp9_superframe`, `aac_adtstoasc`, `trace_headers`, `setts`, `trim`, `dts2pts` |
 | Filters | 92: `scale`, `aresample`, `rotate`, `transpose`, cutting and joining, times and rates, `crop`, `pad`, `overlay`, `blend`, stacks and tiles, boxes and fades, flips, `split`, `concat`, `select`, `loop`, `pan`, `amix`, `volume`, `atempo`, `movie`, commands, test sources |
 | Programs | `ffmpeg` and `ffprobe` with a part of their options, a module for browsers and node, a player as a small module |
 
-45 of 150 packages have code: 21 with components, and 24 with shared parts and programs. The others are stubs: they have a name, their dependencies and nothing else. [docs/PACKAGES.md](docs/PACKAGES.md) lists all, and
-`python3 -I tools/scaffold/scaffold.py --status` those with code. The whole of FFmpeg 9.1 has 2,219 components, and 316 of them are here;
+65 of 153 packages have code: 45 with components, and 20 with shared parts and programs. The others are stubs: they have a name, their dependencies and nothing else. [docs/PACKAGES.md](docs/PACKAGES.md) lists all, and
+`python3 -I tools/scaffold/scaffold.py --status` those with code. The whole of FFmpeg 9.1 has 2,219 components, and 560 of them are here, beside `lavfi`, which counts as a device;
 [docs/ROADMAP.md](docs/ROADMAP.md) says in which order the others come. Legacy formats are last.
 
 ## Build
@@ -79,7 +79,7 @@ for await (const sound of player) play(sound)
 player.close()
 ```
 
-`av.wasm` has everything and is large. A module that plays MP4 with H.264 and AAC has 1.4 MB (0.55 MB with gzip), and `apps/player` shows how such a module is made.
+`av.wasm` has everything and is large. A module that plays MP4 with H.264 and AAC has 1.5 MB (0.57 MB with gzip), one for WebM with VP9 and Opus 0.8 MB, and `apps/player` shows how such a module is made.
 
 In a worker, `fromUrlSync(url)` reads only the parts of a file that are needed. On the main thread, `fromUrl` and `fromBlob` do, in browsers with JSPI.
 
