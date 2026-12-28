@@ -11,7 +11,7 @@ const text = (name) => new TextDecoder().decode(file(name))
 const index = text('index').trim().split('\n').map((l) => l.split(' '))
 const modes = [['bytes', false, fromBytes], ...(WebAssembly.Suspending ? [['JSPI', true, (b) => fromBlob(new Blob([b]))]] : [])]
 
-for (const path of process.argv.length > 2 ? process.argv.slice(2) : ['out/av.wasm']) {
+for (const path of process.argv.length > 2 ? process.argv.slice(2) : [new URL('out/av.wasm', import.meta.url).pathname]) {
   const module = new WebAssembly.Module(readFileSync(path))
   const hasCommands = WebAssembly.Module.exports(module).some((e) => e.name === 'av_command')
   for (const [mode, async, source] of modes) {
