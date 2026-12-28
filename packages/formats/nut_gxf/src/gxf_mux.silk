@@ -1,0 +1,805 @@
+/*
+ * GXF muxer.
+ * Copyright (c) 2006 SmartJog S.A., Baptiste Coudurier <baptiste dot coudurier at smartjog dot com>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/gxfenc.c (FFmpeg 9.1).
+import av_core {
+  AnyMuxer, CodecId, CodecTag, Container, creationTime, Env, Error, MediaKind, Muxer, MuxerDesc, MuxerOpening,
+  noMemory, OptionDesc, Packet, PacketCheck, Rational, rescaleTime, Stream, Writer
+}
+import gxf_demux {
+  MAT_FIRST_FIELD, MAT_LAST_FIELD, MAT_MARK_IN, MAT_MARK_OUT, MAT_NAME, MAT_SIZE, PKT_EOS, PKT_FLT, PKT_MAP,
+  PKT_MEDIA, PKT_UMF, TRACK_AUX, TRACK_FPF, TRACK_FPS, TRACK_LINES, TRACK_MPG_AUX, TRACK_NAME, TRACK_VER
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { swap }
+
+const GXF_SAMPLES_PER_FRAME: u32 = 32768
+const GXF_AUDIO_PACKET_SIZE: usize = 65536
+const SERVER_PATH: &'static [u8] = "EXT:/PDR/default/"
+const ES_NAME_PATTERN: &'static [u8] = "EXT:/PDR/default/ES."
+
+const OPTIONS: [0]OptionDesc = {}
+
+const GXF_MEDIA_TYPES: [14]CodecTag = {
+  { .Mjpeg, 3 }, { .Mjpeg, 4 }, { .PcmS24le, 9 }, { .PcmS16le, 10 },
+  { .Mpeg2video, 11 }, { .Mpeg2video, 12 }, { .Dvvideo, 13 }, { .Dvvideo, 14 },
+  { .Dvvideo, 15 }, { .Dvvideo, 16 }, { .Ac3, 17 }, { .Mpeg2video, 20 },
+  { .Mpeg1video, 22 }, { .Mpeg1video, 23 },
+}
+
+const GXF_LINES_HEIGHT: [6]u32 = { 480, 512, 576, 608, 1080, 720 }
+const GXF_LINES_INDEX: [6]i32 = { 1, 1, 2, 2, 4, 6 }
+
+struct GxfTimecode { hh: u32, mm: u32, ss: u32, ff: u32, color: u32, drop: u32 }
+
+struct GxfStreamCtx {
+  pktCnt: i64,
+  trackType: u32,
+  sampleSize: u32,
+  sampleRate: u32,
+  mediaType: u32,
+  mediaInfo: u32,
+  frameRateIndex: i32,
+  linesIndex: i32,
+  fields: i32,
+  iframes: i32,
+  pframes: i32,
+  bframes: i32,
+  pPerGop: i32,
+  bPerIOrP: i32,
+  firstGopClosed: i32,
+  order: u32,
+}
+
+owned struct QueuedPkt {
+  pkt: Packet,
+  fieldNb: i64,
+  order: u32,
+  dts: i64,
+}
+
+owned struct GxfMuxer {
+  nbFields: u32,
+  audioTracks: u32,
+  mpegTracks: u32,
+  umfStartOffset: u64,
+  umfTrackOffset: u32,
+  umfMediaOffset: u32,
+  umfLength: u32,
+  umfTrackSize: u32,
+  umfMediaSize: u32,
+  timeBase: Rational,
+  flags: u32,
+  timecodeTrack: GxfStreamCtx,
+  streams: Vec<GxfStreamCtx>,
+  fltEntries: Vec<u32>,
+  mapOffsets: Vec<u64>,
+  packetCount: u32,
+  tc: GxfTimecode,
+  now: Option<i64>,
+  maxPos: u64,
+  queue: Vec<QueuedPkt>,
+}
+
+fn findMediaType(c: CodecId) -> u32 {
+  for (var i: usize = 0; i < GXF_MEDIA_TYPES[..].len; i++) {
+    if (GXF_MEDIA_TYPES[i].codec == c) return GXF_MEDIA_TYPES[i].tag
+  }
+  return 0
+}
+
+fn findLinesIndex(h: u32) -> i32 {
+  for (var i: usize = 0; i < 6; i++) {
+    if (GXF_LINES_HEIGHT[i] == h) return GXF_LINES_INDEX[i]
+  }
+  return -1
+}
+
+fn packTimecode(tc: &GxfTimecode) -> u32 {
+  return (tc.color << 30) | (tc.drop << 29) | (tc.hh << 24) | (tc.mm << 16) | (tc.ss << 8) | tc.ff
+}
+
+fn parseUint(s: &[u8], pos: &mut usize) -> Option<u32> {
+  if (*pos >= s.len || s[*pos] < '0' || s[*pos] > '9') return .None
+  var v: u64 = 0
+  while (*pos < s.len && s[*pos] >= '0' && s[*pos] <= '9') {
+    v = v * 10 + @cast<u64>(s[*pos] - '0')
+    if (v > 0xFFFFFFFF) return .None
+    *pos += 1
+  }
+  return .Some(@cast<u32>(v))
+}
+
+fn initTimecode(tc: &mut GxfTimecode, tcstr: &[u8], fields: i32) -> Result<void, Error> {
+  var p: usize = 0
+  const hh = match parseUint(tcstr, &mut p) { .Some(v) => v, .None => { return .Err(.InvalidArgument) }, }
+  if (p >= tcstr.len || tcstr[p] != ':') return .Err(.InvalidArgument)
+  p++
+  const mm = match parseUint(tcstr, &mut p) { .Some(v) => v, .None => { return .Err(.InvalidArgument) }, }
+  if (p >= tcstr.len || tcstr[p] != ':') return .Err(.InvalidArgument)
+  p++
+  const ss = match parseUint(tcstr, &mut p) { .Some(v) => v, .None => { return .Err(.InvalidArgument) }, }
+  if (p >= tcstr.len) return .Err(.InvalidArgument)
+  const sep = tcstr[p]
+  p++
+  const ff0 = match parseUint(tcstr, &mut p) { .Some(v) => v, .None => { return .Err(.InvalidArgument) }, }
+  const maxFf: u32 = fields == 2 ? 127 : 255
+  if (hh > 31 || mm > 255 || ss > 255 || ff0 > maxFf) return .Err(.InvalidArgument)
+  tc.hh = hh
+  tc.mm = mm
+  tc.ss = ss
+  tc.ff = fields == 2 ? ff0 * 2 : ff0
+  tc.color = 0
+  tc.drop = sep != ':' ? 1 : 0
+  return .Ok()
+}
+
+fn appendBytes(dst: &mut [u8], pos: &mut usize, src: &[u8]) {
+  for (var i: usize = 0; i < src.len && *pos < dst.len; i++) {
+    dst[*pos] = src[i]
+    *pos += 1
+  }
+}
+
+fn appendInt(dst: &mut [u8], pos: &mut usize, val: i64) {
+  var v = val
+  if (v < 0) {
+    if (*pos < dst.len) {
+      dst[*pos] = '-'
+      *pos += 1
+    }
+    v = -v
+  }
+  var tmp: [24]u8 = {}
+  var n: usize = 0
+  if (v == 0) {
+    tmp[0] = '0'
+    n = 1
+  } else {
+    while (v > 0 && n < 24) {
+      tmp[n] = @cast<u8>('0' + (v % 10))
+      v /= 10
+      n++
+    }
+  }
+  while (n > 0) {
+    n--
+    if (*pos < dst.len) {
+      dst[*pos] = tmp[n]
+      *pos += 1
+    }
+  }
+}
+
+fn appendFloat6(dst: &mut [u8], pos: &mut usize, br: i64) {
+  // Match C snprintf("%.6f", (float)br)
+  const fv: f64 = @cast<f64>(@cast<f32>(br))
+  if (fv < 0.0) {
+    appendBytes(dst, pos, "-")
+    appendFloat6(dst, pos, -br)
+    return
+  }
+  const intPart: i64 = @cast<i64>(fv)
+  const fracPart: i64 = @cast<i64>((fv - @cast<f64>(intPart)) * 1000000.0 + 0.5)
+  appendInt(dst, pos, intPart)
+  appendBytes(dst, pos, ".")
+  var div: i64 = 100000
+  for (var i: usize = 0; i < 6; i++) {
+    const d: i64 = (fracPart / div) % 10
+    if (*pos < dst.len) {
+      dst[*pos] = @cast<u8>('0' + d)
+      *pos += 1
+    }
+    div /= 10
+  }
+}
+
+fn parseMpegFrame(sc: &mut GxfStreamCtx, buf: &[u8]) -> u32 {
+  var c: u32 = 0xffffffffu32
+  var i: usize = 0
+  while (i + 4 < buf.len && c != 0x100) {
+    c = (c << 8) + buf[i]
+    if (c == 0x1B8 && sc.firstGopClosed == -1) {
+      sc.firstGopClosed = @cast<i32>((buf[i + 4] >> 6) & 1)
+    }
+    i++
+  }
+  return i + 1 < buf.len ? @cast<u32>((buf[i + 1] >> 3) & 7) : 0
+}
+
+fn baseName(url: &[u8]) -> &[u8] {
+  var start: usize = 0
+  for (var i: usize = 0; i < url.len; i++) {
+    if (url[i] == '/') start = i + 1
+  }
+  return url[start..]
+}
+
+fn writeZeros(out: &mut Writer, n: usize) {
+  var z: [64]u8 = {}
+  var rem = n
+  while (rem > 0) {
+    const take = rem < 64 ? rem : 64
+    out.write(z[..take])
+    rem -= take
+  }
+}
+
+fn checkBitStream(s: &Stream, p: &Packet) -> PacketCheck {
+  if (s.params.codec == .PcmS16le) return .Filter("pcm_rechunk=n=32768")
+  return .Fine
+}
+
+fn open(o: &mut MuxerOpening) -> Result<AnyMuxer, Error> {
+  const nb = o.file.streams.len()
+  var self: GxfMuxer = {
+    .nbFields = 0, .audioTracks = 0, .mpegTracks = 0,
+    .umfStartOffset = 0, .umfTrackOffset = 0, .umfMediaOffset = 0,
+    .umfLength = 0, .umfTrackSize = 0, .umfMediaSize = 0,
+    .timeBase = { 1, 50 }, .flags = 0x00080000,
+    .timecodeTrack = {}, .streams = Vec<GxfStreamCtx>.new(o.alloc.asAllocRef()),
+    .fltEntries = Vec<u32>.new(o.alloc.asAllocRef()), .mapOffsets = Vec<u64>.new(o.alloc.asAllocRef()),
+    .packetCount = 0, .tc = { 0, 0, 0, 0, 0, 0 }, .now = o.now, .maxPos = 0,
+    .queue = Vec<QueuedPkt>.new(o.alloc.asAllocRef()),
+  }
+  var hasVideo = false
+  var vscIdx: usize = 0
+  var tracks: [256]u8 = {}
+  var tcBuf = Vec<u8>.new(o.alloc.asAllocRef())
+  if let .Some(t) = o.file.metadata.get("timecode") {
+    for (var k: usize = 0; k < t.len; k++) _ = try (tcBuf.push(t[k]) |> Result.mapErr(noMemory))
+  }
+
+  for (var i: usize = 0; i < nb; i++) {
+    const st = o.file.stream(@cast<u32>(i))
+    var sc: GxfStreamCtx = {}
+    sc.mediaType = findMediaType(st.params.codec)
+    var mediaInfo: usize = 0
+    if (st.params.kind == .Audio) {
+      if (st.params.codec != .PcmS16le) return .Err(.InvalidArgument)
+      if (st.params.sampleRate != 48000) return .Err(.InvalidArgument)
+      if (st.params.layout.channels != 1) return .Err(.InvalidArgument)
+      sc.trackType = 2
+      sc.sampleRate = st.params.sampleRate
+      st.timeUnit = { 1, @cast<i32>(sc.sampleRate) }
+      sc.sampleSize = 16
+      sc.frameRateIndex = -2
+      sc.linesIndex = -2
+      sc.fields = -2
+      self.audioTracks++
+      self.flags |= 0x04000000
+      mediaInfo = 'A'
+    } else if (st.params.kind == .Video) {
+      if (i != 0) return .Err(.InvalidArgument)
+      const h = st.params.height
+      if (h == 480 || h == 512) {
+        sc.frameRateIndex = 5
+        sc.sampleRate = 60
+        self.flags |= 0x00000080
+        self.timeBase = { 1001, 60000 }
+      } else if (h == 576 || h == 608) {
+        sc.frameRateIndex = 6
+        sc.mediaType++
+        sc.sampleRate = 50
+        self.flags |= 0x00000040
+        self.timeBase = { 1, 50 }
+      } else {
+        return .Err(.InvalidArgument)
+      }
+      if (tcBuf.len() == 0) {
+        if let .Some(t) = st.metadata.get("timecode") {
+          for (var k: usize = 0; k < t.len; k++) _ = try (tcBuf.push(t[k]) |> Result.mapErr(noMemory))
+        }
+      }
+      st.timeUnit = self.timeBase
+      sc.linesIndex = findLinesIndex(h)
+      sc.sampleSize = @cast<u32>(st.params.bitRate)
+      sc.fields = 2
+      hasVideo = true
+      vscIdx = i
+      if (st.params.codec == .Mjpeg) {
+        sc.trackType = 1
+        self.flags |= 0x00004000
+        mediaInfo = 'J'
+      } else if (st.params.codec == .Mpeg1video) {
+        sc.trackType = 9
+        self.mpegTracks++
+        mediaInfo = 'L'
+      } else if (st.params.codec == .Mpeg2video) {
+        sc.firstGopClosed = -1
+        sc.trackType = 4
+        self.mpegTracks++
+        self.flags |= 0x00008000
+        mediaInfo = 'M'
+      } else if (st.params.codec == .Dvvideo) {
+        if (st.params.pixelFormat == .Yuv422p) {
+          sc.mediaType += 2
+          sc.trackType = 6
+          self.flags |= 0x00002000
+          mediaInfo = 'E'
+        } else {
+          sc.trackType = 5
+          self.flags |= 0x00001000
+          mediaInfo = 'D'
+        }
+      } else {
+        return .Err(.InvalidArgument)
+      }
+    }
+    const cnt = tracks[mediaInfo]
+    tracks[mediaInfo] = cnt + 1
+    sc.mediaInfo = (@cast<u32>(mediaInfo) << 8) | @cast<u32>('0' + cnt)
+    sc.order = @cast<u32>(nb - i)
+    _ = try (self.streams.push(sc) |> Result.mapErr(noMemory))
+  }
+  if (hasVideo) {
+    if (tcBuf.len() > 0) {
+      try initTimecode(&mut self.tc, tcBuf.asSlice(), self.streams.asSlice()[vscIdx].fields)
+    }
+    const vsc = self.streams.asSlice()[vscIdx]
+    self.timecodeTrack.mediaType = vsc.sampleRate == 60 ? 7 : 8
+    self.timecodeTrack.sampleRate = vsc.sampleRate
+    self.timecodeTrack.mediaInfo = ('T' << 8) | '0'
+    self.timecodeTrack.trackType = 3
+    self.timecodeTrack.frameRateIndex = vsc.frameRateIndex
+    self.timecodeTrack.linesIndex = vsc.linesIndex
+    self.timecodeTrack.sampleSize = 16
+    self.timecodeTrack.fields = vsc.fields
+  }
+  self.flags |= 0x200000
+  return AnyMuxer.new<GxfMuxer>(o.alloc, self)
+}
+
+impl GxfMuxer {
+  fn trackMax(self: &mut Self, out: &Writer) {
+    const p = out.position()
+    if (p > self.maxPos) self.maxPos = p
+  }
+
+  fn writePacketHeader(out: &mut Writer, ptype: u32) {
+    out.be32(0)
+    out.byte(1)
+    out.byte(ptype)
+    out.be32(0)
+    out.be32(0)
+    out.byte(0xE1)
+    out.byte(0xE2)
+  }
+
+  fn updatePacketSize(self: &mut Self, out: &mut Writer, pos: u64) {
+    var sz: u64 = out.position() - pos
+    if ((sz % 4) != 0) {
+      writeZeros(out, @cast<usize>(4 - (sz % 4)))
+      sz = out.position() - pos
+    }
+    const cur = out.position()
+    if (cur > self.maxPos) self.maxPos = cur
+    out.seek(pos + 6)
+    out.be32(@cast<u32>(sz))
+    out.seek(cur)
+  }
+
+  fn updateSize(out: &mut Writer, pos: u64) {
+    const cur = out.position()
+    out.seek(pos)
+    out.be16(@cast<u32>(cur - pos - 2))
+    out.seek(cur)
+  }
+
+  fn writeMpegAux(out: &mut Writer, sc: &mut GxfStreamCtx, st: &Stream) {
+    if (sc.iframes != 0) {
+      sc.pPerGop = sc.pframes / sc.iframes
+      if ((sc.pframes % sc.iframes) != 0) sc.pPerGop++
+      if (sc.pframes != 0) {
+        sc.bPerIOrP = sc.bframes / sc.pframes
+        if ((sc.bframes % sc.pframes) != 0) sc.bPerIOrP++
+      }
+      if (sc.pPerGop > 9) sc.pPerGop = 9
+      if (sc.bPerIOrP > 9) sc.bPerIOrP = 9
+    }
+    const h = st.params.height
+    const sl: i32 = (h == 512 || h == 608) ? 7 : (h == 480 ? 20 : 23)
+    const cf: i32 = st.params.pixelFormat == .Yuv422p ? 2 : 1
+    const cg: i32 = sc.firstGopClosed == 1 ? 1 : 0
+    const nl16: i32 = @cast<i32>((h + 15) / 16)
+    var buf: [256]u8 = {}
+    var bp: usize = 0
+    appendBytes(&mut buf, &mut bp, "Ver 1\nBr ")
+    appendFloat6(&mut buf, &mut bp, st.params.bitRate)
+    appendBytes(&mut buf, &mut bp, "\nIpg 1\nPpi ")
+    appendInt(&mut buf, &mut bp, sc.pPerGop)
+    appendBytes(&mut buf, &mut bp, "\nBpiop ")
+    appendInt(&mut buf, &mut bp, sc.bPerIOrP)
+    appendBytes(&mut buf, &mut bp, "\nPix 0\nCf ")
+    appendInt(&mut buf, &mut bp, cf)
+    appendBytes(&mut buf, &mut bp, "\nCg ")
+    appendInt(&mut buf, &mut bp, cg)
+    appendBytes(&mut buf, &mut bp, "\nSl ")
+    appendInt(&mut buf, &mut bp, sl)
+    appendBytes(&mut buf, &mut bp, "\nnl16 ")
+    appendInt(&mut buf, &mut bp, nl16)
+    appendBytes(&mut buf, &mut bp, "\nVi 1\nf1 1\n")
+    buf[bp] = 0
+    bp++
+    out.byte(TRACK_MPG_AUX)
+    out.byte(@cast<u32>(bp))
+    out.write(buf[..bp])
+  }
+
+  fn writeTrackDesc(self: &mut Self, file: &Container, out: &mut Writer, scIdx: i32, index: usize) {
+    const isTc = scIdx < 0
+    var sc: GxfStreamCtx = isTc ? self.timecodeTrack : self.streams.asSlice()[@cast<usize>(scIdx)]
+    out.byte(sc.mediaType + 0x80)
+    out.byte(@cast<u32>(index) + 0xC0)
+    const pos = out.position()
+    out.be16(0)
+    out.byte(TRACK_NAME)
+    out.byte(@cast<u32>(ES_NAME_PATTERN.len + 3))
+    out.write(ES_NAME_PATTERN)
+    out.be16(sc.mediaInfo)
+    out.byte(0)
+    if (sc.trackType == 3) {
+      out.byte(TRACK_AUX)
+      out.byte(8)
+      out.le32(packTimecode(&self.tc))
+      out.le32(0)
+    } else if (sc.trackType == 4 || sc.trackType == 9) {
+      Self.writeMpegAux(out, &mut sc, &file.streams.asSlice()[index])
+      if (!isTc) self.streams.asMutSlice()[@cast<usize>(scIdx)] = sc
+    } else if (sc.trackType == 5 || sc.trackType == 6) {
+      out.byte(TRACK_AUX)
+      out.byte(8)
+      var aux: u64 = 0x40000000
+      if (file.streams.asSlice()[index].params.pixelFormat == .Yuv420p) aux |= 0x01
+      out.le64(aux)
+    } else {
+      out.byte(TRACK_AUX)
+      out.byte(8)
+      out.le64(0)
+    }
+    out.byte(TRACK_VER)
+    out.byte(4)
+    out.be32(0)
+    out.byte(TRACK_FPS)
+    out.byte(4)
+    out.be32(@cast<u32>(sc.frameRateIndex))
+    out.byte(TRACK_LINES)
+    out.byte(4)
+    out.be32(@cast<u32>(sc.linesIndex))
+    out.byte(TRACK_FPF)
+    out.byte(4)
+    out.be32(@cast<u32>(sc.fields))
+    Self.updateSize(out, pos)
+  }
+
+  fn writeMapPacket(self: &mut Self, file: &Container, out: &mut Writer, rewrite: bool) -> Result<void, Error> {
+    const pos = out.position()
+    if (!rewrite) _ = try (self.mapOffsets.push(pos) |> Result.mapErr(noMemory))
+    Self.writePacketHeader(out, PKT_MAP)
+    out.byte(0xE0)
+    out.byte(0xFF)
+    const mpos = out.position()
+    out.be16(0)
+    const fn_ = baseName(file.name.asSlice())
+    out.byte(MAT_NAME)
+    out.byte(@cast<u32>(SERVER_PATH.len + fn_.len + 1))
+    out.write(SERVER_PATH)
+    out.write(fn_)
+    out.byte(0)
+    out.byte(MAT_FIRST_FIELD)
+    out.byte(4)
+    out.be32(0)
+    out.byte(MAT_LAST_FIELD)
+    out.byte(4)
+    out.be32(self.nbFields)
+    out.byte(MAT_MARK_IN)
+    out.byte(4)
+    out.be32(0)
+    out.byte(MAT_MARK_OUT)
+    out.byte(4)
+    out.be32(self.nbFields)
+    out.byte(MAT_SIZE)
+    out.byte(4)
+    self.trackMax(out)
+    out.be32(@cast<u32>(self.maxPos / 1024))
+    Self.updateSize(out, mpos)
+    const tpos = out.position()
+    out.be16(0)
+    const nb = file.streams.len()
+    for (var i: usize = 0; i < nb; i++) self.writeTrackDesc(file, out, @cast<i32>(i), i)
+    self.writeTrackDesc(file, out, -1, nb)
+    Self.updateSize(out, tpos)
+    self.updatePacketSize(out, pos)
+    return .Ok()
+  }
+
+  fn writeFltPacket(self: &mut Self, out: &mut Writer) {
+    const pos = out.position()
+    const fieldsPerFlt: u32 = (self.nbFields + 1) / 1000 + 1
+    const fltCnt: u32 = self.nbFields / fieldsPerFlt
+    Self.writePacketHeader(out, PKT_FLT)
+    out.le32(fieldsPerFlt)
+    out.le32(fltCnt)
+    var i: u32 = 0
+    if (self.fltEntries.len() > 0) {
+      while (i < fltCnt) {
+        const idx: usize = @cast<usize>((i * fieldsPerFlt) >> 1)
+        out.le32(idx < self.fltEntries.len() ? self.fltEntries.asSlice()[idx] : 0)
+        i++
+      }
+    }
+    writeZeros(out, @cast<usize>(1000 - i) * 4)
+    self.updatePacketSize(out, pos)
+  }
+
+  fn writeUmfPacket(self: &mut Self, file: &Container, out: &mut Writer) {
+    const pos = out.position()
+    Self.writePacketHeader(out, PKT_UMF)
+    out.byte(3)
+    out.be32(self.umfLength)
+    self.umfStartOffset = out.position()
+    const nb: u32 = @cast<u32>(file.streams.len())
+    // payload
+    out.le32(self.umfLength)
+    out.le32(3)
+    out.le32(nb + 1)
+    out.le32(self.umfTrackOffset)
+    out.le32(self.umfTrackSize)
+    out.le32(nb + 1)
+    out.le32(self.umfMediaOffset)
+    out.le32(self.umfMediaSize)
+    out.le32(self.umfLength)
+    out.le32(0)
+    out.le32(0)
+    out.le32(0)
+    // material description
+    const tcBase: u64 = self.timeBase.den == 60000 ? 60 : 50
+    var ts: u64 = 0
+    if let .Ok(tOpt) = creationTime(&file.metadata, self.now) { if let .Some(t) = tOpt { ts = @cast<u64>(t / 1000000) } }
+    const tcIn = packTimecode(&self.tc)
+    const totF: u64 = @cast<u64>(self.nbFields) + @cast<u64>(self.tc.hh) * (tcBase * 3600) +
+      @cast<u64>(self.tc.mm) * (tcBase * 60) + @cast<u64>(self.tc.ss) * tcBase + @cast<u64>(self.tc.ff)
+    const tcOutObj: GxfTimecode = {
+      .hh = @cast<u32>((totF / (tcBase * 3600)) % 24),
+      .mm = @cast<u32>((totF / (tcBase * 60)) % 60),
+      .ss = @cast<u32>((totF / tcBase) % 60),
+      .ff = @cast<u32>(totF % tcBase),
+      .color = self.tc.color, .drop = self.tc.drop,
+    }
+    out.le32(self.flags)
+    out.le32(self.nbFields)
+    out.le32(self.nbFields)
+    out.le32(0)
+    out.le32(self.nbFields)
+    out.le32(tcIn)
+    out.le32(packTimecode(&tcOutObj))
+    out.le64(ts)
+    out.le64(ts)
+    out.le16(0)
+    out.le16(0)
+    out.le16(self.audioTracks)
+    out.le16(1)
+    out.le16(0)
+    out.le16(self.mpegTracks)
+    // track description
+    const trkPos = out.position()
+    self.umfTrackOffset = @cast<u32>(trkPos - self.umfStartOffset)
+    for (var i: usize = 0; i < file.streams.len(); i++) {
+      out.le16(self.streams.asSlice()[i].mediaInfo)
+      out.le16(1)
+    }
+    out.le16(self.timecodeTrack.mediaInfo)
+    out.le16(1)
+    self.umfTrackSize = @cast<u32>(out.position() - trkPos)
+    // media description
+    const medPos = out.position()
+    self.umfMediaOffset = @cast<u32>(medPos - self.umfStartOffset)
+    for (var i: usize = 0; i <= file.streams.len(); i++) {
+      const isTc = i == file.streams.len()
+      const sc = isTc ? self.timecodeTrack : self.streams.asSlice()[i]
+      const sp = out.position()
+      out.le16(0)
+      out.le16(sc.mediaInfo)
+      out.le16(0)
+      out.le16(0)
+      out.le32(self.nbFields)
+      out.le32(0)
+      out.le32(0)
+      out.le32(self.nbFields)
+      out.write(ES_NAME_PATTERN)
+      out.be16(sc.mediaInfo)
+      writeZeros(out, 88 - (ES_NAME_PATTERN.len + 2))
+      out.le32(sc.trackType)
+      out.le32(sc.sampleRate)
+      out.le32(sc.sampleSize)
+      out.le32(0)
+      if (isTc) {
+        out.le32(self.tc.drop)
+        writeZeros(out, 28)
+      } else {
+        const st = &file.streams.asSlice()[i]
+        if (st.params.codec == .Mpeg1video || st.params.codec == .Mpeg2video) {
+          out.le32(st.params.pixelFormat == .Yuv422p ? 2u32 : 1u32)
+          out.le32(sc.firstGopClosed == 1 ? 1u32 : 0u32)
+          out.le32(3)
+          out.le32(1)
+          out.le32(@cast<u32>(sc.pPerGop))
+          out.le32(@cast<u32>(sc.bPerIOrP))
+          out.le32(st.params.codec == .Mpeg2video ? 2u32 : 1u32)
+          out.le32(0)
+        } else if (st.params.codec == .PcmS16le) {
+          out.le64(0x3ff0000000000000u64)
+          out.le64(0x3ff0000000000000u64)
+          out.le32(0)
+          out.le32(0)
+          out.le32(0)
+          out.le32(0)
+        } else if (st.params.codec == .Dvvideo) {
+          out.le32(st.params.pixelFormat == .Yuv420p ? 0x20u32 : 0u32)
+          writeZeros(out, 28)
+        }
+      }
+      const cp = out.position()
+      out.seek(sp)
+      out.le16(@cast<u32>(cp - sp))
+      out.seek(cp)
+    }
+    self.umfMediaSize = @cast<u32>(out.position() - medPos)
+    self.umfLength = @cast<u32>(out.position() - self.umfStartOffset)
+    self.updatePacketSize(out, pos)
+  }
+
+  fn writeOnePacket(self: &mut Self, file: &Container, p: &Packet, dts: i64, out: &mut Writer) -> Result<void, Error> {
+    const pos = out.position()
+    const pktStartOff: u32 = @cast<u32>(pos / 1024)
+    const si: usize = @cast<usize>(p.stream)
+    const st = &file.streams.asSlice()[si]
+    const bytes = p.data.bytes()
+    Self.writePacketHeader(out, PKT_MEDIA)
+    var pad: usize = 0
+    if (st.params.codec == .Mpeg2video && (bytes.len % 4) != 0) pad = 4 - (bytes.len % 4)
+    else if (st.params.kind == .Audio && bytes.len < GXF_AUDIO_PACKET_SIZE) pad = GXF_AUDIO_PACKET_SIZE - bytes.len
+    const sz: usize = bytes.len + pad
+    const fieldNb: u32 = st.params.kind == .Video ? self.nbFields :
+      @cast<u32>(rescaleTime(dts, { 1, 48000 }, self.timeBase, .Up) |> Option.unwrapOr(0))
+    const sc = &mut self.streams.asMutSlice()[si]
+    out.byte(sc.mediaType)
+    out.byte(p.stream)
+    out.be32(fieldNb)
+    if (st.params.kind == .Audio) {
+      out.be16(0)
+      out.be16(@cast<u32>(sz / 2))
+    } else if (st.params.codec == .Mpeg2video) {
+      const ftype = parseMpegFrame(sc, bytes)
+      if (ftype == 1) {
+        out.byte(0x0d)
+        sc.iframes++
+      } else if (ftype == 3) {
+        out.byte(0x0f)
+        sc.bframes++
+      } else {
+        out.byte(0x0e)
+        sc.pframes++
+      }
+      out.be24(@cast<u32>(sz))
+    } else if (st.params.codec == .Dvvideo) {
+      out.byte(@cast<u32>(sz / 4096))
+      out.be24(0)
+    } else {
+      out.be32(@cast<u32>(sz))
+    }
+    out.be32(fieldNb)
+    out.byte(1)
+    out.byte(0)
+    out.write(bytes)
+    writeZeros(out, pad)
+    if (st.params.kind == .Video) {
+      _ = try (self.fltEntries.push(pktStartOff) |> Result.mapErr(noMemory))
+      self.nbFields += 2
+    }
+    self.updatePacketSize(out, pos)
+    self.packetCount++
+    if (self.packetCount == 100) {
+      try self.writeMapPacket(file, out, false)
+      self.packetCount = 0
+    }
+    return .Ok()
+  }
+}
+
+impl Muxer for GxfMuxer {
+  fn begin(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    if (!out.isSeekable()) return .Err(.PatchWelcome)
+    try self.writeMapPacket(file, out, false)
+    self.writeFltPacket(out)
+    self.writeUmfPacket(file, out)
+    self.packetCount = 3
+    return .Ok()
+  }
+
+  fn packet(self: &mut Self, env: &Env, file: &Container, p: &Packet, out: &mut Writer) -> Result<void, Error> {
+    const si: usize = @cast<usize>(p.stream)
+    const st = &file.streams.asSlice()[si]
+    const sc = &mut self.streams.asMutSlice()[si]
+    var dts: i64 = 0
+    var fieldNb: i64 = 0
+    if (st.params.kind == .Video) {
+      dts = sc.pktCnt * 2
+      fieldNb = dts
+    } else {
+      dts = sc.pktCnt * @cast<i64>(GXF_SAMPLES_PER_FRAME)
+      fieldNb = (rescaleTime(dts, { 1, 48000 }, self.timeBase, .Up) |> Option.unwrapOr(0)) & ~1i64
+    }
+    sc.pktCnt++
+    const q: QueuedPkt = { .pkt = p.share(), .fieldNb = fieldNb, .order = sc.order, .dts = dts }
+    // Insertion sort matching gxf_compare_field_nb (audio precedes video on tie).
+    var at = self.queue.len()
+    while (at > 0) {
+      const prev = &self.queue.asSlice()[at - 1]
+      const before = q.fieldNb < prev.fieldNb || (q.fieldNb == prev.fieldNb && q.order < prev.order)
+      if (!before) break
+      at--
+    }
+    _ = try (self.queue.push({ .pkt = q.pkt.share(), .fieldNb = q.fieldNb, .order = q.order, .dts = q.dts }) |> Result.mapErr(noMemory))
+    var k = self.queue.len() - 1
+    while (k > at) {
+      const prevP = self.queue.asSlice()[k - 1].pkt.share()
+      const prevF = self.queue.asSlice()[k - 1].fieldNb
+      const prevO = self.queue.asSlice()[k - 1].order
+      const prevD = self.queue.asSlice()[k - 1].dts
+      self.queue.asMutSlice()[k] = { .pkt = prevP, .fieldNb = prevF, .order = prevO, .dts = prevD }
+      k--
+    }
+    self.queue.asMutSlice()[at] = q
+    return .Ok()
+  }
+
+  fn end(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    for (var i: usize = 0; i < self.queue.len(); i++) {
+      const q = self.queue.asSlice()[i].pkt.share()
+      const dts = self.queue.asSlice()[i].dts
+      try self.writeOnePacket(file, &q, dts, out)
+    }
+    const eosPos = out.position()
+    Self.writePacketHeader(out, PKT_EOS)
+    self.updatePacketSize(out, eosPos)
+    const endPos = out.position()
+    if (endPos > self.maxPos) self.maxPos = endPos
+    out.seek(0)
+    try self.writeMapPacket(file, out, true)
+    self.writeFltPacket(out)
+    self.writeUmfPacket(file, out)
+    for (var i: usize = 1; i < self.mapOffsets.len(); i++) {
+      const mp = self.mapOffsets.asSlice()[i]
+      out.seek(mp)
+      try self.writeMapPacket(file, out, true)
+    }
+    out.seek(endPos)
+    return .Ok()
+  }
+}
+
+pub const GXF_MUXER: MuxerDesc = {
+  .name = "gxf", .license = 0, .flags = 0, .options = OPTIONS[..], .extensions = "gxf",
+  .audioCodec = .PcmS16le, .videoCodec = .Mpeg2video, .subtitleCodec = .None,
+  .tags = {}, .check = .Some(checkBitStream), .codecNamed = .None, .takesName = .None, .open = open,
+}
