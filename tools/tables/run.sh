@@ -90,3 +90,5 @@ silk fmt "$here"/../../packages/codecs/{opus/src/tables,vorbis/src/tables,vorbis
 
 python3 -I "$here/vvc.py" "$1" "$here/../../packages/codecs/vvc/src"
 silk fmt "$here"/../../packages/codecs/vvc/src/{cabac_tables,data_tables,gpm_weights}.silk
+python3 -I "$here/dv.py" "$1" "$here/../../packages"
+silk fmt "$here/../../packages/core/headers/src/dv_profile_table.silk"

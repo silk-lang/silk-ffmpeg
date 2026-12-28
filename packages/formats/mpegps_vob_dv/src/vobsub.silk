@@ -1,0 +1,436 @@
+/*
+ * MPEG-1/2 demuxer
+ * Copyright (c) 2000, 2001, 2002 Fabrice Bellard
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of the VobSub demuxer of libavformat/mpeg.c (FFmpeg 9.1).
+import av_core {
+  AnyDemuxer, AnyInput, Buffer, CodecParams, Container, Demuxer, DEMUXER_OPENS_FILES, DEMUXER_SHOWS_IDS, DemuxerDesc,
+  DISPOSITION_DEFAULT, Env, Error, FileOpening, noMemory, OptionDesc, Packet, Probing, RangeSeeker, ReadBuffer, Reader, scaledTime, SeekMode, setOptions,
+  startsWith, Stream
+}
+import av_subtitle_formats { EventQueue }
+import mpegps { MpegPsState, readPesHeader }
+import std.collections.vec { Vec }
+
+const REF_STRING: &'static [u8] = "# VobSub index file,"
+const MAX_LINE_SIZE: usize = 2048
+const MAX_STREAMS: usize = 32
+const TOP: i64 = 0x7FFFFFFFFFFFFFFF
+const NO_TIME: i64 = -0x8000000000000000
+
+[[zeroable]]
+struct VobSubOptions { subName: Option<Vec<u8>> }
+const OPTIONS: [1]OptionDesc = {
+  { .name = "sub_name", .kind = .Text, .field = "subName", .help = "URI for .sub file" },
+}
+
+/// `vobsub_probe`.
+fn probe(p: &Probing) -> u32 { return startsWith(p.head, REF_STRING) ? 100u32 : 0u32 }
+
+/// `ff_get_line` bounded to `MAX_LINE_SIZE - 1` bytes.
+fn getLine(io: &mut Reader, out: &mut [u8]) -> usize {
+  var n: usize = 0
+  while (n + 1 < out.len) {
+    if (io.isEnd()) break
+    const c = @cast<u8>(io.byte())
+    out[n] = c
+    n++
+    if (c == '\n') break
+  }
+  return n
+}
+
+fn trimLine(s: &[u8]) -> &[u8] {
+  var end = s.len
+  while (end > 0 && (s[end - 1] == '\r' || s[end - 1] == '\n')) end--
+  return s[..end]
+}
+
+fn parseUint(s: &[u8], at: &mut usize, base: i64, maxDigits: usize) -> Option<i64> {
+  const start = *at
+  var v: i64 = 0
+  var n: usize = 0
+  while (*at < s.len && n < maxDigits) {
+    const c = s[*at]
+    const d: i64 = c >= '0' && c <= '9' ? c - '0'
+      : base == 16 && c >= 'a' && c <= 'f' ? c - 'a' + 10
+      : base == 16 && c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1
+    if (d < 0 || d >= base) break
+    v = v * base + d
+    *at += 1
+    n++
+  }
+  return *at == start ? .None : .Some(v)
+}
+
+fn skipSpaces(s: &[u8], at: &mut usize) { while (*at < s.len && s[*at] == ' ') *at += 1 }
+
+struct IdLine { len: usize, id: u32 }
+struct TsLine { ms: i64, pos: i64 }
+
+/// `id: %63[^,], index: %u`
+fn parseIdLine(line: &[u8], idOut: &mut [u8]) -> Option<IdLine> {
+  var at: usize = 3
+  if (at >= line.len || line[at] != ' ') return .None
+  while (at < line.len && line[at] == ' ') at++
+  var idLen: usize = 0
+  while (at < line.len && line[at] != ',' && idLen < 63) {
+    idOut[idLen] = line[at]
+    idLen++
+    at++
+  }
+  if (idLen == 0 || at >= line.len || !startsWith(line[at..], ", index: ")) return .None
+  at += 9
+  const idx = match parseUint(line, &mut at, 10, 10) { .Some(v) => v, .None => { return .None }, }
+  if (idx < 0) return .None
+  return .Some({ .len = idLen, .id = @cast<u32>(idx) })
+}
+
+/// `timestamp: %02d:%02d:%02d:%03d, filepos: %llx`
+fn parseTimestampLine(line: &[u8]) -> Option<TsLine> {
+  var at: usize = 10
+  skipSpaces(line, &mut at)
+  const hh = match parseUint(line, &mut at, 10, 2) { .Some(v) => v, .None => { return .None }, }
+  if (at >= line.len || line[at] != ':') return .None
+  at++
+  const mm = match parseUint(line, &mut at, 10, 2) { .Some(v) => v, .None => { return .None }, }
+  if (at >= line.len || line[at] != ':') return .None
+  at++
+  const ss = match parseUint(line, &mut at, 10, 2) { .Some(v) => v, .None => { return .None }, }
+  if (at >= line.len || line[at] != ':') return .None
+  at++
+  const ms = match parseUint(line, &mut at, 10, 3) { .Some(v) => v, .None => { return .None }, }
+  if (at >= line.len || !startsWith(line[at..], ", filepos:")) return .None
+  at += 10
+  skipSpaces(line, &mut at)
+  const pos = match parseUint(line, &mut at, 16, 16) { .Some(v) => v, .None => { return .None }, }
+  return .Some({ .ms = (hh * 3600 + mm * 60 + ss) * 1000 + ms, .pos = pos })
+}
+
+/// `delay: [+-]hh:mm:ss:ms`
+fn parseDelayLine(line: &[u8]) -> i64 {
+  var at: usize = 6
+  skipSpaces(line, &mut at)
+  var sign: i64 = 1
+  if (at < line.len && (line[at] == '-' || line[at] == '+')) {
+    if (line[at] == '-') sign = -1
+    at++
+  }
+  const hh = parseUint(line, &mut at, 10, 10) |> Option.unwrapOr(0i64)
+  if (at < line.len && line[at] == ':') at++
+  const mm = parseUint(line, &mut at, 10, 10) |> Option.unwrapOr(0i64)
+  if (at < line.len && line[at] == ':') at++
+  const ss = parseUint(line, &mut at, 10, 10) |> Option.unwrapOr(0i64)
+  if (at < line.len && line[at] == ':') at++
+  const ms = parseUint(line, &mut at, 10, 10) |> Option.unwrapOr(0i64)
+  return ((hh * 3600 + mm * 60 + ss) * 1000 + ms) * sign
+}
+
+owned struct VobSubDemuxer {
+  subInput: AnyInput,
+  subBuf: ReadBuffer,
+  ps: MpegPsState,
+  queues: Vec<EventQueue>,
+  cursors: [32]usize,
+}
+
+/// `vobsub_read_header`.
+fn open(env: &Env, io: &mut Reader, o: &mut FileOpening) -> Result<AnyDemuxer, Error> {
+  const a = env.alloc
+  var options: VobSubOptions = {}
+  try setOptions(a, &mut options, OPTIONS[..], o.options)
+  var subName = Vec<u8>.new(a.asAllocRef())
+  if let .Some(given) = options.subName {
+    subName = given
+  } else {
+    const name = o.name
+    if (name.len < 4 || name[name.len - 4] != '.') return .Err(.InvalidData)
+    _ = try (subName.pushSlice(name) |> Result.mapErr(noMemory))
+    const s = subName.asMutSlice()
+    const isUpper = s[s.len - 3] == 'I' && s[s.len - 2] == 'D' && s[s.len - 1] == 'X'
+    s[s.len - 3] = isUpper ? 'S' : 's'
+    s[s.len - 2] = isUpper ? 'U' : 'u'
+    s[s.len - 1] = isUpper ? 'B' : 'b'
+  }
+  const files = try env.ownFiles()
+  var subInput = try files.open(subName.asSlice())
+  var subBuf = try ReadBuffer.new(a.asAllocRef())
+
+  var queues = Vec<EventQueue>.new(a.asAllocRef())
+  var header = Vec<u8>.new(a.asAllocRef())
+  var headerParsed = false
+  var langIdx: i32 = 0
+  var delay: i64 = 0
+  var streamId: i32 = -1
+  var currentStream: Option<u32> = .None
+  var id: [64]u8 = {}
+  var idLen: usize = 3
+  id[0] = 'u'
+  id[1] = 'n'
+  id[2] = 'd'
+  var alt = Vec<u8>.new(a.asAllocRef())
+  var lineBuf: [2048]u8 = {}
+
+  while (!io.isEnd()) {
+    const got = getLine(io, lineBuf[..])
+    if (got == 0) break
+    const line = trimLine(lineBuf[..got])
+    if (startsWith(line, "id:")) {
+      if let .Some(parsed) = parseIdLine(line, id[..]) {
+        idLen = parsed.len
+        if (parsed.id >= MAX_STREAMS) return .Err(.InvalidArgument)
+        streamId = @cast<i32>(parsed.id)
+      } else {
+        id[0] = 'u'
+        id[1] = 'n'
+        id[2] = 'd'
+        idLen = 3
+        streamId = 0
+      }
+      headerParsed = true
+      alt.truncate(0)
+    } else if (startsWith(line, "timestamp:")) {
+      if (streamId == -1) return .Err(.InvalidData)
+      var stIdx: Option<u32> = .None
+      if let .Some(cur) = currentStream {
+        if (o.file.stream(cur).id == streamId) stIdx = .Some(cur)
+      }
+      if let .None = stIdx {
+        for (var i: u32 = 0; i < o.file.streams.len(); i++) {
+          if (o.file.stream(i).id == streamId) {
+            stIdx = .Some(i)
+            break
+          }
+        }
+      }
+      const idx: u32 = match stIdx {
+        .Some(i) => i,
+        .None => {
+          if (o.file.streams.len() >= MAX_STREAMS) return .Err(.InvalidData)
+          var p = CodecParams.new(.DvdSubtitle)
+          p.kind = .Subtitle
+          var st = Stream.new(p, { 1, 1000 })
+          st.wrapBits = 64
+          st.id = streamId
+          try st.metadata.set(a, "language", id[..idLen], 0)
+          if (alt.len() != 0) try st.metadata.set(a, "title", alt.asSlice(), 0)
+          const added = try o.file.add(st)
+          var q = EventQueue.new(a)
+          q.isByPlace = true
+          q.keepsTwins = true
+          _ = try (queues.push(q) |> Result.mapErr(noMemory))
+          added
+        },
+      }
+      currentStream = .Some(idx)
+      const parsed = match parseTimestampLine(line) { .Some(v) => v, .None => { return .Err(.InvalidData) }, }
+      const ev = try queues.asMutSlice()[idx].insert("", false)
+      ev.pts = parsed.ms + delay
+      ev.position = parsed.pos
+      ev.stream = idx
+    } else if (startsWith(line, "alt:")) {
+      var at: usize = 4
+      skipSpaces(line, &mut at)
+      alt.truncate(0)
+      _ = try (alt.pushSlice(line[at..]) |> Result.mapErr(noMemory))
+      headerParsed = true
+    } else if (startsWith(line, "delay:")) {
+      delay = parseDelayLine(line)
+    } else if (startsWith(line, "langidx:")) {
+      var at: usize = 8
+      skipSpaces(line, &mut at)
+      var sign: i64 = 1
+      if (at < line.len && line[at] == '-') {
+        sign = -1
+        at++
+      }
+      if let .Some(v) = parseUint(line, &mut at, 10, 10) { langIdx = @cast<i32>(v * sign) }
+    } else if (!headerParsed && line.len != 0 && line[0] != '#') {
+      _ = try (header.pushSlice(line) |> Result.mapErr(noMemory))
+      _ = try (header.push('\n') |> Result.mapErr(noMemory))
+    }
+  }
+
+  if (langIdx >= 0 && @cast<usize>(langIdx) < o.file.streams.len()) {
+    o.file.stream(@cast<u32>(langIdx)).disposition |= DISPOSITION_DEFAULT
+  }
+  for (var i: usize = 0; i < queues.len(); i++) try queues.asMutSlice()[i].finish()
+  for (var i: u32 = 0; i < o.file.streams.len(); i++) {
+    o.file.stream(i).params.extradata = .Some(try Buffer.from(a, header.asSlice()))
+  }
+  return AnyDemuxer.withRanges<VobSubDemuxer>(a, {
+    .subInput = subInput, .subBuf = subBuf, .ps = MpegPsState.new(), .queues = queues, .cursors = {},
+  })
+}
+
+impl Demuxer for VobSubDemuxer {
+  /// `vobsub_read_packet`.
+  fn next(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader) -> Result<Option<Packet>, Error> {
+    var minTs: i64 = TOP
+    var sid: usize = 0
+    for (var i: usize = 0; i < file.streams.len(); i++) {
+      const q = &mut self.queues.asMutSlice()[i]
+      const cur = self.cursors[i]
+      if (cur >= q.len()) continue
+      const ts = q.events()[cur].pts
+      if (ts < minTs) {
+        minTs = ts
+        sid = i
+      }
+    }
+    const q = &mut self.queues.asMutSlice()[sid]
+    const cur = self.cursors[sid]
+    if (cur >= q.len()) return .Ok(.None)
+    const evPts = q.events()[cur].pts
+    const evPos = q.events()[cur].position
+    const evFlags = q.events()[cur].flags
+    const evStream = q.events()[cur].stream
+    self.cursors[sid] = cur + 1
+
+    var subReader = Reader.new(&mut self.subBuf, self.subInput.get())
+    var psize: i64 = 0
+    if (cur + 1 < q.len()) {
+      psize = q.events()[cur + 1].position - evPos
+    } else {
+      const fsize: i64 = match subReader.size() { .Some(n) => @cast<i64>(n), .None => -1, }
+      psize = fsize < 0 ? 0xFFFF : fsize - evPos
+    }
+    if (evPos >= 0) _ = subReader.trySeek(@cast<u64>(evPos))
+    var payload = Vec<u8>.new(env.alloc.asAllocRef())
+    var totalRead: i64 = 0
+    const targetId = file.stream(evStream).id & 0x1F
+    while (true) {
+      const oldPos = subReader.position()
+      const res = readPesHeader(&mut self.ps, env.alloc, .None, &mut subReader)
+      const opt = match res {
+        .Ok(v) => v,
+        .Err(e) => {
+          if (payload.len() != 0) break
+          return .Err(e)
+        },
+      }
+      const h = match opt {
+        .Some(v) => v,
+        .None => {
+          if (payload.len() != 0) break
+          return .Ok(.None)
+        },
+      }
+      const toRead = @cast<usize>(h.len & 0xFFFF)
+      const newPos = subReader.position()
+      const pktSize: i64 = @cast<i64>(h.len) + @cast<i64>(newPos - oldPos)
+      if (totalRead + pktSize > psize) break
+      totalRead += pktSize
+      if ((h.startcode & 0x1F) != targetId) break
+      var left = toRead
+      var tmp: [2048]u8 = {}
+      while (left > 0) {
+        const want: usize = left < 2048 ? left : 2048
+        const n = subReader.read(tmp[..want])
+        if (n == 0) break
+        _ = try (payload.pushSlice(tmp[..n]) |> Result.mapErr(noMemory))
+        left -= n
+      }
+      if (totalRead >= psize) break
+    }
+    var pkt = Packet.over(try Buffer.from(env.alloc, payload.asSlice()))
+    if (evPts != NO_TIME) {
+      pkt.pts = .Some(evPts)
+      pkt.dts = .Some(evPts)
+    }
+    pkt.stream = evStream
+    pkt.flags = evFlags
+    if (evPos >= 0) pkt.position = .Some(@cast<u64>(evPos))
+    return .Ok(.Some(pkt))
+  }
+
+  fn seek(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader, stream: u32, time: i64, mode: SeekMode) -> Result<Option<i64>, Error> {
+    try self.seekWithin(env, file, io, .Some(stream), mode.isBackward ? NO_TIME : time, time, mode.isBackward ? time : TOP, mode.anyFrame)
+    return .Ok(.None)
+  }
+}
+
+fn seekQueue(q: &mut EventQueue, cur: &mut usize, stream: Option<u32>, least: i64, time: i64, most: i64) -> Result<void, Error> {
+  const n = q.len()
+  if (n == 0) return .Err(.OutOfRange)
+  const evs = q.events()
+  var low: usize = 0
+  var high = n - 1
+  while (true) {
+    if (low == high) break
+    if (low == high - 1) {
+      if (evs[low].pts > evs[high].pts) low = high
+      break
+    }
+    const mid = (low + high) / 2
+    if (evs[mid].pts <= time) low = mid
+    else high = mid
+  }
+  var found = low
+  for (var i = found; i < n && evs[i].pts < least; i++) if (streamMatches(evs[i].stream, stream)) found = i
+  for (var i = found; i > 0 && evs[i].pts > most; i--) if (streamMatches(evs[i].stream, stream)) found = i
+  const chosen = evs[found].pts
+  if (chosen < least || chosen > most) return .Err(.OutOfRange)
+  for (var i = found; i > 0; i--) {
+    const e = &evs[i - 1]
+    if (e.duration <= 0 || !streamMatches(e.stream, stream)) continue
+    if (e.pts < least || e.pts <= chosen - e.duration) break
+    found = i - 1
+  }
+  if (match stream { .None => true, .Some(_) => false, }) {
+    while (found > 0 && evs[found - 1].pts == evs[found].pts) found--
+  }
+  *cur = found
+  return .Ok()
+}
+
+fn streamMatches(eStream: u32, target: Option<u32>) -> bool {
+  return match target { .Some(s) => eStream == s, .None => true, }
+}
+
+impl RangeSeeker for VobSubDemuxer {
+  /// `vobsub_read_seek`.
+  fn seekWithin(
+    self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader, stream: Option<u32>, least: i64, time: i64, most: i64, anyFrame: bool
+  ) -> Result<void, Error> {
+    if let .None = stream {
+      if (file.streams.len() != 1) {
+        const unit = file.stream(0).timeUnit
+        const ts = scaledTime(time, { 1, 1000000 }, unit)
+        const minTs = least == NO_TIME ? NO_TIME : (least * unit.den + unit.num * 1000000i64 - 1) / (unit.num * 1000000i64)
+        const maxTs = most == TOP ? TOP : (most * unit.den) / (unit.num * 1000000i64)
+        var lastErr: Option<Error> = .None
+        for (var i: usize = 0; i < self.queues.len(); i++) {
+          if let .Err(e) = seekQueue(&mut self.queues.asMutSlice()[i], &mut self.cursors[i], .None, minTs, ts, maxTs) {
+            lastErr = .Some(e)
+          }
+        }
+        return match lastErr { .Some(e) => .Err(e), .None => .Ok(), }
+      }
+    }
+    const idx: usize = match stream { .Some(s) => s, .None => 0, }
+    return seekQueue(&mut self.queues.asMutSlice()[idx], &mut self.cursors[idx], .Some(@cast<u32>(idx)), least, time, most)
+  }
+}
+
+pub const VOBSUB_DEMUXER: DemuxerDesc = {
+  .name = "vobsub", .license = 0, .flags = DEMUXER_SHOWS_IDS | DEMUXER_OPENS_FILES, .options = OPTIONS[..],
+  .extensions = "idx", .probe = .Some(probe), .open = open,
+}

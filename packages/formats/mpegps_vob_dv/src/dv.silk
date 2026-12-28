@@ -1,0 +1,403 @@
+/*
+ * General DV demuxer
+ * Copyright (c) 2003 Roman Shaposhnik
+ *
+ * Many thanks to Dan Dennedy <dan@dennedy.org> for providing wealth
+ * of DV technical info.
+ *
+ * Raw DV format
+ * Copyright (c) 2002 Fabrice Bellard
+ *
+ * 50 Mbps (DVCPRO50) and 100 Mbps (DVCPRO HD) support
+ * Copyright (c) 2006 Daniel Maas <dmaas@maasdigital.com>
+ * Funded by BBC Research & Development
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of the demuxing half of libavformat/dv.c (FFmpeg 9.1).
+import av_core {
+  AnyDemuxer, CodecParams, Container, copyBytes, Demuxer, DemuxerDesc, Env, Error, FileOpening, isSome, Line, magnitude, noMemory, NO_TIME, Packet, PACKET_KEY,
+  ParamChange, Probing, Rational, Reader, scaledTime, SeekMode, someTime, STEREO, Stream, describeSmpte
+}
+import av_headers { DV_PROFILE_SIZE, dvProfile, DvProfile }
+import std.collections.vec { Vec }
+import std.encoding.endian { readU32Be }
+import std.mem.allocator { SyncAllocRef }
+
+const VIDEO_UNIT: Rational = { 1, 60000 }
+const AUDIO_UNIT: Rational = { 1, 14112000 }
+const MOST_AUDIO: usize = 8192
+/// `DV_MAX_FRAME_SIZE`.
+const MOST_FRAME: usize = 576000
+
+// `DVPackType`.
+const TIMECODE: u8 = 0x13
+const AUDIO_SOURCE: u8 = 0x50
+const VIDEO_CONTROL: u8 = 0x61
+
+/// `dv_audio_12to16`.
+fn expand(sample: u32) -> u32 {
+  const s = sample < 0x800 ? sample : sample | 0xF000
+  const shift = (s & 0xF00) >> 8
+  if (shift < 2 || shift > 13) return s
+  if (shift < 8) return (s - 256 * (shift - 1)) << (shift - 1) & 0xFFFF
+  return ((s + 256 * (14 - shift) + 1) << (14 - shift)) - 1 & 0xFFFF
+}
+
+/// `dv_extract_pack`: where the first pack of this kind is.
+fn findPack(frame: &[u8], kind: u8) -> Option<usize> {
+  var at: usize = 0
+  for (var c: usize = 0; c < 10; c++) {
+    const isOdd = (c & 1) != 0
+    at = match kind {
+      AUDIO_SOURCE => (isOdd ? 483usize : 4323usize) + c * 12000,
+      VIDEO_CONTROL => (isOdd ? 248usize : 453usize) + c * 12000,
+      _ => 86usize,
+    }
+    if (at >= frame.len) return .None
+    if (frame[at] == kind) return .Some(at)
+  }
+  return .None
+}
+
+const RATES: [3]u32 = { 48000, 44100, 32000 }
+
+/// `dv_extract_audio`: the samples of up to four pairs of channels, each in a part of `out`. Damaged samples are silence.
+fn extractAudio(frame: &[u8], out: &mut [u8], pairs: u32, sys: &DvProfile) {
+  const source = match findPack(frame, AUDIO_SOURCE) { .Some(i) => i, .None => { return }, }
+  const more: u32 = frame[source + 1] & 0x3F
+  const rate: u32 = frame[source + 4] >> 3 & 7
+  const is12Bit = (frame[source + 4] & 7) == 1
+  if ((frame[source + 4] & 7) > 1 || rate >= 3) return
+  const size: usize = (sys.leastSamples[rate] + more) * 4
+  const half = sys.segments / 2
+  // Frames with 720 rows come in two halves, with two pairs each.
+  var pair: u32 = sys.height == 720 && (frame[1] & 0x0C) == 0 ? 2 : 0
+  if (pair + sys.channels > (is12Bit ? 2u32 : 4u32)) return
+  var at: usize = 0
+  const stride: usize = sys.audioStride
+  for (var channel: u32 = 0; channel < sys.channels; channel++) {
+    if (pair >= pairs) return
+    var pcm = out[pair * MOST_AUDIO..][..MOST_AUDIO]
+    pair++
+    for (var i: u32 = 0; i < sys.segments; i++) {
+      at += 480
+      if (is12Bit && i == half) {
+        const next = pair
+        pair++
+        if (next >= pairs) break
+        pcm = out[next * MOST_AUDIO..][..MOST_AUDIO]
+      }
+      for (var j: usize = 0; j < 9; j++) {
+        // One byte more, which C can read behind a block.
+        const block = frame[at..][..82]
+        if (is12Bit) {
+          // A sample that does not belong to the frame moves the next ones by a byte, as in C.
+          for (var d: usize = 8; d < 80; d += 2) {
+            const low: u32 = block[d + 2]
+            const lc = @cast<u32>(block[d]) << 4 | low >> 4
+            const rc = @cast<u32>(block[d + 1]) << 4 | low & 15
+            const k = (d - 8) / 3 * stride
+            const first = (sys.shuffle[i % half][j] + k) * 2
+            if (first >= size) continue
+            const l: u32 = lc == 0x800 ? 0 : expand(lc)
+            const r: u32 = rc == 0x800 ? 0 : expand(rc)
+            pcm[first] = @cast<u8>(l & 0xFF)
+            pcm[first + 1] = @cast<u8>(l >> 8)
+            const second = (sys.shuffle[i % half + half][j] + k) * 2
+            pcm[second] = @cast<u8>(r & 0xFF)
+            pcm[second + 1] = @cast<u8>(r >> 8)
+            d++
+          }
+        } else {
+          for (var k: usize = 0; k < 36; k++) {
+            const to = (sys.shuffle[i][j] + k * stride) * 2
+            if (to >= size) continue
+            pcm[to] = block[9 + 2 * k]
+            const high = block[8 + 2 * k]
+            pcm[to + 1] = high == 0x80 && pcm[to] == 0 ? 0 : high
+          }
+        }
+        at += 1280
+      }
+    }
+  }
+}
+
+/// `DVPacket`: sound that waits for the next call.
+struct Waiting {
+  pts: i64, size: usize, duration: i64, position: i64, stream: u32, rate: u32, lastRate: u32
+}
+
+/// `DVDemuxContext`: takes frames of DV apart into pictures and sound, for DV files and for AVI files with DV of type 1.
+pub owned struct DvStreams {
+  profile: Option<&'static DvProfile>,
+  video: u32,
+  audio: [4]Option<u32>,
+  waiting: [4]Waiting,
+  sound: Vec<u8>,
+  pairs: u32,
+  nextVideo: i64,
+  nextAudio: i64,
+}
+
+impl DvStreams {
+  /// `avpriv_dv_init_demux`: adds the stream of pictures to `file`. Those of the sound come when the first frame says how many there are.
+  pub fn new(a: SyncAllocRef, file: &mut Container) -> Result<Self, Error> {
+    var p = CodecParams.new(.Dvvideo)
+    p.kind = .Video
+    var s = Stream.new(p, VIDEO_UNIT)
+    s.start = .Some(0)
+    const video = try file.add(s)
+    file.mayGrow = true
+    return .Ok({
+      .profile = .None, .video = video, .audio = { .None, .None, .None, .None }, .waiting = {}, .sound = try (Vec<u8>.zeroed(a.asAllocRef(), 4 * MOST_AUDIO) |> Result.mapErr(noMemory)),
+      .pairs = 0, .nextVideo = 0, .nextAudio = 0,
+    })
+  }
+
+  /// `dv_extract_audio_info`: how many bytes of sound each pair of channels has.
+  fn readSource(self: &mut Self, file: &mut Container, frame: &[u8], sys: &DvProfile) -> Result<usize, Error> {
+    const old = self.pairs
+    self.pairs = 0
+    const at = match findPack(frame, AUDIO_SOURCE) { .Some(i) => i, .None => { return .Ok(0) }, }
+    const more: u32 = frame[at + 1] & 0x3F
+    const rate: u32 = frame[at + 4] >> 3 & 7
+    const kind = frame[at + 3] & 0x1F
+    // The channels of the frame before stay when the rate is wrong. Nothing is taken out of this one then.
+    if (rate >= 3) {
+      self.pairs = old
+      return .Ok(0)
+    }
+    if (kind > 3) return .Ok(0)
+    const PAIRS: [4]u32 = { 1, 0, 2, 4 }
+    var pairs = PAIRS[kind]
+    if (pairs == 1 && (frame[at + 4] & 7) != 0 && rate == 2) pairs = 2
+    for (var i: u32 = 0; i < pairs; i++) {
+      if let .None = self.audio[i] {
+        var p = CodecParams.new(.PcmS16le)
+        p.kind = .Audio
+        p.layout = STEREO
+        p.bitRate = 2 * RATES[rate] * 16
+        p.sampleRate = RATES[rate]
+        var s = Stream.new(p, AUDIO_UNIT)
+        s.start = .Some(0)
+        const n = try file.add(s)
+        self.audio[i] = .Some(n)
+        self.waiting[i] = {
+          .pts = NO_TIME, .size = 0, .duration = 0, .position = -1, .stream = n, .rate = 0, .lastRate = RATES[rate]
+        }
+      }
+      self.waiting[i].rate = RATES[rate]
+    }
+    self.pairs = pairs
+    return .Ok((sys.leastSamples[rate] + more) * 4)
+  }
+
+  /// `avpriv_dv_get_packet`: sound that waits, if there is some.
+  pub fn packet(self: &mut Self, a: SyncAllocRef) -> Result<Option<Packet>, Error> {
+    for (var i: usize = 0; i < self.pairs; i++) {
+      const w = self.waiting[i]
+      if (w.size == 0) continue
+      var p = try Packet.new(a, w.size)
+      if let .Some(b) = p.data.bytesMut() { copyBytes(b, self.sound.asSlice()[i * MOST_AUDIO..][..w.size]) }
+      p.stream = w.stream
+      p.flags = PACKET_KEY
+      p.pts = someTime(w.pts)
+      p.duration = w.duration
+      if (w.position >= 0) p.position = .Some(@cast<u64>(w.position))
+      self.waiting[i].size = 0
+      if (w.lastRate != w.rate) {
+        const change: ParamChange = {
+          .sampleRate = .Some(@cast<i32>(w.rate)), .width = 0, .height = 0, .hasSize = false
+        }
+        try p.side.setBytes(a, .ParamChange, change.toBytes().asBytes())
+        self.waiting[i].lastRate = w.rate
+      }
+      return .Ok(.Some(p))
+    }
+    return .Ok(.None)
+  }
+
+  /// `avpriv_dv_produce_packet`: puts the sound of a frame aside and says what the packet of its picture is, which are the first `frameSize`
+  /// bytes of it.
+  pub fn produce(self: &mut Self, file: &mut Container, frame: &[u8], position: i64, p: &mut Packet) -> Result<usize, Error> {
+    if (frame.len < DV_PROFILE_SIZE) return .Err(.InvalidData)
+    self.profile = dvProfile(self.profile, frame)
+    const sys = match self.profile { .Some(s) => s, .None => { return .Err(.InvalidData) }, }
+    if (frame.len < sys.frameSize) return .Err(.InvalidData)
+    const size = try self.readSource(file, frame, sys)
+    var pts: i64 = 0
+    var duration: i64 = 0
+    if (self.pairs != 0) {
+      const video = scaledTime(self.nextVideo, VIDEO_UNIT, AUDIO_UNIT)
+      duration = scaledTime(@cast<i64>(size / 4), { 1, @cast<i32>(self.waiting[0].rate) }, AUDIO_UNIT)
+      // More than a frame away from the pictures: frames without sound were in between.
+      pts = magnitude(video - self.nextAudio) >= duration ? video : self.nextAudio
+      self.nextAudio = pts + duration
+    }
+    for (var i: u32 = 0; i < self.pairs; i++) {
+      const w = &mut self.waiting[i]
+      w.position = position
+      w.size = size
+      w.pts = pts
+      w.duration = duration
+    }
+    if (self.pairs != 0) extractAudio(frame, self.sound.asMutSlice(), self.pairs, sys)
+    if (sys.height == 720) {
+      const other: usize = (frame[1] & 0x0C) != 0 ? 2 : 0
+      self.waiting[other].size = 0
+      self.waiting[other + 1].size = 0
+    }
+
+    // `dv_extract_video_info`.
+    const s = file.stream(self.video)
+    s.averageRate = { 60000, 1 }
+    const application = frame[4] & 7
+    var isWide = false
+    if let .Some(at) = findPack(frame, VIDEO_CONTROL) {
+      const shape = frame[at + 2] & 7
+      isWide = shape == 2 || application == 0 && shape == 7
+    }
+    s.sampleAspect = sys.aspects[isWide ? 1 : 0]
+    s.params.bitRate = scaledTime(sys.frameSize, { 8, 1 }, sys.timeUnit)
+    if (position >= 0) p.position = .Some(@cast<u64>(position))
+    p.flags |= PACKET_KEY
+    p.stream = self.video
+    p.pts = someTime(self.nextVideo)
+    p.duration = scaledTime(1, sys.timeUnit, VIDEO_UNIT)
+    self.nextVideo += p.duration
+    return .Ok(sys.frameSize)
+  }
+
+  /// `ff_dv_ts_reset`: the next frame is at `time`.
+  pub fn reset(self: &mut Self, time: i64) {
+    self.nextVideo = time
+    self.nextAudio = isSome(&self.profile) && isSome(&self.audio[0]) ? scaledTime(time, VIDEO_UNIT, AUDIO_UNIT) : NO_TIME
+    for (var i: usize = 0; i < 4; i++) self.waiting[i].size = 0
+  }
+}
+
+// The easiest way to store DV: one frame behind the other --------------------------------------------------------------------------------
+owned struct RawDv { streams: DvStreams, frame: Vec<u8>, dataStart: u64 }
+
+/// `dv_probe`.
+fn probe(p: &Probing) -> u32 {
+  const b = p.head
+  if (b.len < 5) return 0
+  var marker: usize = 0
+  var matches: usize = 0
+  var isFirst = false
+  var others: usize = 0
+  for (var i: usize = 0; i < b.len - 4; i++) {
+    if ((b[i + 1] & 7) != 7) continue
+    const state = readU32Be(b, i)
+    if ((state & 0x0007F840) != 0x00070000) continue
+    if ((state & 0xFF07FF7F) == 0x1F07003F) {
+      others++
+      if ((state & 0xFFFFFF7F) == 0x1F07003F) {
+        matches++
+        if (i == 0) isFirst = true
+      }
+    }
+    if (state == 0x003F0700 || state == 0xFF3F0700) marker = i
+    if (state == 0xFF3F0701 && i - marker == 80) matches++
+  }
+  if (matches == 0 || b.len / matches >= 1024 * 1024) return 0
+  // Not the best score, since a MOV file can have DV in it.
+  return matches > 4 || isFirst || others >= 10 && b.len / others < 24000 ? 75 : 25
+}
+
+/// `dv_read_header`.
+fn open(env: &Env, io: &mut Reader, o: &mut FileOpening) -> Result<AnyDemuxer, Error> {
+  var d: RawDv = {
+    .streams = try DvStreams.new(env.alloc, o.file), .frame = try (Vec<u8>.zeroed(env.alloc.asAllocRef(), MOST_FRAME) |> Result.mapErr(noMemory)), .dataStart = 0
+  }
+  var marker: u64 = 0
+  var state = io.be32()
+  while ((state & 0xFFFFFF7F) != 0x1F07003F) {
+    if (io.isEnd()) return .Err(.InvalidData)
+    if (state == 0x003F0700 || state == 0xFF3F0700) marker = io.position()
+    if (state == 0xFF3F0701 && io.position() - marker == 80) {
+      if (io.position() >= 163) io.seek(io.position() - 163)
+      state = io.be32()
+      break
+    }
+    state = state << 8 | io.byte()
+  }
+  const b = d.frame.asMutSlice()
+  for (var i: u32 = 0; i < 4; i++) b[i] = @cast<u8>(state >> (24 - 8 * i) & 0xFF)
+  if (io.read(b[4..DV_PROFILE_SIZE]) != DV_PROFILE_SIZE - 4) return .Err(.InvalidData)
+  if (!io.trySeek(io.position() - DV_PROFILE_SIZE)) return .Err(.NotSeekable)
+  d.streams.profile = dvProfile(.None, b[..DV_PROFILE_SIZE])
+  const sys = match d.streams.profile { .Some(s) => s, .None => { return .Err(.InvalidData) }, }
+  o.file.bitRate = scaledTime(sys.frameSize, { 8, 1 }, sys.timeUnit)
+  d.dataStart = io.position()
+  if (io.isSeekable()) {
+    // `dv_read_timecode`.
+    var part: [240]u8 = {}
+    if (io.read(part[..]) == 240) {
+      if let .Some(at) = findPack(part[..], TIMECODE) {
+        var text = Line.new()
+        const isPal = sys.timecodeRate == 25 || sys.timecodeRate == 50
+        describeSmpte({ sys.timeUnit.den, sys.timeUnit.num }, readU32Be(part[..], at + 1), isPal, true, &mut text)
+        try o.file.metadata.set(env.alloc, "timecode", text.asBytes(), 0)
+      }
+    }
+    io.seek(d.dataStart)
+  }
+  return AnyDemuxer.new<RawDv>(env.alloc, d)
+}
+
+impl Demuxer for RawDv {
+  /// `dv_read_packet`.
+  fn next(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader) -> Result<Option<Packet>, Error> {
+    if let .Some(p) = try self.streams.packet(env.alloc) { return .Ok(.Some(p)) }
+    const position = @cast<i64>(io.position())
+    const sys = match self.streams.profile { .Some(s) => s, .None => { return .Err(.InvalidData) }, }
+    const frame = self.frame.asMutSlice()[..sys.frameSize]
+    if (io.read(frame) == 0) {
+      try io.check()
+      return .Ok(.None)
+    }
+    var p = try Packet.new(env.alloc, sys.frameSize)
+    const size = try self.streams.produce(file, frame, position, &mut p)
+    if let .Some(b) = p.data.bytesMut() { copyBytes(b, frame) }
+    p.data.shorten(size)
+    return .Ok(.Some(p))
+  }
+
+  /// `dv_read_seek` and `dv_frame_offset`: all frames have the same size.
+  fn seek(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader, stream: u32, time: i64, mode: SeekMode) -> Result<Option<i64>, Error> {
+    const sys = match self.streams.profile { .Some(s) => s, .None => { return .Err(.InvalidData) }, }
+    const video = stream == self.streams.video ? time : scaledTime(time, file.stream(stream).timeUnit, VIDEO_UNIT)
+    const frameSize: i64 = sys.frameSize
+    var at = frameSize * scaledTime(video, VIDEO_UNIT, sys.timeUnit)
+    const size: i64 = match io.size() { .Some(n) => @cast<i64>(n) - @cast<i64>(self.dataStart), .None => -1, }
+    const most = (size - 1) / frameSize * frameSize
+    if (size >= 0 && at > most) at = most
+    else if (at < 0) at = 0
+    if (!io.trySeek(@cast<u64>(at) + self.dataStart)) return .Err(.NotSeekable)
+    self.streams.reset(scaledTime(at / frameSize, sys.timeUnit, VIDEO_UNIT))
+    return .Ok(.None)
+  }
+}
+
+pub const DV_DEMUXER: DemuxerDesc = {
+  .name = "dv", .license = 0, .flags = 0, .options = {}, .extensions = "dv,dif", .probe = .Some(probe), .open = open,
+}

@@ -1,0 +1,569 @@
+/*
+ * AVI demuxer
+ * Copyright (c) 2001 Fabrice Bellard
+ *
+ * RIFF demuxing functions and data
+ * Copyright (c) 2000 Fabrice Bellard
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of avi_read_header of libavformat/avidec.c, with what it calls, and of ff_get_bmp_header of riffdec.c (FFmpeg 9.1).
+import av_core {
+  AnyDemuxer, Buffer, CodecId, CodecParams, Container, copyBytes, DETECT_EXPLODE, Dictionary, Env, Error, FileOpening, isSome, Line, MediaKind, multiply,
+  noMemory, OptionDesc, Parsing, Reader, sameText, sameTextAnyCase, scaled, setOptions, startsWith, Stream, tag, untilZero
+}
+import av_headers { Exif }
+import av_mpegps_vob_dv { DvStreams }
+import av_riff { Conversion, convertNames, readRiffInfo, readWavHeader, RIFF_INFO }
+import av_tags { codecOfTag, MOV_VIDEO_TAGS, RIFF_VIDEO_TAGS }
+import index { cleanIndex, loadIndex, needsSorting, readOdml, setBitRates }
+import state { Avi, AviStream, INFO, LIST, setUnit, streamCount }
+import std.encoding.endian { readU32Le }
+import std.mem.allocator { SyncAllocRef }
+
+[[zeroable]]
+struct AviOptions { useOdml: bool }
+pub const OPTIONS: [1]OptionDesc = {
+  {
+    .name = "use_odml", .kind = .Bool, .min = -1.0, .max = 1.0, .usual = .Number(1), .help = "use odml index"
+  },
+}
+
+/// `avi_headers`.
+const HEADERS: [5]&'static [u8] = { "RIFFAVI ", "RIFFAVIX", "RIFFAVI\x19", "ON2 ON2f", "RIFFAMV " }
+pub fn isAvi(a: &[u8], b: &[u8]) -> bool {
+  for (var i: usize = 0; i < HEADERS[..].len; i++) if (sameText(a, HEADERS[i][..4]) && sameText(b, HEADERS[i][4..])) return true
+  return false
+}
+
+/// `avi_metadata_conv`.
+const NAMES: [9]Conversion = {
+  { "strn", "title" }, { "isbj", "subject" }, { "inam", "title" }, { "iart", "artist" }, { "icop", "copyright" }, { "icmt", "comment" },
+  { "ignr", "genre" }, { "iprd", "product" }, { "isft", "software" },
+}
+
+/// `ff_get_extradata`. An error when the file ends before.
+fn readExtra(a: SyncAllocRef, io: &mut Reader, size: u32) -> Result<Buffer, Error> {
+  if let .Some(all) = io.size() { if (size > all) return .Err(.InvalidData) }
+  var b = try Buffer.zeroed(a, size)
+  if let .Some(out) = b.bytesMut() { if (io.read(out) != size) return .Err(.InvalidData) }
+  return .Ok(b)
+}
+
+/// `avi_read_tag`.
+fn readText(a: SyncAllocRef, io: &mut Reader, name: u32, size: u32, metadata: &mut Dictionary) -> Result<void, Error> {
+  const even = size + (size & 1)
+  if (even == 0xFFFFFFFF) return .Err(.InvalidArgument)
+  const text = try readExtra(a, io, even)
+  const key: [4]u8 = {
+    @cast<u8>(name & 0xFF), @cast<u8>(name >> 8 & 0xFF), @cast<u8>(name >> 16 & 0xFF), @cast<u8>(name >> 24)
+  }
+  return metadata.set(a, key[..], untilZero(text.bytes()), 0)
+}
+
+/// `%*[ ]%Ns` and `%Nd` of `sscanf`: takes a word of at most `most` letters behind spaces.
+fn word<'a>(s: &'a [u8], at: &mut usize, most: usize) -> &'a [u8] {
+  while (*at < s.len && (s[*at] == ' ' || s[*at] >= 9 && s[*at] <= 13)) *at += 1
+  const from = *at
+  while (*at < s.len && *at - from < most && !(s[*at] == ' ' || s[*at] >= 9 && s[*at] <= 13)) *at += 1
+  return s[from..*at]
+}
+fn digits(s: &[u8], at: &mut usize, most: usize) -> Option<i64> {
+  while (*at < s.len && (s[*at] == ' ' || s[*at] >= 9 && s[*at] <= 13)) *at += 1
+  const from = *at
+  var n: i64 = 0
+  var isNegative = false
+  if (*at < s.len && (s[*at] == '-' || s[*at] == '+')) {
+    isNegative = s[*at] == '-'
+    *at += 1
+  }
+  const first = *at
+  while (*at < s.len && *at - from < most && s[*at] >= '0' && s[*at] <= '9') {
+    n = n * 10 + (s[*at] - '0')
+    *at += 1
+  }
+  return *at == first ? .None : .Some(isNegative ? -n : n)
+}
+
+/// `%.4d` and `%.2d`, with 1000 and 10.
+fn padded(l: &mut Line, n: i64, least: i64) {
+  if (n < 0) l.text("-")
+  const v = n < 0 ? -n : n
+  for (var i = least; i > 1 && v < i; i /= 10) l.text("0")
+  l.number(v, 0)
+}
+
+/// `avi_metadata_creation_time`: "Mon Mar 10 15:04:43 2003", or a date with slashes.
+fn setCreationTime(a: SyncAllocRef, metadata: &mut Dictionary, given: &mut [u8]) -> Result<void, Error> {
+  const MONTHS: &'static [u8] = "JanFebMarAprMayJunJulAugSepOctNovDec"
+  const s = untilZero(given)
+  var at: usize = 0
+  const day = word(s, &mut at, 3)
+  // `%*[ ]` needs a space.
+  const hasSpace = at < s.len && s[at] == ' '
+  const month = word(s, &mut at, 3)
+  const hasSecond = at < s.len && s[at] == ' '
+  const number = digits(s, &mut at, 2)
+  const hasThird = at < s.len && s[at] == ' '
+  const time = word(s, &mut at, 8)
+  const hasFourth = at < s.len && s[at] == ' '
+  const year = digits(s, &mut at, 4)
+  if (day.len != 0 && month.len != 0 && time.len != 0 && hasSpace && hasSecond && hasThird && hasFourth) {
+    if let .Some(n) = number {
+      if let .Some(y) = year {
+        for (var i: usize = 0; i < 12; i++) {
+          if (!sameTextAnyCase(month, MONTHS[3 * i..][..3])) continue
+          var l = Line.new()
+          padded(&mut l, y, 1000)
+          l.text("-")
+          padded(&mut l, @cast<i64>(i + 1), 10)
+          l.text("-")
+          padded(&mut l, n, 10)
+          l.text(" ")
+          l.text(time)
+          try metadata.set(a, "creation_time", l.asBytes(), 0)
+        }
+        return .Ok()
+      }
+    }
+  }
+  if (given[4] == '/' && given[7] == '/') {
+    given[4] = '-'
+    given[7] = '-'
+    try metadata.set(a, "creation_time", untilZero(given), 0)
+  }
+  return .Ok()
+}
+
+/// `avi_read_nikon`.
+fn readNikon(a: SyncAllocRef, io: &mut Reader, end: u64, metadata: &mut Dictionary) -> Result<void, Error> {
+  while (io.position() < end && !io.isEnd()) {
+    const name = io.le32()
+    const size = io.le32()
+    if (name != tag("nctg")) {
+      io.skip(size)
+      continue
+    }
+    const stop = io.position() + size
+    while (io.position() < stop && !io.isEnd()) {
+      const kind = io.le16()
+      var left = io.le16()
+      const rest = stop - io.position()
+      if (left > rest) left = @cast<u32>(rest & 0xFFFF)
+      var text: [64]u8 = {}
+      left -= @cast<u32>(io.read(text[..left < 63 ? left : 63]))
+      var key: &'static [u8] = ""
+      if (kind == 3) key = "maker"
+      else if (kind == 4) key = "model"
+      else if (kind == 0x13) {
+        key = "creation_time"
+        if (text[4] == ':' && text[7] == ':') {
+          text[4] = '-'
+          text[7] = '-'
+        }
+      }
+      if (key.len != 0) try metadata.set(a, key, untilZero(text[..]), 0)
+      io.skip(left)
+    }
+  }
+  return .Ok()
+}
+
+/// `avi_extract_stream_metadata`. Damage is no reason to stop.
+fn readStreamData(a: SyncAllocRef, st: &mut Stream) -> Result<void, Error> {
+  const data = match &st.params.extradata { .Some(e) => e.share(), .None => { return .Ok() }, }
+  const b = data.bytes()
+  if (b.len < 8 || !startsWith(b, "AVIF")) return .Ok()
+  match Exif.parse(a, b[8..], .LittleEndian) {
+    .Ok(tree) => { return tree.describe(a, &mut st.metadata) },
+    .Err(e) => { return e.isKind(.OutOfMemory) ? .Err(e) : .Ok() },
+  }
+}
+
+fn readVideo(a: SyncAllocRef, io: &mut Reader, fileSize: i64, t: &mut AviStream, st: &mut Stream, size: u32) -> Result<void, Error> {
+  const headerSize = io.le32()
+  const p = &mut st.params
+  p.width = io.le32()
+  const height = @cast<i32>(io.le32())
+  p.height = @cast<u32>(height)
+  _ = io.le16()
+  p.bitsPerCodedSample = io.le16()
+  const name = io.le32()
+  io.skip(20)
+  if (name == tag("DXSB") || name == tag("DXSA")) {
+    p.kind = .Subtitle
+    p.tag = name
+    p.codec = .Xsub
+    return .Ok()
+  }
+  if (size > 40 && size < 1 << 30 && size < fileSize) {
+    const extra = headerSize == size - 1 && (headerSize & 1) != 0 ? headerSize - 40 : size - 40
+    p.extradata = .Some(try readExtra(a, io, extra))
+  }
+  // Whether every program really does this is not known.
+  if ((p.extra().len() & 1) != 0) _ = io.byte()
+
+  // The extradata is held apart, since the parameters change below.
+  const held = match &p.extradata { .Some(e) => e.share(), .None => try Buffer.zeroed(a, 0), }
+  const extra = held.bytes()
+  if (extra.len != 0 && p.bitsPerCodedSample <= 8) {
+    // Only a palette, or a palette at the end.
+    const usual = 4usize << p.bitsPerCodedSample
+    const count = usual < extra.len ? usual : extra.len
+    var from = extra.len - count
+    if (from >= 9 && sameText(extra[extra.len - 9..], "BottomUp\0")) from -= 9
+    for (var i: usize = 0; i < count / 4; i++) t.palette[i] = 0xFF000000u32 | readU32Le(extra, from + 4 * i)
+    t.hasPalette = true
+  }
+
+  p.kind = .Video
+  p.tag = name
+  p.codec = codecOfTag(RIFF_VIDEO_TAGS[..], name)
+  if (p.codec == CodecId.None) p.codec = codecOfTag(MOV_VIDEO_TAGS[..], name)
+  // `ff_codec_bmp_tags_unofficial`.
+  if (p.codec == CodecId.None) p.codec = codecOfTag({ { .Hevc, tag("HEVC") }, { .Hevc, tag("H265") } }, name)
+  // For the kind of each picture, which the times depend on.
+  st.parsing = Parsing.Headers
+  if (p.codec == CodecId.Mpeg4 && t.handler == tag("XVID")) p.tag = tag("XVID")
+  if (p.tag == tag("VSSH")) st.parsing = Parsing.Full
+  if (p.codec == CodecId.Rv40) st.parsing = Parsing.None
+  if (p.codec == CodecId.Hevc && p.tag == tag("H265")) st.parsing = Parsing.Full
+  if (p.codec == CodecId.Avrn && p.tag == tag("AVRn") && (extra.len < 31 || !sameText(extra[28..31], "1:1"))) p.codec = .Mjpeg
+  if (p.tag == 0 && height > 0) {
+    var more = try Buffer.zeroed(a, extra.len + 9)
+    if let .Some(out) = more.bytesMut() {
+      copyBytes(out, extra)
+      copyBytes(out[extra.len..], "BottomUp\0")
+    }
+    p.extradata = .Some(more)
+  }
+  if (height == -0x80000000i32) return .Err(.InvalidData)
+  p.height = @cast<u32>(height < 0 ? -height : height)
+  return .Ok()
+}
+
+fn readAudio(a: SyncAllocRef, io: &mut Reader, isAmv: bool, t: &mut AviStream, st: &mut Stream, size: u32) -> Result<void, Error> {
+  const old: Option<Buffer> = match &st.params.extradata { .Some(e) => .Some(e.share()), .None => .None, }
+  st.params = try readWavHeader(io, a, size, false)
+  const p = &mut st.params
+  if (!isSome(&p.extradata)) p.extradata = old
+  t.blockAlign = p.blockAlign
+  if (t.sampleSize != 0 && p.blockAlign != 0 && @cast<u32>(t.sampleSize) != p.blockAlign) t.sampleSize = @cast<i32>(p.blockAlign)
+  if ((size & 1) != 0) io.skip(1)
+  // A packet can have several frames, and its time is that of the first.
+  st.parsing = Parsing.Timestamps
+  if (p.codec == CodecId.Aac && p.extra().len() != 0 || p.codec == CodecId.Flac) st.parsing = Parsing.None
+  if (t.handler == tag("Axan")) {
+    p.codec = .XanDpcm
+    p.tag = 0
+    t.blockAlign = 0
+  }
+  if (isAmv) {
+    p.codec = .AdpcmImaAmv
+    t.blockAlign = 0
+  }
+  if ((p.codec == CodecId.Aac || p.codec == CodecId.Ftr || p.codec == CodecId.Flac || p.codec == CodecId.Mp2) && t.blockAlign <= 4) t.blockAlign = 0
+  const isFrame = p.codec == CodecId.Aac && (t.blockAlign == 1024 || t.blockAlign == 4096) || p.codec == CodecId.Mp3 && t.blockAlign == 1152
+  if (isFrame && @cast<u32>(t.sampleSize) == t.blockAlign) t.sampleSize = 0
+  return .Ok()
+}
+
+const IDIT: u32 = tag("IDIT")
+const DMLH: u32 = tag("dmlh")
+const AMVH: u32 = tag("amvh")
+const AVIH: u32 = tag("avih")
+const STRH: u32 = tag("strh")
+const STRF: u32 = tag("strf")
+const STRD: u32 = tag("strd")
+const INDX: u32 = tag("indx")
+const VPRP: u32 = tag("vprp")
+const STRN: u32 = tag("strn")
+const ISBJ: u32 = tag("isbj")
+const INAM: u32 = tag("inam")
+const IART: u32 = tag("iart")
+const ICOP: u32 = tag("icop")
+const ICMT: u32 = tag("icmt")
+const IGNR: u32 = tag("ignr")
+const IPOD: u32 = tag("ipod")
+const ISOF: u32 = tag("isof")
+
+/// What the chunks in front of a stream say about it.
+struct Header {
+  kind: MediaKind, period: u32, width: u32, height: u32, isAmv: bool, listEnd: u64, stream: i64
+}
+
+/// `strh`.
+fn readStreamHeader(s: &mut Avi, env: &Env, io: &mut Reader, o: &mut FileOpening, h: &mut Header, size: u32) -> Result<void, Error> {
+  const a = env.alloc
+  var name = io.le32()
+  const handler = io.le32()
+  if (name == tag("pads")) {
+    io.skip(size - 8)
+    return .Ok()
+  }
+  h.stream++
+  if (h.isAmv) name = tag(h.stream != 0 ? "auds" : "vids")
+  var t = AviStream.new(true)
+  if (name == tag("iavs") || name == tag("ivas")) {
+    // DV with sound inside of it.
+    if (streamCount(o.file) != 0) return .Err(.InvalidData)
+    if (handler != tag("dvsd") && handler != tag("dvhd") && handler != tag("dvsl")) return .Err(.InvalidData)
+    s.dv = .Some(try DvStreams.new(a, o.file))
+    io.skip(12)
+    t.scale = io.le32()
+    t.rate = io.le32()
+    io.skip(4)
+    const length: i64 = io.le32()
+    if (t.scale > 0 && t.rate > 0 && length > 0) o.file.duration = .Some(scaled(length * 1000000, t.scale, t.rate))
+    _ = try (s.streams.push(t) |> Result.mapErr(noMemory))
+    h.stream = 0
+    io.skip(size - 36)
+    return .Ok()
+  }
+  if (streamCount(o.file) >= o.mostStreams) return .Err(.InvalidArgument)
+  var st = Stream.new(CodecParams.new(.None), { 1, 90000 })
+  st.wrapBits = 33
+  st.params.kind = .Unknown
+  st.id = @cast<i32>(h.stream)
+  t.handler = handler
+  // Flags, priority, language and the first frame.
+  io.skip(12)
+  t.scale = io.le32()
+  t.rate = io.le32()
+  if (t.scale == 0 || t.rate == 0) {
+    t.rate = h.period != 0 ? 1000000 : 25
+    t.scale = h.period != 0 ? h.period : 1
+  }
+  setUnit(&mut st, t.scale, t.rate)
+  t.total = io.le32()
+  st.frames = io.le32()
+  st.start = .Some(0)
+  // The size of the largest chunk, and the quality.
+  io.skip(8)
+  if (t.total > 3600i64 * t.rate / t.scale) t.total = 0
+  t.sampleSize = @cast<i32>(io.le32())
+  t.total *= t.unit()
+  if (name == tag("vids")) {
+    h.kind = .Video
+    t.sampleSize = 0
+    st.averageRate = { st.timeUnit.den, st.timeUnit.num }
+  } else if (name == tag("auds")) h.kind = .Audio
+  else if (name == tag("txts")) h.kind = .Subtitle
+  else if (name == tag("dats")) h.kind = .Data
+  if (t.sampleSize < 0) {
+    if ((o.detect & DETECT_EXPLODE) != 0) return .Err(.InvalidData)
+    t.sampleSize = 0
+  }
+  if (t.sampleSize == 0) {
+    // A file that was cut off is as much shorter.
+    const isCut = st.frames > 0 && s.realSize > 0 && s.riffEnd > s.realSize
+    st.duration = .Some(isCut ? scaled(st.frames, s.realSize, s.riffEnd) : st.frames)
+  }
+  t.offset = t.total
+  _ = try (s.streams.push(t) |> Result.mapErr(noMemory))
+  _ = try o.file.add(st)
+  io.skip(size - 48)
+  return .Ok()
+}
+
+/// `strf`: the format of the stream.
+fn readStreamFormat(s: &mut Avi, a: SyncAllocRef, io: &mut Reader, file: &mut Container, h: &Header, given: u32) -> Result<void, Error> {
+  if (given == 0 && (h.kind == MediaKind.Audio || h.kind == MediaKind.Video)) return .Ok()
+  if (h.stream < 0 || h.stream >= streamCount(file) || s.hasDv()) {
+    io.skip(given)
+    return .Ok()
+  }
+  const size = inList(io, h, given)
+  const n = @cast<u32>(h.stream)
+  const st = file.stream(n)
+  if (st.params.kind != MediaKind.Unknown) {
+    io.skip(size)
+    return .Ok()
+  }
+  if (h.kind == MediaKind.Video && !h.isAmv) return readVideo(a, io, s.fileSize, s.stream(n), st, size)
+  if (h.kind == MediaKind.Audio) return readAudio(a, io, h.isAmv, s.stream(n), st, size)
+  if (h.kind == MediaKind.Video) {
+    st.params.width = h.width
+    st.params.height = h.height
+    st.params.kind = .Video
+    st.params.codec = .Amv
+  } else if (h.kind == MediaKind.Subtitle) {
+    st.params.kind = .Subtitle
+    st.probe = 1
+  } else st.params.kind = .Data
+  io.skip(size)
+  return .Ok()
+}
+/// A chunk does not go further than the list that it is in.
+fn inList(io: &Reader, h: &Header, size: u32) -> u32 {
+  const at = io.position()
+  return at < h.listEnd && h.listEnd - at < size ? @cast<u32>(h.listEnd - at) : size
+}
+
+/// `vprp`: the shape of the picture.
+fn readShape(io: &mut Reader, st: &mut Stream) {
+  io.skip(20)
+  const den = io.le16()
+  const num = io.le16()
+  const width = @cast<i32>(io.le32())
+  const height = @cast<i32>(io.le32())
+  _ = io.le32()
+  if (num == 0 || den == 0 || width == 0 || height == 0) return
+  st.sampleAspect = multiply({ @cast<i32>(num), @cast<i32>(den) }, { height, width })
+}
+
+/// `avi_read_header`.
+pub fn readHeader(env: &Env, io: &mut Reader, o: &mut FileOpening) -> Result<Avi, Error> {
+  const a = env.alloc
+  var given: AviOptions = {}
+  try setOptions(a, &mut given, OPTIONS[..], o.options)
+  var s = Avi.new(a)
+
+  // `get_riff`.
+  var first: [4]u8 = {}
+  var second: [4]u8 = {}
+  _ = io.read(first[..])
+  s.riffEnd = io.le32()
+  s.riffEnd += @cast<i64>(io.position())
+  _ = io.read(second[..])
+  if (!isAvi(first[..], second[..])) return .Err(.InvalidData)
+
+  const isSeekable = io.isSeekable()
+  s.realSize = match io.size() { .Some(n) => @cast<i64>(n), .None => -1, }
+  s.fileSize = s.realSize
+  if (s.realSize <= 0 || s.realSize < s.riffEnd) s.fileSize = s.riffEnd == 8 ? 0x7FFFFFFFFFFFFFFFi64 : s.riffEnd
+
+  var h: Header = {
+    .kind = .Unknown, .period = 0, .width = 0, .height = 0, .isAmv = false, .listEnd = 0, .stream = -1
+  }
+  while (true) {
+    if (io.isEnd()) return .Err(.InvalidData)
+    const name = io.le32()
+    var size = io.le32()
+    const isKnown = h.stream >= 0 && h.stream < streamCount(o.file)
+    match name {
+      LIST => {
+        h.listEnd = io.position() + size
+        const kind = io.le32()
+        if (kind == tag("movi")) {
+          s.moviList = @cast<i64>(io.position()) - 4
+          s.moviEnd = size != 0 ? s.moviList + size + (size & 1) : s.fileSize
+          break
+        }
+        if (kind == INFO) {
+          if (size < 4) return .Err(.InvalidData)
+          try readRiffInfo(a, io, size - 4, &mut o.file.metadata)
+        } else if (kind == tag("ncdt")) try readNikon(a, io, h.listEnd, &mut o.file.metadata)
+      },
+      IDIT => {
+        size += size & 1
+        var date: [64]u8 = {}
+        size -= @cast<u32>(io.read(date[..size < 63 ? size : 63]))
+        io.skip(size)
+        try setCreationTime(a, &mut o.file.metadata, date[..])
+      },
+      DMLH => { io.skip(size + (size & 1)) },
+      AMVH | AVIH => {
+        if (name == AMVH) h.isAmv = true
+        h.period = io.le32()
+        io.skip(8)
+        if ((io.le32() & 0x20) != 0) s.isSorted = true
+        io.skip(16)
+        h.width = io.le32()
+        h.height = io.le32()
+        io.skip(size - 40)
+      },
+      STRH => { try readStreamHeader(&mut s, env, io, o, &mut h, size) },
+      STRF => { try readStreamFormat(&mut s, a, io, o.file, &h, size) },
+      STRD => {
+        if (!isKnown || o.file.stream(@cast<u32>(h.stream)).params.extra().len() != 0 || o.file.stream(@cast<u32>(h.stream)).params.tag == tag("H264")) {
+          io.skip(size)
+          continue
+        }
+        size = inList(io, &h, size)
+        const st = o.file.stream(@cast<u32>(h.stream))
+        if (size < 1 << 30) st.params.extradata = .Some(try readExtra(a, io, size))
+        if ((st.params.extra().len() & 1) != 0) _ = io.byte()
+        try readStreamData(a, st)
+      },
+      INDX => {
+        const back = io.position()
+        if (isSeekable && !o.ignoresIndex && given.useOdml) {
+          if let .Err(e) = readOdml(&mut s, a, o.file, io) {
+            if (e.isKind(.OutOfMemory) || (o.detect & DETECT_EXPLODE) != 0) return .Err(e)
+          }
+        }
+        io.seek(back + size)
+      },
+      VPRP => {
+        if (isKnown && size > 36) {
+          readShape(io, o.file.stream(@cast<u32>(h.stream)))
+          size -= 36
+        }
+        io.skip(size)
+      },
+      STRN | ISBJ | INAM | IART | ICOP | ICMT | IGNR | IPOD | ISOF => {
+        const count = streamCount(o.file)
+        if (count != 0) try readText(a, io, name, size, &mut o.file.stream(count - 1).metadata)
+        else if (try skipOther(&mut s, io, o, name, size)) break
+      },
+      _ => { if (try skipOther(&mut s, io, o, name, size)) break },
+    }
+  }
+
+  if (h.stream != @cast<i64>(streamCount(o.file)) - 1) return .Err(.InvalidData)
+  if (s.indexLoaded == 0 && isSeekable) try loadIndex(&mut s, a, o.file, io)
+  setBitRates(&s, o.file)
+  s.indexLoaded |= 1
+  if (try needsSorting(&mut s, a, o.file, io)) s.isSorted = true
+
+  if (sameText(o.file.metadata.get("ISFT") |> Option.unwrapOr(""), "PotEncoder")) {
+    for (var i: u32 = 0; i < streamCount(o.file); i++) {
+      const st = o.file.stream(i)
+      if (st.params.codec == CodecId.Mpeg1video || st.params.codec == CodecId.Mpeg2video) st.parsing = Parsing.Full
+    }
+  }
+  var hasIndex = false
+  for (var i: u32 = 0; i < streamCount(o.file); i++) if (o.file.stream(i).index.entries().len != 0) hasIndex = true
+  // DV is in one stream, so a mark that says otherwise is wrong.
+  if (s.hasDv() || !hasIndex) s.isSorted = false
+  if (s.isSorted) try cleanIndex(&mut s, a, o.file)
+
+  try convertAll(a, o.file, NAMES[..])
+  try convertAll(a, o.file, RIFF_INFO[..])
+  return .Ok(s)
+}
+
+/// `ff_metadata_conv_ctx`.
+fn convertAll(a: SyncAllocRef, file: &mut Container, names: &[Conversion]) -> Result<void, Error> {
+  try convertNames(a, &mut file.metadata, names)
+  for (var i: u32 = 0; i < streamCount(file); i++) try convertNames(a, &mut file.stream(i).metadata, names)
+  return .Ok()
+}
+
+/// A chunk that nobody knows. True when it is so large that it can only be the packets.
+fn skipOther(s: &mut Avi, io: &mut Reader, o: &FileOpening, name: u32, size: u32) -> Result<bool, Error> {
+  if (size > 1000000 && name != tag("idx1")) {
+    if ((o.detect & DETECT_EXPLODE) != 0) return .Err(.InvalidData)
+    s.moviList = @cast<i64>(io.position()) - 4
+    s.moviEnd = s.fileSize
+    return .Ok(true)
+  }
+  io.skip(size + (size & 1))
+  return .Ok(false)
+}
