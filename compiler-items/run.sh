@@ -23,27 +23,21 @@ wasm() { # name, file, options
 for name in ${@:-$(ls -d */)}; do
   name=${name%/}
   case $name in
-    wasm_stale_array) say $name "wasm direct" "$("${NODE:-node}" $name/t.mjs 2>&1 | first)" ;;
     wasm_llvm_stack) "${NODE:-node}" $name/t.mjs 2>&1 | while read -r b m; do say $name "wasm $b" "$m"; done ;;
     wasm_names) for b in direct llvm; do
         silk --backend=$b --target wasm32-unknown-unknown -O3 --no-cache -o "$out/p.wasm" $name/main.silk
         say $name "wasm $b" "$(LC_ALL=C grep -ac readable "$out/p.wasm") names"; done ;;
-    test_on_wasm) sh $name/repro.sh 2>&1 | grep -v '^$' | head -4 | cut -c1-150 | sed "s/^/$name  /" ;;
     *wasm*) wasm $name main.silk ;;
-    package_test) say $name test "$(cd $name/two && silk test src/lib.silk 2>&1 | first)" ;;
-    unused_module) say $name build "$(cd $name && silk build 2>&1 >/dev/null | first)" ;;
     dispatch) for b in direct llvm; do silk --backend=$b -O3 --no-cache -o "$out/p" $name/main.silk 2>&1 | first
       say $name $b "$(objdump -d "$out/p" | grep -c ymm) instructions with ymm"; done ;;
     duplicate_drops) silk --backend=direct -O3 --no-cache -o "$out/p" $name/main.silk; say $name direct "$(nm "$out/p" | grep -c drop__Pair) copies" ;;
-    inline_private) for b in direct llvm; do
-        silk --backend=$b -O3 --no-cache -o "$out/p" $name/main.silk; say $name $b "$(objdump -d "$out/p" | grep -c 'call.*put') calls that should be inlined"; done ;;
     inline_instance) for b in direct llvm; do
         silk --backend=$b -O3 --no-cache -o "$out/p" $name/main.silk; say $name $b "$(objdump -d "$out/p" | grep -c 'call.*distance') calls that should be inlined"; done ;;
     llvm_data_sections|pixel_loop)
       for b in direct llvm; do
         case $name in
           llvm_data_sections) silk --backend=$b -O3 --no-cache -o "$out/p" $name/main.silk; say $name $b "$(nm "$out/p" | grep -c unused) symbols named unused" ;;
-          pixel_loop) silk --backend=$b -O3 --no-cache -c -o "$out/p.o" $name/main.silk; say $name $b "$(objdump -d "$out/p.o" | grep -c xmm) vector instructions" ;;
+          pixel_loop) silk --backend=$b -O3 --no-cache -c -o "$out/p.o" $name/main.silk; say $name $b "$(objdump -d "$out/p.o" | grep -cE 'cvtt?ps|pack') vector instructions" ;;
         esac
       done ;;
     *) native $name ;;
