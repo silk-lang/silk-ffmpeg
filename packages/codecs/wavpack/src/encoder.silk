@@ -1,0 +1,2416 @@
+/*
+ * WavPack lossless audio encoder
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/wavpackenc.c (FFmpeg 9.1).
+import av_bits { BitWriter, LittleEndian }
+import av_codec { samplesToTime }
+import av_core {
+  AnyEncoder, AudioFrame, clip, CodecParams, Encoder, ENCODER_SMALL_LAST_FRAME, EncoderDesc, EncoderOpening,
+  Env, Error, Frame, noMemory, OptionDesc, Packet, PacketSink, Rational, SampleFormat, setOptions
+}
+import common {
+  decMed, Decorr, getMed, incMed, MAX_TERM, MAX_TERMS, updateWeightClip, WP_ID_CHANINFO, WP_ID_DATA,
+  WP_ID_DECSAMPLES, WP_ID_DECTERMS, WP_ID_DECWEIGHTS, WP_ID_ENTROPY, WP_ID_EXTRABITS, WP_ID_FLOATINFO,
+  WP_ID_INT32INFO, WP_ID_SAMPLE_RATE, WP_IDF_LONG, WP_IDF_ODD, WP_LOG2_TABLE, wpExp2, wpLog2,
+  WV_CROSS_DECORR, WV_FALSE_STEREO, WV_FINAL_BLOCK, WV_FLOAT_DATA, WV_INITIAL_BLOCK, WV_INT32_DATA,
+  WV_JOINT_STEREO, WV_MAX_SAMPLES, WV_MONO, WV_MONO_DATA, WV_RATES, WvChannel
+}
+import enc_data {
+  DECORR_FILTER_NTERMS, DECORR_FILTER_SIZES, DEFAULT_SPECS, FAST_SPECS, HIGH_SPECS, VERY_HIGH_SPECS, DecorrSpec
+}
+import std.collections.vec { Vec }
+import std.encoding.endian { writeU16Le, writeU32Le }
+import std.mem.allocator { SyncAllocRef }
+import std.num { f32ToBits }
+
+const SHIFT_LSB: u32 = 13
+const SHIFT_MASK: u32 = 0x1Fu32 << SHIFT_LSB
+const MAG_LSB: u32 = 18
+const MAG_MASK: u32 = 0x1Fu32 << MAG_LSB
+const SRATE_LSB: u32 = 23
+const SRATE_MASK: u32 = 0xFu32 << SRATE_LSB
+
+const EXTRA_TRY_DELTAS: u32 = 1
+const EXTRA_ADJUST_DELTAS: u32 = 2
+const EXTRA_SORT_FIRST: u32 = 4
+const EXTRA_BRANCHES: u32 = 8
+const EXTRA_SORT_LAST: u32 = 16
+
+const FLOAT_SHIFT_ONES: u8 = 1
+const FLOAT_SHIFT_SAME: u8 = 2
+const FLOAT_SHIFT_SENT: u8 = 4
+const FLOAT_ZEROS_SENT: u8 = 8
+const FLOAT_NEG_ZEROS: u8 = 0x10
+const FLOAT_EXCEPTIONS: u8 = 0x20
+
+struct ExtraInfo {
+  dps: [MAX_TERMS]Decorr,
+  nterms: usize,
+  logLimit: u32,
+  gt16bit: bool,
+  bestBits: u32,
+}
+
+struct Words {
+  pendData: u32,
+  holdingOne: u32,
+  zerosAcc: u32,
+  holdingZero: bool,
+  pendCount: u32,
+  c: [2]WvChannel,
+}
+
+struct EncOptions {
+  jointStereo: i32,
+  optimizeMono: i32,
+}
+
+const OPTIONS: [2]OptionDesc = {
+  {
+    .name = "joint_stereo", .help = "", .kind = .Bool, .usual = .Number(-1), .min = -1.0, .max = 1.0, .field = "jointStereo"
+  },
+  {
+    .name = "optimize_mono", .help = "", .kind = .Bool, .usual = .Number(0), .min = 0.0, .max = 1.0, .field = "optimizeMono"
+  },
+}
+
+owned struct WavpackEncoder {
+  params: CodecParams,
+  unit: Rational,
+  blockSamples: usize,
+  sampleIndex: u32,
+  chOffset: usize,
+  pool: Vec<i32>,
+  poolStride: usize,
+  extraFlags: u32,
+  optimizeMono: bool,
+  decorrFilter: usize,
+  joint: i32,
+  numBranches: usize,
+  flags: u32,
+  crcX: u32,
+  w: Words,
+  int32SentBits: u8,
+  int32Zeros: u8,
+  int32Ones: u8,
+  int32Dups: u8,
+  floatFlags: u8,
+  floatShift: u8,
+  floatMaxExp: u8,
+  maxExp: u8,
+  shiftedOnes: i32,
+  shiftedZeros: i32,
+  shiftedBoth: i32,
+  falseZeros: i32,
+  negZeros: i32,
+  ordata: i32,
+  numTerms: usize,
+  shift: i32,
+  jointStereo: i8,
+  falseStereo: bool,
+  numDecorrs: usize,
+  numPasses: usize,
+  bestDecorr: usize,
+  maskDecorr: usize,
+  decorrPasses: [MAX_TERMS]Decorr,
+  deltaDecay: f32,
+}
+
+fn specAt(filterIdx: usize, idx: usize) -> DecorrSpec {
+  if (filterIdx == 0) return FAST_SPECS[idx]
+  if (filterIdx == 1) return DEFAULT_SPECS[idx]
+  if (filterIdx == 2) return HIGH_SPECS[idx]
+  return VERY_HIGH_SPECS[idx]
+}
+
+[[gnu::always_inline]]
+fn updateWeight(weight: i32, delta: i32, source: i32, result: i32) -> i32 {
+  if (source == 0 || result == 0) return weight
+  const s: i32 = (source ^ result) >> 31
+  return @cast<i32>(@cast<u32>(delta ^ s) + (@cast<u32>(weight) - @cast<u32>(s)))
+}
+
+[[gnu::always_inline]]
+fn updateWeightD2(weight: i32, source: i32, result: i32) -> i32 {
+  if (source == 0 || result == 0) return weight
+  return @cast<i32>(@cast<u32>(weight) - @cast<u32>(((((source ^ result) >> 29) & 4) - 2)))
+}
+
+[[gnu::always_inline]]
+fn updateWeightClipD2(weightIn: i32, source: i32, result: i32) -> i32 {
+  if (source == 0 || result == 0) return weightIn
+  const s: i32 = (source ^ result) >> 31
+  var w: i32 = @cast<i32>(@cast<u32>(weightIn ^ s) + @cast<u32>(2 - s))
+  if (w > 1024) w = 1024
+  return (w ^ s) - s
+}
+
+[[gnu::always_inline]]
+fn applyWeightF(weight: i32, sample: i32) -> i32 {
+  const lo: i32 = @cast<i32>((@cast<u32>(sample & 0xffff) * @cast<u32>(weight))) >> 9
+  const hi: i32 = @cast<i32>(@cast<u32>((sample & ~0xffff) >> 9) * @cast<u32>(weight))
+  return (lo + hi + 1) >> 1
+}
+
+[[gnu::always_inline]]
+fn applyWeightI(weight: i32, sample: i32) -> i32 {
+  return @cast<i32>(@cast<u32>(weight) * @cast<u32>(sample) + 512) >> 10
+}
+
+[[gnu::always_inline]]
+fn applyWeight(weight: i32, sample: i32) -> i32 {
+  return sample != @cast<i32>(@cast<i16>(@cast<u16>(@cast<u32>(sample) & 0xFFFF))) ? applyWeightF(weight, sample) : applyWeightI(weight, sample)
+}
+
+[[gnu::always_inline]]
+fn countBits(av: u32) -> u32 { return av != 0 ? 32u32 - @cast<u32>(@clz(av)) : 0u32 }
+
+[[gnu::always_inline]]
+fn absU32(v: i32) -> u32 { return v < 0 ? (0u32 - @cast<u32>(v)) : @cast<u32>(v) }
+
+[[gnu::always_inline]]
+fn getMant(f: u32) -> u32 { return f & 0x7fffffu32 }
+[[gnu::always_inline]]
+fn getExp(f: u32) -> u32 { return (f >> 23) & 0xffu32 }
+[[gnu::always_inline]]
+fn getSign(f: u32) -> u32 { return (f >> 31) & 1u32 }
+
+fn storeWeight(weightIn: i32) -> i8 {
+  var w = clip(weightIn, -1024, 1024)
+  if (w > 0) w -= (w + 64) >> 7
+  return @cast<i8>((w + 4) >> 3)
+}
+
+fn restoreWeight(weight: i8) -> i32 {
+  var r: i32 = 8 * @cast<i32>(weight)
+  if (r > 0) r += (r + 64) >> 7
+  return r
+}
+
+fn log2s(v: i32) -> i32 {
+  return v < 0 ? -wpLog2(0u32 - @cast<u32>(v)) : wpLog2(@cast<u32>(v))
+}
+
+fn log2Sample(vIn: u32, limit: u32, result: &mut u32) -> bool {
+  var v = vIn
+  var dbits = countBits(v)
+  v = v + (v >> 9)
+  if (v < (1u32 << 8)) {
+    const idx: usize = @cast<usize>((v << (9 - dbits)) & 0xffu32)
+    *result = *result + (dbits << 8) + @cast<u32>(WP_LOG2_TABLE[idx])
+  } else {
+    const idx: usize = @cast<usize>((v >> (dbits - 9)) & 0xffu32)
+    dbits = (dbits << 8) + @cast<u32>(WP_LOG2_TABLE[idx])
+    *result = *result + dbits
+    if (limit != 0 && dbits >= limit) return true
+  }
+  return false
+}
+
+fn log2Mono(samples: &[i32], nb: usize, limit: u32) -> u32 {
+  var result: u32 = 0
+  for (var i: usize = 0; i < nb; i++) {
+    if (log2Sample(absU32(samples[i]), limit, &mut result)) return 0xFFFFFFFFu32
+  }
+  return result
+}
+
+fn log2Stereo(l: &[i32], r: &[i32], nb: usize, limit: u32) -> u32 {
+  var result: u32 = 0
+  for (var i: usize = 0; i < nb; i++) {
+    if (log2Sample(absU32(l[i]), limit, &mut result) || log2Sample(absU32(r[i]), limit, &mut result)) return 0xFFFFFFFFu32
+  }
+  return result
+}
+
+fn shiftMono(samples: &mut [i32], nb: usize, sh: u32) {
+  for (var i: usize = 0; i < nb; i++) samples[i] >>= sh
+}
+
+fn shiftStereo(l: &mut [i32], r: &mut [i32], nb: usize, sh: u32) {
+  for (var i: usize = 0; i < nb; i++) {
+    l[i] >>= sh
+    r[i] >>= sh
+  }
+}
+
+fn ensureVec(v: &mut Vec<i32>, n: usize) -> Result<void, Error> {
+  if (v.len() < n) _ = try (v.pushRepeated(0, n - v.len()) |> Result.mapErr(noMemory))
+  return .Ok()
+}
+
+const SLOT_S: usize = 0
+const SLOT_TEMP: usize = 2
+const SLOT_BEST: usize = 6
+const SLOT_JS: usize = 8
+const SLOT_ORIG: usize = 10
+const SLOT_SP: usize = 12
+const POOL_SLOTS: usize = SLOT_SP + (MAX_TERMS + 2) * 2
+
+fn copyPool(pool: &mut [i32], dstOff: usize, srcOff: usize, n: usize) {
+  for (var i: usize = 0; i < n; i++) pool[dstOff + i] = pool[srcOff + i]
+}
+
+fn shiftPool(pool: &mut [i32], off: usize, n: usize, sh: u32) {
+  for (var i: usize = 0; i < n; i++) pool[off + i] >>= sh
+}
+
+fn decorrMono(pool: &mut [i32], inOff: usize, outOff: usize, nb: usize, dpp: &mut Decorr, dir: i32) {
+  var m: usize = 0
+  dpp.sumA = 0
+  dpp.weightA = restoreWeight(storeWeight(dpp.weightA))
+  for (var i: usize = 0; i < MAX_TERM; i++) dpp.samplesA[i] = wpExp2(@cast<i16>(log2s(dpp.samplesA[i])))
+  var idx: usize = dir < 0 ? nb - 1 : 0
+  const val = dpp.value
+  if (val > @cast<i32>(MAX_TERM)) {
+    const isOdd = (val & 1) != 0
+    for (var n: usize = 0; n < nb; n++) {
+      const samA = isOdd ?
+        @cast<i32>(2u32 * @cast<u32>(dpp.samplesA[0]) - @cast<u32>(dpp.samplesA[1])) :
+        (@cast<i32>(3u32 * @cast<u32>(dpp.samplesA[0]) - @cast<u32>(dpp.samplesA[1])) >> 1)
+      dpp.samplesA[1] = dpp.samplesA[0]
+      var left = pool[inOff + idx]
+      dpp.samplesA[0] = left
+      left = @cast<i32>(@cast<u32>(left) - @cast<u32>(applyWeight(dpp.weightA, samA)))
+      dpp.weightA = updateWeight(dpp.weightA, dpp.delta, samA, left)
+      dpp.sumA += dpp.weightA
+      pool[outOff + idx] = left
+      if (dir < 0) { if (idx > 0) idx-- } else idx++
+    }
+  } else if (val > 0) {
+    for (var n: usize = 0; n < nb; n++) {
+      const k = (m + @cast<usize>(val)) & (MAX_TERM - 1)
+      const samA = dpp.samplesA[m]
+      var left = pool[inOff + idx]
+      dpp.samplesA[k] = left
+      m = (m + 1) & (MAX_TERM - 1)
+      left = @cast<i32>(@cast<u32>(left) - @cast<u32>(applyWeight(dpp.weightA, samA)))
+      dpp.weightA = updateWeight(dpp.weightA, dpp.delta, samA, left)
+      dpp.sumA += dpp.weightA
+      pool[outOff + idx] = left
+      if (dir < 0) { if (idx > 0) idx-- } else idx++
+    }
+  }
+  if (m != 0 && val > 0 && val <= @cast<i32>(MAX_TERM)) {
+    const temp = dpp.samplesA
+    for (var i: usize = 0; i < MAX_TERM; i++) {
+      dpp.samplesA[i] = temp[m]
+      m = (m + 1) & (MAX_TERM - 1)
+    }
+  }
+}
+
+fn reverseMonoDecorr(dpp: &mut Decorr) {
+  if (dpp.value > @cast<i32>(MAX_TERM)) {
+    const isOdd = (dpp.value & 1) != 0
+    var samA = isOdd ? (2 * dpp.samplesA[0] - dpp.samplesA[1]) : ((3 * dpp.samplesA[0] - dpp.samplesA[1]) >> 1)
+    dpp.samplesA[1] = dpp.samplesA[0]
+    dpp.samplesA[0] = samA
+    samA = isOdd ? (2 * dpp.samplesA[0] - dpp.samplesA[1]) : ((3 * dpp.samplesA[0] - dpp.samplesA[1]) >> 1)
+    dpp.samplesA[1] = samA
+  } else if (dpp.value > 1) {
+    var i: usize = 0
+    var j: usize = @cast<usize>(dpp.value - 1)
+    var k: i32 = 0
+    while (k < dpp.value / 2) {
+      const ii = i & (MAX_TERM - 1)
+      const jj = j & (MAX_TERM - 1)
+      const t = dpp.samplesA[ii]
+      dpp.samplesA[ii] = dpp.samplesA[jj]
+      dpp.samplesA[jj] = t
+      i++
+      j--
+      k++
+    }
+  }
+}
+
+fn decorrStereo(pool: &mut [i32], inLOff: usize, inROff: usize, outLOff: usize, outROff: usize, nb: usize, dpp: &mut Decorr, dir: i32) {
+  var m: usize = 0
+  dpp.sumA = 0
+  dpp.sumB = 0
+  dpp.weightA = restoreWeight(storeWeight(dpp.weightA))
+  dpp.weightB = restoreWeight(storeWeight(dpp.weightB))
+  for (var i: usize = 0; i < MAX_TERM; i++) {
+    dpp.samplesA[i] = wpExp2(@cast<i16>(log2s(dpp.samplesA[i])))
+    dpp.samplesB[i] = wpExp2(@cast<i16>(log2s(dpp.samplesB[i])))
+  }
+  var idx: usize = dir < 0 ? nb - 1 : 0
+  const val = dpp.value
+  if (val == 2) {
+    for (var n: usize = 0; n < nb; n++) {
+      var sam = dpp.samplesA[0]
+      dpp.samplesA[0] = dpp.samplesA[1]
+      dpp.samplesA[1] = pool[inLOff + idx]
+      var tmp = @cast<i32>(@cast<u32>(dpp.samplesA[1]) - @cast<u32>(applyWeight(dpp.weightA, sam)))
+      pool[outLOff + idx] = tmp
+      dpp.weightA = updateWeight(dpp.weightA, dpp.delta, sam, tmp)
+      dpp.sumA += dpp.weightA
+      sam = dpp.samplesB[0]
+      dpp.samplesB[0] = dpp.samplesB[1]
+      dpp.samplesB[1] = pool[inROff + idx]
+      tmp = @cast<i32>(@cast<u32>(dpp.samplesB[1]) - @cast<u32>(applyWeight(dpp.weightB, sam)))
+      pool[outROff + idx] = tmp
+      dpp.weightB = updateWeight(dpp.weightB, dpp.delta, sam, tmp)
+      dpp.sumB += dpp.weightB
+      if (dir < 0) { if (idx > 0) idx-- } else idx++
+    }
+  } else if (val == 17) {
+    for (var n: usize = 0; n < nb; n++) {
+      var sam = 2 * dpp.samplesA[0] - dpp.samplesA[1]
+      dpp.samplesA[1] = dpp.samplesA[0]
+      dpp.samplesA[0] = pool[inLOff + idx]
+      var tmp = @cast<i32>(@cast<u32>(dpp.samplesA[0]) - @cast<u32>(applyWeight(dpp.weightA, sam)))
+      pool[outLOff + idx] = tmp
+      dpp.weightA = updateWeight(dpp.weightA, dpp.delta, sam, tmp)
+      dpp.sumA += dpp.weightA
+      sam = 2 * dpp.samplesB[0] - dpp.samplesB[1]
+      dpp.samplesB[1] = dpp.samplesB[0]
+      dpp.samplesB[0] = pool[inROff + idx]
+      tmp = @cast<i32>(@cast<u32>(dpp.samplesB[0]) - @cast<u32>(applyWeight(dpp.weightB, sam)))
+      pool[outROff + idx] = tmp
+      dpp.weightB = updateWeight(dpp.weightB, dpp.delta, sam, tmp)
+      dpp.sumB += dpp.weightB
+      if (dir < 0) { if (idx > 0) idx-- } else idx++
+    }
+  } else if (val == 18) {
+    for (var n: usize = 0; n < nb; n++) {
+      var sam = dpp.samplesA[0] + ((dpp.samplesA[0] - dpp.samplesA[1]) >> 1)
+      dpp.samplesA[1] = dpp.samplesA[0]
+      dpp.samplesA[0] = pool[inLOff + idx]
+      var tmp = @cast<i32>(@cast<u32>(dpp.samplesA[0]) - @cast<u32>(applyWeight(dpp.weightA, sam)))
+      pool[outLOff + idx] = tmp
+      dpp.weightA = updateWeight(dpp.weightA, dpp.delta, sam, tmp)
+      dpp.sumA += dpp.weightA
+      sam = dpp.samplesB[0] + ((dpp.samplesB[0] - dpp.samplesB[1]) >> 1)
+      dpp.samplesB[1] = dpp.samplesB[0]
+      dpp.samplesB[0] = pool[inROff + idx]
+      tmp = @cast<i32>(@cast<u32>(dpp.samplesB[0]) - @cast<u32>(applyWeight(dpp.weightB, sam)))
+      pool[outROff + idx] = tmp
+      dpp.weightB = updateWeight(dpp.weightB, dpp.delta, sam, tmp)
+      dpp.sumB += dpp.weightB
+      if (dir < 0) { if (idx > 0) idx-- } else idx++
+    }
+  } else if (val == -1) {
+    for (var n: usize = 0; n < nb; n++) {
+      const samA = dpp.samplesA[0]
+      const samB = pool[inLOff + idx]
+      var tmp = @cast<i32>(@cast<u32>(samB) - @cast<u32>(applyWeight(dpp.weightA, samA)))
+      pool[outLOff + idx] = tmp
+      dpp.weightA = updateWeightClip(dpp.weightA, dpp.delta, samA, tmp)
+      dpp.sumA += dpp.weightA
+      dpp.samplesA[0] = pool[inROff + idx]
+      tmp = @cast<i32>(@cast<u32>(dpp.samplesA[0]) - @cast<u32>(applyWeight(dpp.weightB, samB)))
+      pool[outROff + idx] = tmp
+      dpp.weightB = updateWeightClip(dpp.weightB, dpp.delta, samB, tmp)
+      dpp.sumB += dpp.weightB
+      if (dir < 0) { if (idx > 0) idx-- } else idx++
+    }
+  } else if (val == -2) {
+    for (var n: usize = 0; n < nb; n++) {
+      const samB = dpp.samplesB[0]
+      const samA = pool[inROff + idx]
+      var tmp = @cast<i32>(@cast<u32>(samA) - @cast<u32>(applyWeight(dpp.weightB, samB)))
+      pool[outROff + idx] = tmp
+      dpp.weightB = updateWeightClip(dpp.weightB, dpp.delta, samB, tmp)
+      dpp.sumB += dpp.weightB
+      dpp.samplesB[0] = pool[inLOff + idx]
+      tmp = @cast<i32>(@cast<u32>(dpp.samplesB[0]) - @cast<u32>(applyWeight(dpp.weightA, samA)))
+      pool[outLOff + idx] = tmp
+      dpp.weightA = updateWeightClip(dpp.weightA, dpp.delta, samA, tmp)
+      dpp.sumA += dpp.weightA
+      if (dir < 0) { if (idx > 0) idx-- } else idx++
+    }
+  } else if (val == -3) {
+    for (var n: usize = 0; n < nb; n++) {
+      const samA = dpp.samplesA[0]
+      const samB = dpp.samplesB[0]
+      var tmp = pool[inROff + idx]
+      dpp.samplesA[0] = tmp
+      tmp = @cast<i32>(@cast<u32>(tmp) - @cast<u32>(applyWeight(dpp.weightB, samB)))
+      pool[outROff + idx] = tmp
+      dpp.weightB = updateWeightClip(dpp.weightB, dpp.delta, samB, tmp)
+      dpp.sumB += dpp.weightB
+      tmp = pool[inLOff + idx]
+      dpp.samplesB[0] = tmp
+      tmp = @cast<i32>(@cast<u32>(tmp) - @cast<u32>(applyWeight(dpp.weightA, samA)))
+      pool[outLOff + idx] = tmp
+      dpp.weightA = updateWeightClip(dpp.weightA, dpp.delta, samA, tmp)
+      dpp.sumA += dpp.weightA
+      if (dir < 0) { if (idx > 0) idx-- } else idx++
+    }
+  } else {
+    var k: usize = @cast<usize>(val) & (MAX_TERM - 1)
+    for (var n: usize = 0; n < nb; n++) {
+      var sam = dpp.samplesA[m]
+      dpp.samplesA[k] = pool[inLOff + idx]
+      var tmp = @cast<i32>(@cast<u32>(dpp.samplesA[k]) - @cast<u32>(applyWeight(dpp.weightA, sam)))
+      pool[outLOff + idx] = tmp
+      dpp.weightA = updateWeight(dpp.weightA, dpp.delta, sam, tmp)
+      dpp.sumA += dpp.weightA
+      sam = dpp.samplesB[m]
+      dpp.samplesB[k] = pool[inROff + idx]
+      tmp = @cast<i32>(@cast<u32>(dpp.samplesB[k]) - @cast<u32>(applyWeight(dpp.weightB, sam)))
+      pool[outROff + idx] = tmp
+      dpp.weightB = updateWeight(dpp.weightB, dpp.delta, sam, tmp)
+      dpp.sumB += dpp.weightB
+      if (dir < 0) { if (idx > 0) idx-- } else idx++
+      m = (m + 1) & (MAX_TERM - 1)
+      k = (k + 1) & (MAX_TERM - 1)
+    }
+    if (m != 0) {
+      const tA = dpp.samplesA
+      const tB = dpp.samplesB
+      for (var j: usize = 0; j < MAX_TERM; j++) {
+        dpp.samplesA[j] = tA[m]
+        dpp.samplesB[j] = tB[m]
+        m = (m + 1) & (MAX_TERM - 1)
+      }
+    }
+  }
+}
+
+fn decorrStereoQuick(pool: &mut [i32], inLOff: usize, inROff: usize, outLOff: usize, outROff: usize, nb: usize, dpp: &mut Decorr) {
+  var m: usize = 0
+  dpp.weightA = restoreWeight(storeWeight(dpp.weightA))
+  dpp.weightB = restoreWeight(storeWeight(dpp.weightB))
+  for (var i: usize = 0; i < MAX_TERM; i++) {
+    dpp.samplesA[i] = wpExp2(@cast<i16>(log2s(dpp.samplesA[i])))
+    dpp.samplesB[i] = wpExp2(@cast<i16>(log2s(dpp.samplesB[i])))
+  }
+  const val = dpp.value
+  if (val == 2) {
+    for (var i: usize = 0; i < nb; i++) {
+      var sam = dpp.samplesA[0]
+      dpp.samplesA[0] = dpp.samplesA[1]
+      dpp.samplesA[1] = pool[inLOff + i]
+      var tmp = @cast<i32>(@cast<u32>(dpp.samplesA[1]) - @cast<u32>(applyWeightI(dpp.weightA, sam)))
+      pool[outLOff + i] = tmp
+      dpp.weightA = updateWeight(dpp.weightA, dpp.delta, sam, tmp)
+      sam = dpp.samplesB[0]
+      dpp.samplesB[0] = dpp.samplesB[1]
+      dpp.samplesB[1] = pool[inROff + i]
+      tmp = @cast<i32>(@cast<u32>(dpp.samplesB[1]) - @cast<u32>(applyWeightI(dpp.weightB, sam)))
+      pool[outROff + i] = tmp
+      dpp.weightB = updateWeight(dpp.weightB, dpp.delta, sam, tmp)
+    }
+  } else if (val == 17) {
+    for (var i: usize = 0; i < nb; i++) {
+      var sam = 2 * dpp.samplesA[0] - dpp.samplesA[1]
+      dpp.samplesA[1] = dpp.samplesA[0]
+      dpp.samplesA[0] = pool[inLOff + i]
+      var tmp = @cast<i32>(@cast<u32>(dpp.samplesA[0]) - @cast<u32>(applyWeightI(dpp.weightA, sam)))
+      pool[outLOff + i] = tmp
+      dpp.weightA = updateWeight(dpp.weightA, dpp.delta, sam, tmp)
+      sam = 2 * dpp.samplesB[0] - dpp.samplesB[1]
+      dpp.samplesB[1] = dpp.samplesB[0]
+      dpp.samplesB[0] = pool[inROff + i]
+      tmp = @cast<i32>(@cast<u32>(dpp.samplesB[0]) - @cast<u32>(applyWeightI(dpp.weightB, sam)))
+      pool[outROff + i] = tmp
+      dpp.weightB = updateWeight(dpp.weightB, dpp.delta, sam, tmp)
+    }
+  } else if (val == 18) {
+    for (var i: usize = 0; i < nb; i++) {
+      var sam = dpp.samplesA[0] + ((dpp.samplesA[0] - dpp.samplesA[1]) >> 1)
+      dpp.samplesA[1] = dpp.samplesA[0]
+      dpp.samplesA[0] = pool[inLOff + i]
+      var tmp = @cast<i32>(@cast<u32>(dpp.samplesA[0]) - @cast<u32>(applyWeightI(dpp.weightA, sam)))
+      pool[outLOff + i] = tmp
+      dpp.weightA = updateWeight(dpp.weightA, dpp.delta, sam, tmp)
+      sam = dpp.samplesB[0] + ((dpp.samplesB[0] - dpp.samplesB[1]) >> 1)
+      dpp.samplesB[1] = dpp.samplesB[0]
+      dpp.samplesB[0] = pool[inROff + i]
+      tmp = @cast<i32>(@cast<u32>(dpp.samplesB[0]) - @cast<u32>(applyWeightI(dpp.weightB, sam)))
+      pool[outROff + i] = tmp
+      dpp.weightB = updateWeight(dpp.weightB, dpp.delta, sam, tmp)
+    }
+  } else if (val == -1) {
+    for (var i: usize = 0; i < nb; i++) {
+      const samA = dpp.samplesA[0]
+      const samB = pool[inLOff + i]
+      var tmp = @cast<i32>(@cast<u32>(samB) - @cast<u32>(applyWeightI(dpp.weightA, samA)))
+      pool[outLOff + i] = tmp
+      dpp.weightA = updateWeightClip(dpp.weightA, dpp.delta, samA, tmp)
+      dpp.samplesA[0] = pool[inROff + i]
+      tmp = @cast<i32>(@cast<u32>(dpp.samplesA[0]) - @cast<u32>(applyWeightI(dpp.weightB, samB)))
+      pool[outROff + i] = tmp
+      dpp.weightB = updateWeightClip(dpp.weightB, dpp.delta, samB, tmp)
+    }
+  } else if (val == -2) {
+    for (var i: usize = 0; i < nb; i++) {
+      const samB = dpp.samplesB[0]
+      const samA = pool[inROff + i]
+      var tmp = @cast<i32>(@cast<u32>(samA) - @cast<u32>(applyWeightI(dpp.weightB, samB)))
+      pool[outROff + i] = tmp
+      dpp.weightB = updateWeightClip(dpp.weightB, dpp.delta, samB, tmp)
+      dpp.samplesB[0] = pool[inLOff + i]
+      tmp = @cast<i32>(@cast<u32>(dpp.samplesB[0]) - @cast<u32>(applyWeightI(dpp.weightA, samA)))
+      pool[outLOff + i] = tmp
+      dpp.weightA = updateWeightClip(dpp.weightA, dpp.delta, samA, tmp)
+    }
+  } else if (val == -3) {
+    for (var i: usize = 0; i < nb; i++) {
+      const samA = dpp.samplesA[0]
+      const samB = dpp.samplesB[0]
+      var tmp = pool[inROff + i]
+      dpp.samplesA[0] = tmp
+      tmp = @cast<i32>(@cast<u32>(tmp) - @cast<u32>(applyWeightI(dpp.weightB, samB)))
+      pool[outROff + i] = tmp
+      dpp.weightB = updateWeightClip(dpp.weightB, dpp.delta, samB, tmp)
+      tmp = pool[inLOff + i]
+      dpp.samplesB[0] = tmp
+      tmp = @cast<i32>(@cast<u32>(tmp) - @cast<u32>(applyWeightI(dpp.weightA, samA)))
+      pool[outLOff + i] = tmp
+      dpp.weightA = updateWeightClip(dpp.weightA, dpp.delta, samA, tmp)
+    }
+  } else {
+    var k: usize = @cast<usize>(val) & (MAX_TERM - 1)
+    for (var i: usize = 0; i < nb; i++) {
+      var sam = dpp.samplesA[m]
+      dpp.samplesA[k] = pool[inLOff + i]
+      var tmp = @cast<i32>(@cast<u32>(dpp.samplesA[k]) - @cast<u32>(applyWeightI(dpp.weightA, sam)))
+      pool[outLOff + i] = tmp
+      dpp.weightA = updateWeight(dpp.weightA, dpp.delta, sam, tmp)
+      sam = dpp.samplesB[m]
+      dpp.samplesB[k] = pool[inROff + i]
+      tmp = @cast<i32>(@cast<u32>(dpp.samplesB[k]) - @cast<u32>(applyWeightI(dpp.weightB, sam)))
+      pool[outROff + i] = tmp
+      dpp.weightB = updateWeight(dpp.weightB, dpp.delta, sam, tmp)
+      m = (m + 1) & (MAX_TERM - 1)
+      k = (k + 1) & (MAX_TERM - 1)
+    }
+    if (m != 0) {
+      const tA = dpp.samplesA
+      const tB = dpp.samplesB
+      for (var j: usize = 0; j < MAX_TERM; j++) {
+        dpp.samplesA[j] = tA[m]
+        dpp.samplesB[j] = tB[m]
+        m = (m + 1) & (MAX_TERM - 1)
+      }
+    }
+  }
+}
+
+fn decorrStereoPass2(dpp: &mut Decorr, pool: &mut [i32], lOff: usize, rOff: usize, nb: usize) {
+  const val = dpp.value
+  if (val == 17) {
+    for (var i: usize = 0; i < nb; i++) {
+      var sam = 2 * dpp.samplesA[0] - dpp.samplesA[1]
+      dpp.samplesA[1] = dpp.samplesA[0]
+      dpp.samplesA[0] = pool[lOff + i]
+      var tmp = @cast<i32>(@cast<u32>(pool[lOff + i]) - @cast<u32>(applyWeight(dpp.weightA, sam)))
+      pool[lOff + i] = tmp
+      dpp.weightA = updateWeight(dpp.weightA, dpp.delta, sam, tmp)
+      sam = 2 * dpp.samplesB[0] - dpp.samplesB[1]
+      dpp.samplesB[1] = dpp.samplesB[0]
+      dpp.samplesB[0] = pool[rOff + i]
+      tmp = @cast<i32>(@cast<u32>(pool[rOff + i]) - @cast<u32>(applyWeight(dpp.weightB, sam)))
+      pool[rOff + i] = tmp
+      dpp.weightB = updateWeight(dpp.weightB, dpp.delta, sam, tmp)
+    }
+  } else if (val == 18) {
+    for (var i: usize = 0; i < nb; i++) {
+      var sam = dpp.samplesA[0] + ((dpp.samplesA[0] - dpp.samplesA[1]) >> 1)
+      dpp.samplesA[1] = dpp.samplesA[0]
+      dpp.samplesA[0] = pool[lOff + i]
+      var tmp = @cast<i32>(@cast<u32>(pool[lOff + i]) - @cast<u32>(applyWeight(dpp.weightA, sam)))
+      pool[lOff + i] = tmp
+      dpp.weightA = updateWeight(dpp.weightA, dpp.delta, sam, tmp)
+      sam = dpp.samplesB[0] + ((dpp.samplesB[0] - dpp.samplesB[1]) >> 1)
+      dpp.samplesB[1] = dpp.samplesB[0]
+      dpp.samplesB[0] = pool[rOff + i]
+      tmp = @cast<i32>(@cast<u32>(pool[rOff + i]) - @cast<u32>(applyWeight(dpp.weightB, sam)))
+      pool[rOff + i] = tmp
+      dpp.weightB = updateWeight(dpp.weightB, dpp.delta, sam, tmp)
+    }
+  } else if (val == -1) {
+    for (var i: usize = 0; i < nb; i++) {
+      const samA = dpp.samplesA[0]
+      const samB = pool[lOff + i]
+      var tmp = @cast<i32>(@cast<u32>(samB) - @cast<u32>(applyWeight(dpp.weightA, samA)))
+      pool[lOff + i] = tmp
+      dpp.weightA = updateWeightClip(dpp.weightA, dpp.delta, samA, tmp)
+      dpp.samplesA[0] = pool[rOff + i]
+      tmp = @cast<i32>(@cast<u32>(pool[rOff + i]) - @cast<u32>(applyWeight(dpp.weightB, samB)))
+      pool[rOff + i] = tmp
+      dpp.weightB = updateWeightClip(dpp.weightB, dpp.delta, samB, tmp)
+    }
+  } else if (val == -2) {
+    for (var i: usize = 0; i < nb; i++) {
+      const samB = dpp.samplesB[0]
+      const samA = pool[rOff + i]
+      var tmp = @cast<i32>(@cast<u32>(samA) - @cast<u32>(applyWeight(dpp.weightB, samB)))
+      pool[rOff + i] = tmp
+      dpp.weightB = updateWeightClip(dpp.weightB, dpp.delta, samB, tmp)
+      dpp.samplesB[0] = pool[lOff + i]
+      tmp = @cast<i32>(@cast<u32>(pool[lOff + i]) - @cast<u32>(applyWeight(dpp.weightA, samA)))
+      pool[lOff + i] = tmp
+      dpp.weightA = updateWeightClip(dpp.weightA, dpp.delta, samA, tmp)
+    }
+  } else if (val == -3) {
+    for (var i: usize = 0; i < nb; i++) {
+      const samA = dpp.samplesA[0]
+      const samB = dpp.samplesB[0]
+      var tmp = pool[rOff + i]
+      dpp.samplesA[0] = tmp
+      tmp = @cast<i32>(@cast<u32>(tmp) - @cast<u32>(applyWeight(dpp.weightB, samB)))
+      pool[rOff + i] = tmp
+      dpp.weightB = updateWeightClip(dpp.weightB, dpp.delta, samB, tmp)
+      tmp = pool[lOff + i]
+      dpp.samplesB[0] = tmp
+      tmp = @cast<i32>(@cast<u32>(tmp) - @cast<u32>(applyWeight(dpp.weightA, samA)))
+      pool[lOff + i] = tmp
+      dpp.weightA = updateWeightClip(dpp.weightA, dpp.delta, samA, tmp)
+    }
+  } else {
+    var m: usize = 0
+    var k: usize = @cast<usize>(val) & (MAX_TERM - 1)
+    for (var i: usize = 0; i < nb; i++) {
+      var sam = dpp.samplesA[m]
+      dpp.samplesA[k] = pool[lOff + i]
+      var tmp = @cast<i32>(@cast<u32>(pool[lOff + i]) - @cast<u32>(applyWeight(dpp.weightA, sam)))
+      pool[lOff + i] = tmp
+      dpp.weightA = updateWeight(dpp.weightA, dpp.delta, sam, tmp)
+      sam = dpp.samplesB[m]
+      dpp.samplesB[k] = pool[rOff + i]
+      tmp = @cast<i32>(@cast<u32>(pool[rOff + i]) - @cast<u32>(applyWeight(dpp.weightB, sam)))
+      pool[rOff + i] = tmp
+      dpp.weightB = updateWeight(dpp.weightB, dpp.delta, sam, tmp)
+      m = (m + 1) & (MAX_TERM - 1)
+      k = (k + 1) & (MAX_TERM - 1)
+    }
+    if (m != 0) {
+      const tA = dpp.samplesA
+      const tB = dpp.samplesB
+      for (var j: usize = 0; j < MAX_TERM; j++) {
+        dpp.samplesA[j] = tA[m]
+        dpp.samplesB[j] = tB[m]
+        m = (m + 1) & (MAX_TERM - 1)
+      }
+    }
+  }
+}
+
+fn decorrStereoPassId2(dpp: &mut Decorr, pool: &mut [i32], lOff: usize, rOff: usize, nb: usize) {
+  const val = dpp.value
+  if (val == 17) {
+    for (var i: usize = 0; i < nb; i++) {
+      var sam = 2 * dpp.samplesA[0] - dpp.samplesA[1]
+      dpp.samplesA[1] = dpp.samplesA[0]
+      dpp.samplesA[0] = pool[lOff + i]
+      var tmp = @cast<i32>(@cast<u32>(pool[lOff + i]) - @cast<u32>(applyWeightI(dpp.weightA, sam)))
+      pool[lOff + i] = tmp
+      dpp.weightA = updateWeightD2(dpp.weightA, sam, tmp)
+      sam = 2 * dpp.samplesB[0] - dpp.samplesB[1]
+      dpp.samplesB[1] = dpp.samplesB[0]
+      dpp.samplesB[0] = pool[rOff + i]
+      tmp = @cast<i32>(@cast<u32>(pool[rOff + i]) - @cast<u32>(applyWeightI(dpp.weightB, sam)))
+      pool[rOff + i] = tmp
+      dpp.weightB = updateWeightD2(dpp.weightB, sam, tmp)
+    }
+  } else if (val == 18) {
+    for (var i: usize = 0; i < nb; i++) {
+      var sam = dpp.samplesA[0] + ((dpp.samplesA[0] - dpp.samplesA[1]) >> 1)
+      dpp.samplesA[1] = dpp.samplesA[0]
+      dpp.samplesA[0] = pool[lOff + i]
+      var tmp = @cast<i32>(@cast<u32>(pool[lOff + i]) - @cast<u32>(applyWeightI(dpp.weightA, sam)))
+      pool[lOff + i] = tmp
+      dpp.weightA = updateWeightD2(dpp.weightA, sam, tmp)
+      sam = dpp.samplesB[0] + ((dpp.samplesB[0] - dpp.samplesB[1]) >> 1)
+      dpp.samplesB[1] = dpp.samplesB[0]
+      dpp.samplesB[0] = pool[rOff + i]
+      tmp = @cast<i32>(@cast<u32>(pool[rOff + i]) - @cast<u32>(applyWeightI(dpp.weightB, sam)))
+      pool[rOff + i] = tmp
+      dpp.weightB = updateWeightD2(dpp.weightB, sam, tmp)
+    }
+  } else if (val == -1) {
+    for (var i: usize = 0; i < nb; i++) {
+      const samA = dpp.samplesA[0]
+      const samB = pool[lOff + i]
+      var tmp = @cast<i32>(@cast<u32>(samB) - @cast<u32>(applyWeightI(dpp.weightA, samA)))
+      pool[lOff + i] = tmp
+      dpp.weightA = updateWeightClipD2(dpp.weightA, samA, tmp)
+      dpp.samplesA[0] = pool[rOff + i]
+      tmp = @cast<i32>(@cast<u32>(pool[rOff + i]) - @cast<u32>(applyWeightI(dpp.weightB, samB)))
+      pool[rOff + i] = tmp
+      dpp.weightB = updateWeightClipD2(dpp.weightB, samB, tmp)
+    }
+  } else if (val == -2) {
+    for (var i: usize = 0; i < nb; i++) {
+      const samB = dpp.samplesB[0]
+      const samA = pool[rOff + i]
+      var tmp = @cast<i32>(@cast<u32>(samA) - @cast<u32>(applyWeightI(dpp.weightB, samB)))
+      pool[rOff + i] = tmp
+      dpp.weightB = updateWeightClipD2(dpp.weightB, samB, tmp)
+      dpp.samplesB[0] = pool[lOff + i]
+      tmp = @cast<i32>(@cast<u32>(pool[lOff + i]) - @cast<u32>(applyWeightI(dpp.weightA, samA)))
+      pool[lOff + i] = tmp
+      dpp.weightA = updateWeightClipD2(dpp.weightA, samA, tmp)
+    }
+  } else if (val == -3) {
+    for (var i: usize = 0; i < nb; i++) {
+      const samA = dpp.samplesA[0]
+      const samB = dpp.samplesB[0]
+      var tmp = pool[rOff + i]
+      dpp.samplesA[0] = tmp
+      tmp = @cast<i32>(@cast<u32>(tmp) - @cast<u32>(applyWeightI(dpp.weightB, samB)))
+      pool[rOff + i] = tmp
+      dpp.weightB = updateWeightClipD2(dpp.weightB, samB, tmp)
+      tmp = pool[lOff + i]
+      dpp.samplesB[0] = tmp
+      tmp = @cast<i32>(@cast<u32>(tmp) - @cast<u32>(applyWeightI(dpp.weightA, samA)))
+      pool[lOff + i] = tmp
+      dpp.weightA = updateWeightClipD2(dpp.weightA, samA, tmp)
+    }
+  } else {
+    var m: usize = 0
+    var k: usize = @cast<usize>(val) & (MAX_TERM - 1)
+    for (var i: usize = 0; i < nb; i++) {
+      var sam = dpp.samplesA[m]
+      dpp.samplesA[k] = pool[lOff + i]
+      var tmp = @cast<i32>(@cast<u32>(pool[lOff + i]) - @cast<u32>(applyWeightI(dpp.weightA, sam)))
+      pool[lOff + i] = tmp
+      dpp.weightA = updateWeightD2(dpp.weightA, sam, tmp)
+      sam = dpp.samplesB[m]
+      dpp.samplesB[k] = pool[rOff + i]
+      tmp = @cast<i32>(@cast<u32>(pool[rOff + i]) - @cast<u32>(applyWeightI(dpp.weightB, sam)))
+      pool[rOff + i] = tmp
+      dpp.weightB = updateWeightD2(dpp.weightB, sam, tmp)
+      m = (m + 1) & (MAX_TERM - 1)
+      k = (k + 1) & (MAX_TERM - 1)
+    }
+    if (m != 0) {
+      const tA = dpp.samplesA
+      const tB = dpp.samplesB
+      for (var j: usize = 0; j < MAX_TERM; j++) {
+        dpp.samplesA[j] = tA[m]
+        dpp.samplesB[j] = tB[m]
+        m = (m + 1) & (MAX_TERM - 1)
+      }
+    }
+  }
+}
+
+fn reverseDecorr(dpp: &mut Decorr) {
+  if (dpp.value > @cast<i32>(MAX_TERM)) {
+    const isOdd = (dpp.value & 1) != 0
+    var samA = isOdd ? (2 * dpp.samplesA[0] - dpp.samplesA[1]) : ((3 * dpp.samplesA[0] - dpp.samplesA[1]) >> 1)
+    var samB = isOdd ? (2 * dpp.samplesB[0] - dpp.samplesB[1]) : ((3 * dpp.samplesB[0] - dpp.samplesB[1]) >> 1)
+    dpp.samplesA[1] = dpp.samplesA[0]
+    dpp.samplesB[1] = dpp.samplesB[0]
+    dpp.samplesA[0] = samA
+    dpp.samplesB[0] = samB
+    samA = isOdd ? (2 * dpp.samplesA[0] - dpp.samplesA[1]) : ((3 * dpp.samplesA[0] - dpp.samplesA[1]) >> 1)
+    samB = isOdd ? (2 * dpp.samplesB[0] - dpp.samplesB[1]) : ((3 * dpp.samplesB[0] - dpp.samplesB[1]) >> 1)
+    dpp.samplesA[1] = samA
+    dpp.samplesB[1] = samB
+  } else if (dpp.value > 1) {
+    var i: usize = 0
+    var j: usize = @cast<usize>(dpp.value - 1)
+    var k: i32 = 0
+    while (k < dpp.value / 2) {
+      const ii = i & (MAX_TERM - 1)
+      const jj = j & (MAX_TERM - 1)
+      const ta = dpp.samplesA[ii]
+      dpp.samplesA[ii] = dpp.samplesA[jj]
+      dpp.samplesA[jj] = ta
+      const tb = dpp.samplesB[ii]
+      dpp.samplesB[ii] = dpp.samplesB[jj]
+      dpp.samplesB[jj] = tb
+      i++
+      j--
+      k++
+    }
+  }
+}
+
+fn scanWord(c: &mut WvChannel, samples: &[i32], nb: usize, dir: i32) {
+  var idx: usize = dir < 0 ? nb - 1 : 0
+  for (var n: usize = 0; n < nb; n++) {
+    const value: u32 = absU32(samples[idx])
+    const m0: u32 = @cast<u32>(getMed(c, 0))
+    if (value < m0) {
+      decMed(c, 0)
+    } else {
+      var low = m0
+      incMed(c, 0)
+      const m1: u32 = @cast<u32>(getMed(c, 1))
+      if (value - low < m1) {
+        decMed(c, 1)
+      } else {
+        low += m1
+        incMed(c, 1)
+        const m2: u32 = @cast<u32>(getMed(c, 2))
+        if (value - low < m2) decMed(c, 2)
+        else incMed(c, 2)
+      }
+    }
+    if (dir < 0) { if (idx > 0) idx-- } else idx++
+  }
+}
+
+fn putMeta(out: &mut [u8], pos: &mut usize, flagsIn: u32, size: usize) {
+  var flags = flagsIn
+  if ((size & 1) != 0) flags |= WP_IDF_ODD
+  out[*pos] = @cast<u8>(flags)
+  out[*pos + 1] = @cast<u8>((size + 1) >> 1)
+  *pos += 2
+}
+
+fn putLe24(out: &mut [u8], pos: usize, val: u32) {
+  out[pos] = @cast<u8>(val & 0xFF)
+  out[pos + 1] = @cast<u8>((val >> 8) & 0xFF)
+  out[pos + 2] = @cast<u8>((val >> 16) & 0xFF)
+}
+
+fn encodeFlush(w: &mut Words, pb: &mut BitWriter<LittleEndian>) {
+  if (w.zerosAcc != 0) {
+    var cbits = countBits(w.zerosAcc)
+    while (cbits != 0) {
+      if (cbits > 31) {
+        pb.put(31, 0x7FFFFFFF)
+        cbits -= 31
+      } else {
+        pb.put(cbits, (1u64 << cbits) - 1)
+        cbits = 0
+      }
+    }
+    pb.put(1, 0)
+    while (w.zerosAcc > 1) {
+      pb.put(1, w.zerosAcc & 1)
+      w.zerosAcc >>= 1
+    }
+    w.zerosAcc = 0
+  }
+  if (w.holdingOne != 0) {
+    if (w.holdingOne >= 16) {
+      pb.put(16, 0xFFFF)
+      pb.put(1, 0)
+      w.holdingOne -= 16
+      var cbits = countBits(w.holdingOne)
+      while (cbits != 0) {
+        if (cbits > 31) {
+          pb.put(31, 0x7FFFFFFF)
+          cbits -= 31
+        } else {
+          pb.put(cbits, (1u64 << cbits) - 1)
+          cbits = 0
+        }
+      }
+      pb.put(1, 0)
+      while (w.holdingOne > 1) {
+        pb.put(1, w.holdingOne & 1)
+        w.holdingOne >>= 1
+      }
+      w.holdingZero = false
+    } else {
+      pb.put(w.holdingOne, (1u64 << w.holdingOne) - 1)
+    }
+    w.holdingOne = 0
+  }
+  if (w.holdingZero) {
+    pb.put(1, 0)
+    w.holdingZero = false
+  }
+  if (w.pendCount != 0) {
+    pb.put(w.pendCount, @cast<u64>(w.pendData) & ((1u64 << w.pendCount) - 1))
+    w.pendData = 0
+    w.pendCount = 0
+  }
+}
+
+fn encodeSample(w: &mut Words, pb: &mut BitWriter<LittleEndian>, chIdx: usize, sampleIn: i32) {
+  const sign: u32 = sampleIn < 0 ? 1 : 0
+  if (w.c[0].median[0] < 2 && !w.holdingZero && w.c[1].median[0] < 2) {
+    if (w.zerosAcc != 0) {
+      if (sampleIn != 0) encodeFlush(w, pb)
+      else {
+        w.zerosAcc++
+        return
+      }
+    } else if (sampleIn != 0) {
+      pb.put(1, 0)
+    } else {
+      w.c[0].median = {}
+      w.c[1].median = {}
+      w.zerosAcc = 1
+      return
+    }
+  }
+  const sample: u32 = @cast<u32>(sampleIn < 0 ? ~sampleIn : sampleIn)
+  var onesCount: u32 = 0
+  var low: u32 = 0
+  var high: u32 = 0
+  const m0: u32 = @cast<u32>(getMed(&w.c[chIdx], 0))
+  if (sample < m0) {
+    onesCount = 0
+    low = 0
+    high = m0 - 1
+    decMed(&mut w.c[chIdx], 0)
+  } else {
+    low = m0
+    incMed(&mut w.c[chIdx], 0)
+    const m1: u32 = @cast<u32>(getMed(&w.c[chIdx], 1))
+    if (sample - low < m1) {
+      onesCount = 1
+      high = low + m1 - 1
+      decMed(&mut w.c[chIdx], 1)
+    } else {
+      low += m1
+      incMed(&mut w.c[chIdx], 1)
+      const m2: u32 = @cast<u32>(getMed(&w.c[chIdx], 2))
+      if (sample - low < m2) {
+        onesCount = 2
+        high = low + m2 - 1
+        decMed(&mut w.c[chIdx], 2)
+      } else {
+        onesCount = 2 + (sample - low) / m2
+        low += (onesCount - 2) * m2
+        high = low + m2 - 1
+        incMed(&mut w.c[chIdx], 2)
+      }
+    }
+  }
+  if (w.holdingZero) {
+    if (onesCount != 0) w.holdingOne++
+    encodeFlush(w, pb)
+    if (onesCount != 0) {
+      w.holdingZero = true
+      onesCount--
+    } else {
+      w.holdingZero = false
+    }
+  } else {
+    w.holdingZero = true
+  }
+  w.holdingOne = onesCount * 2
+  if (high != low) {
+    const maxcode = high - low
+    const code = sample - low
+    const bitcount = countBits(maxcode)
+    const extras = (1u32 << bitcount) - maxcode - 1
+    if (code < extras) {
+      w.pendData |= code << (w.pendCount & 31)
+      w.pendCount += bitcount - 1
+    } else {
+      w.pendData |= ((code + extras) >> 1) << (w.pendCount & 31)
+      w.pendCount += bitcount - 1
+      w.pendData |= ((code + extras) & 1) << (w.pendCount & 31)
+      w.pendCount++
+    }
+  }
+  w.pendData |= sign << (w.pendCount & 31)
+  w.pendCount++
+  if (!w.holdingZero) encodeFlush(w, pb)
+}
+
+fn open(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> {
+  var opts: EncOptions = { .jointStereo = -1, .optimizeMono = 0 }
+  try setOptions<EncOptions>(o.alloc, &mut opts, OPTIONS[..], o.options)
+  var params = o.params.share()
+  if (params.layout.channels == 0 || params.layout.channels > 255) return .Err(.InvalidArgument)
+  if (params.frameSize == 0) {
+    var bs: i64 = (params.sampleRate & 1) == 0 ? @cast<i64>(params.sampleRate / 2) : @cast<i64>(params.sampleRate)
+    const ch: i64 = params.layout.channels
+    while (bs * ch > @cast<i64>(WV_MAX_SAMPLES)) bs /= 2
+    while (bs * ch < 40000) bs *= 2
+    params.frameSize = @cast<u32>(bs)
+  } else if (params.frameSize < 128 || params.frameSize > @cast<u32>(WV_MAX_SAMPLES)) {
+    return .Err(.InvalidArgument)
+  }
+  var decorrFilter: usize = 0
+  var numPasses: usize = 0
+  var numBranches: usize = 0
+  var extraFlags: u32 = 0
+  if let .Some(cl) = o.settings.compression {
+    if (cl >= 3) {
+      decorrFilter = 3
+      numPasses = 9
+      if (cl >= 8) {
+        numBranches = 4
+        extraFlags = EXTRA_TRY_DELTAS | EXTRA_ADJUST_DELTAS | EXTRA_SORT_FIRST | EXTRA_SORT_LAST | EXTRA_BRANCHES
+      } else if (cl >= 7) {
+        numBranches = 3
+        extraFlags = EXTRA_TRY_DELTAS | EXTRA_ADJUST_DELTAS | EXTRA_SORT_FIRST | EXTRA_BRANCHES
+      } else if (cl >= 6) {
+        numBranches = 2
+        extraFlags = EXTRA_TRY_DELTAS | EXTRA_ADJUST_DELTAS | EXTRA_SORT_FIRST | EXTRA_BRANCHES
+      } else if (cl >= 5) {
+        numBranches = 1
+        extraFlags = EXTRA_TRY_DELTAS | EXTRA_ADJUST_DELTAS | EXTRA_SORT_FIRST | EXTRA_BRANCHES
+      } else if (cl >= 4) {
+        numBranches = 1
+        extraFlags = EXTRA_TRY_DELTAS | EXTRA_ADJUST_DELTAS | EXTRA_BRANCHES
+      }
+    } else if (cl == 2) {
+      decorrFilter = 2
+      numPasses = 4
+    } else if (cl == 1) {
+      decorrFilter = 1
+      numPasses = 2
+    } else {
+      decorrFilter = 0
+      numPasses = 0
+    }
+  }
+  const ar = o.alloc.asAllocRef()
+  return AnyEncoder.new<WavpackEncoder>(o.alloc, {
+    .params = params, .unit = o.settings.timeUnit, .blockSamples = 0, .sampleIndex = 0, .chOffset = 0,
+    .pool = Vec<i32>.new(ar), .poolStride = 0,
+    .extraFlags = extraFlags, .optimizeMono = opts.optimizeMono != 0, .decorrFilter = decorrFilter,
+    .joint = opts.jointStereo, .numBranches = numBranches, .flags = 0, .crcX = 0, .w = {},
+    .int32SentBits = 0, .int32Zeros = 0, .int32Ones = 0, .int32Dups = 0,
+    .floatFlags = 0, .floatShift = 0, .floatMaxExp = 0, .maxExp = 0,
+    .shiftedOnes = 0, .shiftedZeros = 0, .shiftedBoth = 0, .falseZeros = 0, .negZeros = 0, .ordata = 0,
+    .numTerms = 0, .shift = 0, .jointStereo = 0, .falseStereo = false,
+    .numDecorrs = DECORR_FILTER_SIZES[decorrFilter], .numPasses = numPasses, .bestDecorr = 0, .maskDecorr = 0,
+    .decorrPasses = {}, .deltaDecay = 2.0f32,
+  })
+}
+
+impl WavpackEncoder {
+  fn ensurePool(self: &mut Self, nb: usize) -> Result<void, Error> {
+    if (nb > self.poolStride) {
+      self.poolStride = nb
+      const need = POOL_SLOTS * nb
+      if (self.pool.len() < need) _ = try (self.pool.pushRepeated(0, need - self.pool.len()) |> Result.mapErr(noMemory))
+    }
+    return .Ok()
+  }
+  fn off(self: &Self, slot: usize) -> usize { return slot * self.poolStride }
+  fn copyOff(self: &mut Self, d: usize, src: usize, n: usize) { copyPool(self.pool.asMutSlice(), d, src, n) }
+  fn processFloat(self: &mut Self, sampleIn: i32) -> i32 {
+    const f: u32 = @cast<u32>(sampleIn)
+    const exp = getExp(f)
+    const mant = getMant(f)
+    const sign = getSign(f)
+    var shiftCount: i32 = 0
+    var value: i32 = 0
+    if (exp == 255) {
+      self.floatFlags |= FLOAT_EXCEPTIONS
+      value = 0x1000000
+      shiftCount = 0
+    } else if (exp != 0) {
+      shiftCount = @cast<i32>(self.maxExp) - @cast<i32>(exp)
+      value = @cast<i32>(0x800000u32 + mant)
+    } else {
+      shiftCount = self.maxExp != 0 ? @cast<i32>(self.maxExp) - 1 : 0
+      value = @cast<i32>(mant)
+    }
+    if (shiftCount >= 0 && shiftCount < 25) value >>= @cast<u32>(shiftCount)
+    else value = 0
+    if (value == 0) {
+      if (exp != 0 || mant != 0) self.falseZeros++
+      else if (sign != 0) self.negZeros++
+    } else if (shiftCount > 0 && shiftCount < 31) {
+      const mask: u32 = (1u32 << @cast<u32>(shiftCount)) - 1
+      if ((mant & mask) == 0) self.shiftedZeros++
+      else if ((mant & mask) == mask) self.shiftedOnes++
+      else self.shiftedBoth++
+    }
+    self.ordata |= value
+    return sign != 0 ? -value : value
+  }
+
+  fn scanFloat(self: &mut Self, nb: usize) -> bool {
+    var crc: u32 = 0xffffffffu32
+    self.shiftedOnes = 0
+    self.shiftedZeros = 0
+    self.shiftedBoth = 0
+    self.ordata = 0
+    self.floatShift = 0
+    self.floatFlags = 0
+    self.falseZeros = 0
+    self.negZeros = 0
+    self.maxExp = 0
+    const isMono = (self.flags & WV_MONO_DATA) != 0
+    for (var i: usize = 0; i < nb; i++) {
+      const fl: u32 = @cast<u32>(self.pool.asSlice()[0..][i])
+      crc = crc * 27 + getMant(fl) * 9 + getExp(fl) * 3 + getSign(fl)
+      const el = getExp(fl)
+      if (el > self.maxExp && el < 255) self.maxExp = @cast<u8>(el)
+      if (!isMono) {
+        const fr: u32 = @cast<u32>(self.pool.asSlice()[self.poolStride..][i])
+        crc = crc * 27 + getMant(fr) * 9 + getExp(fr) * 3 + getSign(fr)
+        const er = getExp(fr)
+        if (er > self.maxExp && er < 255) self.maxExp = @cast<u8>(er)
+      }
+    }
+    self.crcX = crc
+    for (var i: usize = 0; i < nb; i++) {
+      const vl = self.processFloat(self.pool.asSlice()[0..][i])
+      self.pool.asMutSlice()[i] = vl
+      if (!isMono) {
+        const vr = self.processFloat(self.pool.asSlice()[self.poolStride..][i])
+        const _s1 = self.poolStride
+        self.pool.asMutSlice()[_s1 + i] = vr
+      }
+    }
+    self.floatMaxExp = self.maxExp
+    if (self.shiftedBoth != 0) self.floatFlags |= FLOAT_SHIFT_SENT
+    else if (self.shiftedOnes != 0 && self.shiftedZeros == 0) self.floatFlags |= FLOAT_SHIFT_ONES
+    else if (self.shiftedOnes != 0 && self.shiftedZeros != 0) self.floatFlags |= FLOAT_SHIFT_SAME
+    else if (self.ordata != 0 && (self.ordata & 1) == 0) {
+      while ((self.ordata & 1) == 0) {
+        self.floatShift++
+        self.ordata = @cast<i32>(@cast<u32>(self.ordata) >> 1)
+      }
+      if (isMono) shiftPool(self.pool.asMutSlice(), 0, nb, self.floatShift)
+      else {
+        shiftPool(self.pool.asMutSlice(), 0, nb, self.floatShift)
+        shiftPool(self.pool.asMutSlice(), self.poolStride, nb, self.floatShift)
+      }
+    }
+    self.flags &= ~MAG_MASK
+    var od: u32 = @cast<u32>(self.ordata)
+    while (od != 0) {
+      self.flags += 1u32 << MAG_LSB
+      od >>= 1
+    }
+    if (self.falseZeros != 0 || self.negZeros != 0) self.floatFlags |= FLOAT_ZEROS_SENT
+    if (self.negZeros != 0) self.floatFlags |= FLOAT_NEG_ZEROS
+    return (self.floatFlags & (FLOAT_EXCEPTIONS | FLOAT_ZEROS_SENT | FLOAT_SHIFT_SENT | FLOAT_SHIFT_SAME)) != 0
+  }
+
+  fn scanInt23(self: &mut Self, nb: usize) {
+    var magdata: u32 = 0
+    var ordata: u32 = 0
+    var xordata: u32 = 0
+    var anddata: u32 = 0xffffffffu32
+    self.int32SentBits = 0
+    self.int32Zeros = 0
+    self.int32Ones = 0
+    self.int32Dups = 0
+    const isMono = (self.flags & WV_MONO_DATA) != 0
+    for (var i: usize = 0; i < nb; i++) {
+      const l = self.pool.asSlice()[0..][i]
+      const lu: u32 = @cast<u32>(l)
+      magdata |= l < 0 ? ~lu : lu
+      xordata |= lu ^ (0u32 - (lu & 1))
+      if (isMono) {
+        anddata &= lu
+        ordata |= lu
+      } else {
+        const r = self.pool.asSlice()[self.poolStride..][i]
+        const ru: u32 = @cast<u32>(r)
+        magdata |= r < 0 ? ~ru : ru
+        xordata |= ru ^ (0u32 - (ru & 1))
+        anddata &= lu & ru
+        ordata |= lu | ru
+      }
+      if ((ordata & 1) != 0 && (anddata & 1) == 0 && (xordata & 2) != 0) return
+    }
+    self.flags &= ~MAG_MASK
+    while (magdata != 0) {
+      self.flags += 1u32 << MAG_LSB
+      magdata >>= 1
+    }
+    if ((self.flags & MAG_MASK) == 0) return
+    var totalShift: u32 = 0
+    if ((ordata & 1) == 0) {
+      while ((ordata & 1) == 0) {
+        self.flags -= 1u32 << MAG_LSB
+        self.int32Zeros++
+        totalShift++
+        ordata >>= 1
+      }
+    } else if ((anddata & 1) != 0) {
+      while ((anddata & 1) != 0) {
+        self.flags -= 1u32 << MAG_LSB
+        self.int32Ones++
+        totalShift++
+        anddata >>= 1
+      }
+    } else if ((xordata & 2) == 0) {
+      while ((xordata & 2) == 0) {
+        self.flags -= 1u32 << MAG_LSB
+        self.int32Dups++
+        totalShift++
+        xordata >>= 1
+      }
+    }
+    if (totalShift != 0) {
+      self.flags |= WV_INT32_DATA
+      shiftPool(self.pool.asMutSlice(), 0, nb, totalShift)
+      if (!isMono) shiftPool(self.pool.asMutSlice(), self.poolStride, nb, totalShift)
+    }
+  }
+
+  fn scanInt32(self: &mut Self, nb: usize) -> bool {
+    var magdata: u32 = 0
+    var ordata: u32 = 0
+    var xordata: u32 = 0
+    var anddata: u32 = 0xffffffffu32
+    var crc: u32 = 0xffffffffu32
+    self.int32SentBits = 0
+    self.int32Zeros = 0
+    self.int32Ones = 0
+    self.int32Dups = 0
+    const isMono = (self.flags & WV_MONO_DATA) != 0
+    for (var i: usize = 0; i < nb; i++) {
+      const l = self.pool.asSlice()[0..][i]
+      const lu: u32 = @cast<u32>(l)
+      crc = crc * 9 + (lu & 0xffffu32) * 3 + ((lu >> 16) & 0xffffu32)
+      magdata |= l < 0 ? ~lu : lu
+      xordata |= lu ^ (0u32 - (lu & 1))
+      if (isMono) {
+        anddata &= lu
+        ordata |= lu
+      } else {
+        const r = self.pool.asSlice()[self.poolStride..][i]
+        const ru: u32 = @cast<u32>(r)
+        crc = crc * 9 + (ru & 0xffffu32) * 3 + ((ru >> 16) & 0xffffu32)
+        magdata |= r < 0 ? ~ru : ru
+        xordata |= ru ^ (0u32 - (ru & 1))
+        anddata &= lu & ru
+        ordata |= lu | ru
+      }
+    }
+    self.crcX = crc
+    self.flags &= ~MAG_MASK
+    while (magdata != 0) {
+      self.flags += 1u32 << MAG_LSB
+      magdata >>= 1
+    }
+    if (((self.flags & MAG_MASK) >> MAG_LSB) == 0) {
+      self.flags &= ~WV_INT32_DATA
+      return false
+    }
+    var totalShift: u32 = 0
+    if ((ordata & 1) == 0) {
+      while ((ordata & 1) == 0) {
+        self.flags -= 1u32 << MAG_LSB
+        self.int32Zeros++
+        totalShift++
+        ordata >>= 1
+      }
+    } else if ((anddata & 1) != 0) {
+      while ((anddata & 1) != 0) {
+        self.flags -= 1u32 << MAG_LSB
+        self.int32Ones++
+        totalShift++
+        anddata >>= 1
+      }
+    } else if ((xordata & 2) == 0) {
+      while ((xordata & 2) == 0) {
+        self.flags -= 1u32 << MAG_LSB
+        self.int32Dups++
+        totalShift++
+        xordata >>= 1
+      }
+    }
+    const mag = (self.flags & MAG_MASK) >> MAG_LSB
+    if (mag > 23) {
+      self.int32SentBits = @cast<u8>(mag - 23)
+      totalShift += self.int32SentBits
+      self.flags &= ~MAG_MASK
+      self.flags += 23u32 << MAG_LSB
+    }
+    if (totalShift != 0) {
+      self.flags |= WV_INT32_DATA
+      shiftPool(self.pool.asMutSlice(), 0, nb, totalShift)
+      if (!isMono) shiftPool(self.pool.asMutSlice(), self.poolStride, nb, totalShift)
+    }
+    return self.int32SentBits != 0
+  }
+
+  fn decorrMonoBuf(self: &mut Self, depth: usize, info: &mut ExtraInfo) {
+    const dppi = info.dps[depth]
+    const delta = dppi.delta
+    const preDelta = delta == 7 ? 7 : (delta < 2 ? 3 : delta + 1)
+    var dp: Decorr = {}
+    dp.value = dppi.value
+    dp.delta = preDelta
+    const nb = self.blockSamples
+    const preNb = nb < 2048 ? nb : 2048
+    const st = self.poolStride
+    decorrMono(self.pool.asMutSlice(), (SLOT_SP + depth * 2) * st, (SLOT_SP + (depth + 1) * 2) * st, preNb, &mut dp, -1)
+    dp.delta = delta
+    if (depth == 0) reverseMonoDecorr(&mut dp)
+    else dp.samplesA = {}
+    info.dps[depth].samplesA = dp.samplesA
+    info.dps[depth].weightA = dp.weightA
+    if (delta == 0) {
+      dp.delta = 1
+      decorrMono(self.pool.asMutSlice(), (SLOT_SP + depth * 2) * st, (SLOT_SP + (depth + 1) * 2) * st, nb, &mut dp, 1)
+      dp.delta = 0
+      dp.samplesA = info.dps[depth].samplesA
+      dp.weightA = dp.sumA / @cast<i32>(nb)
+      info.dps[depth].weightA = dp.weightA
+    }
+    decorrMono(self.pool.asMutSlice(), (SLOT_SP + depth * 2) * st, (SLOT_SP + (depth + 1) * 2) * st, nb, &mut dp, 1)
+  }
+
+  fn recurseMono(self: &mut Self, info: &mut ExtraInfo, depth: usize, delta: i32, inputBits: u32) {
+    var branches: i32 = @cast<i32>(self.numBranches) - @cast<i32>(depth)
+    if (branches < 1 || depth + 1 == info.nterms) branches = 1
+    var termBits: [22]u32 = {}
+    const nb = self.blockSamples
+    for (var term: i32 = 1; term <= 18; term++) {
+      if (term == 17 && branches == 1 && depth + 1 < info.nterms) continue
+      if (term > 8 && term < 17) continue
+      if (self.extraFlags == 0 && term > 4 && term < 17) continue
+      info.dps[depth].value = term
+      info.dps[depth].delta = delta
+      self.decorrMonoBuf(depth, info)
+      const bits = log2Mono(self.pool.asSlice()[(SLOT_SP + (depth + 1) * 2 + 0) * self.poolStride..], nb, info.logLimit)
+      if (bits < info.bestBits) {
+        info.bestBits = bits
+        self.decorrPasses = {}
+        for (var k: usize = 0; k <= depth; k++) self.decorrPasses[k] = info.dps[k]
+        self.copyOff((SLOT_SP + (info.nterms + 1) * 2 + 0) * self.poolStride, (SLOT_SP + (depth + 1) * 2 + 0) * self.poolStride, nb)
+      }
+      termBits[@cast<usize>(term + 3)] = bits
+    }
+    while (depth + 1 < info.nterms && branches > 0) {
+      branches--
+      var localBest = inputBits
+      var bestTerm: i32 = 0
+      for (var i: usize = 0; i < 22; i++) {
+        if (termBits[i] != 0 && termBits[i] < localBest) {
+          localBest = termBits[i]
+          bestTerm = @cast<i32>(i) - 3
+        }
+      }
+      if (bestTerm == 0) break
+      termBits[@cast<usize>(bestTerm + 3)] = 0
+      info.dps[depth].value = bestTerm
+      info.dps[depth].delta = delta
+      self.decorrMonoBuf(depth, info)
+      self.recurseMono(info, depth + 1, delta, localBest)
+    }
+  }
+
+  fn sortMono(self: &mut Self, info: &mut ExtraInfo) {
+    const nb = self.blockSamples
+    var reversed = true
+    while (reversed) {
+      info.dps = self.decorrPasses
+      reversed = false
+      for (var ri: usize = 0; ri < info.nterms && self.decorrPasses[ri].value != 0; ri++) {
+        if (ri + 1 >= info.nterms || self.decorrPasses[ri + 1].value == 0) break
+        if (self.decorrPasses[ri].value == self.decorrPasses[ri + 1].value) {
+          self.decorrMonoBuf(ri, info)
+          continue
+        }
+        info.dps[ri] = self.decorrPasses[ri + 1]
+        info.dps[ri + 1] = self.decorrPasses[ri]
+        var i = ri
+        while (i < info.nterms && self.decorrPasses[i].value != 0) {
+          self.decorrMonoBuf(i, info)
+          i++
+        }
+        const bits = log2Mono(self.pool.asSlice()[(SLOT_SP + (i) * 2 + 0) * self.poolStride..], nb, info.logLimit)
+        if (bits < info.bestBits) {
+          reversed = true
+          info.bestBits = bits
+          self.decorrPasses = {}
+          for (var k: usize = 0; k < i; k++) self.decorrPasses[k] = info.dps[k]
+          self.copyOff((SLOT_SP + (info.nterms + 1) * 2 + 0) * self.poolStride, (SLOT_SP + (i) * 2 + 0) * self.poolStride, nb)
+        } else {
+          info.dps[ri] = self.decorrPasses[ri]
+          info.dps[ri + 1] = self.decorrPasses[ri + 1]
+          self.decorrMonoBuf(ri, info)
+        }
+      }
+    }
+  }
+
+  fn deltaMono(self: &mut Self, info: &mut ExtraInfo) {
+    if (self.decorrPasses[0].value == 0) return
+    const nb = self.blockSamples
+    const delta = self.decorrPasses[0].delta
+    var lower = false
+    var d = delta - 1
+    while (d >= 0) {
+      var i: usize = 0
+      while (i < info.nterms && self.decorrPasses[i].value != 0) {
+        info.dps[i].value = self.decorrPasses[i].value
+        info.dps[i].delta = d
+        self.decorrMonoBuf(i, info)
+        i++
+      }
+      const bits = log2Mono(self.pool.asSlice()[(SLOT_SP + (i) * 2 + 0) * self.poolStride..], nb, info.logLimit)
+      if (bits >= info.bestBits) break
+      lower = true
+      info.bestBits = bits
+      self.decorrPasses = {}
+      for (var k: usize = 0; k < i; k++) self.decorrPasses[k] = info.dps[k]
+      self.copyOff((SLOT_SP + (info.nterms + 1) * 2 + 0) * self.poolStride, (SLOT_SP + (i) * 2 + 0) * self.poolStride, nb)
+      d--
+    }
+    d = delta + 1
+    while (!lower && d <= 7) {
+      var i: usize = 0
+      while (i < info.nterms && self.decorrPasses[i].value != 0) {
+        info.dps[i].value = self.decorrPasses[i].value
+        info.dps[i].delta = d
+        self.decorrMonoBuf(i, info)
+        i++
+      }
+      const bits = log2Mono(self.pool.asSlice()[(SLOT_SP + (i) * 2 + 0) * self.poolStride..], nb, info.logLimit)
+      if (bits >= info.bestBits) break
+      info.bestBits = bits
+      self.decorrPasses = {}
+      for (var k: usize = 0; k < i; k++) self.decorrPasses[k] = info.dps[k]
+      self.copyOff((SLOT_SP + (info.nterms + 1) * 2 + 0) * self.poolStride, (SLOT_SP + (i) * 2 + 0) * self.poolStride, nb)
+      d++
+    }
+  }
+
+  fn analyzeMono(self: &mut Self, doSamples: bool) -> Result<void, Error> {
+    const nb = self.blockSamples
+    var logLim: u32 = (((self.flags & MAG_MASK) >> MAG_LSB) + 4) * 256
+    if (logLim > 6912) logLim = 6912
+    var info: ExtraInfo = {
+      .dps = self.decorrPasses, .nterms = self.numTerms, .logLimit = logLim, .gt16bit = false, .bestBits = 0
+    }
+    try self.ensurePool(nb)
+    self.copyOff((SLOT_SP + (0) * 2 + 0) * self.poolStride, (SLOT_S)*self.poolStride, nb)
+    var i: usize = 0
+    while (i < info.nterms && info.dps[i].value != 0) {
+      const st = self.poolStride
+      decorrMono(self.pool.asMutSlice(), (SLOT_SP + i * 2) * st, (SLOT_SP + (i + 1) * 2) * st, nb, &mut info.dps[i], 1)
+      i++
+    }
+    info.bestBits = log2Mono(self.pool.asSlice()[(SLOT_SP + (info.nterms) * 2 + 0) * self.poolStride..], nb, 0)
+    self.copyOff((SLOT_SP + (info.nterms + 1) * 2 + 0) * self.poolStride, (SLOT_SP + (i) * 2 + 0) * self.poolStride, nb)
+    if ((self.extraFlags & EXTRA_BRANCHES) != 0) {
+      const startDelta: i32 = @cast<i32>(@cast<f64>(self.deltaDecay) + 0.5)
+      const inBits = log2Mono(self.pool.asSlice()[(SLOT_SP + (0) * 2 + 0) * self.poolStride..], nb, 0)
+      self.recurseMono(&mut info, 0, startDelta, inBits)
+    }
+    if ((self.extraFlags & EXTRA_SORT_FIRST) != 0) self.sortMono(&mut info)
+    if ((self.extraFlags & EXTRA_TRY_DELTAS) != 0) {
+      self.deltaMono(&mut info)
+      if ((self.extraFlags & EXTRA_ADJUST_DELTAS) != 0 && self.decorrPasses[0].value != 0) {
+        self.deltaDecay = @cast<f32>((@cast<f64>(self.deltaDecay) * 2.0 + @cast<f64>(self.decorrPasses[0].delta)) / 3.0)
+      } else {
+        self.deltaDecay = 2.0f32
+      }
+    }
+    if ((self.extraFlags & EXTRA_SORT_LAST) != 0) self.sortMono(&mut info)
+    if (doSamples) self.copyOff((SLOT_S)*self.poolStride, (SLOT_SP + (info.nterms + 1) * 2 + 0) * self.poolStride, nb)
+    var n: usize = 0
+    while (n < info.nterms && self.decorrPasses[n].value != 0) n++
+    self.numTerms = n
+    return .Ok()
+  }
+
+  fn wvMono(self: &mut Self, noHistory: bool, doSamples: bool) -> Result<void, Error> {
+    const nb = self.blockSamples
+    var anyNz = false
+    for (var i: usize = 0; i < nb; i++) {
+      if (self.pool.asSlice()[0..][i] != 0) {
+        anyNz = true
+        break
+      }
+    }
+    if (!anyNz) {
+      self.decorrPasses = {}
+      self.w = {}
+      self.numTerms = 0
+      return .Ok()
+    }
+    var logLim: u32 = (((self.flags & MAG_MASK) >> MAG_LSB) + 4) * 256
+    if (logLim > 6912) logLim = 6912
+    try self.ensurePool(nb)
+    if (noHistory || self.numPasses >= 7) {
+      self.bestDecorr = 0
+      self.maskDecorr = 0
+    }
+    var bestSize: u32 = 0xFFFFFFFFu32
+    var pi: usize = 0
+    while (pi < self.numPasses) {
+      var c: usize = 0
+      if (pi == 0) {
+        c = self.bestDecorr
+      } else {
+        c = self.maskDecorr == 0 ? 0 : ((self.bestDecorr & (self.maskDecorr - 1)) | self.maskDecorr)
+        if (c == self.bestDecorr) {
+          self.maskDecorr = self.maskDecorr != 0 ? ((self.maskDecorr << 1) & (self.numDecorrs - 1)) : 1
+          continue
+        }
+      }
+      const wpds = specAt(self.decorrFilter, c)
+      var nterms = DECORR_FILTER_NTERMS[self.decorrFilter]
+      var savePasses: [MAX_TERMS]Decorr = {}
+      var j: usize = 0
+      var size: u32 = 0xFFFFFFFFu32
+      while (true) {
+        self.copyOff((SLOT_TEMP + (0) * 2 + 0) * self.poolStride, (SLOT_S)*self.poolStride, nb)
+        savePasses = {}
+        j = 0
+        while (j < nterms) {
+          var td: Decorr = {}
+          td.delta = wpds.delta
+          td.value = wpds.terms[j]
+          if (td.value < 0) td.value = 1
+          const preNb = nb < 2048 ? nb : 2048
+          decorrMono(self.pool.asMutSlice(), (SLOT_TEMP + (j & 1) * 2) * self.poolStride, (SLOT_TEMP + ((j ^ 1) & 1) * 2) * self.poolStride, preNb, &mut td, -1)
+          if (j != 0) td.samplesA = {}
+          else reverseMonoDecorr(&mut td)
+          savePasses[j] = td
+          decorrMono(self.pool.asMutSlice(), (SLOT_TEMP + (j & 1) * 2) * self.poolStride, (SLOT_TEMP + ((j ^ 1) & 1) * 2) * self.poolStride, nb, &mut td, 1)
+          j++
+        }
+        size = log2Mono(self.pool.asSlice()[(SLOT_TEMP + (j & 1) * 2 + 0) * self.poolStride..], nb, logLim)
+        if (size != 0xFFFFFFFFu32 || nterms == 0) break
+        nterms >>= 1
+      }
+      if (size < bestSize) {
+        self.copyOff((SLOT_BEST + 0) * self.poolStride, (SLOT_TEMP + (j & 1) * 2 + 0) * self.poolStride, nb)
+        self.decorrPasses = savePasses
+        self.numTerms = nterms
+        self.bestDecorr = c
+        bestSize = size
+      }
+      if (pi != 0) self.maskDecorr = self.maskDecorr != 0 ? ((self.maskDecorr << 1) & (self.numDecorrs - 1)) : 1
+      pi++
+    }
+    if (self.extraFlags != 0) try self.analyzeMono(doSamples)
+    else if (doSamples) self.copyOff((SLOT_S)*self.poolStride, (SLOT_BEST + 0) * self.poolStride, nb)
+    if (noHistory || self.extraFlags != 0) {
+      self.w = {}
+      scanWord(&mut self.w.c[0], self.pool.asSlice()[(SLOT_BEST + 0) * self.poolStride..], nb, -1)
+    }
+    return .Ok()
+  }
+
+  fn decorrStereoBuf(self: &mut Self, depth: usize, info: &mut ExtraInfo) {
+    const dppi = info.dps[depth]
+    const delta = dppi.delta
+    const preDelta = delta == 7 ? 7 : (delta < 2 ? 3 : delta + 1)
+    var dp: Decorr = {}
+    dp.value = dppi.value
+    dp.delta = preDelta
+    const nb = self.blockSamples
+    const preNb = nb < 2048 ? nb : 2048
+    const st = self.poolStride
+    const iL = (SLOT_SP + depth * 2) * st
+    const iR = iL + st
+    const oL = (SLOT_SP + (depth + 1) * 2) * st
+    const oR = oL + st
+    decorrStereo(self.pool.asMutSlice(), iL, iR, oL, oR, preNb, &mut dp, -1)
+    dp.delta = delta
+    if (depth == 0) reverseDecorr(&mut dp)
+    else {
+      dp.samplesA = {}
+      dp.samplesB = {}
+    }
+    info.dps[depth].samplesA = dp.samplesA
+    info.dps[depth].samplesB = dp.samplesB
+    info.dps[depth].weightA = dp.weightA
+    info.dps[depth].weightB = dp.weightB
+    if (delta == 0) {
+      dp.delta = 1
+      decorrStereo(self.pool.asMutSlice(), iL, iR, oL, oR, nb, &mut dp, 1)
+      dp.delta = 0
+      dp.samplesA = info.dps[depth].samplesA
+      dp.samplesB = info.dps[depth].samplesB
+      dp.weightA = dp.sumA / @cast<i32>(nb)
+      dp.weightB = dp.sumB / @cast<i32>(nb)
+      info.dps[depth].weightA = dp.weightA
+      info.dps[depth].weightB = dp.weightB
+    }
+    if (info.gt16bit) {
+      decorrStereo(self.pool.asMutSlice(), iL, iR, oL, oR, nb, &mut dp, 1)
+    } else {
+      decorrStereoQuick(self.pool.asMutSlice(), iL, iR, oL, oR, nb, &mut dp)
+    }
+  }
+
+  fn recurseStereo(self: &mut Self, info: &mut ExtraInfo, depth: usize, delta: i32, inputBits: u32) {
+    var branches: i32 = @cast<i32>(self.numBranches) - @cast<i32>(depth)
+    if (branches < 1 || depth + 1 == info.nterms) branches = 1
+    var termBits: [22]u32 = {}
+    const nb = self.blockSamples
+    for (var term: i32 = -3; term <= 18; term++) {
+      if (term == 0 || (term > 8 && term < 17)) continue
+      if (term == 17 && branches == 1 && depth + 1 < info.nterms) continue
+      if ((term == -1 || term == -2) && (self.flags & WV_CROSS_DECORR) == 0) continue
+      if (self.extraFlags == 0 && term > 4 && term < 17) continue
+      info.dps[depth].value = term
+      info.dps[depth].delta = delta
+      self.decorrStereoBuf(depth, info)
+      const bits = log2Stereo(self.pool.asSlice()[(SLOT_SP + (depth + 1) * 2 + 0) * self.poolStride..], self.pool.asSlice()[(SLOT_SP + (depth + 1) * 2 + 1) * self.poolStride..], nb, info.logLimit)
+      if (bits < info.bestBits) {
+        info.bestBits = bits
+        self.decorrPasses = {}
+        for (var k: usize = 0; k <= depth; k++) self.decorrPasses[k] = info.dps[k]
+        self.copyOff((SLOT_SP + (info.nterms + 1) * 2 + 0) * self.poolStride, (SLOT_SP + (depth + 1) * 2 + 0) * self.poolStride, nb)
+        self.copyOff((SLOT_SP + (info.nterms + 1) * 2 + 1) * self.poolStride, (SLOT_SP + (depth + 1) * 2 + 1) * self.poolStride, nb)
+      }
+      termBits[@cast<usize>(term + 3)] = bits
+    }
+    while (depth + 1 < info.nterms && branches > 0) {
+      branches--
+      var localBest = inputBits
+      var bestTerm: i32 = 0
+      for (var i: usize = 0; i < 22; i++) {
+        if (termBits[i] != 0 && termBits[i] < localBest) {
+          localBest = termBits[i]
+          bestTerm = @cast<i32>(i) - 3
+        }
+      }
+      if (bestTerm == 0) break
+      termBits[@cast<usize>(bestTerm + 3)] = 0
+      info.dps[depth].value = bestTerm
+      info.dps[depth].delta = delta
+      self.decorrStereoBuf(depth, info)
+      self.recurseStereo(info, depth + 1, delta, localBest)
+    }
+  }
+
+  fn sortStereo(self: &mut Self, info: &mut ExtraInfo) {
+    const nb = self.blockSamples
+    var reversed = true
+    while (reversed) {
+      info.dps = self.decorrPasses
+      reversed = false
+      for (var ri: usize = 0; ri < info.nterms && self.decorrPasses[ri].value != 0; ri++) {
+        if (ri + 1 >= info.nterms || self.decorrPasses[ri + 1].value == 0) break
+        if (self.decorrPasses[ri].value == self.decorrPasses[ri + 1].value) {
+          self.decorrStereoBuf(ri, info)
+          continue
+        }
+        info.dps[ri] = self.decorrPasses[ri + 1]
+        info.dps[ri + 1] = self.decorrPasses[ri]
+        var i = ri
+        while (i < info.nterms && self.decorrPasses[i].value != 0) {
+          self.decorrStereoBuf(i, info)
+          i++
+        }
+        const bits = log2Stereo(self.pool.asSlice()[(SLOT_SP + (i) * 2 + 0) * self.poolStride..], self.pool.asSlice()[(SLOT_SP + (i) * 2 + 1) * self.poolStride..], nb, info.logLimit)
+        if (bits < info.bestBits) {
+          reversed = true
+          info.bestBits = bits
+          self.decorrPasses = {}
+          for (var k: usize = 0; k < i; k++) self.decorrPasses[k] = info.dps[k]
+          self.copyOff((SLOT_SP + (info.nterms + 1) * 2 + 0) * self.poolStride, (SLOT_SP + (i) * 2 + 0) * self.poolStride, nb)
+          self.copyOff((SLOT_SP + (info.nterms + 1) * 2 + 1) * self.poolStride, (SLOT_SP + (i) * 2 + 1) * self.poolStride, nb)
+        } else {
+          info.dps[ri] = self.decorrPasses[ri]
+          info.dps[ri + 1] = self.decorrPasses[ri + 1]
+          self.decorrStereoBuf(ri, info)
+        }
+      }
+    }
+  }
+
+  fn deltaStereo(self: &mut Self, info: &mut ExtraInfo) {
+    if (self.decorrPasses[0].value == 0) return
+    const nb = self.blockSamples
+    const delta = self.decorrPasses[0].delta
+    var lower = false
+    var d = delta - 1
+    while (d >= 0) {
+      var i: usize = 0
+      while (i < info.nterms && self.decorrPasses[i].value != 0) {
+        info.dps[i].value = self.decorrPasses[i].value
+        info.dps[i].delta = d
+        self.decorrStereoBuf(i, info)
+        i++
+      }
+      const bits = log2Stereo(self.pool.asSlice()[(SLOT_SP + (i) * 2 + 0) * self.poolStride..], self.pool.asSlice()[(SLOT_SP + (i) * 2 + 1) * self.poolStride..], nb, info.logLimit)
+      if (bits >= info.bestBits) break
+      lower = true
+      info.bestBits = bits
+      self.decorrPasses = {}
+      for (var k: usize = 0; k < i; k++) self.decorrPasses[k] = info.dps[k]
+      self.copyOff((SLOT_SP + (info.nterms + 1) * 2 + 0) * self.poolStride, (SLOT_SP + (i) * 2 + 0) * self.poolStride, nb)
+      self.copyOff((SLOT_SP + (info.nterms + 1) * 2 + 1) * self.poolStride, (SLOT_SP + (i) * 2 + 1) * self.poolStride, nb)
+      d--
+    }
+    d = delta + 1
+    while (!lower && d <= 7) {
+      var i: usize = 0
+      while (i < info.nterms && self.decorrPasses[i].value != 0) {
+        info.dps[i].value = self.decorrPasses[i].value
+        info.dps[i].delta = d
+        self.decorrStereoBuf(i, info)
+        i++
+      }
+      const bits = log2Stereo(self.pool.asSlice()[(SLOT_SP + (i) * 2 + 0) * self.poolStride..], self.pool.asSlice()[(SLOT_SP + (i) * 2 + 1) * self.poolStride..], nb, info.logLimit)
+      if (bits >= info.bestBits) break
+      info.bestBits = bits
+      self.decorrPasses = {}
+      for (var k: usize = 0; k < i; k++) self.decorrPasses[k] = info.dps[k]
+      self.copyOff((SLOT_SP + (info.nterms + 1) * 2 + 0) * self.poolStride, (SLOT_SP + (i) * 2 + 0) * self.poolStride, nb)
+      self.copyOff((SLOT_SP + (info.nterms + 1) * 2 + 1) * self.poolStride, (SLOT_SP + (i) * 2 + 1) * self.poolStride, nb)
+      d++
+    }
+  }
+
+  fn analyzeStereo(self: &mut Self, useJs: bool, doSamples: bool) -> Result<void, Error> {
+    const nb = self.blockSamples
+    const gt16 = ((self.flags & MAG_MASK) >> MAG_LSB) >= 16
+    var logLim: u32 = (((self.flags & MAG_MASK) >> MAG_LSB) + 4) * 256
+    if (logLim > 6912) logLim = 6912
+    var info: ExtraInfo = {
+      .dps = self.decorrPasses, .nterms = self.numTerms, .logLimit = logLim, .gt16bit = gt16, .bestBits = 0
+    }
+    try self.ensurePool(nb)
+    if (useJs) {
+      self.copyOff((SLOT_SP + (0) * 2 + 0) * self.poolStride, SLOT_JS * self.poolStride, nb)
+      self.copyOff((SLOT_SP + (0) * 2 + 1) * self.poolStride, (SLOT_JS + 1) * self.poolStride, nb)
+    } else {
+      self.copyOff((SLOT_SP + (0) * 2 + 0) * self.poolStride, (SLOT_S)*self.poolStride, nb)
+      self.copyOff((SLOT_SP + (0) * 2 + 1) * self.poolStride, (SLOT_S + 1) * self.poolStride, nb)
+    }
+    var i: usize = 0
+    while (i < info.nterms && info.dps[i].value != 0) {
+      if (gt16) {
+        const st = self.poolStride
+        decorrStereo(self.pool.asMutSlice(), (SLOT_SP + i * 2) * st, (SLOT_SP + i * 2 + 1) * st, (SLOT_SP + (i + 1) * 2) * st, (SLOT_SP + (i + 1) * 2 + 1) * st, nb, &mut info.dps[i], 1)
+      } else {
+        const st = self.poolStride
+        decorrStereoQuick(self.pool.asMutSlice(), (SLOT_SP + i * 2) * st, (SLOT_SP + i * 2 + 1) * st, (SLOT_SP + (i + 1) * 2) * st, (SLOT_SP + (i + 1) * 2 + 1) * st, nb, &mut info.dps[i])
+      }
+      i++
+    }
+    info.bestBits = log2Stereo(self.pool.asSlice()[(SLOT_SP + (info.nterms) * 2 + 0) * self.poolStride..], self.pool.asSlice()[(SLOT_SP + (info.nterms) * 2 + 1) * self.poolStride..], nb, 0)
+    self.copyOff((SLOT_SP + (info.nterms + 1) * 2 + 0) * self.poolStride, (SLOT_SP + (i) * 2 + 0) * self.poolStride, nb)
+    self.copyOff((SLOT_SP + (info.nterms + 1) * 2 + 1) * self.poolStride, (SLOT_SP + (i) * 2 + 1) * self.poolStride, nb)
+    if ((self.extraFlags & EXTRA_BRANCHES) != 0) {
+      const startDelta: i32 = @cast<i32>(@cast<f64>(self.deltaDecay) + 0.5)
+      const inBits = log2Stereo(self.pool.asSlice()[(SLOT_SP + (0) * 2 + 0) * self.poolStride..], self.pool.asSlice()[(SLOT_SP + (0) * 2 + 1) * self.poolStride..], nb, 0)
+      self.recurseStereo(&mut info, 0, startDelta, inBits)
+    }
+    if ((self.extraFlags & EXTRA_SORT_FIRST) != 0) self.sortStereo(&mut info)
+    if ((self.extraFlags & EXTRA_TRY_DELTAS) != 0) {
+      self.deltaStereo(&mut info)
+      if ((self.extraFlags & EXTRA_ADJUST_DELTAS) != 0 && self.decorrPasses[0].value != 0) {
+        self.deltaDecay = @cast<f32>((@cast<f64>(self.deltaDecay) * 2.0 + @cast<f64>(self.decorrPasses[0].delta)) / 3.0)
+      } else {
+        self.deltaDecay = 2.0f32
+      }
+    }
+    if ((self.extraFlags & EXTRA_SORT_LAST) != 0) self.sortStereo(&mut info)
+    if (doSamples) {
+      self.copyOff((SLOT_S)*self.poolStride, (SLOT_SP + (info.nterms + 1) * 2 + 0) * self.poolStride, nb)
+      self.copyOff((SLOT_S + 1) * self.poolStride, (SLOT_SP + (info.nterms + 1) * 2 + 1) * self.poolStride, nb)
+    }
+    var n: usize = 0
+    while (n < info.nterms && self.decorrPasses[n].value != 0) n++
+    self.numTerms = n
+    return .Ok()
+  }
+
+  fn wvStereo(self: &mut Self, noHistory: bool, doSamples: bool) -> Result<void, Error> {
+    const nb = self.blockSamples
+    var anyNz = false
+    for (var i: usize = 0; i < nb; i++) {
+      if (self.pool.asSlice()[0..][i] != 0 || self.pool.asSlice()[self.poolStride..][i] != 0) {
+        anyNz = true
+        break
+      }
+    }
+    if (!anyNz) {
+      self.flags &= ~WV_JOINT_STEREO
+      self.decorrPasses = {}
+      self.w = {}
+      self.numTerms = 0
+      return .Ok()
+    }
+    var logLim: u32 = (((self.flags & MAG_MASK) >> MAG_LSB) + 4) * 256
+    if (logLim > 6912) logLim = 6912
+    const forceJs = self.joint != -1 && self.joint != 0
+    const forceTs = self.joint != -1 && self.joint == 0
+    try self.ensurePool(nb)
+    if (noHistory || self.numPasses >= 7) {
+      self.bestDecorr = 0
+      self.maskDecorr = 0
+    }
+    var gotJs = false
+    var bestSize: u32 = 0xFFFFFFFFu32
+    var pi: usize = 0
+    while (pi < self.numPasses) {
+      var c: usize = 0
+      if (pi == 0) {
+        c = self.bestDecorr
+      } else {
+        c = self.maskDecorr == 0 ? 0 : ((self.bestDecorr & (self.maskDecorr - 1)) | self.maskDecorr)
+        if (c == self.bestDecorr) {
+          self.maskDecorr = self.maskDecorr != 0 ? ((self.maskDecorr << 1) & (self.numDecorrs - 1)) : 1
+          continue
+        }
+      }
+      const wpds = specAt(self.decorrFilter, c)
+      var nterms = DECORR_FILTER_NTERMS[self.decorrFilter]
+      var savePasses: [MAX_TERMS]Decorr = {}
+      var j: usize = 0
+      var size: u32 = 0xFFFFFFFFu32
+      while (true) {
+        if (forceJs || (wpds.jointStereo != 0 && !forceTs)) {
+          if (!gotJs) {
+            try self.ensurePool(nb)
+            try self.ensurePool(nb)
+            for (var i: usize = 0; i < nb; i++) {
+              const l = self.pool.asSlice()[0..][i]
+              const r = self.pool.asSlice()[self.poolStride..][i]
+              const d = @cast<i32>(@cast<u32>(l) - @cast<u32>(r))
+              const _j0 = SLOT_JS * self.poolStride + i
+              self.pool.asMutSlice()[_j0] = d
+              const _j1 = (SLOT_JS + 1) * self.poolStride + i
+              self.pool.asMutSlice()[_j1] = @cast<i32>(@cast<u32>(r) + @cast<u32>(d >> 1))
+            }
+            gotJs = true
+          }
+          self.copyOff((SLOT_TEMP + (0) * 2 + 0) * self.poolStride, SLOT_JS * self.poolStride, nb)
+          self.copyOff((SLOT_TEMP + (0) * 2 + 1) * self.poolStride, (SLOT_JS + 1) * self.poolStride, nb)
+        } else {
+          self.copyOff((SLOT_TEMP + (0) * 2 + 0) * self.poolStride, (SLOT_S)*self.poolStride, nb)
+          self.copyOff((SLOT_TEMP + (0) * 2 + 1) * self.poolStride, (SLOT_S + 1) * self.poolStride, nb)
+        }
+        savePasses = {}
+        j = 0
+        while (j < nterms) {
+          var td: Decorr = {}
+          td.delta = wpds.delta
+          td.value = wpds.terms[j]
+          if (td.value < 0 && (self.flags & WV_CROSS_DECORR) == 0) td.value = -3
+          const preNb = nb < 2048 ? nb : 2048
+          const st = self.poolStride
+          decorrStereo(self.pool.asMutSlice(), (SLOT_TEMP + (j & 1) * 2) * st, (SLOT_TEMP + (j & 1) * 2 + 1) * st, (SLOT_TEMP + ((j ^ 1) & 1) * 2) * st, (SLOT_TEMP + ((j ^ 1) & 1) * 2 + 1) * st, preNb, &mut td, -1)
+          if (j != 0) {
+            td.samplesA = {}
+            td.samplesB = {}
+          } else {
+            reverseDecorr(&mut td)
+          }
+          savePasses[j] = td
+          if (((self.flags & MAG_MASK) >> MAG_LSB) >= 16) {
+            decorrStereo(self.pool.asMutSlice(), (SLOT_TEMP + (j & 1) * 2) * st, (SLOT_TEMP + (j & 1) * 2 + 1) * st, (SLOT_TEMP + ((j ^ 1) & 1) * 2) * st, (SLOT_TEMP + ((j ^ 1) & 1) * 2 + 1) * st, nb, &mut td, 1)
+          } else {
+            decorrStereoQuick(self.pool.asMutSlice(), (SLOT_TEMP + (j & 1) * 2) * st, (SLOT_TEMP + (j & 1) * 2 + 1) * st, (SLOT_TEMP + ((j ^ 1) & 1) * 2) * st, (SLOT_TEMP + ((j ^ 1) & 1) * 2 + 1) * st, nb, &mut td)
+          }
+          j++
+        }
+        size = log2Stereo(self.pool.asSlice()[(SLOT_TEMP + (j & 1) * 2 + 0) * self.poolStride..], self.pool.asSlice()[(SLOT_TEMP + (j & 1) * 2 + 1) * self.poolStride..], nb, logLim)
+        if (size != 0xFFFFFFFFu32 || nterms == 0) break
+        nterms >>= 1
+      }
+      if (size < bestSize) {
+        self.copyOff((SLOT_BEST + 0) * self.poolStride, (SLOT_TEMP + (j & 1) * 2 + 0) * self.poolStride, nb)
+        self.copyOff((SLOT_BEST + 1) * self.poolStride, (SLOT_TEMP + (j & 1) * 2 + 1) * self.poolStride, nb)
+        self.decorrPasses = savePasses
+        self.numTerms = nterms
+        self.bestDecorr = c
+        bestSize = size
+      }
+      if (pi != 0) self.maskDecorr = self.maskDecorr != 0 ? ((self.maskDecorr << 1) & (self.numDecorrs - 1)) : 1
+      pi++
+    }
+    const bestJs = specAt(self.decorrFilter, self.bestDecorr).jointStereo
+    if (forceJs || (bestJs != 0 && !forceTs)) self.flags |= WV_JOINT_STEREO
+    else self.flags &= ~WV_JOINT_STEREO
+    if (self.extraFlags != 0) {
+      try self.analyzeStereo((self.flags & WV_JOINT_STEREO) != 0, doSamples)
+    } else if (doSamples) {
+      self.copyOff((SLOT_S)*self.poolStride, (SLOT_BEST + 0) * self.poolStride, nb)
+      self.copyOff((SLOT_S + 1) * self.poolStride, (SLOT_BEST + 1) * self.poolStride, nb)
+    }
+    if (self.extraFlags != 0 || noHistory || self.jointStereo != bestJs) {
+      self.jointStereo = bestJs
+      self.w = {}
+      scanWord(&mut self.w.c[0], self.pool.asSlice()[(SLOT_BEST + 0) * self.poolStride..], nb, -1)
+      scanWord(&mut self.w.c[1], self.pool.asSlice()[(SLOT_BEST + 1) * self.poolStride..], nb, -1)
+    }
+    return .Ok()
+  }
+
+  fn packFloatSample(self: &Self, pb: &mut BitWriter<LittleEndian>, raw: i32) {
+    const f: u32 = @cast<u32>(raw)
+    const exp = getExp(f)
+    const mant = getMant(f)
+    const sign = getSign(f)
+    const maxExp: i32 = self.floatMaxExp
+    var shiftCount: i32 = 0
+    var value: i32 = 0
+    if (exp == 255) {
+      if (mant != 0) {
+        pb.put(1, 1)
+        pb.put(23, mant)
+      } else {
+        pb.put(1, 0)
+      }
+      value = 0x1000000
+      shiftCount = 0
+    } else if (exp != 0) {
+      shiftCount = maxExp - @cast<i32>(exp)
+      value = @cast<i32>(0x800000u32 + mant)
+    } else {
+      shiftCount = maxExp != 0 ? maxExp - 1 : 0
+      value = @cast<i32>(mant)
+    }
+    if (shiftCount >= 0 && shiftCount < 25) value >>= @cast<u32>(shiftCount)
+    else value = 0
+    if (value == 0) {
+      if ((self.floatFlags & FLOAT_ZEROS_SENT) != 0) {
+        if (exp != 0 || mant != 0) {
+          pb.put(1, 1)
+          pb.put(23, mant)
+          if (maxExp >= 25) pb.put(8, exp)
+          pb.put(1, sign)
+        } else {
+          pb.put(1, 0)
+          if ((self.floatFlags & FLOAT_NEG_ZEROS) != 0) pb.put(1, sign)
+        }
+      }
+    } else if (shiftCount > 0 && shiftCount < 32) {
+      if ((self.floatFlags & FLOAT_SHIFT_SENT) != 0) pb.putSigned(@cast<u32>(shiftCount), @cast<i64>(mant))
+      else if ((self.floatFlags & FLOAT_SHIFT_SAME) != 0) pb.put(1, mant & 1)
+    }
+  }
+
+  fn encodeBlock(self: &mut Self, out: &mut [u8]) -> Result<usize, Error> {
+    const nb = self.blockSamples
+    if ((self.flags & WV_MONO_DATA) != 0) self.w = {}
+    if ((self.flags & WV_MONO) == 0 && self.optimizeMono) {
+      var lor: i32 = 0
+      var diff: i32 = 0
+      var allSame = true
+      for (var i: usize = 0; i < nb; i++) {
+        const l = self.pool.asSlice()[0..][i]
+        const r = self.pool.asSlice()[self.poolStride..][i]
+        lor |= l | r
+        diff |= @cast<i32>(@cast<u32>(l) - @cast<u32>(r))
+        if (lor != 0 && diff != 0) {
+          allSame = false
+          break
+        }
+      }
+      if (allSame && lor != 0 && diff == 0) {
+        self.flags &= ~(WV_JOINT_STEREO | WV_CROSS_DECORR)
+        self.flags |= WV_FALSE_STEREO
+        if (!self.falseStereo) {
+          self.falseStereo = true
+          self.numTerms = 0
+          self.w = {}
+        }
+      } else if (self.falseStereo) {
+        self.falseStereo = false
+        self.numTerms = 0
+        self.w = {}
+      }
+    }
+    if ((self.flags & SHIFT_MASK) != 0) {
+      const sh: u32 = (self.flags & SHIFT_MASK) >> SHIFT_LSB
+      var mag: i32 = @cast<i32>((self.flags & MAG_MASK) >> MAG_LSB)
+      shiftPool(self.pool.asMutSlice(), 0, nb, sh)
+      if ((self.flags & WV_MONO_DATA) == 0) shiftPool(self.pool.asMutSlice(), self.poolStride, nb, sh)
+      mag -= @cast<i32>(sh)
+      if (mag < 0) self.flags &= ~MAG_MASK
+      else self.flags -= (1u32 << MAG_LSB) * sh
+    }
+    var gotExtra = false
+    if ((self.flags & WV_FLOAT_DATA) != 0 || ((self.flags & MAG_MASK) >> MAG_LSB) >= 24) {
+      try self.ensurePool(nb)
+      self.copyOff(SLOT_ORIG * self.poolStride, (SLOT_S)*self.poolStride, nb)
+      if ((self.flags & WV_MONO_DATA) == 0) {
+        try self.ensurePool(nb)
+        self.copyOff((SLOT_ORIG + 1) * self.poolStride, (SLOT_S + 1) * self.poolStride, nb)
+      }
+      gotExtra = (self.flags & WV_FLOAT_DATA) != 0 ? self.scanFloat(nb) : self.scanInt32(nb)
+      self.numTerms = 0
+    } else {
+      self.scanInt23(nb)
+      const totalSh: i32 = @cast<i32>(self.int32Zeros) + @cast<i32>(self.int32Ones) + @cast<i32>(self.int32Dups)
+      if (self.shift != totalSh) {
+        self.shift = totalSh
+        self.numTerms = 0
+      }
+    }
+    const isMono = (self.flags & WV_MONO_DATA) != 0
+    if (self.numPasses == 0 && self.numTerms == 0) {
+      self.numPasses = 1
+      if (isMono) try self.wvMono(true, false)
+      else try self.wvStereo(true, false)
+      self.numPasses = 0
+    }
+    var crc: u32 = 0xffffffffu32
+    if (isMono) {
+      for (var i: usize = 0; i < nb; i++) crc += (crc << 1) + @cast<u32>(self.pool.asSlice()[0..][i])
+      if (self.numPasses != 0) try self.wvMono(self.numTerms == 0, true)
+    } else {
+      for (var i: usize = 0; i < nb; i++) {
+        const l: u32 = @cast<u32>(self.pool.asSlice()[0..][i])
+        const r: u32 = @cast<u32>(self.pool.asSlice()[self.poolStride..][i])
+        crc += (crc << 3) + (l << 1) + l + r
+      }
+      if (self.numPasses != 0) try self.wvStereo(self.numTerms == 0, true)
+    }
+    if (self.chOffset == 0) self.flags |= WV_INITIAL_BLOCK
+    self.chOffset += (self.flags & WV_MONO) != 0 ? 1 : 2
+    if (self.chOffset == @cast<usize>(self.params.layout.channels)) self.flags |= WV_FINAL_BLOCK
+
+    var pos: usize = 0
+    out[0] = 'w'
+    out[1] = 'v'
+    out[2] = 'p'
+    out[3] = 'k'
+    writeU32Le(out, 4, 0)
+    writeU16Le(out, 8, 0x410)
+    writeU16Le(out, 10, 0)
+    writeU32Le(out, 12, 0)
+    writeU32Le(out, 16, self.sampleIndex)
+    writeU32Le(out, 20, @cast<u32>(nb))
+    writeU32Le(out, 24, self.flags)
+    writeU32Le(out, 28, crc)
+    pos = 32
+
+    if ((self.flags & WV_INITIAL_BLOCK) != 0) {
+      const mask = self.params.layout.speakers()
+      if (self.params.layout.order == .Native && mask != 4 && mask != 3) {
+        putMeta(out, &mut pos, WP_ID_CHANINFO, 5)
+        out[pos] = @cast<u8>(self.params.layout.channels)
+        writeU32Le(out, pos + 1, (mask >> 32) != 0 ? 0u32 : @cast<u32>(mask & 0xFFFFFFFFu64))
+        out[pos + 5] = 0
+        pos += 6
+      } else if (self.params.layout.order == .Unspecified) {
+        putMeta(out, &mut pos, WP_ID_CHANINFO, 5)
+        out[pos] = @cast<u8>(self.params.layout.channels)
+        writeU32Le(out, pos + 1, 0)
+        out[pos + 5] = 0
+        pos += 6
+      }
+    }
+    if ((self.flags & SRATE_MASK) == SRATE_MASK) {
+      putMeta(out, &mut pos, WP_ID_SAMPLE_RATE, 3)
+      putLe24(out, pos, self.params.sampleRate)
+      out[pos + 3] = 0
+      pos += 4
+    }
+    putMeta(out, &mut pos, WP_ID_DECTERMS, self.numTerms)
+    for (var i: usize = 0; i < self.numTerms; i++) {
+      const dp = &self.decorrPasses[i]
+      out[pos] = @cast<u8>((@cast<u32>(dp.value + 5) & 0x1fu32) | ((@cast<u32>(dp.delta) << 5) & 0xe0u32))
+      pos++
+    }
+    if ((self.numTerms & 1) != 0) {
+      out[pos] = 0
+      pos++
+    }
+    const wHdrPos = pos
+    pos += 2
+    const wStart = pos
+    var tcount: usize = 0
+    var ii: i32 = @cast<i32>(self.numTerms) - 1
+    while (ii >= 0) {
+      const idx: usize = @cast<usize>(ii)
+      const wa = storeWeight(self.decorrPasses[idx].weightA)
+      const wb = storeWeight(self.decorrPasses[idx].weightB)
+      if (wa != 0 || (!isMono && wb != 0)) {
+        tcount = idx + 1
+        break
+      }
+      ii--
+    }
+    for (var i: usize = 0; i < self.numTerms; i++) {
+      if (i < tcount) {
+        const wa = storeWeight(self.decorrPasses[i].weightA)
+        out[pos] = @cast<u8>(wa)
+        pos++
+        self.decorrPasses[i].weightA = restoreWeight(wa)
+        if (!isMono) {
+          const wb = storeWeight(self.decorrPasses[i].weightB)
+          out[pos] = @cast<u8>(wb)
+          pos++
+          self.decorrPasses[i].weightB = restoreWeight(wb)
+        }
+      } else {
+        self.decorrPasses[i].weightA = 0
+        self.decorrPasses[i].weightB = 0
+      }
+    }
+    const wLen = pos - wStart
+    out[wHdrPos] = @cast<u8>(WP_ID_DECWEIGHTS | (((wLen & 1) != 0) ? WP_IDF_ODD : 0))
+    out[wHdrPos + 1] = @cast<u8>((wLen + 1) >> 1)
+    if ((wLen & 1) != 0) {
+      out[pos] = 0
+      pos++
+    }
+    const sHdrPos = pos
+    pos += 2
+    const sStart = pos
+    for (var i: usize = 0; i < self.numTerms; i++) {
+      const dpp = &mut self.decorrPasses[i]
+      if (i == 0) {
+        if (dpp.value > @cast<i32>(MAX_TERM)) {
+          for (var k: usize = 0; k < 2; k++) {
+            const t = log2s(dpp.samplesA[k])
+            dpp.samplesA[k] = wpExp2(@cast<i16>(t))
+            writeU16Le(out, pos, @cast<u16>(@cast<i16>(t)))
+            pos += 2
+          }
+          if (!isMono) {
+            for (var k: usize = 0; k < 2; k++) {
+              const t = log2s(dpp.samplesB[k])
+              dpp.samplesB[k] = wpExp2(@cast<i16>(t))
+              writeU16Le(out, pos, @cast<u16>(@cast<i16>(t)))
+              pos += 2
+            }
+          }
+        } else if (dpp.value < 0) {
+          const ta = log2s(dpp.samplesA[0])
+          dpp.samplesA[0] = wpExp2(@cast<i16>(ta))
+          writeU16Le(out, pos, @cast<u16>(@cast<i16>(ta)))
+          pos += 2
+          const tb = log2s(dpp.samplesB[0])
+          dpp.samplesB[0] = wpExp2(@cast<i16>(tb))
+          writeU16Le(out, pos, @cast<u16>(@cast<i16>(tb)))
+          pos += 2
+        } else {
+          for (var j: usize = 0; j < @cast<usize>(dpp.value); j++) {
+            const ta = log2s(dpp.samplesA[j])
+            dpp.samplesA[j] = wpExp2(@cast<i16>(ta))
+            writeU16Le(out, pos, @cast<u16>(@cast<i16>(ta)))
+            pos += 2
+            if (!isMono) {
+              const tb = log2s(dpp.samplesB[j])
+              dpp.samplesB[j] = wpExp2(@cast<i16>(tb))
+              writeU16Le(out, pos, @cast<u16>(@cast<i16>(tb)))
+              pos += 2
+            }
+          }
+        }
+      } else {
+        dpp.samplesA = {}
+        dpp.samplesB = {}
+      }
+    }
+    out[sHdrPos] = @cast<u8>(WP_ID_DECSAMPLES)
+    out[sHdrPos + 1] = @cast<u8>((pos - sStart) >> 1)
+
+    putMeta(out, &mut pos, WP_ID_ENTROPY, 6 * (isMono ? 1 : 2))
+    const nEnt: usize = isMono ? 1 : 2
+    for (var ch: usize = 0; ch < nEnt; ch++) {
+      for (var k: usize = 0; k < 3; k++) {
+        const t = wpLog2(@cast<u32>(self.w.c[ch].median[k]))
+        writeU16Le(out, pos, @cast<u16>(@cast<i16>(t)))
+        pos += 2
+        self.w.c[ch].median[k] = wpExp2(@cast<i16>(t))
+      }
+    }
+    if ((self.flags & WV_FLOAT_DATA) != 0) {
+      putMeta(out, &mut pos, WP_ID_FLOATINFO, 4)
+      out[pos] = self.floatFlags
+      out[pos + 1] = self.floatShift
+      out[pos + 2] = self.floatMaxExp
+      out[pos + 3] = 127
+      pos += 4
+    }
+    if ((self.flags & WV_INT32_DATA) != 0) {
+      putMeta(out, &mut pos, WP_ID_INT32INFO, 4)
+      out[pos] = self.int32SentBits
+      out[pos + 1] = self.int32Zeros
+      out[pos + 2] = self.int32Ones
+      out[pos + 3] = self.int32Dups
+      pos += 4
+    }
+
+    if (isMono && self.numPasses == 0) {
+      var m: usize = 0
+      for (var i: usize = 0; i < nb; i++) {
+        var code = self.pool.asSlice()[0..][i]
+        for (var ti: usize = 0; ti < self.numTerms; ti++) {
+          const dpp = &mut self.decorrPasses[ti]
+          var sam: i32 = 0
+          if (dpp.value > @cast<i32>(MAX_TERM)) {
+            sam = (dpp.value & 1) != 0 ? (2 * dpp.samplesA[0] - dpp.samplesA[1]) : ((3 * dpp.samplesA[0] - dpp.samplesA[1]) >> 1)
+            dpp.samplesA[1] = dpp.samplesA[0]
+            dpp.samplesA[0] = code
+          } else {
+            sam = dpp.samplesA[m]
+            dpp.samplesA[(m + @cast<usize>(dpp.value)) & (MAX_TERM - 1)] = code
+          }
+          code = @cast<i32>(@cast<u32>(code) - @cast<u32>(applyWeight(dpp.weightA, sam)))
+          dpp.weightA = updateWeight(dpp.weightA, dpp.delta, sam, code)
+        }
+        m = (m + 1) & (MAX_TERM - 1)
+        self.pool.asMutSlice()[i] = code
+      }
+      if (m != 0) {
+        for (var ti: usize = 0; ti < self.numTerms; ti++) {
+          const dpp = &mut self.decorrPasses[ti]
+          if (dpp.value > 0 && dpp.value <= @cast<i32>(MAX_TERM)) {
+            const tA = dpp.samplesA
+            const tB = dpp.samplesB
+            for (var k: usize = 0; k < MAX_TERM; k++) {
+              dpp.samplesA[k] = tA[m]
+              dpp.samplesB[k] = tB[m]
+              m = (m + 1) & (MAX_TERM - 1)
+            }
+          }
+        }
+      }
+    } else if (self.numPasses == 0) {
+      if ((self.flags & WV_JOINT_STEREO) != 0) {
+        for (var i: usize = 0; i < nb; i++) {
+          const l = self.pool.asSlice()[0..][i]
+          const r = self.pool.asSlice()[self.poolStride..][i]
+          const d = @cast<i32>(@cast<u32>(l) - @cast<u32>(r))
+          const _st = self.poolStride
+          self.pool.asMutSlice()[i] = d
+          self.pool.asMutSlice()[_st + i] = @cast<i32>(@cast<u32>(r) + @cast<u32>(d >> 1))
+        }
+      }
+      const mag = (self.flags & MAG_MASK) >> MAG_LSB
+      for (var i: usize = 0; i < self.numTerms; i++) {
+        if (mag >= 16 || self.decorrPasses[i].delta != 2) {
+          decorrStereoPass2(&mut self.decorrPasses[i], self.pool.asMutSlice(), 0, self.poolStride, nb)
+        } else {
+          decorrStereoPassId2(&mut self.decorrPasses[i], self.pool.asMutSlice(), 0, self.poolStride, nb)
+        }
+      }
+    }
+
+    const dHdrPos = pos
+    out[dHdrPos] = @cast<u8>(WP_ID_DATA | WP_IDF_LONG)
+    var dataSize: usize = 0
+    {
+      var pb = BitWriter<LittleEndian>.new(out[dHdrPos + 4..])
+      for (var i: usize = 0; i < nb; i++) {
+        encodeSample(&mut self.w, &mut pb, 0, self.pool.asSlice()[0..][i])
+        if (!isMono) encodeSample(&mut self.w, &mut pb, 1, self.pool.asSlice()[self.poolStride..][i])
+      }
+      encodeFlush(&mut self.w, &mut pb)
+      pb.flush()
+      dataSize = pb.bytes()
+    }
+    putLe24(out, dHdrPos + 1, @cast<u32>((dataSize + 1) >> 1))
+    pos = dHdrPos + 4 + dataSize
+    if ((dataSize & 1) != 0) {
+      out[pos] = 0
+      pos++
+    }
+
+    if (gotExtra) {
+      const eHdrPos = pos
+      out[eHdrPos] = @cast<u8>(WP_ID_EXTRABITS | WP_IDF_LONG)
+      var exSize: usize = 0
+      {
+        var pb = BitWriter<LittleEndian>.new(out[eHdrPos + 8..])
+        if ((self.flags & WV_FLOAT_DATA) != 0) {
+          for (var i: usize = 0; i < nb; i++) {
+            self.packFloatSample(&mut pb, self.pool.asSlice()[SLOT_ORIG * self.poolStride + i])
+            if (!isMono) self.packFloatSample(&mut pb, self.pool.asSlice()[(SLOT_ORIG + 1) * self.poolStride + i])
+          }
+        } else {
+          const sentBits: u32 = self.int32SentBits
+          const preSh: u32 = @cast<u32>(self.int32Zeros) + @cast<u32>(self.int32Ones) + @cast<u32>(self.int32Dups)
+          if (sentBits != 0) {
+            for (var i: usize = 0; i < nb; i++) {
+              pb.putSigned(sentBits, @cast<i64>(self.pool.asSlice()[SLOT_ORIG * self.poolStride + i] >> preSh))
+              if (!isMono) pb.putSigned(sentBits, @cast<i64>(self.pool.asSlice()[(SLOT_ORIG + 1) * self.poolStride + i] >> preSh))
+            }
+          }
+        }
+        pb.flush()
+        exSize = pb.bytes()
+      }
+      putLe24(out, eHdrPos + 1, @cast<u32>((exSize + 5) >> 1))
+      writeU32Le(out, eHdrPos + 4, self.crcX)
+      pos = eHdrPos + 8 + exSize
+      if ((exSize & 1) != 0) {
+        out[pos] = 0
+        pos++
+      }
+    }
+    writeU32Le(out, 4, @cast<u32>(pos - 8))
+    return .Ok(pos)
+  }
+
+  fn fillBuf(self: &mut Self, slot: usize, from: &AudioFrame, ch: usize, nb: usize) {
+    const _fo = slot * self.poolStride
+    const dst = self.pool.asMutSlice()[_fo..]
+    if (self.params.sampleFormat == .U8p) {
+      if let .Some(p) = from.samplePlanes<u8>() {
+        const row = p.row(ch)
+        for (var i: usize = 0; i < nb; i++) dst[i] = @cast<i32>(row[i]) - 0x80
+      }
+    } else if (self.params.sampleFormat == .S16p) {
+      if let .Some(p) = from.samplePlanes<i16>() {
+        const row = p.row(ch)
+        for (var i: usize = 0; i < nb; i++) dst[i] = row[i]
+      }
+    } else if (self.params.sampleFormat == .S32p) {
+      if let .Some(p) = from.samplePlanes<i32>() {
+        const row = p.row(ch)
+        const sh: u32 = self.params.bitsPerRawSample <= 24 ? 8 : 0
+        for (var i: usize = 0; i < nb; i++) dst[i] = row[i] >> sh
+      }
+    } else if let .Some(p) = from.samplePlanes<f32>() {
+      const row = p.row(ch)
+      for (var i: usize = 0; i < nb; i++) dst[i] = @cast<i32>(f32ToBits(row[i]))
+    }
+  }
+}
+
+impl Encoder for WavpackEncoder {
+  fn params(self: &Self) -> &CodecParams { return &self.params }
+  fn encode(self: &mut Self, env: &Env, f: &Frame, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const from: &AudioFrame = match f {
+      .Audio(s) => s,
+      .Video(_) | .Subtitle(_) => { return .Err(.InvalidArgument) },
+    }
+    const nb: usize = from.samples
+    const nbCh: usize = self.params.layout.channels
+    self.blockSamples = nb
+    try self.ensurePool(nb)
+    var p = try Packet.new(env.alloc, nb * nbCh * 8 + 200 * nbCh)
+    var pos: usize = 0
+    if let .Some(buf) = p.data.bytesMut() {
+      self.chOffset = 0
+      while (self.chOffset < nbCh) {
+        var srIdx: u32 = 0
+        while (srIdx < 15 && WV_RATES[@cast<usize>(srIdx)] != self.params.sampleRate) srIdx++
+        self.flags = srIdx << SRATE_LSB
+        if (self.params.sampleFormat == .S16p) self.flags |= 1
+        else if (self.params.sampleFormat == .S32p) self.flags |= self.params.bitsPerRawSample <= 24 ? 2u32 : 3u32
+        else if (self.params.sampleFormat == .Fltp) self.flags |= 3 | WV_FLOAT_DATA
+        self.fillBuf(0, from, self.chOffset, nb)
+        if (nbCh - self.chOffset == 1) {
+          self.flags |= WV_MONO
+        } else {
+          self.flags |= WV_CROSS_DECORR
+          self.fillBuf(1, from, self.chOffset + 1, nb)
+        }
+        self.flags += (1u32 << MAG_LSB) * ((self.flags & 3) * 8 + 7)
+        const n = try self.encodeBlock(buf[pos..])
+        pos += n
+      }
+    }
+    self.sampleIndex += @cast<u32>(nb)
+    p.data.shorten(pos)
+    p.pts = from.pts
+    p.duration = samplesToTime(@cast<i64>(nb), self.params.sampleRate, self.unit)
+    return out.packet(p)
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> { return .Ok() }
+}
+
+const SAMPLE_FORMATS: [4]SampleFormat = { .U8p, .S16p, .S32p, .Fltp }
+
+pub const WAVPACK_ENCODER: EncoderDesc = {
+  .name = "wavpack", .codec = .Wavpack, .license = 0, .flags = ENCODER_SMALL_LAST_FRAME,
+  .options = OPTIONS[..], .sampleFormats = SAMPLE_FORMATS[..], .open = open,
+}
