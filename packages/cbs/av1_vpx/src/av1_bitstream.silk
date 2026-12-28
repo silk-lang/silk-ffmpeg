@@ -1,0 +1,474 @@
+// Port of libavcodec/cbs_av1.c (FFmpeg 9.1).
+import av_bits { BigEndian, BitReader, BitWriter }
+import av_cbs {
+  AnyCoded, at1, Coded, Coder, Fragment, NO_SPACE, Part, Quiet, Trace, Traced
+}
+import av_core { Buffer, copyBytes, Error, Log, Padded }
+import av_headers {
+  AV1_OBU_FRAME, AV1_OBU_FRAME_HEADER, AV1_OBU_METADATA, AV1_OBU_PADDING, AV1_OBU_REDUNDANT_FRAME_HEADER, AV1_OBU_SEQUENCE_HEADER,
+  AV1_OBU_TEMPORAL_DELIMITER, AV1_OBU_TILE_GROUP, AV1_OBU_TILE_LIST
+}
+import av1_syntax {
+  _byteAlignment, _metadataHdrCll, _metadataHdrMdcv, _metadataScalability, _metadataTimecode, _obuHeader, _readLeb, _sequenceHeaderObu,
+  _temporalDelimiterObu, _tileGroupObu, _tileListObu, _trailingBits, _uncompressedHeader, _writeLeb
+}
+import av1_types {
+  AV1_METADATA_TYPE_HDR_CLL, AV1_METADATA_TYPE_HDR_MDCV, AV1_METADATA_TYPE_ITUT_T35, AV1_METADATA_TYPE_SCALABILITY, AV1_METADATA_TYPE_TIMECODE,
+  Av1Content, Av1Frame, Av1FrameHeader, Av1Metadata, Av1MetadataItutT35, Av1Obu, Av1SequenceHeader, Av1State, Av1TileGroup, Av1TileList,
+  Av1UnitHeader
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { swap }
+
+/// `MAX_FRAGMENT_OBUS`.
+const MOST_UNITS: usize = 1 << 16
+
+/// A bit for each type of unit, for `decomposes`.
+pub const fn av1Kinds(kinds: &[u32]) -> u32 {
+  var all: u32 = 0
+  for (var i: usize = 0; i < kinds.len; i++) all |= 1u32 << kinds[i]
+  return all
+}
+
+/// The bits of the last frame header, which a redundant one repeats.
+owned struct Header { data: Option<Part>, bits: usize }
+
+/// `ff_cbs_type_av1`: temporal units of AV1. Each unit is an OBU.
+pub owned struct Av1Bitstream {
+  pub state: Av1State,
+  /// The header of the sequence that was read or written last.
+  pub sequence: Option<Av1SequenceHeader>,
+  pub fragment: Fragment,
+  pub contents: Vec<Av1Obu>,
+  /// `operating_point`: which layers of the stream are read, or -1 for all of them.
+  pub operatingPoint: i32,
+  /// `decompose_unit_types`: the types of units that are read, as bits.
+  pub decomposes: u32,
+  _header: Header,
+}
+
+const fn noGroup() -> Av1TileGroup {
+  return {
+    .tileStartAndEndPresentFlag = 0, .tgStart = 0, .tgEnd = 0, .data = .None, .tileData = .None
+  }
+}
+fn shared(p: &Option<Part>) -> Option<Part> { return match p { .Some(p) => .Some(p.share()), .None => .None, } }
+
+/// `cbs_av1_get_payload_bytes_left`: the bytes in front of the last one that is not 0.
+fn payloadLeft(r: &BitReader<BigEndian>) -> usize {
+  var t = *r
+  var size: usize = 0
+  for (var i: usize = 0; t.left() >= 8; i++) {
+    if (t.read(8) != 0) size = i
+  }
+  return size
+}
+
+/// The bytes of `metadata_itut_t35`, `metadata_unknown` and `padding_obu`.
+fn payload<T: Trace>(c: &mut Coder<T>, a: SyncAllocRef, name: &'static [u8], b: &mut Buffer) -> Result<void, Error> {
+  if (c.isReading) *b = try Buffer.zeroed(a, payloadLeft(&c.bits.r))
+  const n = b.len()
+  if (!c.isReading) {
+    const bytes = b.bytes()
+    for (var i: usize = 0; i < n; i++) {
+      var x = bytes[i]
+      try c.ubs(8, name, at1(i), &mut x)
+    }
+    return .Ok()
+  }
+  const bytes = match b.bytesMut() { .Some(m) => m, .None => { return .Err(.OutOfMemory) }, }
+  for (var i: usize = 0; i < n; i++) try c.ubs(8, name, at1(i), &mut bytes[i])
+  return .Ok()
+}
+
+/// `metadata_itut_t35`.
+fn itutT35<T: Trace>(c: &mut Coder<T>, a: SyncAllocRef, cur: &mut Av1MetadataItutT35) -> Result<void, Error> {
+  c.header("ITU-T T.35 Metadata")
+  try c.ub(8, "itu_t_t35_country_code", &mut cur.ituTT35CountryCode)
+  if (cur.ituTT35CountryCode == 0xFF) try c.ub(8, "itu_t_t35_country_code_extension_byte", &mut cur.ituTT35CountryCodeExtensionByte)
+  return payload(c, a, "itu_t_t35_payload_bytes[i]", &mut cur.payload)
+}
+
+/// `metadata_obu`.
+fn metadata<T: Trace>(q: Option<&Av1SequenceHeader>, c: &mut Coder<T>, a: SyncAllocRef, cur: &mut Av1Metadata) -> Result<void, Error> {
+  if (c.isReading) {
+    const kind = try _readLeb(c, "metadata_type")
+    if (kind == AV1_METADATA_TYPE_HDR_CLL) *cur = .HdrCll({})
+    else if (kind == AV1_METADATA_TYPE_HDR_MDCV) *cur = .HdrMdcv({})
+    else if (kind == AV1_METADATA_TYPE_SCALABILITY) *cur = .Scalability({})
+    else if (kind == AV1_METADATA_TYPE_ITUT_T35) *cur = .ItutT35({ 0, 0, try Buffer.zeroed(a, 0) })
+    else if (kind == AV1_METADATA_TYPE_TIMECODE) *cur = .Timecode({})
+    else *cur = .Unknown { .kind = kind, .payload = try Buffer.zeroed(a, 0) }
+  } else {
+    const kind = match cur {
+      .HdrCll(_) => AV1_METADATA_TYPE_HDR_CLL,
+      .HdrMdcv(_) => AV1_METADATA_TYPE_HDR_MDCV,
+      .Scalability(_) => AV1_METADATA_TYPE_SCALABILITY,
+      .ItutT35(_) => AV1_METADATA_TYPE_ITUT_T35,
+      .Timecode(_) => AV1_METADATA_TYPE_TIMECODE,
+      .Unknown { kind, .. } => *kind,
+    }
+    try _writeLeb(c, kind)
+  }
+  return match cur {
+    .HdrCll(m) => _metadataHdrCll(c, m),
+    .HdrMdcv(m) => _metadataHdrMdcv(c, m),
+    .Scalability(m) => _metadataScalability(q, c, m),
+    .ItutT35(m) => itutT35(c, a, m),
+    .Timecode(m) => _metadataTimecode(c, m),
+    .Unknown { payload: b, .. } => {
+      c.header("Unknown Metadata")
+      payload(c, a, "payload[i]", b)
+    },
+  }
+}
+
+/// `frame_header_obu`. `from` has the bytes that are read.
+fn frameHeader<T: Trace>(
+  s: &mut Av1State, h: &mut Header, q: Option<&Av1SequenceHeader>, c: &mut Coder<T>, a: SyncAllocRef, cur: &mut Av1FrameHeader, isRedundant: bool,
+  from: Option<&Part>
+) -> Result<void, Error> {
+  if (s.seenFrameHeader) {
+    if (!isRedundant) return .Err(.InvalidData)
+    c.header("Redundant Frame Header")
+    const kept = match &h.data { .Some(p) => p.share(), .None => { return .Err(.InvalidData) }, }
+    var r = try BitReader<BigEndian>.new(kept.padded())
+    for (var i: usize = 0; i < h.bits; i += 8) {
+      const n: u32 = h.bits - i < 8 ? @cast<u32>(h.bits - i) : 8
+      const x = r.read(n)
+      var same = x
+      try c.us(n, "frame_header_copy[i]", at1(i / 8), &mut same, x, x)
+    }
+    return .Ok()
+  }
+  if (isRedundant) {
+    if (!c.isReading) return .Err(.InvalidData)
+    c.header("Redundant Frame Header (used as Frame Header)")
+  } else c.header("Frame Header")
+  const start: usize = c.position()
+  const sequence = match q { .Some(q) => q, .None => { return .Err(.InvalidData) }, }
+  try _uncompressedHeader(s, sequence, c, cur)
+  s.tileNum = 0
+  if (cur.showExistingFrame != 0) return .Ok()
+  s.seenFrameHeader = true
+  h.bits = c.position() - start
+  if let .Some(p) = from {
+    h.data = .Some(p.rest(start / 8))
+    return .Ok()
+  }
+  // What was written is copied, since the buffer is used again.
+  const before = c.bits.w.state()
+  c.bits.w.flush()
+  h.data = .Some(Part.whole(try Buffer.from(a, c.bits.w.written()[start / 8..][..(h.bits + 7) / 8])))
+  c.bits.w.rewind(before)
+  return .Ok()
+}
+
+impl Av1Bitstream {
+  pub fn new(a: SyncAllocRef) -> Result<Self, Error> {
+    return .Ok({
+      {}, .None, Fragment.new(a), Vec<Av1Obu>.new(a.asAllocRef()), -1, 0xFFFFFFFF, { .None, 0 }
+    })
+  }
+
+  /// `create` for the filters that know no codec.
+  pub fn any(a: SyncAllocRef) -> Result<AnyCoded, Error> { return AnyCoded.new<Av1Bitstream>(a, try Av1Bitstream.new(a)) }
+
+  /// `cbs_av1_flush`: forgets the headers and frames before.
+  pub fn flush(self: &mut Self) {
+    self._header = { .None, 0 }
+    self.sequence = .None
+    self.state.refs = {}
+    self.state.operatingPointIdc = 0
+    self.state.seenFrameHeader = false
+    self.state.tileNum = 0
+  }
+
+  /// Takes the units of another one, with their contents. What each knows of the stream stays.
+  pub fn moveUnits(self: &mut Self, from: &mut Self) {
+    swap(&mut self.fragment, &mut from.fragment)
+    swap(&mut self.contents, &mut from.contents)
+    from.clear()
+  }
+
+  /// Puts the units of another one behind its own.
+  pub fn appendUnits(self: &mut Self, from: &mut Self) -> Result<void, Error> {
+    const base = self.contents.len()
+    while (from.contents.len() > 0) {
+      const o = match from.contents.remove(0) { .Some(o) => o, .None => { break }, }
+      try self.keep(o)
+    }
+    while (from.fragment.units.len() > 0) {
+      var u = match from.fragment.units.remove(0) { .Some(u) => u, .None => { break }, }
+      if let .Some(k) = u.content { u.content = .Some(k + base) }
+      if let .Err(_) = self.fragment.units.push(u) { return .Err(.OutOfMemory) }
+    }
+    from.clear()
+    return .Ok()
+  }
+
+  /// What unit `i` has, when it was read.
+  pub fn obu(self: &mut Self, i: usize) -> Option<&mut Av1Obu> {
+    const at = match self.fragment.units.at(i).content { .Some(k) => k, .None => { return .None }, }
+    return .Some(&mut self.contents.asMutSlice()[at])
+  }
+  /// The frame header in unit `i`: that of a frame, or one alone.
+  pub fn frame(self: &mut Self, i: usize) -> Option<&mut Av1FrameHeader> {
+    const o = match self.obu(i) { .Some(o) => o, .None => { return .None }, }
+    return match &mut o.content {
+      .Frame(f) => .Some(&mut f.header), .FrameHeader(h) => .Some(h), _ => .None,
+    }
+  }
+
+  /// `ff_cbs_insert_unit_content`.
+  pub fn insert(self: &mut Self, at: usize, kind: u32, content: Av1Content) -> Result<void, Error> {
+    var header: Av1UnitHeader = {}
+    header.obuType = @cast<u8>(kind)
+    try self.keep({ header, 0, content })
+    return self.fragment.insert(at, kind, self.contents.len() - 1)
+  }
+  fn keep(self: &mut Self, o: Av1Obu) -> Result<void, Error> {
+    if let .Err(_) = self.contents.push(o) { return .Err(.OutOfMemory) }
+    return .Ok()
+  }
+
+  /// `cbs_av1_read_unit`.
+  fn read<T: Trace>(self: &mut Self, a: SyncAllocRef, i: usize, trace: T) -> Result<void, Error> {
+    const kind = self.fragment.units.at(i).kind
+    if (kind > 31 || (self.decomposes >> kind & 1) == 0) return .Ok()
+    var content: Av1Content = .TemporalDelimiter
+    if (kind == AV1_OBU_SEQUENCE_HEADER) content = .SequenceHeader({})
+    else if (kind == AV1_OBU_FRAME_HEADER || kind == AV1_OBU_REDUNDANT_FRAME_HEADER) content = .FrameHeader({})
+    else if (kind == AV1_OBU_FRAME) content = .Frame({ {}, noGroup() })
+    else if (kind == AV1_OBU_TILE_GROUP) content = .TileGroup(noGroup())
+    else if (kind == AV1_OBU_TILE_LIST) content = .TileList({ 0, 0, 0, .None })
+    else if (kind == AV1_OBU_METADATA) content = .Metadata(.HdrCll({}))
+    else if (kind == AV1_OBU_PADDING) content = .Padding(try Buffer.zeroed(a, 0))
+    else if (kind != AV1_OBU_TEMPORAL_DELIMITER) return .Ok()
+
+    const part = match &self.fragment.units.at(i).data { .Some(p) => p.share(), .None => { return .Err(.InvalidArgument) }, }
+    var c = try Coder<T>.reading(part.padded(), trace)
+    const s = &mut self.state
+    var o: Av1Obu = { {}, 0, content }
+    try _obuHeader(s, &mut c, &mut o.header)
+    if (o.header.obuHasSizeField != 0) o.obuSize = try _readLeb(&mut c, "obu_size")
+    else {
+      if (part.len < 1 + o.header.obuExtensionFlag) return .Err(.InvalidData)
+      o.obuSize = part.len - 1 - o.header.obuExtensionFlag
+    }
+    const start: i64 = c.position()
+    if (o.header.obuExtensionFlag != 0 && kind != AV1_OBU_SEQUENCE_HEADER && kind != AV1_OBU_TEMPORAL_DELIMITER && s.operatingPointIdc != 0) {
+      // `drop_obu`: the unit is not of the layers that somebody wants.
+      if ((s.operatingPointIdc >> s.temporalId & 1) == 0 || (s.operatingPointIdc >> (s.spatialId + 8) & 1) == 0) return .Ok()
+    }
+    const q: Option<&Av1SequenceHeader> = match &self.sequence { .Some(q) => .Some(q), .None => .None, }
+    var hasTrailer = o.obuSize > 0
+    match &mut o.content {
+      .SequenceHeader(h) => {
+        try _sequenceHeaderObu(s, &mut c, h)
+        if (self.operatingPoint >= 0) {
+          if (self.operatingPoint > h.operatingPointsCntMinus1) return .Err(.InvalidArgument)
+          s.operatingPointIdc = h.operatingPointIdc[self.operatingPoint]
+        }
+        self.sequence = .Some(*h)
+      },
+      .TemporalDelimiter => _temporalDelimiterObu(s, &mut c),
+      .FrameHeader(h) => {
+        try frameHeader(s, &mut self._header, q, &mut c, a, h, kind == AV1_OBU_REDUNDANT_FRAME_HEADER, .Some(&part))
+      },
+      .Frame(f) => {
+        hasTrailer = false
+        try frameHeader(s, &mut self._header, q, &mut c, a, &mut f.header, false, .Some(&part))
+        try _byteAlignment(&mut c)
+        try readTiles(s, &mut c, &part, &mut f.tileGroup)
+      },
+      .TileGroup(g) => {
+        hasTrailer = false
+        try readTiles(s, &mut c, &part, g)
+      },
+      .TileList(l) => {
+        hasTrailer = false
+        try _tileListObu(&mut c, l)
+        l.tileData = .Some(try tileData(&c, &part))
+      },
+      .Metadata(m) => { try metadata(q, &mut c, a, m) },
+      .Padding(b) => {
+        c.header("Padding")
+        try payload(&mut c, a, "obu_padding_byte[i]", b)
+      },
+    }
+    if (hasTrailer) {
+      // An `int` in C.
+      const left = @cast<i32>(@cast<i64>(o.obuSize) * 8 + start - @cast<i64>(c.position()))
+      if (left <= 0) return .Err(.InvalidData)
+      try _trailingBits(&mut c, @cast<u64>(left))
+    }
+    try self.keep(o)
+    self.fragment.units.asMutSlice()[i].content = .Some(self.contents.len() - 1)
+    return .Ok()
+  }
+}
+
+/// `cbs_av1_ref_tile_data`.
+fn tileData<T: Trace>(c: &Coder<T>, part: &Part) -> Result<Part, Error> {
+  const at: usize = c.position()
+  if (at >= 8 * part.len) return .Err(.InvalidData)
+  return .Ok(part.rest(at / 8))
+}
+fn readTiles<T: Trace>(s: &mut Av1State, c: &mut Coder<T>, part: &Part, g: &mut Av1TileGroup) -> Result<void, Error> {
+  if (!s.seenFrameHeader) return .Err(.InvalidData)
+  g.data = .Some(try tileData(c, part))
+  try _tileGroupObu(s, c, g)
+  g.tileData = .Some(try tileData(c, part))
+  return .Ok()
+}
+
+impl Coded for Av1Bitstream {
+  fn fragment(self: &mut Self) -> &mut Fragment { return &mut self.fragment }
+  fn clear(self: &mut Self) {
+    self.fragment.units.clear()
+    self.contents.clear()
+  }
+
+  /// `cbs_av1_split_fragment`.
+  fn split(self: &mut Self, a: SyncAllocRef, data: &Buffer, isHeader: bool) -> Result<void, Error> {
+    const b = data.bytes()
+    if (b.len > 0x7FFFFFFF / 8) return .Err(.InvalidData)
+    var at: usize = 0
+    if (isHeader && b.len > 0 && (b[0] & 0x80) != 0) {
+      // The header of MP4 and Matroska, `av1C`: four bytes, and then units.
+      if ((b[0] & 0x7F) != 1 || b.len < 4) return .Err(.InvalidData)
+      at = 4
+    }
+    while (at < b.len) {
+      const left = b.len - at
+      var c = try Coder<Quiet>.reading(data.padded().after(at), {})
+      var h: Av1UnitHeader = {}
+      try _obuHeader(&mut self.state, &mut c, &mut h)
+      var size: u64 = 0
+      if (h.obuHasSizeField != 0) {
+        if (c.bits.r.left() < 8) return .Err(.InvalidData)
+        size = try _readLeb(&mut c, "obu_size")
+      } else {
+        if (left < 1 + h.obuExtensionFlag) return .Err(.InvalidData)
+        size = left - 1 - h.obuExtensionFlag
+      }
+      const whole = c.position() / 8 + size
+      if (left < whole) return .Err(.InvalidData)
+      if (self.fragment.units.len() >= MOST_UNITS) return .Err(.InvalidData)
+      try self.fragment.append(h.obuType, { data.share(), at, @cast<usize>(whole) })
+      at += @cast<usize>(whole)
+    }
+    return .Ok()
+  }
+
+  fn readUnit(self: &mut Self, a: SyncAllocRef, i: usize) -> Result<void, Error> { return self.read<Quiet>(a, i, {}) }
+  fn traceUnit(self: &mut Self, a: SyncAllocRef, i: usize, log: &dyn Log) -> Result<void, Error> { return self.read<Traced>(a, i, { log }) }
+
+  /// `cbs_av1_write_obu`. The size of a unit is always in its header, so what comes behind that is written first.
+  fn writeUnit(self: &mut Self, a: SyncAllocRef, i: usize, w: BitWriter<BigEndian>) -> Result<usize, Error> {
+    const at = match self.fragment.units.at(i).content { .Some(k) => k, .None => { return .Err(.InvalidArgument) }, }
+    const o = &mut self.contents.asMutSlice()[at]
+    const s = &mut self.state
+    const before = *s
+    const kind: u32 = o.header.obuType
+    o.header.obuHasSizeField = 1
+    var c = try Coder<Quiet>.writing(w, {})
+    try _obuHeader(s, &mut c, &mut o.header)
+    c.bits.w.flush()
+    const first = c.bits.w.bytesUp()
+    var whole = c.bits.w
+    if (whole.rest().len < 8) return .Err(.Io(NO_SPACE))
+    // The largest size has 8 bytes. What follows moves forward when it is known.
+    var body = try Coder<Quiet>.writing(BitWriter<BigEndian>.new(whole.rest()[8..]), {})
+    const q: Option<&Av1SequenceHeader> = match &self.sequence { .Some(q) => .Some(q), .None => .None, }
+    var tiles: Option<Part> = .None
+    const kept: Header = { shared(&self._header.data), self._header.bits }
+    var isGroup = false
+    const r: Result<void, Error> = match &mut o.content {
+      .SequenceHeader(h) => _sequenceHeaderObu(s, &mut body, h),
+      .TemporalDelimiter => {
+        _temporalDelimiterObu(s, &body)
+        Result<void, Error>.Ok()
+      },
+      .FrameHeader(h) => frameHeader(s, &mut self._header, q, &mut body, a, h, kind == AV1_OBU_REDUNDANT_FRAME_HEADER, .None),
+      .Frame(f) => {
+        isGroup = true
+        tiles = shared(&f.tileGroup.tileData)
+        writeFrame(s, &mut self._header, q, &mut body, a, f)
+      },
+      .TileGroup(g) => {
+        isGroup = true
+        tiles = shared(&g.tileData)
+        _tileGroupObu(s, &mut body, g)
+      },
+      .TileList(l) => {
+        isGroup = true
+        tiles = shared(&l.tileData)
+        _tileListObu(&mut body, l)
+      },
+      .Metadata(m) => metadata(q, &mut body, a, m),
+      .Padding(b) => payload(&mut body, a, "obu_padding_byte[i]", b),
+    }
+    if let .Err(e) = r {
+      *s = before
+      self._header = kept
+      return .Err(e)
+    }
+    if (!isGroup && body.position() > 0) {
+      if let .Err(e) = _trailingBits(&mut body, 8 - body.position() % 8) {
+        *s = before
+        self._header = kept
+        return .Err(e)
+      }
+    }
+    body.bits.w.flush()
+    const head = body.bits.w.bytesUp()
+    const extra: usize = match &tiles { .Some(p) => p.len, .None => 0, }
+    o.obuSize = head + extra
+    if (o.obuSize > 0xFFFFFFFF) return .Err(.InvalidData)
+    c.bits.w = whole
+    try _writeLeb(&mut c, @cast<u32>(o.obuSize))
+    c.bits.w.flush()
+    const lead = c.bits.w.bytesUp()
+    const to = c.bits.w.rest()
+    if (o.obuSize > to.len) {
+      *s = before
+      self._header = kept
+      return .Err(.Io(NO_SPACE))
+    }
+    const gap = first + 8 - lead
+    for (var k: usize = 0; k < head; k++) to[k] = to[k + gap]
+    if let .Some(p) = &tiles { copyBytes(to[head..][..extra], p.bytes()) }
+    if let .SequenceHeader(h) = &o.content { self.sequence = .Some(*h) }
+    return .Ok(lead + o.obuSize)
+  }
+
+  /// There is no `discarded_unit` for AV1.
+  fn isDiscarded(self: &Self, i: usize, skip: i32) -> bool { return false }
+
+  /// `cbs_av1_assemble_fragment`.
+  fn assemble(self: &Self, a: SyncAllocRef) -> Result<Buffer, Error> {
+    const units = self.fragment.units.asSlice()
+    var size: usize = 0
+    for (var i: usize = 0; i < units.len; i++) size += match &units[i].data { .Some(p) => p.len, .None => 0, }
+    var whole = try Buffer.zeroed(a, size)
+    const out = match whole.bytesMut() { .Some(o) => o, .None => { return .Err(.OutOfMemory) }, }
+    var at: usize = 0
+    for (var i: usize = 0; i < units.len; i++) {
+      if let .Some(p) = &units[i].data {
+        copyBytes(out[at..][..p.len], p.bytes())
+        at += p.len
+      }
+    }
+    return .Ok(whole)
+  }
+}
+
+/// `frame_obu` with its tile group.
+fn writeFrame(s: &mut Av1State, h: &mut Header, q: Option<&Av1SequenceHeader>, c: &mut Coder<Quiet>, a: SyncAllocRef, f: &mut Av1Frame) -> Result<void, Error> {
+  try frameHeader(s, h, q, c, a, &mut f.header, false, .None)
+  try _byteAlignment(c)
+  return _tileGroupObu(s, c, &mut f.tileGroup)
+}
