@@ -87,3 +87,6 @@ silk fmt "$here"/../../packages/codecs/{vp9/src/tables,vp8_webp/src/vp8_tables}.
 
 python3 -I "$here/xiph.py" "$1" "$here/../../packages/codecs"
 silk fmt "$here"/../../packages/codecs/{opus/src/tables,vorbis/src/tables,vorbis/src/encoder_tables}.silk
+
+python3 -I "$here/vvc.py" "$1" "$here/../../packages/codecs/vvc/src"
+silk fmt "$here"/../../packages/codecs/vvc/src/{cabac_tables,data_tables,gpm_weights}.silk
