@@ -1,0 +1,415 @@
+/*
+ * Copyright (c) 2021 Paul B Mahol
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/exrenc.c (FFmpeg 9.1).
+//! OpenEXR image encoder (`exr`: RAW, RLE, ZIP1, ZIP16, half/float, GRAYF32/GBRPF32/GBRAPF32).
+import av_bits { Deflate }
+import av_core {
+  AnyEncoder, CodecParams, Encoder, EncoderDesc, EncoderOpening, Env, Error, Frame, noMemory, OptionDesc, Packet, PACKET_KEY, PacketSink,
+  PixelFormat, setDefaults, setGiven, VideoFrame
+}
+import common {
+  EXR_FLOAT, EXR_HALF, EXR_MAGIC, EXR_RAW, EXR_RLE, EXR_ZIP1, EXR_ZIP16, HalfTables, predictorEncode, reorderPixelsEncode, writeLe16, writeLe32,
+  writeLe64, zlibCompress
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.num { f32ToBits }
+
+const ABGR_CH: [4]u8 = { 'A', 'B', 'G', 'R' }
+const BGR_CH: [4]u8 = { 'B', 'G', 'R', 'A' }
+const Y_CH: [4]u8 = { 'Y', 0, 0, 0 }
+const GBRA_ORDER: [4]usize = { 3, 1, 0, 2 }
+const GBR_ORDER: [4]usize = { 1, 0, 2, 0 }
+const Y_ORDER: [4]usize = { 0, 0, 0, 0 }
+
+owned struct ExrEncOptions {
+  compression: i32,
+  pixelType: i32,
+  gamma: f32,
+}
+
+const OPTIONS: [10]OptionDesc = {
+  {
+    .name = "compression", .help = "set compression type", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 3.0, .unit = "compr", .field = "compression"
+  },
+  {
+    .name = "none", .help = "none", .kind = .Constant, .usual = .Number(EXR_RAW), .unit = "compr"
+  },
+  {
+    .name = "rle", .help = "RLE", .kind = .Constant, .usual = .Number(EXR_RLE), .unit = "compr"
+  },
+  {
+    .name = "zip1", .help = "ZIP1", .kind = .Constant, .usual = .Number(EXR_ZIP1), .unit = "compr"
+  },
+  {
+    .name = "zip16", .help = "ZIP16", .kind = .Constant, .usual = .Number(EXR_ZIP16), .unit = "compr"
+  },
+  {
+    .name = "format", .help = "set pixel type", .kind = .Int, .usual = .Number(EXR_FLOAT), .min = 1.0, .max = 2.0, .unit = "pixel", .field = "pixelType"
+  },
+  {
+    .name = "half", .help = "", .kind = .Constant, .usual = .Number(EXR_HALF), .unit = "pixel"
+  },
+  {
+    .name = "float", .help = "", .kind = .Constant, .usual = .Number(EXR_FLOAT), .unit = "pixel"
+  },
+  {
+    .name = "gamma", .help = "set gamma", .kind = .Float, .usual = .Real(1.0), .min = 0.001, .max = 3.4028234e38, .field = "gamma"
+  },
+  {
+    .name = "default", .help = "", .kind = .Constant, .usual = .Number(0), .unit = "unused"
+  },
+}
+
+fn rleCompress(out: &mut [u8], input: &[u8]) -> i64 {
+  const inSize = input.len
+  const outSize = out.len
+  var i: usize = 0
+  var o: usize = 0
+  while (i < inSize) {
+    var run: usize = 1
+    while (i + run < inSize && input[i] == input[i + run] && run < 128) run++
+    if (run >= 3) {
+      if (o + 2 >= outSize) return -1
+      out[o] = @cast<u8>(run - 1)
+      out[o + 1] = input[i]
+      o += 2
+      i += run
+    } else {
+      var copy: usize = 0
+      if (i + run < inSize) copy += run
+      while (i + copy < inSize && copy < 127 && (copy == 0 || input[i + copy] != input[i + copy - 1])) copy++
+      if (copy == 0) copy = 1
+      if (o + 1 + copy >= outSize) return -1
+      out[o] = @cast<u8>((0i32 - @cast<i32>(copy)) & 0xFF)
+      o++
+      for (var x: usize = 0; x < copy; x++) out[o + x] = input[i + x]
+      o += copy
+      i += copy
+    }
+  }
+  return @cast<i64>(o)
+}
+
+owned struct ExrEncoder {
+  alloc: SyncAllocRef,
+  params: CodecParams,
+  deflate: Deflate,
+  half: HalfTables,
+  compression: u32,
+  pixelType: u32,
+  gamma: f32,
+  planes: usize,
+  chNames: [4]u8,
+  chOrder: [4]usize,
+  scanlineHeight: usize,
+  nbScanlines: usize,
+}
+
+struct BufWriter { buf: Vec<u8> }
+impl BufWriter {
+  fn pushByte(self: &mut Self, v: u8) -> Result<void, Error> {
+    _ = try (self.buf.push(v) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+  fn pushBytes(self: &mut Self, s: &[u8]) -> Result<void, Error> {
+    for (var i: usize = 0; i < s.len; i++) try self.pushByte(s[i])
+    return .Ok()
+  }
+  fn pushLe16(self: &mut Self, v: u16) -> Result<void, Error> {
+    try self.pushByte(@cast<u8>(v & 0xFF))
+    return self.pushByte(@cast<u8>(v >> 8))
+  }
+  fn pushLe32(self: &mut Self, v: u32) -> Result<void, Error> {
+    try self.pushByte(@cast<u8>(v & 0xFF))
+    try self.pushByte(@cast<u8>((v >> 8) & 0xFF))
+    try self.pushByte(@cast<u8>((v >> 16) & 0xFF))
+    return self.pushByte(@cast<u8>((v >> 24) & 0xFF))
+  }
+  fn pushLe64(self: &mut Self, v: u64) -> Result<void, Error> {
+    try self.pushLe32(@cast<u32>(v & 0xFFFFFFFF))
+    return self.pushLe32(@cast<u32>(v >> 32))
+  }
+  fn pushCstr(self: &mut Self, s: &[u8]) -> Result<void, Error> {
+    try self.pushBytes(s)
+    return self.pushByte(0)
+  }
+}
+
+fn open(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> {
+  var cfg: ExrEncOptions = { .compression = 0, .pixelType = @cast<i32>(EXR_FLOAT), .gamma = 1.0 }
+  try setDefaults<ExrEncOptions>(o.alloc, &mut cfg, OPTIONS[..9])
+  try setGiven<ExrEncOptions>(o.alloc, &mut cfg, OPTIONS[..9], o.options)
+  if (o.params.width == 0 || o.params.height == 0) return .Err(.InvalidArgument)
+  var planes: usize = 0
+  var chNames: [4]u8 = {}
+  var chOrder: [4]usize = {}
+  if (o.params.pixelFormat == .Gbrpf32le) {
+    planes = 3
+    chNames = BGR_CH
+    chOrder = GBR_ORDER
+  } else if (o.params.pixelFormat == .Gbrapf32le) {
+    planes = 4
+    chNames = ABGR_CH
+    chOrder = GBRA_ORDER
+  } else if (o.params.pixelFormat == .Grayf32le) {
+    planes = 1
+    chNames = Y_CH
+    chOrder = Y_ORDER
+  } else {
+    return .Err(.InvalidArgument)
+  }
+  const comp = @cast<u32>(cfg.compression)
+  if (comp > EXR_ZIP16) return .Err(.InvalidArgument)
+  const pt = @cast<u32>(cfg.pixelType)
+  if (pt != EXR_HALF && pt != EXR_FLOAT) return .Err(.InvalidArgument)
+  const scanH: usize = comp == EXR_ZIP16 ? 16 : 1
+  const h = @cast<usize>(o.params.height)
+  const nb = (h + scanH - 1) / scanH
+  var params = o.params.share()
+  if (planes == 4) params.color.alpha = .Premultiplied
+  const defl = try Deflate.new(o.alloc, 6, true)
+  return AnyEncoder.new<ExrEncoder>(o.alloc, {
+    .alloc = o.alloc, .params = params, .deflate = defl, .half = HalfTables.new(),
+    .compression = comp, .pixelType = pt, .gamma = cfg.gamma,
+    .planes = planes, .chNames = chNames, .chOrder = chOrder,
+    .scanlineHeight = scanH, .nbScanlines = nb,
+  })
+}
+
+impl ExrEncoder {
+  fn fillRawRow(self: &Self, af: &VideoFrame, rowIdx: usize, dst: &mut [u8]) -> Result<void, Error> {
+    const w = @cast<usize>(af.width)
+    const elemSize: usize = self.pixelType == EXR_HALF ? 2 : 4
+    const rowBytes = w * elemSize
+    for (var p: usize = 0; p < self.planes; p++) {
+      const ch = self.chOrder[p]
+      const src = match af.plane<u8>(ch) { .Some(pl) => pl.row(rowIdx), .None => { return .Err(.InvalidArgument) }, }
+      const dOff = p * rowBytes
+      if (self.pixelType == EXR_FLOAT) {
+        for (var i: usize = 0; i < w * 4; i++) dst[dOff + i] = src[i]
+      } else {
+        for (var x: usize = 0; x < w; x++) {
+          const fBits = @cast<u32>(src[x * 4]) | (@cast<u32>(src[x * 4 + 1]) << 8) | (@cast<u32>(src[x * 4 + 2]) << 16) | (@cast<u32>(src[x * 4 + 3]) << 24)
+          writeLe16(dst, dOff + x * 2, self.half.floatToHalf(fBits))
+        }
+      }
+    }
+    return .Ok()
+  }
+}
+
+impl Encoder for ExrEncoder {
+  fn params(self: &Self) -> &CodecParams { return &self.params }
+
+  fn encode(self: &mut Self, env: &Env, f: &Frame, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const af: &VideoFrame = match f {
+      .Video(v) => v,
+      .Audio(_) | .Subtitle(_) => { return .Err(.InvalidArgument) },
+    }
+    if (af.width != self.params.width || af.height != self.params.height || af.format != self.params.pixelFormat) {
+      return .Err(.InvalidArgument)
+    }
+    const w = @cast<usize>(af.width)
+    const h = @cast<usize>(af.height)
+    var bw: BufWriter = { .buf = Vec<u8>.new(env.alloc.asAllocRef()) }
+    try bw.pushLe32(EXR_MAGIC)
+    try bw.pushByte(2)
+    try bw.pushByte(0)
+    try bw.pushLe16(0)
+
+    try bw.pushCstr("channels")
+    try bw.pushCstr("chlist")
+    try bw.pushLe32(@cast<u32>(self.planes * 18 + 1))
+    for (var p: usize = 0; p < self.planes; p++) {
+      try bw.pushByte(self.chNames[p])
+      try bw.pushByte(0)
+      try bw.pushLe32(self.pixelType)
+      try bw.pushLe32(0)
+      try bw.pushLe32(1)
+      try bw.pushLe32(1)
+    }
+    try bw.pushByte(0)
+
+    try bw.pushCstr("compression")
+    try bw.pushCstr("compression")
+    try bw.pushLe32(1)
+    try bw.pushByte(@cast<u8>(self.compression))
+
+    try bw.pushCstr("dataWindow")
+    try bw.pushCstr("box2i")
+    try bw.pushLe32(16)
+    try bw.pushLe32(0)
+    try bw.pushLe32(0)
+    try bw.pushLe32(@cast<u32>(w - 1))
+    try bw.pushLe32(@cast<u32>(h - 1))
+
+    try bw.pushCstr("displayWindow")
+    try bw.pushCstr("box2i")
+    try bw.pushLe32(16)
+    try bw.pushLe32(0)
+    try bw.pushLe32(0)
+    try bw.pushLe32(@cast<u32>(w - 1))
+    try bw.pushLe32(@cast<u32>(h - 1))
+
+    try bw.pushCstr("lineOrder")
+    try bw.pushCstr("lineOrder")
+    try bw.pushLe32(1)
+    try bw.pushByte(0)
+
+    try bw.pushCstr("screenWindowCenter")
+    try bw.pushCstr("v2f")
+    try bw.pushLe32(8)
+    try bw.pushLe64(0)
+
+    try bw.pushCstr("screenWindowWidth")
+    try bw.pushCstr("float")
+    try bw.pushLe32(4)
+    try bw.pushLe32(f32ToBits(1.0f32))
+
+    if let .Some(sar) = self.params.sampleAspect {
+      if (sar.num != 0 && sar.den != 0) {
+        try bw.pushCstr("pixelAspectRatio")
+        try bw.pushCstr("float")
+        try bw.pushLe32(4)
+        const sarF = @cast<f32>(@cast<f64>(sar.num) / @cast<f64>(sar.den))
+        try bw.pushLe32(f32ToBits(sarF))
+      }
+    }
+    if let .Some(fr) = self.params.frameRate {
+      if (fr.num != 0 && fr.den != 0) {
+        try bw.pushCstr("framesPerSecond")
+        try bw.pushCstr("rational")
+        try bw.pushLe32(8)
+        try bw.pushLe32(@cast<u32>(fr.num))
+        try bw.pushLe32(@cast<u32>(fr.den))
+      }
+    }
+
+    try bw.pushCstr("gamma")
+    try bw.pushCstr("float")
+    try bw.pushLe32(4)
+    try bw.pushLe32(f32ToBits(self.gamma))
+
+    try bw.pushCstr("writer")
+    try bw.pushCstr("string")
+    try bw.pushLe32(4)
+    try bw.pushBytes("lavc")
+    try bw.pushByte(0) // end of header
+    const elemSize: usize = self.pixelType == EXR_HALF ? 2 : 4
+    const lineSize = elemSize * self.planes * w
+    const offTablePos = bw.buf.len()
+    for (var i: usize = 0; i < self.nbScanlines; i++) try bw.pushLe64(0)
+
+    if (self.compression == EXR_RAW) {
+      var rawLine = Vec<u8>.new(env.alloc.asAllocRef())
+      _ = try (rawLine.pushRepeated(0u8, lineSize) |> Result.mapErr(noMemory))
+      for (var y: usize = 0; y < h; y++) {
+        const off = @cast<u64>(bw.buf.len())
+        writeLe64(bw.buf.asMutSlice(), offTablePos + y * 8, off)
+        try bw.pushLe32(@cast<u32>(y))
+        try bw.pushLe32(@cast<u32>(lineSize))
+        try self.fillRawRow(af, y, rawLine.asMutSlice())
+        try bw.pushBytes(rawLine.asSlice())
+      }
+    } else {
+      var uncomp = Vec<u8>.new(env.alloc.asAllocRef())
+      var tmp = Vec<u8>.new(env.alloc.asAllocRef())
+      var comp = Vec<u8>.new(env.alloc.asAllocRef())
+      for (var b: usize = 0; b < self.nbScanlines; b++) {
+        const y0 = b * self.scanlineHeight
+        const sh = self.scanlineHeight < h - y0 ? self.scanlineHeight : h - y0
+        const tmpSize = lineSize * sh
+        const maxComp = tmpSize * 3 / 2 + 64
+        if (uncomp.len() < tmpSize) {
+          uncomp.clear()
+          _ = try (uncomp.pushRepeated(0u8, tmpSize) |> Result.mapErr(noMemory))
+        }
+        if (tmp.len() < tmpSize + 1) {
+          tmp.clear()
+          _ = try (tmp.pushRepeated(0u8, tmpSize + 1) |> Result.mapErr(noMemory))
+        }
+        if (comp.len() < maxComp) {
+          comp.clear()
+          _ = try (comp.pushRepeated(0u8, maxComp) |> Result.mapErr(noMemory))
+        }
+        for (var l: usize = 0; l < sh; l++) {
+          try self.fillRawRow(af, y0 + l, uncomp.asMutSlice()[l * lineSize..(l + 1) * lineSize])
+        }
+        reorderPixelsEncode(tmp.asMutSlice(), uncomp.asSlice()[..tmpSize], tmpSize)
+        predictorEncode(tmp.asMutSlice(), tmpSize)
+        var actual: usize = 0
+        var useUncomp = false
+        if (self.compression == EXR_RLE) {
+          const r = rleCompress(comp.asMutSlice()[..maxComp], tmp.asSlice()[..tmpSize])
+          if (r <= 0 || @cast<usize>(r) >= tmpSize) {
+            actual = tmpSize
+            useUncomp = true
+          } else {
+            actual = @cast<usize>(r)
+          }
+        } else {
+          match zlibCompress(&mut self.deflate, tmp.asSlice()[..tmpSize], comp.asMutSlice()[..maxComp]) {
+            .Ok(n) => {
+              if (n >= tmpSize) {
+                actual = tmpSize
+                useUncomp = true
+              } else {
+                actual = n
+              }
+            },
+            .Err(_) => {
+              actual = tmpSize
+              useUncomp = true
+            },
+          }
+        }
+        const off = @cast<u64>(bw.buf.len())
+        writeLe64(bw.buf.asMutSlice(), offTablePos + b * 8, off)
+        try bw.pushLe32(@cast<u32>(y0))
+        try bw.pushLe32(@cast<u32>(actual))
+        if (useUncomp) try bw.pushBytes(uncomp.asSlice()[..actual])
+        else try bw.pushBytes(comp.asSlice()[..actual])
+      }
+    }
+
+    const total = bw.buf.len()
+    var pkt = try Packet.new(env.alloc, total)
+    if let .Some(to) = pkt.data.bytesMut() {
+      const src = bw.buf.asSlice()
+      for (var i: usize = 0; i < total; i++) to[i] = src[i]
+    }
+    pkt.flags |= PACKET_KEY
+    pkt.pts = af.pts
+    pkt.dts = af.pts
+    pkt.duration = af.duration
+    return out.packet(pkt)
+  }
+
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> { return .Ok() }
+}
+
+const FORMATS: [3]PixelFormat = { .Grayf32le, .Gbrpf32le, .Gbrapf32le }
+
+pub const EXR_ENCODER: EncoderDesc = {
+  .name = "exr", .codec = .Exr, .license = 0, .flags = 0, .options = OPTIONS[..9],
+  .pixelFormats = FORMATS[..], .open = open,
+}
