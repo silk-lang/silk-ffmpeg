@@ -1,0 +1,186 @@
+/*
+ * Copyright (c) 2022 James Almer
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/bsf/dts2pts.c (FFmpeg 9.1): what both codecs share.
+//! The packets that wait for the time of their picture, and the times that wait for a packet.
+import av_core {
+  CodecParams, Env, Error, Fifo, FilterOpening, noMemory, Packet, PacketSink, Rational, rawTime
+}
+import std.collections.vec { Vec }
+import std.mem.ops { replace }
+
+/// `MAX_DAMAGED_FRAMES`: a damaged frame leaves up to two times behind that nobody takes. The times of so many frames stay before the oldest go.
+const MAX_DAMAGED_FRAMES: i64 = 32
+/// `INT_MIN`: no picture yet.
+pub const NOTHING: i32 = -0x7FFFFFFF - 1
+
+/// `DTS2PTSNode`: the time that the picture with this order count gets.
+pub struct Node { dts: Option<i64>, duration: i64, poc: i32, gop: i32, serial: i64 }
+/// `DTS2PTSFrame`.
+pub owned struct Waiting { packet: Packet, poc: i32, pocDiff: i32, gop: i32 }
+
+/// `root`, `nb_nodes` and `serial`: the nodes in the order of `cmp_insert`.
+pub owned struct Times { pub nodes: Vec<Node>, serial: i64 }
+
+fn isSame(n: &Node, poc: i32, gop: i32) -> bool { return n.poc == poc && n.gop == gop }
+
+impl Times {
+  /// The first node that is not in front of the one asked for.
+  fn place(self: &Self, poc: i32, gop: i32) -> usize {
+    const all = self.nodes.asSlice()
+    var low: usize = 0
+    var high = all.len
+    while (low < high) {
+      const middle = (low + high) / 2
+      const n = &all[middle]
+      if (n.poc < poc || n.poc == poc && n.gop < gop) low = middle + 1
+      else high = middle
+    }
+    return low
+  }
+  /// `av_tree_find` with `cmp_find`.
+  fn find(self: &Self, poc: i32, gop: i32) -> Option<usize> {
+    const i = self.place(poc, gop)
+    return i < self.nodes.len() && isSame(&self.nodes.asSlice()[i], poc, gop) ? .Some(i) : .None
+  }
+  /// The node asked for, or that of another group with the same order count: the group behind goes first.
+  fn nearest(self: &Self, poc: i32, gop: i32) -> Option<usize> {
+    const all = self.nodes.asSlice()
+    const i = self.place(poc, gop)
+    if (i < all.len && all[i].poc == poc) return .Some(i)
+    return i != 0 && all[i - 1].poc == poc ? .Some(i - 1) : .None
+  }
+  fn put(self: &mut Self, n: Node) -> Result<void, Error> {
+    const at = self.place(n.poc, n.gop)
+    if (at < self.nodes.len() && isSame(&self.nodes.asSlice()[at], n.poc, n.gop)) self.nodes.asMutSlice()[at] = n
+    else _ = try (self.nodes.insert(at, n) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+  /// `alloc_and_insert_node`.
+  pub fn add(self: &mut Self, time: Option<i64>, duration: i64, poc: i32, count: i32, gop: i32) -> Result<void, Error> {
+    var dts = time
+    for (var i = 0; i < count; i++) {
+      if (i != 0) if let .Some(t) = dts { dts = .Some(t + duration / count) }
+      const n: Node = { dts, duration, lowered(poc, -i), gop, self.serial++ }
+      try self.put(n)
+    }
+    return .Ok()
+  }
+  /// `dec_poc` for all.
+  pub fn lower(self: &mut Self, by: i32) {
+    const all = self.nodes.asMutSlice()
+    for (var i: usize = 0; i < all.len; i++) all[i].poc = lowered(all[i].poc, by)
+  }
+  /// The loop of `hevc_queue_frame` over `collect_same_gop`: `dec_poc` for one group. One that gets the place of another takes it.
+  pub fn lowerGroup(self: &mut Self, by: i32, gop: i32) -> Result<void, Error> {
+    var moved = Vec<Node>.new(self.nodes.allocator())
+    for (var i: usize = 0; i < self.nodes.len();) {
+      if (self.nodes.asSlice()[i].gop != gop) i++
+      else if let .Some(n) = self.nodes.remove(i) { _ = try (moved.push(n) |> Result.mapErr(noMemory)) }
+    }
+    for (var i: usize = 0; i < moved.len(); i++) {
+      var n = moved.asSlice()[i]
+      n.poc = lowered(n.poc, by)
+      try self.put(n)
+    }
+    return .Ok()
+  }
+  /// `find_stalest`, and that one goes.
+  fn dropOldest(self: &mut Self) -> Option<Node> {
+    const all = self.nodes.asSlice()
+    if (all.len == 0) return .None
+    var oldest: usize = 0
+    for (var i: usize = 1; i < all.len; i++) if (all[i].serial < all[oldest].serial) oldest = i
+    return self.nodes.remove(oldest)
+  }
+}
+
+/// The order counts of a damaged stream can go round.
+pub fn lowered(v: i32, by: i32) -> i32 { return @cast<i32>(@cast<u32>(v) - @cast<u32>(by)) }
+fn isSameTime(a: Option<i64>, b: Option<i64>) -> bool { return rawTime(a) == rawTime(b) }
+
+/// What `DTS2PTSContext` has for every codec.
+pub owned struct Timeline {
+  pub params: CodecParams,
+  pub unit: Rational,
+  pub waiting: Fifo<Waiting>,
+  /// `fifo_size`.
+  pub depth: usize,
+  pub times: Times,
+  /// `nb_pending`.
+  pub pending: i64,
+  /// `nb_frame`.
+  pub count: i32,
+  pub gop: i32,
+  pub isEnding: bool,
+}
+
+impl Timeline {
+  pub fn new(o: &FilterOpening, depth: usize) -> Self {
+    return {
+      .params = o.params.share(), .unit = o.timeUnit, .waiting = Fifo<Waiting>.new(o.alloc), .depth = depth, .times = {
+        Vec<Node>.new(o.alloc.asAllocRef()), 0
+      }, .pending = 0, .count = 0, .gop = 0, .isEnding = false,
+    }
+  }
+  /// A packet waits only once, also with two pictures.
+  pub fn wait(self: &mut Self, given: &mut Option<Packet>, poc: i32, diff: i32) -> Result<void, Error> {
+    if let .Some(p) = replace(given, .None) {
+      try self.waiting.push({ p, poc, diff, self.gop })
+      self.pending += diff
+    }
+    return .Ok()
+  }
+
+  /// The second half of `dts2pts_filter`: the packet that waits the longest gets its time.
+  pub fn give(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const w = match self.waiting.pop() { .Some(w) => w, .None => { return .Ok() }, }
+    self.pending -= w.pocDiff
+    var p = w.packet
+    if let .Some(first) = self.times.nearest(w.poc, w.gop) {
+      p.pts = self.times.nodes.asSlice()[first].dts
+      if (!self.isEnding) {
+        // The nodes of both fields go. That of the second has the time of the first and its part of the duration.
+        var dts = p.pts
+        var at: Option<usize> = .Some(first)
+        for (var i = 0; i < w.pocDiff; i++) {
+          const n = match at { .Some(n) => n, .None => { break }, }
+          const node = self.times.nodes.asSlice()[n]
+          if (!isSameTime(node.dts, dts)) break
+          if let .Some(t) = dts { dts = .Some(t + node.duration / w.pocDiff) }
+          _ = self.times.nodes.remove(n)
+          at = self.times.find(lowered(w.poc, -1 - i), w.gop)
+        }
+      }
+    } else {
+      const before: Option<usize> = self.isEnding && w.poc > NOTHING ? self.times.find(w.poc - 1, w.gop) : .None
+      if let .Some(n) = before {
+        const node = self.times.nodes.asSlice()[n]
+        if let .Some(t) = node.dts { p.pts = .Some(t + node.duration) }
+        try self.times.add(p.pts, p.duration, w.poc, w.pocDiff, w.gop)
+      } else env.say("dts2pts: No timestamp for the order count of a picture")
+    }
+    // At the end the nodes stay, so that times can be made from them.
+    while (!self.isEnding && self.times.nodes.len() > @cast<u64>(self.pending + 2 * MAX_DAMAGED_FRAMES)) {
+      if let .None = self.times.dropOldest() { break }
+    }
+    return out.packet(p)
+  }
+}
