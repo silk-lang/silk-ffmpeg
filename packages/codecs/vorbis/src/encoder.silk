@@ -1,0 +1,596 @@
+/*
+ * Vorbis encoder
+ * (c) 2006 Oded Shimon <ods15@ods15.dyndns.org>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/vorbisenc.c (FFmpeg 9.1).
+//
+// It has two channels, long blocks, one floor and one residue. What C keeps in lists for more of them is written out here.
+import av_bits { BitWriter, LittleEndian }
+import av_codec { SampleQueue }
+import av_core {
+  AnyEncoder, AudioFrame, Buffer, CodecParams, Encoder, ENCODER_DELAY, ENCODER_EXPERIMENTAL, EncoderDesc, EncoderOpening, Env, Error, Frame, noMemory,
+  Packet, PACKET_KEY, PacketSink, SampleFormat, SkipSamples
+}
+import av_tx { Transform }
+import codes { bitsOf, codesOfLengths, FloorPoint, nthRoot, orderPoints, renderFloor }
+import encoder_tables { BOOK_LENGTHS, BOOK_SCALES, BOOK_VALUES, BOOKS, FLOOR_CLASSES }
+import std.collections.vec { Vec }
+import std.math
+import std.math.single
+import std.mem.allocator { SyncAllocRef }
+import tables { FLOOR1_DB, WINDOWS }
+
+/// Half a block, which is also how many samples a packet has.
+const HALF: usize = 1024
+const LOG: u32 = 11
+/// `RESIDUE_PART_SIZE` and `NUM_RESIDUE_PARTITIONS`
+const PART: usize = 32
+const PARTS: usize = 50
+const CLASSES: usize = 10
+/// The book for the classes of the parts.
+const CLASS_BOOK: usize = 15
+/// The books of each class, one for each pass.
+const PASSES: [10][3]i8 = {
+  { -1, -1, -1 }, { -1, -1, 16 }, { -1, -1, 17 }, { -1, -1, 18 }, { -1, -1, 19 }, { -1, -1, 20 }, { -1, -1, 21 }, { 22, 23, -1 }, { 24, 25, -1 },
+  { 26, 27, 28 }
+}
+const POINTS: usize = 29
+/// Where the floor has points.
+const PLACES: [29]u16 = {
+  0, 1024, 93, 23, 372, 6, 46, 186, 750, 14, 33, 65, 130, 260, 556, 3, 10, 18, 28, 39, 55, 79, 111, 158, 220, 312, 464, 650, 850
+}
+/// `partition_to_class`
+const FLOOR_PARTS: [8]u8 = { 0, 1, 2, 2, 3, 3, 4, 4 }
+const MULTIPLIER: u32 = 2
+/// `range`: how many heights a point can have.
+const HEIGHTS: i32 = 128
+/// `ff_alloc_packet`
+const MOST_BYTES: usize = 8192
+
+/// `vorbis_enc_codebook`
+owned struct Book {
+  lengths: Vec<u8>,
+  codes: Vec<u32>,
+  dimensions: usize,
+  /// The vectors of all entries, and half the square of each.
+  vectors: Vec<f32>,
+  halves: Vec<f32>,
+}
+
+/// `vorbis_enc_context`
+owned struct VorbisEncoder {
+  params: CodecParams,
+  queue: SampleQueue,
+  left: i64,
+  books: Vec<Book>,
+  points: [29]FloorPoint,
+  /// `maxes`: the largest numbers that a class is for, in the first channel and in the other one.
+  maxima: [10][2]f32,
+  quality: f32,
+  transform: Transform<f32>,
+  /// A block of each channel. Its second half stays when no more samples come.
+  samples: Vec<f32>,
+  saved: Vec<f32>,
+  coefficients: Vec<f32>,
+  floor: Vec<f32>,
+}
+
+/// `cb_lookup_vals`: how many numbers the vectors of a book are made of.
+fn valuesOf(book: usize) -> usize { return BOOKS[book][3] == 0 ? 0 : nthRoot(BOOKS[book][2], BOOKS[book][0]) }
+
+fn zeros<T>(a: SyncAllocRef, n: usize, zero: T) -> Result<Vec<T>, Error> {
+  var v = Vec<T>.new(a.asAllocRef())
+  _ = try (v.pushRepeated(zero, n) |> Result.mapErr(noMemory))
+  return .Ok(v)
+}
+
+/// `ready_codebook`
+fn newBook(a: SyncAllocRef, book: usize, firstLength: usize, firstValue: usize) -> Result<Book, Error> {
+  const n: usize = BOOKS[book][2]
+  const dimensions: usize = BOOKS[book][0]
+  const known: usize = BOOKS[book][1]
+  const values = valuesOf(book)
+  var b: Book = {
+    .lengths = try zeros<u8>(a, n, 0), .codes = try zeros<u32>(a, n, 0), .dimensions = dimensions,
+    .vectors = try zeros<f32>(a, values == 0 ? 0 : n * dimensions, 0.0), .halves = try zeros<f32>(a, values == 0 ? 0 : n, 0.0),
+  }
+  const lengths = b.lengths.asMutSlice()
+  for (var i: usize = 0; i < known; i++) lengths[i] = BOOK_LENGTHS[firstLength + i]
+  try codesOfLengths(lengths, b.codes.asMutSlice())
+  if (values == 0) return .Ok(b)
+  const low = BOOK_SCALES[book][0]
+  const step = BOOK_SCALES[book][1]
+  const vectors = b.vectors.asMutSlice()
+  const halves = b.halves.asMutSlice()
+  for (var i: usize = 0; i < n; i++) {
+    var rest = i
+    var sum: f32 = 0.0
+    for (var j: usize = 0; j < dimensions; j++) {
+      const x = low + @cast<f32>(BOOK_VALUES[firstValue + rest % values]) * step
+      vectors[i * dimensions + j] = x
+      sum += x * x
+      rest /= values
+    }
+    halves[i] = sum / 2.0f32
+  }
+  return .Ok(b)
+}
+
+/// `put_float`
+fn putFloat(w: &mut BitWriter<LittleEndian>, x: f32) {
+  const bits = @bitcast<u32>(x)
+  const sign = bits & 0x80000000
+  const size = bits & 0x7FFFFFFF
+  // Every number of the tables is 0 or a normal one.
+  const v: u32 = size == 0 ? 768u32 << 21 : ((size & 0x7FFFFF) | 0x800000) >> 4 | ((size >> 23) - 126 + 768) << 21
+  w.put(32, sign | v)
+}
+
+/// `put_codebook_header`
+fn putBook(w: &mut BitWriter<LittleEndian>, b: &Book, book: usize, firstValue: usize) {
+  const lengths = b.lengths.asSlice()
+  const n = @cast<u32>(lengths.len)
+  w.put(24, 0x564342)
+  w.put(16, b.dimensions)
+  w.put(24, n)
+  var isOrdered = true
+  var isSparse = false
+  for (var i: usize = 0; i < lengths.len; i++) {
+    if (i != 0 && lengths[i] < lengths[i - 1]) isOrdered = false
+    if (lengths[i] == 0) isSparse = true
+  }
+  w.put(1, isOrdered ? 1 : 0)
+  if (isOrdered) {
+    var length = lengths[0]
+    w.put(5, @cast<u64>(length) - 1)
+    var i: usize = 0
+    while (i < lengths.len) {
+      var j: usize = 0
+      while (i + j < lengths.len && lengths[i + j] == length) j++
+      w.put(bitsOf(n - @cast<u32>(i)), j)
+      i += j
+      length++
+    }
+  } else {
+    w.put(1, isSparse ? 1 : 0)
+    for (var i: usize = 0; i < lengths.len; i++) {
+      if (isSparse) w.put(1, lengths[i] != 0 ? 1 : 0)
+      if (lengths[i] != 0) w.put(5, @cast<u64>(lengths[i]) - 1)
+    }
+  }
+  w.put(4, BOOKS[book][3])
+  if (BOOKS[book][3] == 0) return
+  const values = BOOK_VALUES[firstValue..][..valuesOf(book)]
+  var most: u32 = 0
+  for (var i: usize = 0; i < values.len; i++) if (values[i] > most) most = values[i]
+  const bits = bitsOf(most)
+  putFloat(w, BOOK_SCALES[book][0])
+  putFloat(w, BOOK_SCALES[book][1])
+  w.put(4, bits - 1)
+  w.put(1, 0)
+  for (var i: usize = 0; i < values.len; i++) w.put(bits, values[i])
+}
+
+/// `put_floor_header`, `put_residue_header` and what comes after the books.
+fn putSetup(w: &mut BitWriter<LittleEndian>) {
+  // The reserved part about time, and one floor of type 1.
+  w.put(6, 0)
+  w.put(16, 0)
+  w.put(6, 0)
+  w.put(16, 1)
+  w.put(5, FLOOR_PARTS[..].len)
+  for (var i: usize = 0; i < FLOOR_PARTS[..].len; i++) w.put(4, FLOOR_PARTS[i])
+  for (var i: usize = 0; i < FLOOR_CLASSES[..].len; i++) {
+    const c = FLOOR_CLASSES[i]
+    w.put(3, @cast<u64>(c[0] - 1))
+    w.put(2, @cast<u64>(c[1]))
+    if (c[1] != 0) w.put(8, @cast<u64>(c[2]))
+    for (var j: usize = 0; j < @cast<usize>(1) << @cast<u32>(c[1]); j++) w.put(8, @cast<u64>(c[3 + j] + 1))
+  }
+  w.put(2, MULTIPLIER - 1)
+  w.put(4, LOG - 1)
+  for (var i: usize = 2; i < POINTS; i++) w.put(LOG - 1, PLACES[i])
+
+  // One residue of type 2.
+  w.put(6, 0)
+  w.put(16, 2)
+  w.put(24, 0)
+  w.put(24, PART * PARTS)
+  w.put(24, PART - 1)
+  w.put(6, CLASSES - 1)
+  w.put(8, CLASS_BOOK)
+  for (var i: usize = 0; i < CLASSES; i++) {
+    var passes: u64 = 0
+    for (var j: u32 = 0; j < 3; j++) if (PASSES[i][j] != -1) passes |= 1u64 << j
+    w.put(3, passes)
+    w.put(1, 0)
+  }
+  for (var i: usize = 0; i < CLASSES; i++) for (var j: usize = 0; j < 3; j++) if (PASSES[i][j] != -1) w.put(8, @cast<u64>(PASSES[i][j]))
+
+  // One mapping, in which the second channel is told from the first one.
+  w.put(6, 0)
+  w.put(16, 0)
+  w.put(1, 0)
+  w.put(1, 1)
+  w.put(8, 0)
+  w.put(1, 0)
+  w.put(1, 1)
+  w.put(2, 0)
+  w.put(24, 0)
+
+  // Two modes, for short and for long blocks.
+  w.put(6, 1)
+  for (var i: u64 = 0; i < 2; i++) {
+    w.put(1, i)
+    w.put(32, 0)
+    w.put(8, 0)
+  }
+  w.put(1, 1)
+}
+
+/// `put_main_header`: the three headers as extradata.
+fn headersOf(a: SyncAllocRef, books: &[Book], rate: u32) -> Result<Buffer, Error> {
+  var room = try zeros<u8>(a, 50000, 0)
+  const all = room.asMutSlice()
+  // The first two together have less than 255 bytes.
+  var w = BitWriter<LittleEndian>.new(all[3..])
+  w.put(8, 1)
+  w.putText("vorbis")
+  w.put(32, 0)
+  w.put(8, 2)
+  w.put(32, rate)
+  for (var i = 0; i < 3; i++) w.put(32, 0)
+  w.put(4, LOG)
+  w.put(4, LOG)
+  w.put(1, 1)
+  w.align()
+  const first = w.bytes()
+  w.put(8, 3)
+  w.putText("vorbis")
+  w.put(32, 0)
+  w.put(32, 0)
+  w.put(1, 1)
+  w.align()
+  const second = w.bytes() - first
+  w.put(8, 5)
+  w.putText("vorbis")
+  w.put(8, books.len - 1)
+  var at: usize = 0
+  for (var i: usize = 0; i < books.len; i++) {
+    putBook(&mut w, &books[i], i, at)
+    at += valuesOf(i)
+  }
+  putSetup(&mut w)
+  w.flush()
+  const count = 3 + w.bytes()
+  all[0] = 2
+  all[1] = @cast<u8>(first)
+  all[2] = @cast<u8>(second)
+  return Buffer.from(a, all[..count])
+}
+
+fn open(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> {
+  const a = o.alloc
+  var params = o.params.share()
+  if (params.sampleFormat != .Fltp) return .Err(.InvalidArgument)
+  // C returns -1.
+  if (params.layout.channels != 2) return .Err(.Io(1))
+  var books = Vec<Book>.new(a.asAllocRef())
+  var firstLength: usize = 0
+  var firstValue: usize = 0
+  for (var i: usize = 0; i < BOOKS[..].len; i++) {
+    const b = try newBook(a, i, firstLength, firstValue)
+    _ = try (books.push(b) |> Result.mapErr(noMemory))
+    firstLength += BOOKS[i][1]
+    firstValue += valuesOf(i)
+  }
+  var points: [29]FloorPoint = {}
+  for (var i: usize = 0; i < POINTS; i++) points[i].x = PLACES[i]
+  try orderPoints(points[..])
+
+  // `ready_residue`
+  var maxima: [10][2]f32 = {}
+  for (var i: usize = 0; i < CLASSES; i++) {
+    var pass: usize = 0
+    while (pass < 3 && PASSES[i][pass] == -1) pass++
+    if (pass < 3) {
+      const b = &books.asSlice()[PASSES[i][pass]]
+      const vectors = b.vectors.asSlice()
+      const lengths = b.lengths.asSlice()
+      for (var j: usize = 0; j < lengths.len; j++) {
+        if (lengths[j] == 0) continue
+        for (var k: usize = 0; k < 2; k++) {
+          const x = single.abs(vectors[j * b.dimensions + k])
+          if (x > maxima[i][k]) maxima[i][k] = x
+        }
+      }
+    }
+    // A small bias.
+    for (var k: usize = 0; k < 2; k++) maxima[i][k] = @cast<f32>(@cast<f64>(maxima[i][k]) + 0.8)
+  }
+
+  params.bitRate = 0
+  params.extradata = .Some(try headersOf(a, books.asSlice(), params.sampleRate))
+  params.frameSize = @cast<u32>(HALF)
+  params.initialPadding = @cast<u32>(HALF)
+  var quality: f32 = 8.0
+  if let .Some(q) = o.settings.quality { quality = @cast<f32>(q) / 118.0f32 }
+  const queue = SampleQueue.new(a, params.initialPadding, params.sampleRate, o.settings.timeUnit)
+  return AnyEncoder.new<VorbisEncoder>(a, {
+    .params = params, .queue = queue, .left = @cast<i64>(HALF), .books = books, .points = points, .maxima = maxima, .quality = quality * quality,
+    .transform = try Transform<f32>.new(a, .Mdct, false, HALF, 1.0, 0), .samples = try zeros<f32>(a, 4 * HALF, 0.0),
+    .saved = try zeros<f32>(a, 2 * HALF, 0.0), .coefficients = try zeros<f32>(a, 2 * HALF, 0.0), .floor = try zeros<f32>(a, 2 * HALF, 0.0),
+  })
+}
+
+/// `put_codeword`
+fn putCode(w: &mut BitWriter<LittleEndian>, b: &Book, entry: usize) -> Result<void, Error> {
+  const n: u32 = b.lengths.asSlice()[entry]
+  if (w.room() < n) return .Err(.InvalidArgument)
+  w.put(n, b.codes.asSlice()[entry])
+  return .Ok()
+}
+
+/// `put_vector`: writes the entry that is next to `x`, and returns where its vector is.
+fn putVector(w: &mut BitWriter<LittleEndian>, b: &Book, x: &[f32]) -> Result<usize, Error> {
+  const lengths = b.lengths.asSlice()
+  const halves = b.halves.asSlice()
+  const vectors = b.vectors.asSlice()
+  var entry: usize = 0
+  var least: f32 = 3.40282346638528859812e+38
+  for (var i: usize = 0; i < lengths.len; i++) {
+    if (lengths[i] == 0) continue
+    var d = halves[i]
+    const v = vectors[i * x.len..][..x.len]
+    for (var j: usize = 0; j < v.len; j++) d -= v[j] * x[j]
+    if (least > d) {
+      entry = i
+      least = d
+    }
+  }
+  try putCode(w, b, entry)
+  return .Ok(entry * x.len)
+}
+
+/// `render_point`
+fn heightAt(p: &[FloorPoint], y: &[u16], a: usize, b: usize, x: u16) -> i32 {
+  const y0 = @cast<i32>(y[a])
+  const x0 = @cast<i32>(p[a].x)
+  return y0 + (x - x0) * (y[b] - y0) / (@cast<i32>(p[b].x) - x0)
+}
+
+impl VorbisEncoder {
+  /// `move_audio` and `apply_window_and_mdct`
+  fn analyse(self: &mut Self, frame: Option<&AudioFrame>) {
+    // The window of blocks of 2048 samples.
+    const window = WINDOWS[HALF - 32..][..HALF]
+    const n: f32 = 1.0f32 / 512.0f32
+    for (var c: usize = 0; c < 2; c++) {
+      const x = self.samples.asMutSlice()[2 * c * HALF..][..2 * HALF]
+      const saved = self.saved.asMutSlice()[c * HALF..][..HALF]
+      for (var i: usize = 0; i < HALF; i++) x[i] = saved[i]
+      if let .Some(f) = frame {
+        if let .Some(p) = f.samplePlanes<f32>() {
+          const row = p.row(c)
+          for (var i: usize = 0; i < f.samples; i++) {
+            x[HALF + i] = row[i]
+            saved[i] = row[i]
+          }
+        }
+      }
+      for (var i: usize = 0; i < HALF; i++) {
+        x[i] = x[i] * window[i] * n
+        x[HALF + i] = x[HALF + i] * window[HALF - 1 - i] * n
+      }
+      self.transform.run(self.coefficients.asMutSlice()[c * HALF..][..HALF], x, 1)
+    }
+  }
+
+  /// `floor_fit`: heights of the points that follow the mean size of what is around them.
+  fn fitFloor(self: &Self, x: &[f32], posts: &mut [29]u16) {
+    const p = self.points[..]
+    var means: [29]f32 = {}
+    var all: f32 = 0.0
+    for (var i: usize = 0; i < POINTS; i++) {
+      const start: usize = p[p[i == 0 ? 0 : i - 1].sort].x
+      const end: usize = p[p[i + 1 == POINTS ? i : i + 1].sort].x
+      var sum: f32 = 0.0
+      for (var j = start; j < end; j++) sum += single.abs(x[j])
+      means[i] = sum / @cast<f32>(end - start)
+      all += means[i]
+    }
+    all /= @cast<f32>(POINTS)
+    all /= self.quality
+    for (var i: usize = 0; i < POINTS; i++) {
+      const at: usize = p[i].sort
+      const wanted: f32 = @cast<f32>(math.sqrt(@cast<f64>(all * means[i])) * math.pow(1.25, @cast<f64>(@cast<f32>(p[at].x) * 0.005f32)))
+      var j: usize = 0
+      while (j < @cast<usize>(HEIGHTS - 1) && !(FLOOR1_DB[j * MULTIPLIER] > wanted)) j++
+      posts[at] = @cast<u16>(j)
+    }
+  }
+
+  /// `floor_encode`: writes the heights, and draws the floor that a decoder will have.
+  fn putFloor(self: &mut Self, w: &mut BitWriter<LittleEndian>, posts: &[29]u16, channel: usize) -> Result<void, Error> {
+    const p = self.points[..]
+    const y = posts[..]
+    if (w.room() < 15) return .Err(.InvalidArgument)
+    w.put(1, 1)
+    w.put(7, y[0])
+    w.put(7, y[1])
+    var isUsed: [29]bool = {}
+    isUsed[0] = true
+    isUsed[1] = true
+    var coded: [29]usize = {}
+    for (var i: usize = 2; i < POINTS; i++) {
+      const low: usize = p[i].low
+      const high: usize = p[i].high
+      const guess = heightAt(p, y, low, high, p[i].x)
+      const above = HEIGHTS - guess
+      const room = above < guess ? above : guess
+      const more = y[i] - guess
+      if (more == 0) continue
+      isUsed[i] = true
+      isUsed[low] = true
+      isUsed[high] = true
+      const v = more > 0 ? (more > room ? more + guess : more << 1) : -more > room ? above - more - 1 : (-more << 1) - 1
+      coded[i] = @cast<usize>(v)
+    }
+
+    const books = self.books.asSlice()
+    var at: usize = 2
+    for (var i: usize = 0; i < FLOOR_PARTS[..].len; i++) {
+      const c = FLOOR_CLASSES[FLOOR_PARTS[i]]
+      const count = @cast<usize>(c[0])
+      const bits = @cast<u32>(c[1])
+      const choices = @cast<usize>(1) << bits
+      var code: usize = 0
+      if (bits != 0) {
+        for (var k: usize = 0; k < count; k++) {
+          var l: usize = 0
+          while (l + 1 < choices) {
+            const most: usize = c[3 + l] == -1 ? 1 : books[c[3 + l]].lengths.len()
+            if (coded[at + k] < most) break
+            l++
+          }
+          code |= l << (@cast<u32>(k) * bits)
+        }
+        try putCode(w, &books[c[2]], code)
+      }
+      for (var k: usize = 0; k < count; k++) {
+        const book = c[3 + (code & (choices - 1))]
+        code >>= bits
+        if (book != -1) try putCode(w, &books[book], coded[at + k])
+      }
+      at += count
+    }
+    renderFloor(p, y, isUsed[..], MULTIPLIER, self.floor.asMutSlice()[channel * HALF..][..HALF], HALF)
+    return .Ok()
+  }
+
+  /// `residue_encode`
+  fn putResidue(self: &mut Self, w: &mut BitWriter<LittleEndian>) -> Result<void, Error> {
+    const books = self.books.asSlice()
+    const x = self.coefficients.asMutSlice()
+    var classes: [50]usize = {}
+    for (var p: usize = 0; p < PARTS; p++) {
+      var most: [2]f32 = {}
+      for (var i = p * PART / 2; i < (p + 1) * PART / 2; i++) {
+        for (var c: usize = 0; c < 2; c++) {
+          const v = single.abs(x[c * HALF + i])
+          if (!(most[c] > v)) most[c] = v
+        }
+      }
+      var k: usize = 0
+      while (k < CLASSES - 1 && !(most[0] < self.maxima[k][0] && most[1] < self.maxima[k][1])) k++
+      classes[p] = k
+    }
+    for (var pass: usize = 0; pass < 3; pass++) {
+      for (var p: usize = 0; p < PARTS; p++) {
+        if (pass == 0 && p % 2 == 0) try putCode(w, &books[CLASS_BOOK], classes[p] * CLASSES + classes[p + 1])
+        const book = PASSES[classes[p]][pass]
+        if (book == -1) continue
+        const b = &books[book]
+        const vectors = b.vectors.asSlice()
+        for (var k = p * PART; k < (p + 1) * PART; k += b.dimensions) {
+          // The numbers of both channels in turns.
+          var v: [8]f32 = {}
+          for (var i: usize = 0; i < b.dimensions; i++) v[i] = x[((k + i) & 1) * HALF + (k + i) / 2]
+          const from = try putVector(w, b, v[..b.dimensions])
+          for (var i: usize = 0; i < b.dimensions; i++) x[((k + i) & 1) * HALF + (k + i) / 2] -= vectors[from + i]
+        }
+      }
+    }
+    return .Ok()
+  }
+
+  /// `vorbis_encode_frame`
+  fn make(self: &mut Self, env: &Env, frame: Option<&AudioFrame>, out: &mut dyn PacketSink) -> Result<void, Error> {
+    self.analyse(frame)
+    var packet = try Packet.new(env.alloc, MOST_BYTES)
+    var n: usize = 0
+    if let .Some(to) = packet.data.bytesMut() {
+      var w = BitWriter<LittleEndian>.new(to[..MOST_BYTES])
+      // Sound, of the second mode, with long blocks before and after it.
+      w.put(4, 14)
+      for (var c: usize = 0; c < 2; c++) {
+        var posts: [29]u16 = {}
+        self.fitFloor(self.coefficients.asSlice()[c * HALF..][..HALF], &mut posts)
+        try self.putFloor(&mut w, &posts, c)
+      }
+      const x = self.coefficients.asMutSlice()
+      const floor = self.floor.asSlice()
+      for (var i: usize = 0; i < x.len; i++) x[i] /= floor[i]
+      for (var i: usize = 0; i < HALF; i++) {
+        const a = x[HALF + i]
+        var angle = a - x[i]
+        if (x[i] > 0.0f32) angle = -angle
+        x[HALF + i] = angle
+        if (angle < 0.0f32) x[i] = a
+      }
+      try self.putResidue(&mut w)
+      w.flush()
+      n = w.bytes()
+    }
+    packet.data.shorten(n)
+    packet.flags |= PACKET_KEY
+    try self.queue.take(env.alloc, @cast<u32>(HALF), &mut packet)
+    if (packet.duration < @cast<i64>(HALF)) {
+      const s: SkipSamples = {
+        .start = 0, .end = @cast<u32>(@cast<i64>(HALF) - packet.duration), .startReason = 0, .endReason = 0
+      }
+      try packet.side.setBytes(env.alloc, .SkipSamples, s.toBytes().asBytes())
+    }
+    self.left -= self.left < @cast<i64>(HALF) ? self.left : @cast<i64>(HALF)
+    return out.packet(packet)
+  }
+}
+
+impl Encoder for VorbisEncoder {
+  fn params(self: &Self) -> &CodecParams { return &self.params }
+
+  fn encode(self: &mut Self, env: &Env, f: &Frame, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const from: &AudioFrame = match f {
+      .Audio(s) => s,
+      .Video(_) | .Subtitle(_) => { return .Err(.InvalidArgument) },
+    }
+    if (from.samples > HALF || from.layout.channels != 2 || from.format != .Fltp) return .Err(.InvalidArgument)
+    try self.queue.add(from)
+    self.left += from.samples
+    if let .Some(b) = from.side.get(.SkipSamples) {
+      if let .Some(k) = SkipSamples.fromBytes(b) {
+        const rest: i64 = @cast<i32>(k.end)
+        if (rest > 0 && rest < from.samples) self.left -= rest
+      }
+    }
+    return self.make(env, .Some(from), out)
+  }
+
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> {
+    while (self.left > 0) try self.make(env, .None, out)
+    return .Ok()
+  }
+}
+
+const FORMATS: [1]SampleFormat = { .Fltp }
+
+pub const VORBIS_ENCODER: EncoderDesc = {
+  .name = "vorbis", .codec = .Vorbis, .license = 0, .flags = ENCODER_DELAY | ENCODER_EXPERIMENTAL, .sampleFormats = FORMATS[..], .open = open,
+}

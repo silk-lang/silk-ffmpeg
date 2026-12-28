@@ -1,0 +1,396 @@
+/*
+ * Opus: what the encoder knows about hearing
+ * Copyright (c) 2017 Rostislav Pehlivanov <atomnuker@gmail.com>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/opus/enc_psy.c and enc_utils.h (FFmpeg 9.1).
+//
+// `psy_output_groups` gives each packet with sound one frame of the size of a step, and only silence more than one frame. So the loops of C
+// over the steps of a frame are not here, and what is said of a frame with sound is said of the first step.
+import av_core { AudioFrame, Error, nearest, noMemory }
+import av_dsp { truncate32 }
+import av_tx { Transform }
+import bands { costOf }
+import celt { BANDS, Celt, LONG, SPREAD_NORMAL }
+import range { MOST_BYTES }
+import range_encoder { newRangeEncoder }
+import std.collections.vec { Vec }
+import std.math
+import std.math.single
+import std.mem.allocator { SyncAllocRef }
+import tables { CELT_FREQ_BANDS, CELT_FREQ_RANGE, CELT_TF_SELECT }
+
+/// `FFBesselFilter`
+struct Filter {
+  x: [2]f32,
+  y: [2]f32,
+}
+
+/// What `bessel_init` makes of 19 Hz in 100 Hz for the frequencies above it, and of 20 Hz for those below: `a`, then `b`.
+const HIGH: [5]f32 = { 0x1.b35ae6p-2, -0x1.b35ae6p-1, 0x1.b35ae6p-2, 0x1.1a10b4p-1, -0x1.32946p-3 }
+const LOW: [5]f32 = { 0x1.7f77dp-2, 0x1.7f77dp-1, 0x1.7f77dp-2, -0x1.f99daep-3, -0x1.011068p-2 }
+
+impl Filter {
+  /// `bessel_filter`
+  fn run(self: &mut Self, k: &[5]f32, x: f32) -> f32 {
+    const y = k[0] * x + k[1] * self.x[0] + k[2] * self.x[1] + k[3] * self.y[0] + k[4] * self.y[1]
+    self.x[1] = self.x[0]
+    self.x[0] = x
+    self.y[1] = self.y[0]
+    self.y[0] = y
+    return y
+  }
+}
+
+/// `OpusBandExcitation`
+struct Excitation {
+  now: f32,
+  distance: f32,
+  first: f32,
+  low: Filter,
+  high: Filter,
+}
+
+/// `OpusPsyStep`: what is known about as many samples as a frame of the input has.
+[[zeroable]]
+struct Step {
+  isSilent: bool,
+  energy: [2][21]f32,
+  tone: [2][21]f32,
+  /// How different the channels are.
+  stereo: [21]f32,
+  /// How much louder it is than what was heard before.
+  change: [2][21]f32,
+  allChange: f32,
+}
+
+/// `OpusPsyContext`
+pub owned struct Psychoacoustics {
+  channels: usize,
+  bitRate: i64,
+  /// The samples of a step, and the logarithm of how many 2.5 ms that are.
+  samples: usize,
+  size: u32,
+  steps: Vec<Step>,
+  used: usize,
+  toProcess: usize,
+  pub isAtEnd: bool,
+  lambda: f32,
+  excitations: [2][21]Excitation,
+  window: Vec<f32>,
+  scratch: Vec<f32>,
+  coefficients: Vec<f32>,
+  transform: Transform<f32>,
+  /// `inflection_points`
+  points: Vec<usize>,
+}
+
+/// `OpusPacketInfo`
+pub struct Choice { pub frames: usize, pub size: u32 }
+
+pub fn newPsychoacoustics(a: SyncAllocRef, channels: usize, bitRate: i64, samples: usize, size: u32, delay: f32) -> Result<Psychoacoustics, Error> {
+  var window = Vec<f32>.new(a.asAllocRef())
+  var scratch = Vec<f32>.new(a.asAllocRef())
+  var coefficients = Vec<f32>.new(a.asAllocRef())
+  _ = try (window.pushRepeated(0.0, 2 * LONG) |> Result.mapErr(noMemory))
+  _ = try (scratch.pushRepeated(0.0, 2 * LONG) |> Result.mapErr(noMemory))
+  _ = try (coefficients.pushRepeated(0.0, 2 * LONG) |> Result.mapErr(noMemory))
+  const w = window.asMutSlice()
+  for (var i: usize = 0; i < w.len; i++) w[i] = @cast<f32>(math.sin(math.PI * @cast<f64>(i) / @cast<f64>(w.len - 1)))
+  const count: usize = @cast<usize>(math.ceil(@cast<f64>(delay * 48000.0f32 / (1000.0f32 * @cast<f32>(samples)))))
+  var steps = Vec<Step>.new(a.asAllocRef())
+  _ = try (steps.pushRepeated({}, count) |> Result.mapErr(noMemory))
+  return .Ok({
+    .channels = channels, .bitRate = bitRate, .samples = samples, .size = size, .steps = steps, .used = 0, .toProcess = 0, .isAtEnd = false, .lambda = 1.0,
+    .excitations = {}, .window = window, .scratch = scratch, .coefficients = coefficients,
+    .transform = try Transform<f32>.new(a, .Mdct, false, LONG, 68.0, 0), .points = Vec<usize>.new(a.asAllocRef()),
+  })
+}
+
+impl Psychoacoustics {
+  /// `step_collect_psy_metrics`. `queue[0]` has the samples before those of step 0.
+  fn collect(self: &mut Self, queue: &[AudioFrame], index: usize) -> Result<void, Error> {
+    const half = LONG / self.samples
+    const st = &mut self.steps.asMutSlice()[index]
+    var isSilent = true
+    for (var c: usize = 0; c < self.channels; c++) {
+      const s = self.scratch.asMutSlice()
+      for (var i: usize = 0; i < s.len; i++) s[i] = 0.0
+      for (var i: usize = 0; i < 2 * half; i++) {
+        // The first half has what comes before, as far as it is still there.
+        if (index + 1 + i < half || index + 1 + i - half >= queue.len) continue
+        const to = s[i * self.samples..][..self.samples]
+        const f = &queue[index + 1 + i - half]
+        if let .Some(p) = f.samplePlanes<f32>() {
+          const from = p.row(c)
+          for (var j: usize = 0; j < f.samples; j++) to[j] = sane(from[j])
+        }
+      }
+      const w = self.window.asSlice()
+      for (var i: usize = 0; i < s.len; i++) s[i] *= w[i]
+      self.transform.run(self.coefficients.asMutSlice()[c * LONG..][..LONG], s, 1)
+    }
+
+    const all = self.coefficients.asSlice()
+    for (var c: usize = 0; c < self.channels; c++) for (var i: usize = 0; i < BANDS; i++) {
+      const first = @cast<usize>(CELT_FREQ_BANDS[i]) << 3
+      const x = all[c * LONG + first..][..@cast<usize>(CELT_FREQ_RANGE[i]) << 3]
+      var energy: f32 = 0.0
+      for (var j: usize = 0; j < x.len; j++) energy += x[j] * x[j]
+      st.energy[c][i] += single.sqrt(energy)
+      if (st.energy[c][i] != 0.0f32) isSilent = false
+      const mean = energy / @cast<f32>(x.len)
+      var tone: f32 = 0.0
+      for (var j: usize = 0; j < x.len; j++) {
+        const d = mean - x[j] * x[j]
+        tone += d * d
+      }
+      st.tone[c][i] += single.sqrt(tone)
+    }
+    st.isSilent = isSilent
+
+    if (self.channels > 1) {
+      for (var i: usize = 0; i < BANDS; i++) {
+        const first = @cast<usize>(CELT_FREQ_BANDS[i]) << 3
+        const end = first + (@cast<usize>(CELT_FREQ_RANGE[i]) << 3)
+        var sum: f32 = 0.0
+        for (var j = first; j < end; j++) {
+          const d = all[j] - all[LONG + j]
+          sum += d * d
+        }
+        st.stereo[i] = single.sqrt(sum)
+      }
+    }
+
+    for (var c: usize = 0; c < self.channels; c++) for (var i: usize = 0; i < BANDS; i++) {
+      const e = &mut self.excitations[c][i]
+      var level = e.low.run(&LOW, st.energy[c][i])
+      level = e.high.run(&HIGH, level)
+      level *= level
+      if (level > e.now) {
+        st.change[c][i] = level - e.now
+        st.allChange += st.change[c][i]
+        e.now = level
+        e.first = level
+        e.distance = 0.0
+      }
+      if (e.now > 0.0f32) {
+        // It is forgotten after a while.
+        const least: f32 = e.first / 20.0f32
+        const most: f32 = @cast<f32>(@cast<f64>(e.first) / 1.09)
+        var less: f32 = 1.0f32 / single.exp(e.distance)
+        if (!(less > least)) less = least
+        if (!(less < most)) less = most
+        e.now -= less
+        if (!(e.now > 0.0f32)) e.now = 0.0
+        e.distance += 1.0f32
+      }
+    }
+    return .Ok()
+  }
+
+  /// `search_for_change_points`
+  fn searchChanges(self: &mut Self, wanted: f32, start: usize, end: usize) -> Result<void, Error> {
+    if (end <= start + 1) return .Ok()
+    var change: f32 = 0.0
+    var i = start
+    while (i < end) {
+      change += self.steps.asSlice()[i].allChange
+      if (change > wanted) break
+      i++
+    }
+    if (i == end) return .Ok()
+    try self.searchChanges(wanted / 2.0f32, start, i)
+    _ = try (self.points.push(i) |> Result.mapErr(noMemory))
+    return self.searchChanges(wanted / 2.0f32, i + 1, end)
+  }
+
+  /// `flush_silent_frames` and `psy_output_groups`: what the next packet has.
+  fn choose(self: &Self) -> Choice {
+    const steps = self.steps.asSlice()
+    var silent: usize = 0
+    while (silent < self.used && steps[silent].isSilent) silent++
+    if (silent > 1) {
+      silent--
+      for (var size: u32 = 3; size > 0; size--) {
+        const samples = @cast<usize>(120) << size
+        const need = samples / self.samples
+        if (need < 1 || silent < need) continue
+        const most = 5760 / samples
+        return { .frames = silent / need < most ? silent / need : most, .size = size }
+      }
+    }
+    return { .frames = 1, .size = self.size }
+  }
+
+  /// `ff_opus_psy_process`: takes the newest frame of `queue`, and returns what the next packet has when there is one.
+  pub fn process(self: &mut Self, queue: &[AudioFrame]) -> Result<Option<Choice>, Error> {
+    const most = self.steps.len()
+    if (self.used < most && !self.isAtEnd) {
+      const half = LONG / self.samples
+      self.toProcess++
+      if (self.toProcess >= half) {
+        try self.collect(queue, self.used + 1 - half)
+        self.toProcess = 0
+      }
+      self.used++
+      if (self.used < most) return .Ok(.None)
+    }
+    var change: f32 = 0.0
+    const steps = self.steps.asSlice()
+    for (var i: usize = 0; i < self.used; i++) change += steps[i].allChange
+    self.points.clear()
+    try self.searchChanges(change / 2.0f32, 0, self.used)
+    return .Ok(.Some(self.choose()))
+  }
+
+  pub fn isSilent(self: &Self) -> bool { return self.steps.asSlice()[0].isSilent }
+
+  /// `ff_opus_psy_celt_frame_init`
+  pub fn begin(self: &Self, f: &mut Celt) {
+    const points = self.points.asSlice()
+    f.size = self.size
+    f.isTransient = points.len > 0 && points[0] == 0
+    f.blocks = f.isTransient ? 1u32 << self.size : 1u32
+    f.trim = 5
+    f.skipFloor = f.end
+    f.intensity = f.end
+    f.isDual = false
+    f.spread = SPREAD_NORMAL
+    f.changes = {}
+    f.boosts = {}
+  }
+
+  /// `celt_gauge_psy_weight`: the bits of the frame, and which bands get more of them.
+  fn weigh(self: &Self, f: &mut Celt) {
+    const st = &self.steps.asSlice()[0]
+    var tonal: f32 = 0.0
+    var scores: [21]f32 = {}
+    var most: f32 = 1.0
+    for (var i: usize = 0; i < BANDS; i++) {
+      var weight = st.stereo[i]
+      var tone: f32 = 0.0
+      for (var c: usize = 0; c < self.channels; c++) {
+        weight += st.change[c][i] + st.tone[c][i] + st.energy[c][i]
+        tone += st.tone[c][i]
+      }
+      tonal += tone
+      scores[i] = weight
+      if (weight > most) most = weight
+    }
+    for (var i: usize = 0; i < BANDS; i++) f.boosts[i] = truncate32(@cast<f64>(scores[i] / most * 3.0f32))
+    tonal /= 21.0f32
+    tonal /= 1333136.0f32
+    const spread = @cast<i32>(nearest(tonal))
+    f.spread = spread < 0 ? 0u32 : spread > 3 ? 3u32 : @cast<u32>(spread)
+
+    var rate = @cast<f32>(self.bitRate) * self.lambda
+    rate /= @cast<f32>(48000 / self.samples)
+    var bits = @cast<i32>(nearest(rate))
+    const largest = @cast<i32>(MOST_BYTES * 8)
+    if (bits > largest) bits = largest
+    f.bits = bits < 8 ? 8 : (bits + 7) & ~7
+  }
+
+  /// `bands_dist`: how good the bits are with the choices of the frame.
+  fn costOfAll(self: &Self, f: &mut Celt) -> f32 {
+    var rc = newRangeEncoder()
+    f.allocate(&mut rc)
+    var sum: i32 = 0
+    for (var i: usize = 0; i < BANDS; i++) sum = truncate32(@cast<f64>(@cast<f32>(sum) + costOf(f, &rc, i, self.lambda)))
+    return @cast<f32>(sum)
+  }
+
+  /// `celt_search_for_intensity` and `celt_search_for_dual_stereo`
+  fn searchStereo(self: &Self, f: &mut Celt) {
+    if (self.channels < 2) return
+    var best: f32 = 3.40282346638528859812e+38
+    var band = BANDS - 1
+    for (var i = f.end + 1; i > 0;) {
+      i--
+      f.intensity = i
+      const cost = self.costOfAll(f)
+      if (best > cost) {
+        best = cost
+        band = i
+      }
+    }
+    f.intensity = band
+    const one = self.costOfAll(f)
+    f.isDual = true
+    f.isDual = self.costOfAll(f) < one
+  }
+
+  /// `celt_search_for_tf`: the resolution in time and frequency. Returns `tf_select`.
+  fn searchChangesOfResolution(self: &Self, f: &mut Celt) -> bool {
+    const st = &self.steps.asSlice()[0]
+    var choices: [2][21]i32 = {}
+    var scores: [2]f32 = {}
+    const sizes = CELT_TF_SELECT[f.size][f.isTransient ? 1 : 0]
+    const base: i32 = f.isTransient ? 120 : 960
+    for (var way: usize = 0; way < 2; way++) {
+      var magnitude: [2]f32 = {}
+      for (var i: usize = 0; i < 2; i++) {
+        const c = @cast<i32>(sizes[way][i])
+        magnitude[i] = @cast<f32>(c < 0 ? base >> @cast<u32>(-c) : base << @cast<u32>(c))
+      }
+      for (var i: usize = 0; i < BANDS; i++) {
+        var score0: f32 = 0.0
+        var score1: f32 = 0.0
+        for (var c: usize = 0; c < self.channels; c++) {
+          score0 += st.tone[c][i] * st.change[c][i] / magnitude[0]
+          score1 += st.tone[c][i] * st.change[c][i] / magnitude[1]
+        }
+        const isSecond = single.abs(score0 - 1.0f32) < single.abs(score1 - 1.0f32)
+        choices[way][i] = isSecond ? 1 : 0
+        scores[way] += isSecond ? score1 : score0
+      }
+    }
+    const isSecond = scores[0] < scores[1]
+    for (var i: usize = 0; i < BANDS; i++) f.changes[i] = choices[isSecond ? 1 : 0][i]
+    return isSecond
+  }
+
+  /// `ff_opus_psy_celt_frame_process`: all choices for a frame whose coefficients are known. Returns `tf_select`.
+  pub fn decide(self: &Self, f: &mut Celt) -> bool {
+    self.weigh(f)
+    self.searchStereo(f)
+    return self.searchChangesOfResolution(f)
+  }
+
+  /// `ff_opus_psy_postencode_update`. `bits` is how many a frame with sound has.
+  pub fn finish(self: &mut Self, packet: &Choice, bits: Option<i32>) {
+    const samples = @cast<usize>(120) << packet.size
+    const out = packet.frames * (samples / self.samples)
+    const steps = self.steps.asMutSlice()
+    for (var i: usize = 0; i < steps.len; i++) {
+      if (i + out < steps.len) steps[i] = steps[i + out]
+      else steps[i] = {}
+    }
+    if let .Some(b) = bits {
+      const ideal = @cast<f32>(self.bitRate / @cast<i64>(48000 / samples))
+      self.lambda *= ideal / @cast<f32>(b)
+    }
+    self.toProcess = 0
+    self.used = self.used > out ? self.used - out : 0
+  }
+}
+
+/// A sample that can be a number of a sound. C takes the others as they are, and has then no number for anything.
+pub fn sane(x: f32) -> f32 { return x > -1e12f32 && x < 1e12f32 ? x : 0.0f32 }

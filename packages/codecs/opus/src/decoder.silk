@@ -1,0 +1,492 @@
+/*
+ * Opus decoder
+ * Copyright (c) 2012 Andrew D'Addesio
+ * Copyright (c) 2013-2014 Mozilla Corporation
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/opus/dec.c (FFmpeg 9.1).
+import av_core {
+  AnyDecoder, AudioFrame, CodecParams, Decoder, DECODER_CHANNEL_CONF, DECODER_DELAY, DecoderDesc, DecoderOpening, DETECT_EXPLODE, Env, Error, FrameSink, MONO,
+  noMemory, OptionDesc, Packet, Padded, PlaneMut, setOptions, setSoundProperties, SkipSamples, STEREO
+}
+import av_resample { ResampleOptions, Resampling }
+import celt_decoder { CeltDecoder, newCeltDecoder }
+import packet { MOST_SAMPLES, Mode, OpusHeader, OpusPacket, readHeader, readPacket }
+import range { Coder, RangeDecoder }
+import silk_layer { newSilkLayer, SilkLayer }
+import std.collections.vec { Vec }
+import std.math
+import std.mem.allocator { SyncAllocRef }
+import tables { CELT_BAND_END, CELT_WINDOW2 }
+
+/// The samples of a frame of CELT, which are also the most of the layer for speech.
+const MOST: usize = 960
+/// What is behind the longest packet: samples of the one before.
+const ROOM: usize = MOST_SAMPLES + 3 * MOST
+
+type Samples = [2][960]f32
+
+const OPTIONS: [1]OptionDesc = {
+  {
+    .name = "apply_phase_inv", .field = "invertsPhase", .help = "Apply intensity stereo phase inversion", .kind = .Bool, .usual = .Number(1), .min = 0.0, .max = 1.0
+  },
+}
+struct Options { invertsPhase: bool }
+
+/// `OpusStreamContext`: one stream of one or two channels.
+owned struct Stream {
+  alloc: SyncAllocRef,
+  outputs: usize,
+  packet: Option<OpusPacket>,
+  speech: SilkLayer,
+  music: CeltDecoder,
+  /// The resampler for speech with its rate, while there is speech.
+  resampling: Option<Resampling>,
+  rate: i32,
+  resampledRate: i32,
+  given: AudioFrame,
+  resampled: AudioFrame,
+  spoken: Samples,
+  played: Samples,
+  redundant: Samples,
+  /// `celt_delay`: samples of CELT that wait for the resampler.
+  delay: Samples,
+  delayCount: usize,
+  /// The samples of both channels: `early` ones from the packet before, then those of this one until `at`.
+  out: [2]Vec<f32>,
+  early: usize,
+  at: usize,
+  /// `delayed_samples`: how many are in the resampler.
+  delayed: usize,
+  /// `redundancy_idx`: how much of a change to redundant samples is done.
+  redundantAt: usize,
+}
+
+/// `OpusContext`
+owned struct OpusDecoder {
+  params: CodecParams,
+  header: OpusHeader,
+  gain: f32,
+  /// A wrong frame is an error for the packet, and not silence.
+  isStrict: bool,
+  streams: Vec<Stream>,
+  /// `last_pkt_props`: the packet that came last. What is left at the end belongs to it too.
+  last: Option<Packet>,
+  /// `skip_samples` as C sets it when the decoder opens: the samples at the start that nobody shall hear, until a frame takes them along.
+  skip: u32,
+}
+
+fn newStream(a: SyncAllocRef, outputs: usize, invertsPhase: bool) -> Result<Stream, Error> {
+  const layout = outputs == 1 ? MONO : STEREO
+  var s: Stream = {
+    .alloc = a, .outputs = outputs, .packet = .None, .speech = try newSilkLayer(a, outputs), .music = try newCeltDecoder(a, outputs, invertsPhase),
+    .resampling = .None, .rate = 0, .resampledRate = 0, .given = try AudioFrame.new(a, .Fltp, layout, 16000, @cast<u32>(MOST)),
+    .resampled = try AudioFrame.new(a, .Fltp, layout, 48000, @cast<u32>(3 * MOST)), .spoken = {}, .played = {}, .redundant = {}, .delay = {}, .delayCount = 0,
+    .out = { Vec<f32>.new(a.asAllocRef()), Vec<f32>.new(a.asAllocRef()) }, .early = 0, .at = 0, .delayed = 0, .redundantAt = 0,
+  }
+  for (var c: usize = 0; c < 2; c++) _ = try (s.out[c].pushRepeated(0.0, ROOM) |> Result.mapErr(noMemory))
+  return .Ok(s)
+}
+
+fn open(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  const a = o.alloc
+  var options: Options = {}
+  try setOptions<Options>(a, &mut options, OPTIONS[..], o.options)
+  const h = try readHeader(o.params.extra().bytes(), o.params.layout.channels)
+  var d: OpusDecoder = {
+    .params = o.params.share(), .header = h, .gain = @cast<f32>(math.exp2(3.32192809488736234787 * (@cast<f64>(h.gain) / (20.0 * 256.0)))),
+    .isStrict = (o.settings.detect & DETECT_EXPLODE) != 0, .streams = Vec<Stream>.new(a.asAllocRef()), .last = .None, .skip = h.skip,
+  }
+  d.params.sampleFormat = .Fltp
+  d.params.sampleRate = 48000
+  d.params.layout = h.layout
+  for (var i: usize = 0; i < h.streams; i++) {
+    const s = try newStream(a, i < h.coupled ? 2 : 1, options.invertsPhase)
+    _ = try (d.streams.push(s) |> Result.mapErr(noMemory))
+  }
+  return AnyDecoder.new<OpusDecoder>(a, d)
+}
+
+/// `opus_fade`: from `from` to `to`, both of which can be where the result goes.
+fn mixed(from: f32, to: f32, w: f32) -> f32 {
+  return @cast<f32>(@cast<f64>(to * w) + @cast<f64>(from) * (1.0 - @cast<f64>(w)))
+}
+
+impl Stream {
+  /// The end of a change from what is in `out` to redundant samples.
+  fn finishChange(self: &mut Self) {
+    const n = self.redundantAt
+    if (n == 0) return
+    for (var c: usize = 0; c < self.outputs; c++) {
+      const to = self.out[c].asMutSlice()[self.at..]
+      for (var i = n; i < 120; i++) to[i - n] = mixed(to[i - n], self.redundant[c][120 + i], CELT_WINDOW2[i])
+    }
+    self.redundantAt = 0
+  }
+
+  fn add(self: &mut Self, from: &Samples, at: usize, count: usize) {
+    for (var c: usize = 0; c < self.outputs; c++) {
+      const to = self.out[c].asMutSlice()[at..][..count]
+      for (var i: usize = 0; i < count; i++) to[i] += from[c][i] * 1.0f32
+    }
+  }
+
+  /// `opus_flush_resample`: the samples that are still in the resampler.
+  fn flushResampler(self: &mut Self) -> Result<void, Error> {
+    const count = self.delayed
+    if (count > self.resampled.planeSize / 4) return .Err(.InvalidData)
+    if (count != 0) {
+      if let .Some(r) = &mut self.resampling {
+        self.resampled.samples = @cast<u32>(count)
+        if (try r.finish(&mut self.resampled) != count) return .Err(.InvalidData)
+        self.takeResampled(count)
+      }
+    }
+    if (self.delayCount != 0) {
+      if (self.delayCount != count) return .Err(.InvalidData)
+      const d = &self.delay
+      for (var c: usize = 0; c < self.outputs; c++) {
+        const to = self.out[c].asMutSlice()[self.at..][..count]
+        for (var i: usize = 0; i < count; i++) to[i] += d[c][i] * 1.0f32
+      }
+      self.delayCount = 0
+    }
+    self.finishChange()
+    self.at += count
+    return .Ok()
+  }
+  fn takeResampled(self: &mut Self, count: usize) {
+    const planes = match self.resampled.samplePlanes<f32>() { .Some(p) => p, .None => { return }, }
+    for (var c: usize = 0; c < self.outputs; c++) {
+      const from = planes.row(c)[..count]
+      const to = self.out[c].asMutSlice()[self.at..][..count]
+      for (var i: usize = 0; i < count; i++) to[i] = from[i]
+    }
+  }
+
+  /// `opus_init_resample`
+  fn startResampler(self: &mut Self, bandwidth: usize) -> Result<void, Error> {
+    const layout = self.given.layout
+    var o = try Resampling.usual(self.alloc)
+    o.inFormat = .Fltp
+    o.outFormat = .Fltp
+    o.inLayout = layout
+    o.outLayout = layout
+    o.inRate = self.rate
+    o.outRate = 48000
+    o.filterSize = 16
+    var r = try Resampling.new(self.alloc, &o)
+    try r.addSilence(bandwidth == 0 ? 4 : bandwidth == 1 ? 8 : 11)
+    self.resampling = .Some(r)
+    self.resampledRate = self.rate
+    return .Ok()
+  }
+
+  /// The layer for speech, resampled to `out`: how many samples came.
+  fn speak(self: &mut Self, rc: &mut RangeDecoder, p: &OpusPacket) -> Result<usize, Error> {
+    const isClosed = match &self.resampling { .Some(_) => false, .None => true, }
+    if (isClosed) try self.startResampler(p.bandwidth)
+    const count = self.speech.decode(rc, &mut self.spoken, p.bandwidth < 2 ? p.bandwidth : 2, p.isStereo ? 2 : 1, p.duration / 48)
+    self.given.samples = @cast<u32>(count)
+    {
+      var planes = match self.given.samplePlanesMut<f32>() { .Some(q) => q, .None => { return .Err(.InvalidData) }, }
+      for (var c: usize = 0; c < self.outputs; c++) {
+        const to = planes.row(c)[..count]
+        for (var i: usize = 0; i < count; i++) to[i] = self.spoken[c][i]
+      }
+    }
+    self.resampled.samples = @cast<u32>(p.duration)
+    var made: usize = 0
+    if let .Some(r) = &mut self.resampling { made = try r.convert(&mut self.resampled, &self.given) }
+    self.takeResampled(made)
+    self.delayed += p.duration - made
+    return .Ok(made)
+  }
+
+  /// `opus_decode_redundancy`: 5 ms of CELT in a frame of the other kind.
+  fn readRedundant(self: &mut Self, data: Padded, p: &OpusPacket) -> Result<void, Error> {
+    var rc = try RangeDecoder.new(data)
+    rc.setRaw(data.bytes())
+    return self.music.decode(&mut rc, data.len(), &mut self.redundant, p.isStereo ? 2 : 1, 240, 0, CELT_BAND_END[p.bandwidth])
+  }
+
+  /// `opus_decode_frame`: how many samples came behind `at`.
+  fn readFrame(self: &mut Self, data: Padded, p: &OpusPacket) -> Result<usize, Error> {
+    const before = self.delayed
+    var size = data.len()
+    var samples = p.duration
+    var rc = try RangeDecoder.new(data)
+    const isMusic = p.mode == .Celt
+    if (isMusic) self.speech.flush()
+    else samples = try self.speak(&mut rc, p)
+
+    const used = rc.tell()
+    const bits = @cast<i32>(size * 8)
+    var isRedundant = false
+    if (p.mode == .Hybrid && used + 37 <= bits) isRedundant = rc.log(0, 12) != 0
+    else if (p.mode == .Silk && used + 17 <= bits) isRedundant = true
+    var isFirst = false
+    var rest = data.first(0)
+    if (isRedundant) {
+      isFirst = rc.log(0, 1) != 0
+      const taken: usize = p.mode == .Hybrid ? rc.uint(0, 256) + 2 : size - @cast<usize>((used + 7) / 8)
+      if (taken > size) return .Err(.InvalidData)
+      size -= taken
+      rest = data.after(size)
+      if (isFirst) {
+        try self.readRedundant(rest, p)
+        self.music.flush()
+      }
+    }
+
+    const channels: usize = p.isStereo ? 2 : 1
+    const end: usize = CELT_BAND_END[p.bandwidth]
+    if (p.mode == .Silk) self.music.flush()
+    else {
+      const waiting = self.delayCount
+      self.delayCount = 0
+      if (!isMusic && waiting != 0) {
+        const d = self.delay
+        self.add(&d, self.at, waiting)
+      }
+      rc.setRaw(data.bytes()[..size])
+      if (isMusic) {
+        try self.music.decode(&mut rc, size, &mut self.played, channels, p.duration, 0, end)
+        for (var c: usize = 0; c < self.outputs; c++) {
+          const to = self.out[c].asMutSlice()[self.at..][..p.duration]
+          for (var i: usize = 0; i < to.len; i++) to[i] = self.played[c][i]
+        }
+      } else {
+        if (waiting > samples) return .Err(.InvalidData)
+        const now = samples - waiting
+        try self.music.decode(&mut rc, size, &mut self.played, channels, p.duration, 17, end)
+        const later = p.duration - now
+        for (var c: usize = 0; c < self.outputs; c++) {
+          const to = self.out[c].asMutSlice()[self.at + waiting..][..now]
+          for (var i: usize = 0; i < now; i++) to[i] += self.played[c][i] * 1.0f32
+          for (var i: usize = 0; i < later; i++) self.delay[c][i] = self.played[c][now + i]
+        }
+        self.delayCount = later
+      }
+    }
+
+    self.finishChange()
+    if (isRedundant) {
+      if (!isFirst) {
+        self.music.flush()
+        try self.readRedundant(rest, p)
+        if (before > 120 || samples + before < 120) return .Err(.InvalidData)
+        const at = self.at + samples + before - 120
+        for (var c: usize = 0; c < self.outputs; c++) {
+          const to = self.out[c].asMutSlice()[at..]
+          for (var i: usize = 0; i < 120 - before; i++) to[i] = mixed(to[i], self.redundant[c][120 + i], CELT_WINDOW2[i])
+        }
+        if (before != 0) self.redundantAt = 120 - before
+      } else {
+        for (var c: usize = 0; c < self.outputs; c++) {
+          const to = self.out[c].asMutSlice()[self.at + before..]
+          for (var i: usize = 0; i < 120; i++) to[i] = self.redundant[c][i]
+          for (var i: usize = 0; i < 120; i++) to[120 + i] = mixed(self.redundant[c][120 + i], to[120 + i], CELT_WINDOW2[i])
+        }
+      }
+    }
+    return .Ok(samples)
+  }
+
+  /// `opus_decode_subpacket`: the samples of a packet, or what is left at the end. They go behind `early`.
+  fn read(self: &mut Self, data: Option<Padded>, isStrict: bool) -> Result<usize, Error> {
+    self.at = self.early
+    const isOpen = match &self.resampling { .Some(_) => true, .None => false, }
+    var flushes = false
+    if (isOpen) {
+      flushes = self.delayed != 0
+      if let .Some(_) = data {
+        if let .Some(p) = &self.packet { flushes = p.mode == .Celt || self.resampledRate != self.rate }
+      }
+    }
+    if (flushes) {
+      try self.flushResampler()
+      self.resampling = .None
+      self.delayed = 0
+    }
+    const all = match data { .Some(d) => d, .None => { return .Ok(self.at - self.early) }, }
+    const p = match self.packet { .Some(p) => p, .None => { return .Err(.InvalidData) }, }
+    for (var i: usize = 0; i < p.count; i++) {
+      // A size below 0 is an error of the range decoder in C.
+      var made: Result<usize, Error> = .Err(.InvalidData)
+      if (p.sizes[i] >= 0) made = self.readFrame(all.after(@cast<usize>(p.offsets[i])).first(@cast<usize>(p.sizes[i])), &p)
+      match made {
+        .Ok(n) => { self.at += n },
+        .Err(e) => {
+          if (isStrict || e.isKind(.OutOfMemory)) return .Err(e)
+          for (var c: usize = 0; c < self.outputs; c++) {
+            const to = self.out[c].asMutSlice()[self.at..][..p.duration]
+            for (var k: usize = 0; k < to.len; k++) to[k] = 0.0
+          }
+          self.at += p.duration
+        },
+      }
+    }
+    return .Ok(self.at - self.early)
+  }
+}
+
+impl OpusDecoder {
+  /// `opus_decode_packet`: says whether a frame came.
+  fn read(self: &mut Self, env: &Env, data: Option<Padded>, out: &mut dyn FrameSink) -> Result<bool, Error> {
+    const streams = self.streams.asMutSlice()
+    var waiting: usize = 0
+    for (var i: usize = 0; i < streams.len; i++) {
+      const n = streams[i].delayed + streams[i].early
+      if (n > waiting) waiting = n
+    }
+    var coded: usize = 0
+    if let .Some(d) = data {
+      const p = try readPacket(d.bytes(), streams.len > 1)
+      coded = p.count * p.duration
+      streams[0].packet = .Some(p)
+    }
+    if (coded + waiting == 0) return .Ok(false)
+    var f = try AudioFrame.new(env.alloc, .Fltp, self.params.layout, 48000, @cast<u32>(coded + waiting))
+    try setSoundProperties(&mut f, env.alloc, &self.params, match &self.last { .Some(k) => .Some(k), .None => .None, })
+
+    var counts: [255]usize = {}
+    const least = match self.readStreams(data, coded, &mut counts) {
+      .Ok(n) => n,
+      .Err(e) => {
+        // The samples that waited are lost, as in C.
+        const all = self.streams.asMutSlice()
+        for (var i: usize = 0; i < all.len; i++) all[i].early = 0
+        return .Err(e)
+      },
+    }
+    var planes = match f.samplePlanesMut<f32>() { .Some(p) => p, .None => { return .Err(.InvalidData) }, }
+    self.mapChannels(&mut planes, least)
+    // What other streams have more waits for the next packet.
+    const all = self.streams.asMutSlice()
+    for (var i: usize = 0; i < all.len; i++) {
+      const s = &mut all[i]
+      const more = counts[i] - least
+      for (var c: usize = 0; c < s.outputs; c++) {
+        const o = s.out[c].asMutSlice()
+        for (var k: usize = 0; k < more; k++) o[k] = o[s.early + least + k]
+      }
+      s.early = more
+    }
+    if (least == 0) return .Ok(false)
+    f.samples = @cast<u32>(least)
+    if (self.skip != 0) {
+      var s: SkipSamples = { 0, 0, 0, 0 }
+      if let .Some(b) = f.side.get(.SkipSamples) { if let .Some(k) = SkipSamples.fromBytes(b) { s = k } }
+      // What the packet says counts more.
+      if (s.start == 0) s.start = self.skip
+      self.skip = 0
+      try f.side.setBytes(env.alloc, .SkipSamples, s.toBytes().asBytes())
+    }
+    try out.frame(.Audio(f))
+    return .Ok(true)
+  }
+
+  /// Each stream of a packet, or what is left in it. Returns how many samples all have, and puts how many each has to `counts`.
+  fn readStreams(self: &mut Self, data: Option<Padded>, coded: usize, counts: &mut [255]usize) -> Result<usize, Error> {
+    const streams = self.streams.asMutSlice()
+    var isMapped: [255][2]bool = {}
+    const channels: usize = self.header.layout.channels
+    for (var i: usize = 0; i < channels; i++) {
+      const from = self.header.sources[i]
+      if (!from.isSilent && !from.isCopy) isMapped[from.stream][from.channel] = true
+    }
+    var least: usize = 0xFFFFFFFF
+    var rest = data
+    for (var i: usize = 0; i < streams.len; i++) {
+      const s = &mut streams[i]
+      if (s.early > 32 && !(isMapped[i][0] && isMapped[i][1])) return .Err(.InvalidData)
+      if let .Some(d) = rest {
+        if (i != 0) {
+          const p = try readPacket(d.bytes(), i + 1 != streams.len)
+          if (p.count * p.duration != coded) return .Err(.InvalidData)
+          s.packet = .Some(p)
+        }
+        if let .Some(p) = &s.packet {
+          s.rate = p.config < 4 ? 8000 : p.config < 8 ? 12000 : 16000
+          const size = p.size
+          counts[i] = try s.read(.Some(d.first(size)), self.isStrict)
+          rest = .Some(d.after(size))
+        }
+      } else counts[i] = try s.read(.None, self.isStrict)
+      if (counts[i] < least) least = counts[i]
+    }
+
+    return .Ok(least)
+  }
+
+  /// The channels of the output, from those of the streams.
+  fn mapChannels(self: &Self, planes: &mut PlaneMut<f32>, least: usize) {
+    const streams = self.streams.asSlice()
+    const channels: usize = self.header.layout.channels
+    const hasGain = self.header.gain != 0
+    for (var i: usize = 0; i < channels; i++) {
+      const to = planes.row(i)[..least]
+      const own = self.header.sources[i]
+      if (own.isSilent) {
+        for (var k: usize = 0; k < least; k++) to[k] = 0.0
+        continue
+      }
+      const from = streams[own.stream].out[own.channel].asSlice()
+      for (var k: usize = 0; k < least; k++) to[k] = from[k]
+      if (hasGain) for (var k: usize = 0; k < least; k++) to[k] *= self.gain
+      // In C the copy already has the gain, and gets it again.
+      if (hasGain && own.isCopy) for (var k: usize = 0; k < least; k++) to[k] *= self.gain
+    }
+  }
+}
+
+impl Decoder for OpusDecoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    self.last = .Some(packet.share())
+    _ = try self.read(env, .Some(data), out)
+    return .Ok(data.len())
+  }
+
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> {
+    while (try self.read(env, .None, out)) {}
+    return .Ok()
+  }
+
+  /// `opus_decode_flush`
+  fn flush(self: &mut Self) {
+    const streams = self.streams.asMutSlice()
+    for (var i: usize = 0; i < streams.len; i++) {
+      const s = &mut streams[i]
+      s.packet = .None
+      s.delayed = 0
+      s.delayCount = 0
+      s.resampling = .None
+      s.early = 0
+      s.speech.flush()
+      s.music.flush()
+    }
+  }
+}
+
+pub const OPUS_DECODER: DecoderDesc = {
+  .name = "opus", .codec = .Opus, .license = 0, .flags = DECODER_DELAY | DECODER_CHANNEL_CONF, .options = OPTIONS[..], .filters = "", .open = open,
+}

@@ -1,0 +1,445 @@
+/*
+ * Opus encoder
+ * Copyright (c) 2017 Rostislav Pehlivanov <atomnuker@gmail.com>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/opus/enc.c, enc.h and enc_psy.h (FFmpeg 9.1).
+//
+// It makes frames of CELT with the full bandwidth. C has functions for what it never chooses: frames of one packet that differ in size, and
+// the filter for the pitch. They are not here.
+import av_codec { SampleQueue }
+import av_core {
+  AnyEncoder, AudioFrame, Buffer, ChannelLayout, CodecParams, Encoder, ENCODER_DELAY, ENCODER_EXPERIMENTAL, ENCODER_SMALL_LAST_FRAME, EncoderDesc,
+  EncoderOpening, Env, Error, Frame, log2, MONO, nearest, noMemory, OptionDesc, Packet, PACKET_KEY, PacketSink, Rational, rescaleTime, SampleFormat, setOptions,
+  SkipSamples, STEREO
+}
+import av_tx { Transform }
+import bands { writeBands }
+import celt { BANDS, Celt, COEFFICIENTS, LONG, MOST_FINE_BITS, newCelt, SHORT, SILENCE }
+import celt_decoder { celtWindow, EMPHASIS }
+import psychoacoustics { Choice, newPsychoacoustics, Psychoacoustics, sane }
+import range { Coder }
+import range_encoder { newRangeEncoder, RangeEncoder }
+import std.collections.vec { Vec }
+import std.math
+import std.math.single
+import std.mem.allocator { SyncAllocRef }
+import tables {
+  CELT_ALPHA_COEF, CELT_BETA_COEF, CELT_COARSE_ENERGY_DIST, CELT_MEAN_ENERGY, CELT_MODEL_TAPSET, CELT_TF_SELECT
+}
+
+const OPTIONS: [2]OptionDesc = {
+  {
+    .name = "opus_delay", .field = "delay", .help = "Maximum delay in milliseconds", .kind = .Float, .usual = .Real(360.0), .min = 2.5, .max = 360.0
+  },
+  {
+    .name = "apply_phase_inv", .field = "invertsPhase", .help = "Apply intensity stereo phase inversion", .kind = .Bool, .usual = .Number(1), .min = 0.0, .max = 1.0
+  },
+}
+struct Options { delay: f32, invertsPhase: bool }
+
+/// The part of `CeltBlock` that only an encoder has.
+struct Channel {
+  /// The samples before the frame, and those of the frame.
+  overlap: [120]f32,
+  samples: [960]f32,
+  /// `emph_coeff`
+  emphasis: f32,
+  energy: [21]f32,
+  /// What the levels in the packet are off by.
+  off: [21]f32,
+  /// `last_quantized_energy`: the levels that a decoder has after the frame before.
+  before: [21]f32,
+}
+
+/// `OpusEncContext`
+owned struct OpusEncoder {
+  params: CodecParams,
+  unit: Rational,
+  queue: SampleQueue,
+  hearing: Psychoacoustics,
+  /// The frames that are not in a packet yet, behind the one before them.
+  frames: Vec<AudioFrame>,
+  silence: AudioFrame,
+  size: u32,
+  celt: Celt,
+  channels: Vec<Channel>,
+  scratch: Vec<f32>,
+  /// For a frame, and for short blocks.
+  whole: Transform<f32>,
+  part: Transform<f32>,
+  left: i64,
+}
+
+fn newTransform(a: SyncAllocRef, size: u32) -> Result<Transform<f32>, Error> {
+  return Transform<f32>.new(a, .Mdct, false, SHORT << size, @cast<f64>(68u32 << (3 - size)), 0)
+}
+
+fn open(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> {
+  const a = o.alloc
+  var options: Options = {}
+  try setOptions<Options>(a, &mut options, OPTIONS[..], o.options)
+  var params = o.params.share()
+  const channels: usize = params.layout.channels
+  if (channels != 1 && channels != 2 || params.sampleFormat != .Fltp || params.sampleRate != 48000) return .Err(.InvalidArgument)
+
+  const delay = @cast<u32>(options.delay * 48000.0f32 / 1000.0f32)
+  var size = log2(delay / 30) - 2
+  if (size > 3) size = 3
+  const samples = SHORT << size
+  if (params.bitRate == 0) params.bitRate = channels == 2 ? 96000 : 48000
+  const most: i64 = @cast<i64>(channels) * 255000
+  params.bitRate = params.bitRate < 6000 ? 6000 : params.bitRate > most ? most : params.bitRate
+  params.frameSize = @cast<u32>(samples)
+  params.initialPadding = 120
+  // `opus_write_extradata`
+  const header: [19]u8 = {
+    'O', 'p', 'u', 's', 'H', 'e', 'a', 'd', 1, @cast<u8>(channels), 120, 0, 0x80, 0xBB, 0, 0, 0, 0, 0
+  }
+  params.extradata = .Some(try Buffer.from(a, header[..]))
+
+  var silence = try AudioFrame.new(a, .Fltp, params.layout, 48000, @cast<u32>(samples))
+  silence.samples = @cast<u32>(samples)
+  if let .Some(p) = silence.samplePlanesMut<f32>() {
+    for (var c: usize = 0; c < channels; c++) {
+      const row = p.row(c)
+      for (var i: usize = 0; i < row.len; i++) row[i] = 0.0
+    }
+  }
+  var frames = Vec<AudioFrame>.new(a.asAllocRef())
+  const start = silence.share()
+  _ = try (frames.push(start) |> Result.mapErr(noMemory))
+  var states = Vec<Channel>.new(a.asAllocRef())
+  _ = try (states.pushRepeated({}, channels) |> Result.mapErr(noMemory))
+  var scratch = Vec<f32>.new(a.asAllocRef())
+  _ = try (scratch.pushRepeated(0.0, 2 * LONG) |> Result.mapErr(noMemory))
+  const hearing = try newPsychoacoustics(a, channels, params.bitRate, samples, size, options.delay)
+  return AnyEncoder.new<OpusEncoder>(a, {
+    .params = params, .queue = SampleQueue.new(a, 120, 48000, o.settings.timeUnit),
+    .hearing = hearing, .frames = frames, .silence = silence, .size = size,
+    .celt = try newCelt(a, channels, options.invertsPhase), .channels = states, .scratch = scratch, .whole = try newTransform(a, size),
+    .part = try newTransform(a, 0), .left = 120, .unit = o.settings.timeUnit,
+  })
+}
+
+fn copySamples(from: &AudioFrame, c: usize, first: usize, to: &mut [f32]) {
+  for (var i: usize = 0; i < to.len; i++) to[i] = 0.0
+  if let .Some(p) = from.samplePlanes<f32>() {
+    const row = p.row(c)
+    for (var i = first; i < from.samples && i - first < to.len; i++) to[i - first] = sane(row[i])
+  }
+}
+
+impl OpusEncoder {
+  /// `celt_frame_setup_input` and `celt_apply_preemph_filter`
+  fn takeSamples(self: &mut Self) {
+    const samples = SHORT << self.size
+    const frames = self.frames.asSlice()
+    for (var c: usize = 0; c < self.channels.len(); c++) {
+      const h = &mut self.channels.asMutSlice()[c]
+      copySamples(&frames[0], c, samples - SHORT, h.overlap[..])
+      copySamples(&frames[1], c, 0, h.samples[..samples])
+      var m = h.emphasis
+      for (var i: usize = 0; i < SHORT; i++) {
+        const x = h.overlap[i]
+        h.overlap[i] = x - m
+        m = x * EMPHASIS
+      }
+      for (var i: usize = 0; i < samples; i++) {
+        const x = h.samples[i]
+        // From here on they are the overlap of the next frame, and filtered again.
+        if (i == samples - SHORT) h.emphasis = m
+        h.samples[i] = x - m
+        m = x * EMPHASIS
+      }
+    }
+  }
+
+  /// `celt_frame_mdct`: the coefficients with the size of each band taken out, and those sizes.
+  fn transform(self: &mut Self) {
+    const isTransient = self.celt.isTransient
+    const w = celtWindow()
+    const samples = SHORT << self.size
+    const blocks: usize = self.celt.blocks
+    const s = self.scratch.asMutSlice()
+    for (var c: usize = 0; c < self.channels.len(); c++) {
+      const h = &self.channels.asSlice()[c]
+      const out = self.celt.memory.asMutSlice()[COEFFICIENTS + c * LONG..][..LONG]
+      if (isTransient) {
+        for (var t: usize = 0; t < blocks; t++) {
+          const before = t == 0 ? h.overlap[..] : h.samples[(t - 1) * SHORT..][..SHORT]
+          const now = h.samples[t * SHORT..][..SHORT]
+          for (var i: usize = 0; i < SHORT; i++) {
+            s[i] = before[i] * w[i]
+            s[SHORT + i] = now[i] * w[SHORT - 1 - i]
+          }
+          self.part.run(out[t..], s[..2 * SHORT], blocks)
+        }
+      } else {
+        const rest = samples - SHORT
+        const first = rest / 2
+        for (var i: usize = 0; i < 2 * samples; i++) s[i] = 0.0
+        for (var i: usize = 0; i < SHORT; i++) s[first + i] = h.overlap[i] * w[i]
+        for (var i: usize = 0; i < rest; i++) s[first + SHORT + i] = h.samples[i]
+        for (var i: usize = 0; i < SHORT; i++) s[first + samples + i] = h.samples[rest + i] * w[SHORT - 1 - i]
+        self.whole.run(out[..samples], s[..2 * samples], 1)
+      }
+    }
+    for (var c: usize = 0; c < self.channels.len(); c++) for (var i: usize = 0; i < BANDS; i++) {
+      const f = &mut self.celt
+      const at = COEFFICIENTS + c * LONG + f.first(i)
+      const n = f.count(i)
+      const x = f.memory.asMutSlice()[at..][..n]
+      var sum: f32 = 0.0
+      for (var j: usize = 0; j < x.len; j++) sum += x[j] * x[j]
+      const level = single.sqrt(sum) + 1.1920928955078125e-7f32
+      const less = 1.0f32 / level
+      for (var j: usize = 0; j < x.len; j++) x[j] *= less
+      f.levels[c][i] = level
+      const energy = single.log2(level) - CELT_MEAN_ENERGY[i]
+      self.channels.asMutSlice()[c].energy[i] = energy > SILENCE ? energy : SILENCE
+    }
+  }
+
+  /// `exp_quant_coarse`: the levels in whole steps, `isAlone` without a look at the frame before.
+  fn writeLevels(self: &mut Self, rc: &mut RangeEncoder, isAlone: bool) {
+    const f = &self.celt
+    const model = CELT_COARSE_ENERGY_DIST[f.size][isAlone ? 1 : 0]
+    var alone = isAlone
+    if (rc.tell() + 3 <= f.bits) _ = rc.log(isAlone ? 1 : 0, 3)
+    else alone = false
+    const alpha: f32 = alone ? 0.0f32 : CELT_ALPHA_COEF[f.size]
+    const beta: f32 = alone ? 1.0f32 - 4915.0f32 / 32768.0f32 : CELT_BETA_COEF[f.size]
+    var below: [2]f32 = {}
+    for (var i = f.start; i < f.end; i++) for (var c: usize = 0; c < f.channels; c++) {
+      const h = &mut self.channels.asMutSlice()[c]
+      const left = f.bits - rc.tell()
+      const last = h.before[i] > -9.0f32 ? h.before[i] : -9.0f32
+      const diff = h.energy[i] - below[c] - last * alpha
+      var q = @cast<i32>(nearest(diff))
+      if (left >= 15) q = rc.laplace(q, @cast<u32>(model[2 * i]) << 7, @cast<i32>(model[2 * i + 1]) << 6)
+      else if (left >= 2) {
+        q = q < -1 ? -1 : q > 1 ? 1 : q
+        _ = rc.cdf(@cast<u32>(q < 0 ? 1 : 2 * q), CELT_MODEL_TAPSET[..])
+      } else if (left >= 1) {
+        q = q < 0 ? -1 : 0
+        _ = rc.log(q < 0 ? 1 : 0, 1)
+      } else q = -1
+      h.off[i] = @cast<f32>(q) - diff
+      below[c] += beta * @cast<f32>(q)
+    }
+  }
+
+  /// `celt_quant_coarse`
+  fn writeBestLevels(self: &mut Self, rc: &mut RangeEncoder) {
+    const start = *rc
+    self.writeLevels(rc, true)
+    const alone = rc.tellFine()
+    *rc = start
+    self.writeLevels(rc, false)
+    if (rc.tellFine() > alone) {
+      *rc = start
+      self.writeLevels(rc, true)
+    }
+  }
+
+  /// `celt_quant_fine`
+  fn writeFine(self: &mut Self, rc: &mut RangeEncoder) {
+    const f = &self.celt
+    for (var i = f.start; i < f.end; i++) {
+      const bits = @cast<u32>(f.fine[i])
+      if (bits == 0) continue
+      const most = (1i32 << bits) - 1
+      for (var c: usize = 0; c < f.channels; c++) {
+        const h = &mut self.channels.asMutSlice()[c]
+        const diff = 0.5f32 - h.off[i]
+        const wanted = math.floor(@cast<f64>(diff * @cast<f32>(1i32 << bits)))
+        const q: i32 = !(wanted > 0.0) ? 0i32 : wanted > @cast<f64>(most) ? most : @cast<i32>(wanted)
+        _ = rc.raw(@cast<u32>(q), bits)
+        h.off[i] -= 0.5f32 - (@cast<f32>(q) + 0.5f32) * @cast<f32>(1i32 << (14 - bits)) / 16384.0f32
+      }
+    }
+  }
+
+  /// `celt_quant_final`: one more bit for the levels of bands, as long as there are some.
+  fn writeRest(self: &mut Self, rc: &mut RangeEncoder) {
+    const f = &self.celt
+    for (var priority: i32 = 0; priority < 2; priority++) {
+      for (var i = f.start; i < f.end && f.bits - rc.tell() >= @cast<i32>(f.channels); i++) {
+        if (f.priority[i] != priority || f.fine[i] >= MOST_FINE_BITS) continue
+        for (var c: usize = 0; c < f.channels; c++) {
+          const h = &mut self.channels.asMutSlice()[c]
+          const off = h.off[i]
+          const step = 0.5f32 * @cast<f32>(1i32 << @cast<u32>(13 - f.fine[i])) / 16384.0f32
+          const isLess = single.abs(off + step) < single.abs(off - step)
+          _ = rc.raw(isLess ? 1 : 0, 1)
+          h.off[i] -= step * @cast<f32>(isLess ? -1i32 : 1i32)
+        }
+      }
+    }
+  }
+
+  /// `celt_enc_tf`: the changes of the resolution, `isSecond` being which table they are of.
+  fn writeChanges(self: &mut Self, rc: &mut RangeEncoder, isSecond: bool) {
+    const f = &mut self.celt
+    const sizes = CELT_TF_SELECT[f.size][f.isTransient ? 1 : 0]
+    var bits: i32 = f.isTransient ? 2 : 4
+    const flag: i32 = f.size != 0 && rc.tell() + bits + 1 <= f.bits ? 1 : 0
+    var now: i32 = 0
+    var any: i32 = 0
+    for (var i = f.start; i < f.end; i++) {
+      if (rc.tell() + bits + flag <= f.bits) {
+        const isOther = (now ^ 1) == f.changes[i]
+        _ = rc.log(isOther ? 1 : 0, @cast<u32>(bits))
+        if (isOther) now ^= 1
+        any |= now
+      }
+      bits = f.isTransient ? 4 : 5
+    }
+    var row: usize = 0
+    if (flag != 0 && sizes[0][any] != sizes[1][any]) {
+      _ = rc.log(isSecond ? 1 : 0, 1)
+      if (isSecond) row = 1
+    }
+    for (var i = f.start; i < f.end; i++) f.changes[i] = sizes[row][f.changes[i]]
+  }
+
+  /// `celt_encode_frame`
+  fn writeFrame(self: &mut Self, rc: &mut RangeEncoder) {
+    self.hearing.begin(&mut self.celt)
+    self.takeSamples()
+    self.transform()
+    const isSecond = self.hearing.decide(&mut self.celt)
+
+    // No silence, and no filter for the pitch.
+    _ = rc.log(0, 15)
+    const bits = self.celt.bits
+    if (rc.tell() + 16 <= bits) _ = rc.log(0, 1)
+    if (self.size != 0 && rc.tell() + 3 <= bits) _ = rc.log(self.celt.isTransient ? 1 : 0, 3)
+    self.writeBestLevels(rc)
+    self.writeChanges(rc, isSecond)
+    self.celt.allocate(rc)
+    self.writeFine(rc)
+    writeBands(&mut self.celt, rc)
+    if (self.celt.collapseBits != 0) _ = rc.raw(1, 1)
+    self.writeRest(rc)
+    for (var c: usize = 0; c < self.channels.len(); c++) {
+      const h = &mut self.channels.asMutSlice()[c]
+      for (var i: usize = 0; i < BANDS; i++) h.before[i] = h.energy[i] + h.off[i]
+    }
+  }
+
+  /// `opus_encode_frame` after a frame came or none is left.
+  fn make(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const found = try self.hearing.process(self.frames.asSlice())
+    const p = match found {
+      .Some(x) => x,
+      .None => { return .Ok() },
+    }
+    const samples = SHORT << p.size
+    const count = p.frames * (samples / (SHORT << self.size))
+    while (self.frames.len() < count + 1) _ = try (self.frames.push(self.silence.share()) |> Result.mapErr(noMemory))
+
+    var bytes: [2600]u8 = {}
+    var n: usize = 0
+    var bits: Option<i32> = .None
+    // `opus_gen_toc`: all frames have the same size.
+    bytes[0] = @cast<u8>((28 + p.size) << 3 | (self.channels.len() > 1 ? 4u32 : 0u32) | (p.frames > 2 ? 3u32 : @cast<u32>(p.frames - 1)))
+    n = 1
+    if (p.frames > 2) {
+      bytes[1] = @cast<u8>(p.frames)
+      n = 2
+    }
+    if (self.hearing.isSilent()) {
+      // Two bytes for each frame say that there is silence. No bytes would mean that a frame is lost.
+      for (var i: usize = 0; i < p.frames; i++) {
+        var rc = newRangeEncoder()
+        _ = rc.log(1, 15)
+        rc.finish(bytes[n..], 2)
+        n += 2
+      }
+      for (var c: usize = 0; c < self.channels.len(); c++) {
+        const h = &mut self.channels.asMutSlice()[c]
+        for (var i: usize = 0; i < BANDS; i++) h.before[i] = SILENCE
+        h.emphasis = 0.0
+      }
+    } else {
+      var rc = newRangeEncoder()
+      self.writeFrame(&mut rc)
+      const size = @cast<usize>(self.celt.bits >> 3)
+      rc.finish(bytes[n..], size)
+      n += size
+      bits = .Some(self.celt.bits)
+    }
+    for (var i: usize = 0; i < count; i++) _ = self.frames.remove(0)
+    self.hearing.finish(&p, bits)
+
+    var packet = try Packet.new(env.alloc, n)
+    if let .Some(to) = packet.data.bytesMut() {
+      for (var i: usize = 0; i < n; i++) to[i] = bytes[i]
+    }
+    packet.flags |= PACKET_KEY
+    const all = @cast<i64>(p.frames * samples)
+    try self.queue.take(env.alloc, @cast<u32>(all), &mut packet)
+    const known = rescaleTime(packet.duration, self.unit, { 1, 48000 }, .NearInf) |> Option.unwrapOr(0i64)
+    if (all > known) {
+      const s: SkipSamples = { .start = 0, .end = @cast<u32>(all - known), .startReason = 0, .endReason = 0 }
+      try packet.side.setBytes(env.alloc, .SkipSamples, s.toBytes().asBytes())
+    }
+    self.left -= self.left < all ? self.left : all
+    return out.packet(packet)
+  }
+}
+
+impl Encoder for OpusEncoder {
+  fn params(self: &Self) -> &CodecParams { return &self.params }
+
+  fn encode(self: &mut Self, env: &Env, f: &Frame, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const from: &AudioFrame = match f {
+      .Audio(s) => s,
+      .Video(_) | .Subtitle(_) => { return .Err(.InvalidArgument) },
+    }
+    if (from.samples > self.params.frameSize || !from.layout.isSame(self.params.layout) || from.format != .Fltp) return .Err(.InvalidArgument)
+    try self.queue.add(from)
+    self.left += from.samples
+    if let .Some(b) = from.side.get(.SkipSamples) {
+      if let .Some(k) = SkipSamples.fromBytes(b) {
+        const rest: i64 = @cast<i32>(k.end)
+        if (rest > 0 && rest < from.samples) self.left -= rest
+      }
+    }
+    _ = try (self.frames.push(from.share()) |> Result.mapErr(noMemory))
+    return self.make(env, out)
+  }
+
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> {
+    self.hearing.isAtEnd = true
+    while (self.left > 0) try self.make(env, out)
+    return .Ok()
+  }
+}
+
+const FORMATS: [1]SampleFormat = { .Fltp }
+const RATES: [1]u32 = { 48000 }
+const LAYOUTS: [2]ChannelLayout = { MONO, STEREO }
+
+pub const OPUS_ENCODER: EncoderDesc = {
+  .name = "opus", .codec = .Opus, .license = 0, .flags = ENCODER_DELAY | ENCODER_SMALL_LAST_FRAME | ENCODER_EXPERIMENTAL, .options = OPTIONS[..],
+  .sampleFormats = FORMATS[..], .sampleRates = RATES[..], .layouts = LAYOUTS[..], .open = open,
+}

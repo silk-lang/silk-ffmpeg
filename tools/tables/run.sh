@@ -73,3 +73,6 @@ printf '// The character sets of ETSI EN 300 468, annex A, that are not a part o
 silk fmt "$sets"
 python3 -I "$here/vpx.py" "$1" "$here/../../packages"
 silk fmt "$here"/../../packages/codecs/{vp9/src/tables,vp8_webp/src/vp8_tables}.silk "$here/../../packages/cbs/av1_vpx/src/vp8_update_probs.silk"
+
+python3 -I "$here/xiph.py" "$1" "$here/../../packages/codecs"
+silk fmt "$here"/../../packages/codecs/vorbis/src/tables.silk

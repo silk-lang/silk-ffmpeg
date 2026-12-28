@@ -1,0 +1,406 @@
+/*
+ * Vorbis I decoder
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of the headers of libavcodec/vorbisdec.c (FFmpeg 9.1).
+//! What the first and the third header of a stream say. Every index is checked here, so the decoder does not look at them again.
+import av_bits { BitReader, Column, LittleEndian, Vlc, VLC_LE }
+import av_core { Error, noMemory }
+import av_dsp { truncate32 }
+import codes { bitsOf, codesOfLengths, FloorPoint, nthRoot, orderPoints }
+import std.collections.vec { Vec }
+import std.math
+import std.mem.allocator { SyncAllocRef }
+
+/// `V_MAX_VLCS`
+const MOST_ENTRIES: usize = 1 << 16
+/// `V_NB_BITS` and `V_NB_BITS2`: the bits of the first table of short codes and of long ones.
+pub const SHORT_TABLE: u32 = 8
+pub const LONG_TABLE: u32 = 11
+
+/// The first header.
+pub struct Identity {
+  pub channels: usize,
+  pub sampleRate: u32,
+  /// The base 2 logarithms of both sizes of a block. The first one is not larger.
+  pub logs: [2]u32,
+}
+
+impl Identity {
+  pub fn size(self: &Self, isLong: usize) -> usize { return @cast<usize>(1) << self.logs[isLong] }
+}
+
+/// `vorbis_codebook`
+pub owned struct Codebook {
+  pub dimensions: usize,
+  pub codes: Vlc,
+  pub isLong: bool,
+  /// `dimensions` numbers for each code. Without any, the book has only codes.
+  pub vectors: Vec<f32>,
+}
+
+/// `vorbis_floor0`
+pub owned struct CurveFloor {
+  pub order: usize,
+  pub mapSize: usize,
+  /// For each size of a block which point of the curve belongs to a line, with a -1 at the end.
+  pub maps: [2]Vec<i32>,
+  pub amplitudeBits: u32,
+  pub amplitudeOffset: u32,
+  pub bookCount: usize,
+  pub books: [16]u8,
+}
+
+/// `vorbis_floor1`
+pub owned struct LineFloor {
+  pub partitions: usize,
+  pub classes: [32]u8,
+  pub dimensions: [16]u8,
+  pub subclasses: [16]u8,
+  pub masterBooks: [16]u8,
+  /// -1 for no book.
+  pub books: [16][8]i16,
+  pub multiplier: u32,
+  pub points: Vec<FloorPoint>,
+}
+pub enum Floor { Curve(CurveFloor), Lines(LineFloor) }
+
+/// `vorbis_residue`
+pub struct Residue {
+  pub kind: u32,
+  pub begin: usize,
+  pub end: usize,
+  pub partitionSize: usize,
+  pub partitions: usize,
+  pub classes: u32,
+  pub classBook: u8,
+  /// -1 for no book.
+  pub books: [64][8]i16,
+  pub lastPass: usize,
+}
+
+/// `vorbis_mapping`
+pub owned struct Mapping {
+  pub submaps: usize,
+  /// Pairs of the channel with the magnitude and the one with the angle.
+  pub couplings: Vec<[2]u8>,
+  /// The submap of each channel.
+  pub mux: Vec<u8>,
+  pub floors: [16]u8,
+  pub residues: [16]u8,
+}
+
+/// `vorbis_mode`
+pub struct Mode { pub isLong: bool, pub mapping: u8 }
+
+/// The third header.
+pub owned struct Setup {
+  pub books: Vec<Codebook>,
+  pub floors: Vec<Floor>,
+  pub residues: Vec<Residue>,
+  pub mappings: Vec<Mapping>,
+  pub modes: Vec<Mode>,
+}
+
+fn keep<T>(v: &mut Vec<T>, one: T) -> Result<void, Error> {
+  _ = try (v.push(one) |> Result.mapErr(noMemory))
+  return .Ok()
+}
+
+/// The word behind the type of a header.
+fn hasName(r: &mut BitReader<LittleEndian>) -> bool {
+  const name = "vorbis"
+  for (var i: usize = 0; i < name.len; i++) if (r.read(8) != name[i]) return false
+  return true
+}
+
+/// `GET_VALIDATED_INDEX`
+fn index(r: &mut BitReader<LittleEndian>, bits: u32, count: usize) -> Result<usize, Error> {
+  const i: usize = r.read(bits)
+  return i < count ? .Ok(i) : .Err(.InvalidData)
+}
+
+/// `vorbis_parse_id_hdr`, behind the type.
+pub fn readIdentity(r: &mut BitReader<LittleEndian>) -> Result<Identity, Error> {
+  if (!hasName(r)) return .Err(.InvalidData)
+  r.skip(32)
+  const channels: usize = r.read(8)
+  const rate = r.readLong(32)
+  if (channels == 0 || rate == 0) return .Err(.InvalidData)
+  r.skip(96)
+  const logs: [2]u32 = { r.read(4), r.read(4) }
+  if (logs[0] < 6 || logs[1] > 13 || logs[1] < logs[0] || r.readBit() == 0) return .Err(.InvalidData)
+  return .Ok({ channels, rate, logs })
+}
+
+/// `vorbisfloat2float`: a sign, 10 bits of an exponent and 21 bits.
+fn toFloat(v: u32) -> f32 {
+  const mantissa = @cast<f64>(v & 0x1FFFFF)
+  // 2^(e - 788). The product is exact, so there is one rounding.
+  const factor = @bitcast<f64>(@cast<u64>((v >> 21 & 0x3FF) + 1023 - 788) << 52)
+  return @cast<f32>((v >> 31) != 0 ? -mantissa * factor : mantissa * factor)
+}
+
+fn isFinite(x: f32) -> bool { return x - x == 0.0 }
+
+/// Memory for all codebooks of a header.
+owned struct Scratch { lengths: Vec<u8>, codes: Vec<u32>, factors: Vec<u16> }
+
+/// The lengths of the codes. Those of an ordered book that ends early stay as the book before left them, as in C.
+fn readLengths(r: &mut BitReader<LittleEndian>, to: &mut [u8]) -> Result<usize, Error> {
+  if (r.readBit() == 0) {
+    if (r.readBit() == 0) {
+      for (var i: usize = 0; i < to.len; i++) to[i] = @cast<u8>(r.read(5) + 1)
+      return .Ok(to.len)
+    }
+    var used: usize = 0
+    for (var i: usize = 0; i < to.len; i++) {
+      const isUsed = r.readBit() != 0
+      to[i] = isUsed ? @cast<u8>(r.read(5) + 1) : 0
+      if (isUsed) used++
+    }
+    return .Ok(used)
+  }
+  var at: usize = 0
+  for (var length = r.read(5) + 1; at < to.len && length <= 32; length++) {
+    const count: usize = r.read(bitsOf(@cast<u32>(to.len - at)))
+    if (count > to.len - at) return .Err(.InvalidData)
+    for (var i: usize = 0; i < count; i++) to[at + i] = @cast<u8>(length)
+    at += count
+  }
+  return .Ok(to.len)
+}
+
+/// One round of `vorbis_parse_setup_hdr_codebooks`.
+fn readBook(a: SyncAllocRef, r: &mut BitReader<LittleEndian>, s: &mut Scratch) -> Result<Codebook, Error> {
+  if (r.read(24) != 0x564342) return .Err(.InvalidData)
+  // C keeps 8 of the 16 bits.
+  const dimensions: usize = r.read(16) & 0xFF
+  if (dimensions == 0 || dimensions > 16) return .Err(.InvalidData)
+  var entries: usize = r.read(24)
+  if (entries > MOST_ENTRIES) return .Err(.InvalidData)
+  const lengths = s.lengths.asMutSlice()
+  const used = try readLengths(r, lengths[..entries])
+  var vectors = Vec<f32>.new(a.asAllocRef())
+  const lookup = r.read(4)
+  if (lookup > 1) return .Err(.InvalidData)
+  if (lookup == 1) {
+    const count = nthRoot(@cast<u32>(entries), @cast<u32>(dimensions))
+    const least = toFloat(r.readLong(32))
+    const delta = toFloat(r.readLong(32))
+    const bits = r.read(4) + 1
+    const isSequence = r.readBit() != 0
+    if (!isFinite(least) || !isFinite(delta)) return .Err(.InvalidData)
+    const factors = s.factors.asMutSlice()[..count]
+    for (var i: usize = 0; i < factors.len; i++) factors[i] = @cast<u16>(r.read(bits))
+    _ = try (vectors.pushRepeated(0.0, used * dimensions) |> Result.mapErr(noMemory))
+    const to = vectors.asMutSlice()
+    var kept: usize = 0
+    for (var i: usize = 0; i < entries; i++) {
+      if (lengths[i] == 0) continue
+      if (kept == used) return .Err(.InvalidData)
+      var last: f32 = 0.0
+      var rest = @cast<u32>(i)
+      const one = to[kept * dimensions..][..dimensions]
+      for (var k: usize = 0; k < dimensions; k++) {
+        one[k] = @cast<f32>(factors[rest % count]) * delta + least + last
+        if (isSequence) last = one[k]
+        rest /= count
+      }
+      lengths[kept] = lengths[i]
+      kept++
+    }
+    if (kept != used) return .Err(.InvalidData)
+    entries = used
+  }
+  const known = lengths[..entries]
+  const codes = s.codes.asMutSlice()[..entries]
+  try codesOfLengths(known, codes)
+  var longest: u32 = 0
+  for (var i: usize = 0; i < known.len; i++) if (known[i] > longest) longest = known[i]
+  const isLong = longest > 3 * SHORT_TABLE
+  const vlc = try Vlc.fromCodes(a, isLong ? LONG_TABLE : SHORT_TABLE, Column.of(known), Column.of(codes), Column.counted(), VLC_LE)
+  return .Ok({ .dimensions = dimensions, .codes = vlc, .isLong = isLong, .vectors = vectors })
+}
+
+/// `vorbis_parse_setup_hdr_floors` for a floor of type 1.
+fn readLines(a: SyncAllocRef, r: &mut BitReader<LittleEndian>, id: &Identity, bookCount: usize) -> Result<LineFloor, Error> {
+  var f: LineFloor = {
+    .partitions = r.read(5), .classes = {}, .dimensions = {}, .subclasses = {}, .masterBooks = {}, .books = {}, .multiplier = 0,
+    .points = Vec<FloorPoint>.new(a.asAllocRef()),
+  }
+  var classes: usize = 0
+  for (var i: usize = 0; i < f.partitions; i++) {
+    const c = r.read(4)
+    f.classes[i] = @cast<u8>(c)
+    if (c + 1 > classes) classes = c + 1
+  }
+  for (var c: usize = 0; c < classes; c++) {
+    f.dimensions[c] = @cast<u8>(r.read(3) + 1)
+    f.subclasses[c] = @cast<u8>(r.read(2))
+    if (f.subclasses[c] != 0) f.masterBooks[c] = @cast<u8>(try index(r, 8, bookCount))
+    for (var k: usize = 0; k < @cast<usize>(1) << f.subclasses[c]; k++) {
+      const book = r.read(8)
+      if (book > bookCount) return .Err(.InvalidData)
+      f.books[c][k] = @cast<i16>(book) - 1
+    }
+  }
+  f.multiplier = r.read(2) + 1
+  const bits = r.read(4)
+  if (bits == 0 && f.partitions != 0) return .Err(.InvalidData)
+  const width: usize = 1u32 << bits
+  if (width > id.size(1) / 2) return .Err(.InvalidData)
+  try keep<FloorPoint>(&mut f.points, {})
+  try keep<FloorPoint>(&mut f.points, { .x = @cast<u16>(width), .sort = 0, .low = 0, .high = 0 })
+  for (var i: usize = 0; i < f.partitions; i++) {
+    for (var k: usize = 0; k < f.dimensions[f.classes[i]]; k++) {
+      try keep<FloorPoint>(&mut f.points, { .x = @cast<u16>(r.read(bits)), .sort = 0, .low = 0, .high = 0 })
+    }
+  }
+  try orderPoints(f.points.asMutSlice())
+  return .Ok(f)
+}
+
+/// `BARK`
+fn bark(x: f32) -> f64 {
+  return @cast<f64>(13.1f32) * math.atan(@cast<f64>(0.00074f32 * x)) + @cast<f64>(2.24f32) * math.atan(@cast<f64>(1.85e-8f32 * x * x)) +
+    @cast<f64>(1e-4f32 * x)
+}
+
+/// `create_map` for one size of a block.
+fn barkMap(a: SyncAllocRef, size: usize, rate: u32, points: u32) -> Result<Vec<i32>, Error> {
+  const n = size / 2
+  var map = Vec<i32>.new(a.asAllocRef())
+  const factor = @cast<f64>(points) / bark(@cast<f32>(rate) / 2.0f32)
+  for (var i: usize = 0; i < n; i++) {
+    const at = truncate32(math.floor(bark(@cast<f32>(@cast<i32>(rate * @cast<u32>(i))) / (2.0f32 * @cast<f32>(n))) * factor))
+    try keep<i32>(&mut map, at < @cast<i32>(points) - 1 ? at : @cast<i32>(points) - 1)
+  }
+  try keep<i32>(&mut map, -1)
+  return .Ok(map)
+}
+
+/// `vorbis_parse_setup_hdr_floors` for a floor of type 0.
+fn readCurve(a: SyncAllocRef, r: &mut BitReader<LittleEndian>, id: &Identity, books: &[Codebook]) -> Result<CurveFloor, Error> {
+  const order: usize = r.read(8)
+  if (order == 0) return .Err(.InvalidData)
+  const rate = r.read(16)
+  if (rate == 0) return .Err(.InvalidData)
+  const points = r.read(16)
+  if (points == 0) return .Err(.InvalidData)
+  const bits = r.read(6)
+  const offset = r.read(8)
+  const count: usize = r.read(4) + 1
+  var numbers: [16]u8 = {}
+  for (var i: usize = 0; i < count; i++) numbers[i] = @cast<u8>(try index(r, 8, books.len))
+  const small = try barkMap(a, id.size(0), rate, points)
+  const large = try barkMap(a, id.size(1), rate, points)
+  return .Ok({
+    .order = order, .mapSize = points, .maps = { small, large }, .amplitudeBits = bits, .amplitudeOffset = offset, .bookCount = count,
+    .books = numbers,
+  })
+}
+
+/// One round of `vorbis_parse_setup_hdr_residues`.
+fn readResidue(r: &mut BitReader<LittleEndian>, bookCount: usize) -> Result<Residue, Error> {
+  var s: Residue = {}
+  s.kind = r.read(16)
+  s.begin = r.read(24)
+  s.end = r.read(24)
+  s.partitionSize = r.read(24) + 1
+  if (s.begin > s.end || (s.end - s.begin) / s.partitionSize > 65535) return .Err(.InvalidData)
+  s.partitions = (s.end - s.begin) / s.partitionSize
+  s.classes = r.read(6) + 1
+  s.classBook = @cast<u8>(try index(r, 8, bookCount))
+  var cascade: [64]u32 = {}
+  for (var j: usize = 0; j < s.classes; j++) {
+    const low = r.read(3)
+    cascade[j] = r.readBit() != 0 ? r.read(5) << 3 | low : low
+  }
+  for (var j: usize = 0; j < s.classes; j++) {
+    for (var k: usize = 0; k < 8; k++) {
+      s.books[j][k] = -1
+      if ((cascade[j] & 1u32 << k) == 0) continue
+      s.books[j][k] = @cast<i16>(try index(r, 8, bookCount))
+      if (k > s.lastPass) s.lastPass = k
+    }
+  }
+  return .Ok(s)
+}
+
+/// One round of `vorbis_parse_setup_hdr_mappings`.
+fn readMapping(a: SyncAllocRef, r: &mut BitReader<LittleEndian>, channels: usize, floors: usize, residues: usize) -> Result<Mapping, Error> {
+  if (r.read(16) != 0) return .Err(.InvalidData)
+  var m: Mapping = {
+    .submaps = r.readBit() != 0 ? r.read(4) + 1 : 1, .couplings = Vec<[2]u8>.new(a.asAllocRef()), .mux = Vec<u8>.new(a.asAllocRef()),
+    .floors = {}, .residues = {},
+  }
+  if (r.readBit() != 0) {
+    const count = r.read(8) + 1
+    if (channels < 2) return .Err(.InvalidData)
+    const bits = bitsOf(@cast<u32>(channels - 1))
+    for (var j: u32 = 0; j < count; j++) {
+      const magnitude = @cast<u8>(try index(r, bits, channels))
+      try keep<[2]u8>(&mut m.couplings, { magnitude, @cast<u8>(try index(r, bits, channels)) })
+    }
+  }
+  if (r.read(2) != 0) return .Err(.InvalidData)
+  for (var j: usize = 0; j < channels; j++) try keep<u8>(&mut m.mux, m.submaps > 1 ? @cast<u8>(r.read(4)) : 0)
+  for (var j: usize = 0; j < m.submaps; j++) {
+    r.skip(8)
+    m.floors[j] = @cast<u8>(try index(r, 8, floors))
+    m.residues[j] = @cast<u8>(try index(r, 8, residues))
+  }
+  return .Ok(m)
+}
+
+/// `vorbis_parse_setup_hdr`, behind the type.
+pub fn readSetup(a: SyncAllocRef, r: &mut BitReader<LittleEndian>, id: &Identity) -> Result<Setup, Error> {
+  if (!hasName(r)) return .Err(.InvalidData)
+  const all = a.asAllocRef()
+  var s: Setup = {
+    .books = Vec<Codebook>.new(all), .floors = Vec<Floor>.new(all), .residues = Vec<Residue>.new(all), .mappings = Vec<Mapping>.new(all),
+    .modes = Vec<Mode>.new(all),
+  }
+  const bookCount: usize = r.read(8) + 1
+  var scratch: Scratch = {
+    .lengths = try (Vec<u8>.zeroed(all, MOST_ENTRIES) |> Result.mapErr(noMemory)),
+    .codes = try (Vec<u32>.zeroed(all, MOST_ENTRIES) |> Result.mapErr(noMemory)),
+    .factors = try (Vec<u16>.zeroed(all, MOST_ENTRIES) |> Result.mapErr(noMemory)),
+  }
+  for (var i: usize = 0; i < bookCount; i++) try keep<Codebook>(&mut s.books, try readBook(a, r, &mut scratch))
+  for (var n = r.read(6) + 1; n > 0; n--) if (r.read(16) != 0) return .Err(.InvalidData)
+  for (var n = r.read(6) + 1; n > 0; n--) {
+    const kind = r.read(16)
+    if (kind > 1) return .Err(.InvalidData)
+    const f: Floor = kind == 1 ? .Lines(try readLines(a, r, id, bookCount)) : .Curve(try readCurve(a, r, id, s.books.asSlice()))
+    try keep<Floor>(&mut s.floors, f)
+  }
+  for (var n = r.read(6) + 1; n > 0; n--) try keep<Residue>(&mut s.residues, try readResidue(r, bookCount))
+  for (var n = r.read(6) + 1; n > 0; n--) {
+    try keep<Mapping>(&mut s.mappings, try readMapping(a, r, id.channels, s.floors.len(), s.residues.len()))
+  }
+  for (var n = r.read(6) + 1; n > 0; n--) {
+    const isLong = r.readBit() != 0
+    // The type of the window and of the transform. FFmpeg only warns when they are not 0.
+    r.skip(32)
+    try keep<Mode>(&mut s.modes, { isLong, @cast<u8>(try index(r, 8, s.mappings.len())) })
+  }
+  return r.readBit() != 0 ? .Ok(s) : .Err(.InvalidData)
+}

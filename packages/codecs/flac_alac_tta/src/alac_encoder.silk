@@ -1,0 +1,349 @@
+/*
+ * ALAC audio encoder
+ * Copyright (c) 2008 Jaikrishnan Menon <realityman@gmx.net>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/alacenc.c (FFmpeg 9.1).
+import alac_data {
+  ALAC_ELEMENTS, ALAC_INFO_SIZE, ALAC_LAYOUTS, ALAC_MAX_CHANNELS, ALAC_PLACES, END, ONE, PAIR
+}
+import alac_decoder { narrow }
+import av_bits { BigEndian, BitWriter }
+import av_core {
+  AnyEncoder, AudioFrame, Buffer, CodecParams, Encoder, ENCODER_FRAME_DURATION, ENCODER_SMALL_LAST_FRAME, EncoderDesc, EncoderOpening, Env, Error, Frame,
+  log2, noMemory, OptionDesc, Packet, PACKET_KEY, PacketSink, SampleFormat, setOptions
+}
+import av_dsp { Lpc, LpcMethod, MAX_LPC_ORDER }
+import std.collections.vec { Vec }
+
+const BLOCK: usize = 4096
+const START: u32 = 10
+const FACTOR: u32 = 40
+const MOST_K: u32 = 14
+
+const OPTIONS: [2]OptionDesc = {
+  {
+    .name = "min_prediction_order", .field = "least", .help = "", .kind = .Int, .usual = .Number(4), .min = 1.0, .max = 30.0
+  },
+  {
+    .name = "max_prediction_order", .field = "most", .help = "", .kind = .Int, .usual = .Number(6), .min = 1.0, .max = 30.0
+  },
+}
+struct Options { least: i32, most: i32 }
+
+/// `AlacLPCContext`
+struct Prediction { order: usize, shift: u32, coefficients: [32]i32 }
+
+/// `AlacEncodeContext`
+owned struct AlacEncoder {
+  params: CodecParams,
+  level: i32,
+  least: usize,
+  lpc: Lpc,
+  bits: u32,
+  /// The samples of two channels, and what is written of them: first their low bits, then their residuals.
+  samples: Vec<i32>,
+  residuals: Vec<i32>,
+}
+
+/// `get_max_frame_size`
+fn plainSize(samples: usize, channels: usize, bits: u32) -> usize { return (23 + (samples < BLOCK ? 32 : 0) + bits * channels * samples + 3 + 7) / 8 }
+
+fn open(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> {
+  const a = o.alloc
+  var options: Options = {}
+  try setOptions<Options>(a, &mut options, OPTIONS[..], o.options)
+  var params = o.params.share()
+  const channels: usize = params.layout.channels
+  if (channels < 1 || channels > ALAC_MAX_CHANNELS) return .Err(.InvalidArgument)
+  const bits: u32 = params.sampleFormat == .S32p ? 24 : 16
+  params.bitsPerRawSample = bits
+  params.frameSize = @cast<u32>(BLOCK)
+  var level: i32 = 2
+  if let .Some(c) = o.settings.compression { level = c == -1 ? 2 : c<0 ? 0: c> 2 ? 2 : c }
+
+  var info: [ALAC_INFO_SIZE]u8 = {}
+  var w = BitWriter<BigEndian>.new(info[..])
+  w.put(32, ALAC_INFO_SIZE)
+  w.putText("alac")
+  w.put(32, 0)
+  w.put(32, BLOCK)
+  w.put(8, 0)
+  w.put(8, bits)
+  w.put(8, level > 0 ? FACTOR : 0u32)
+  w.put(8, level > 0 ? START : 0u32)
+  w.put(8, level > 0 ? MOST_K : 0u32)
+  w.put(8, channels)
+  w.put(16, 0)
+  w.put(32, plainSize(BLOCK, channels, bits))
+  w.put(32, params.sampleRate * params.layout.channels * bits)
+  w.put(32, params.sampleRate)
+  w.flush()
+  params.extradata = .Some(try Buffer.from(a, info[..]))
+  if (options.most < options.least) return .Err(.InvalidArgument)
+
+  var samples = Vec<i32>.new(a.asAllocRef())
+  var residuals = Vec<i32>.new(a.asAllocRef())
+  _ = try (samples.pushRepeated(0, 2 * BLOCK) |> Result.mapErr(noMemory))
+  _ = try (residuals.pushRepeated(0, 2 * BLOCK) |> Result.mapErr(noMemory))
+  return AnyEncoder.new<AlacEncoder>(a, {
+    .params = params, .level = level, .least = @cast<usize>(options.least), .bits = bits, .samples = samples, .residuals = residuals,
+    .lpc = try Lpc.new(a, BLOCK, @cast<usize>(options.most), LpcMethod.Levinson),
+  })
+}
+
+/// `encode_scalar`
+[[gnu::always_inline]]
+fn putNumber(w: &mut BitWriter<BigEndian>, x: u32, given: u32, bits: u32) {
+  const k = given < MOST_K ? given : MOST_K
+  const divisor = (1u32 << k) - 1
+  const q = x / divisor
+  const r = x % divisor
+  if (q > 8) {
+    w.put(9, 0x1FF)
+    w.put(bits, x)
+    return
+  }
+  w.put(q + 1, (1u64 << q) - 1 << 1)
+  if (k == 1) return
+  if (r > 0) w.put(k, r + 1)
+  else w.put(k - 1, 0)
+}
+
+/// `estimate_stereo_mode`: 0 for both channels as they are, 1 and 2 for one of them and the difference, 3 for the mean and the difference.
+fn stereoOf(l: &[i32], r: &[i32]) -> usize {
+  var sums: [4]u64 = {}
+  for (var i: usize = 2; i < l.len; i++) {
+    const a = l[i] - 2 * l[i - 1] + l[i - 2]
+    const b = r[i] - 2 * r[i - 1] + r[i - 2]
+    sums[2] += magnitude((a + b) >> 1)
+    sums[3] += magnitude(a - b)
+    sums[0] += magnitude(a)
+    sums[1] += magnitude(b)
+  }
+  const scores: [4]u64 = {
+    sums[0] + sums[1], sums[0] + sums[3], sums[1] + sums[3], sums[2] + sums[3]
+  }
+  var best: usize = 0
+  for (var i: usize = 1; i < 4; i++) if (scores[i] < scores[best]) best = i
+  return best
+}
+fn magnitude(v: i32) -> u64 { return @cast<u64>(@cast<i64>(v < 0 ? -v : v)) }
+
+/// `alac_linear_predictor`
+fn predict(x: &[i32], p: &Prediction, bits: u32, out: &mut [i32]) {
+  var c = p.coefficients
+  const order = p.order
+  out[0] = x[0]
+  for (var i: usize = 1; i <= order && i < x.len; i++) out[i] = narrow(x[i] - x[i - 1], bits)
+  for (var i = order + 1; i < x.len; i++) {
+    const past = x[i - order - 1..][..order + 1]
+    const first = past[0]
+    var sum: i32 = 1 << (p.shift - 1)
+    for (var j: usize = 0; j < order; j++) sum += (past[order - j] - first) * c[j]
+    out[i] = narrow(x[i] - ((sum >> p.shift) + first), bits)
+    var miss = out[i]
+    if (miss == 0) continue
+    const isBelow = miss < 0
+    var j = order
+    while (j > 0 && (isBelow ? miss < 0 : miss > 0)) {
+      j--
+      const d = first - past[order - j]
+      var sign: i32 = d > 0 ? 1 : d < 0 ? -1 : 0
+      if (isBelow) sign = -sign
+      c[j] -= sign
+      miss -= (d * sign >> p.shift) * @cast<i32>(order - j)
+    }
+  }
+}
+
+/// `alac_entropy_coder`
+fn putResiduals(w: &mut BitWriter<BigEndian>, x: &[i32], bits: u32) {
+  var history = START
+  var before: u32 = 0
+  for (var i: usize = 0; i < x.len;) {
+    const k = log2((history >> 9) + 3)
+    const v = @cast<u32>((-2 * x[i] - 1) ^ ((-2 * x[i] - 1) >> 31))
+    i++
+    putNumber(w, v - before, k, bits)
+    history += v * FACTOR - (history * FACTOR >> 9)
+    before = 0
+    if (@cast<i32>(v) > 0xFFFF) history = 0xFFFF
+    if (history < 128 && i < x.len) {
+      const kOfZeros = 7 - log2(history) + ((history + 16) >> 6)
+      var n: u32 = 0
+      while (i < x.len && x[i] == 0) {
+        i++
+        n++
+      }
+      putNumber(w, n, kOfZeros, 16)
+      before = 1
+      history = 0
+    }
+  }
+}
+
+impl AlacEncoder {
+  /// `calc_predictor_params`
+  fn predictionOf(self: &mut Self, channel: usize, n: usize) -> Prediction {
+    var p: Prediction = { .order = 6, .shift = 6, .coefficients = {} }
+    if (self.level == 1) {
+      const usual: [6]i32 = { 160, -190, 170, -130, 80, -25 }
+      for (var i: usize = 0; i < 6; i++) p.coefficients[i] = usual[i]
+      return p
+    }
+    var all: [MAX_LPC_ORDER][MAX_LPC_ORDER]i32 = {}
+    var shifts: [MAX_LPC_ORDER]i32 = {}
+    const x = self.samples.asSlice()[channel * BLOCK..][..n]
+    p.order = self.lpc.coefficients(x, self.least, 0, true, { .precision = 9, .minShift = 0, .maxShift = 9, .zeroShift = 1 }, &mut all, &mut shifts)
+    p.shift = @cast<u32>(shifts[p.order - 1])
+    for (var i: usize = 0; i < p.order; i++) p.coefficients[i] = all[p.order - 1][i]
+    return p
+  }
+
+  /// `write_element`: one channel or two of them.
+  fn putElement(self: &mut Self, w: &mut BitWriter<BigEndian>, f: &AudioFrame, element: u32, instance: u32, places: &[u8], isPlain: bool) {
+    const n: usize = f.samples
+    const x = self.samples.asMutSlice()
+    for (var c: usize = 0; c < places.len; c++) {
+      const to = x[c * BLOCK..][..n]
+      if (self.bits == 16) {
+        if let .Some(p) = f.samplePlanes<i16>() {
+          const from = p.row(places[c])
+          for (var i: usize = 0; i < n; i++) to[i] = from[i]
+        }
+      } else if let .Some(p) = f.samplePlanes<i32>() {
+        const from = p.row(places[c])
+        for (var i: usize = 0; i < n; i++) to[i] = from[i] >> 8
+      }
+    }
+
+    // `write_element_header`
+    const extra: u32 = isPlain ? 0 : self.bits - 16
+    w.put(3, element)
+    w.put(4, instance)
+    w.put(12, 0)
+    w.put(1, n < BLOCK ? 1 : 0)
+    w.put(2, extra >> 3)
+    w.put(1, isPlain ? 1 : 0)
+    if (n < BLOCK) w.put(32, n)
+    if (isPlain) {
+      for (var i: usize = 0; i < n; i++) for (var c: usize = 0; c < places.len; c++) w.putSigned(self.bits, x[c * BLOCK + i])
+      return
+    }
+
+    const low = self.residuals.asMutSlice()
+    if (extra != 0) {
+      for (var c: usize = 0; c < places.len; c++) for (var i: usize = 0; i < n; i++) {
+        low[c * BLOCK + i] = x[c * BLOCK + i] & ((1 << extra) - 1)
+        x[c * BLOCK + i] >>= extra
+      }
+    }
+    // `alac_stereo_decorrelation`
+    var shift: u32 = 0
+    var weight: u32 = 0
+    if (places.len == 2) {
+      const mode = stereoOf(x[..n], x[BLOCK..][..n])
+      if (mode != 0) weight = 1
+      if (mode == 2) shift = 31
+      if (mode == 3) shift = 1
+      for (var i: usize = 0; i < n && mode != 0; i++) {
+        const l = x[i]
+        const r = x[BLOCK + i]
+        x[BLOCK + i] = l - r
+        if (mode == 2) x[i] = r + ((l - r) >> 31)
+        if (mode == 3) x[i] = (l + r) >> 1
+      }
+    }
+    w.put(8, shift)
+    w.put(8, weight)
+    var predictions: [2]Prediction = {}
+    for (var c: usize = 0; c < places.len; c++) {
+      const p = self.predictionOf(c, n)
+      w.put(4, 0)
+      w.put(4, p.shift)
+      w.put(3, 4)
+      w.put(5, p.order)
+      for (var i: usize = 0; i < p.order; i++) w.putSigned(16, p.coefficients[i])
+      predictions[c] = p
+    }
+    const r = self.residuals.asMutSlice()
+    if (extra != 0) for (var i: usize = 0; i < n; i++) for (var c: usize = 0; c < places.len; c++) w.put(extra, @cast<u64>(r[c * BLOCK + i]))
+    const width = 16 + @cast<u32>(places.len) - 1
+    for (var c: usize = 0; c < places.len; c++) {
+      const to = r[c * BLOCK..][..n]
+      predict(self.samples.asSlice()[c * BLOCK..][..n], &predictions[c], width, to)
+      putResiduals(w, to, width)
+    }
+  }
+
+  /// `write_frame`
+  fn putFrame(self: &mut Self, to: &mut [u8], f: &AudioFrame, isPlain: bool) -> usize {
+    var w = BitWriter<BigEndian>.new(to)
+    const channels: usize = f.layout.channels
+    var counts: [2]u32 = {}
+    var at: usize = 0
+    for (var i: usize = 0; at < channels; i++) {
+      const element: u32 = ALAC_ELEMENTS[channels - 1][i]
+      const n: usize = element == PAIR ? 2 : 1
+      const places = ALAC_PLACES[channels - 1]
+      self.putElement(&mut w, f, element, counts[element], places[at..][..n], isPlain)
+      counts[element]++
+      at += n
+    }
+    w.put(3, END)
+    w.flush()
+    return w.bytes()
+  }
+}
+
+impl Encoder for AlacEncoder {
+  fn params(self: &Self) -> &CodecParams { return &self.params }
+
+  /// `alac_encode_frame`
+  fn encode(self: &mut Self, env: &Env, f: &Frame, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const from: &AudioFrame = match f {
+      .Audio(s) => s,
+      .Video(_) | .Subtitle(_) => { return .Err(.InvalidArgument) },
+    }
+    const n: usize = from.samples
+    const channels = from.layout.channels
+    if (n == 0 || n > BLOCK || channels != self.params.layout.channels || from.format != self.params.sampleFormat) return .Err(.InvalidArgument)
+    const most = plainSize(n, channels, self.bits)
+    var p = try Packet.new(env.alloc, 4 * most)
+    var size: usize = 0
+    if let .Some(to) = p.data.bytesMut() {
+      const room = to[..4 * most]
+      size = self.putFrame(room, from, self.level == 0)
+      if (size > most) size = self.putFrame(room, from, true)
+    }
+    p.data.shorten(size)
+    p.flags |= PACKET_KEY
+    return out.packet(p)
+  }
+
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> { return .Ok() }
+}
+
+const FORMATS: [2]SampleFormat = { .S32p, .S16p }
+
+pub const ALAC_ENCODER: EncoderDesc = {
+  .name = "alac", .codec = .Alac, .license = 0, .flags = ENCODER_SMALL_LAST_FRAME | ENCODER_FRAME_DURATION, .options = OPTIONS[..],
+  .sampleFormats = FORMATS[..], .layouts = ALAC_LAYOUTS[..], .open = open,
+}
