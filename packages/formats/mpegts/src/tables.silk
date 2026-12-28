@@ -1,0 +1,485 @@
+/*
+ * MPEG-2 transport stream (aka DVB) demuxer
+ * Copyright (c) 2002-2003 Fabrice Bellard
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of the sections of libavformat/mpegts.c (FFmpeg 9.1): write_section_data, and pat_cb, pmt_cb, sdt_cb, eit_cb, m4sl_cb and scte_data_cb.
+//! The tables of a transport stream: which programs and streams there are, and what they are called.
+import av_core {
+  Buffer, CodecId, codecKind, Container, copyBytes, Discard, Error, MediaKind, noMemory, Packet, tag, untilZero
+}
+import av_hash { crc, CrcId }
+import cursor { Cursor, readSectionHeader, SectionHeader }
+import descriptors { applyObject, Described, findBlurayLayers, makeGroups, readDescription }
+import numbers {
+  CLOCK, DESCRIBES_OBJECTS, DESCRIBES_REGISTRATION, DESCRIBES_SERVICE, DESCRIBES_STREAM_ID, EIT_PID, EIT_TABLE, LAST_EIT_TABLE, MOST_SECTION, NULL_PID,
+  OBJECT_TABLE, PAT_TABLE, PIDS, PMT_TABLE, SDT_TABLE, STUFFING, TYPE_BLURAY_TRUEHD, TYPE_OBJECT_SECTION, TYPE_PRIVATE_SECTION, TYPE_SCTE_35
+}
+import objects { ObjectDescription, readObjects }
+import pes { setStreamInfo }
+import state {
+  addStream, addToProgram, append, findStream, Known, Listed, MOST_STREAMS, nextProgram, say, Table, Ts
+}
+import std.collections.vec { Vec }
+import stream_types { findType, SCTE_TYPES }
+import text { readText }
+
+fn be32(b: &[u8]) -> u32 {
+  return @cast<u32>(b[0]) << 24 | @cast<u32>(b[1]) << 16 | @cast<u32>(b[2]) << 8 | b[3]
+}
+
+/// `write_section_data`: the next piece of sections. Each whole one goes to its table.
+pub fn pushSection(t: &mut Ts, file: &mut Container, pid: u32, data: &[u8], isStart: bool) -> Result<void, Error> {
+  var offset: usize = 0
+  if let .Some(s) = t.section(pid) {
+    if (isStart) {
+      s.filled = 0
+      s.size = 0
+      s.isDone = false
+    }
+    if (s.isDone) return .Ok()
+    const n = MOST_SECTION - s.filled < data.len ? MOST_SECTION - s.filled : data.len
+    copyBytes(s.bytes.asMutSlice()[s.filled..][..n], data[..n])
+    s.filled += n
+  }
+  var section: [MOST_SECTION]u8 = {}
+  while (offset < MOST_SECTION) {
+    const validity: i32 = t.validity.asSlice()[pid]
+    const s = match t.section(pid) { .Some(s) => s, .None => { return .Ok() }, }
+    const all = s.bytes.asSlice()
+    if (all[offset] == STUFFING) break
+    // Behind the bytes that are there can be a rest of older ones, which C looks at, too.
+    if (s.size == 0 && s.filled >= offset + 3) {
+      const size = ((@cast<usize>(all[offset + 1]) << 8 | all[offset + 2]) & 0xFFF) + 3
+      if (size > MOST_SECTION) return .Ok()
+      s.size = size
+    }
+    if (s.size == 0 || s.filled < offset + s.size) {
+      s.size = 0
+      s.isDone = false
+      break
+    }
+    s.isDone = true
+    const size = s.size
+    const bytes = all[offset..][..size]
+    copyBytes(section[..size], bytes)
+    const isValid = crc(CrcId.N32Ieee, 0xFFFFFFFF, bytes) == 0
+    if (size >= 4) s.crc = be32(bytes[size - 4..])
+    offset += size
+    s.size = 0
+    const table = s.table
+    const now: i32 = isValid ? 100 : validity > -10 ? validity - 1 : validity
+    t.validity.asMutSlice()[pid] = @cast<i8>(now)
+    // A PID that never has a right sum is believed.
+    if (isValid || validity <= -10) {
+      try read(t, file, pid, table, section[..size])
+      if (!isValid) { if let .Some(s) = t.section(pid) { s.lastVersion = -1 } }
+    }
+  }
+  return .Ok()
+}
+
+/// `section_cb`.
+fn read(t: &mut Ts, file: &mut Container, pid: u32, table: Table, b: &[u8]) -> Result<void, Error> {
+  // All have a sum of 4 bytes behind them.
+  const end: usize = b.len < 4 ? 0 : b.len - 4
+  var c: Cursor = { b, 0 }
+  match table {
+    .Events => { return readEvents(t, file, &mut c, end) },
+    .Splice => { return readSplice(t, file, pid, b) },
+    _ => {},
+  }
+  const h = match readSectionHeader(&mut c, end) { .Some(h) => h, .None => { return .Ok() }, }
+  match table {
+    .Programs => {
+      if (h.table != PAT_TABLE || !h.isCurrent || t.skipChanges || isKnown(t, pid, &h)) return .Ok()
+      t.id = h.id
+      try say(t, file)
+      return readPrograms(t, file, &mut c, end)
+    },
+    .Map => {
+      if (h.table != PMT_TABLE || !h.isCurrent || isKnown(t, pid, &h)) return .Ok()
+      return readMap(t, file, &h, &mut c, end)
+    },
+    .Services => {
+      if (h.table != SDT_TABLE || !h.isCurrent || t.skipChanges || isKnown(t, pid, &h)) return .Ok()
+      return readServices(t, file, &mut c, end)
+    },
+    .Objects => {
+      if (h.table != OBJECT_TABLE || isKnown(t, pid, &h)) return .Ok()
+      return readObjectTable(t, file, b[c.at..end])
+    },
+    _ => { return .Ok() },
+  }
+}
+
+/// `skip_identical`: whether this section is the same as the last one.
+fn isKnown(t: &mut Ts, pid: u32, h: &SectionHeader) -> bool {
+  const s = match t.section(pid) { .Some(s) => s, .None => { return false }, }
+  if (h.version == s.lastVersion && s.lastCrc == s.crc) return true
+  s.lastVersion = h.version
+  s.lastCrc = s.crc
+  return false
+}
+
+/// `clear_avprogram`.
+fn emptyProgram(file: &mut Container, id: u32) {
+  for (var i: usize = 0; i < file.programs.len(); i++) if (@cast<u32>(file.programs.asSlice()[i].id) == id) {
+    file.programs.asMutSlice()[i].streams.clear()
+    return
+  }
+}
+
+fn insert(v: &mut Vec<Known>, at: usize, p: Known) -> Result<void, Error> {
+  _ = try (v.insert(at, p) |> Result.mapErr(noMemory))
+  return .Ok()
+}
+
+/// `pat_cb`.
+fn readPrograms(t: &mut Ts, file: &mut Container, c: &mut Cursor, end: usize) -> Result<void, Error> {
+  var count: usize = 0
+  while (true) {
+    const id = c.word(end)
+    if (id < 0) break
+    const word = c.word(end)
+    if (word < 0) {
+      // Half of an entry: the programs of the file stay as they are.
+      while (t.programs.len() > count) _ = t.programs.pop()
+      return .Ok()
+    }
+    const pid = @cast<u32>(word) & 0x1FFF
+    if (pid <= 0xF || pid == NULL_PID || id == 0) continue
+    const p = try file.program(t.a, id)
+    p.number = id
+    p.pmtPid = @cast<i32>(pid)
+    var isMap = false
+    if let .Some(s) = t.section(pid) { isMap = s.table == Table.Map }
+    if (!isMap) t.close(pid)
+    try t.listenTo(pid, .Map)
+    const at = try t.addProgram(@cast<u32>(id))
+    const all = t.programs.asMutSlice()
+    if (all[at].pids.len() > 0 && all[at].pids.asSlice()[0] != pid) all[at].clear()
+    try all[at].addPid(pid)
+    // The programs of this table go to the front.
+    if (at > count) {
+      const new = t.programs.remove(at)
+      const old = t.programs.remove(count)
+      if let .Some(p) = new { try insert(&mut t.programs, count, p) }
+      if let .Some(p) = old { try insert(&mut t.programs, at, p) }
+    }
+    if (at >= count) count++
+  }
+  while (t.programs.len() > count) _ = t.programs.pop()
+  if (t.skipClear) return .Ok()
+  for (var i: usize = 0; i < file.programs.len(); i++) {
+    const id = @cast<u32>(file.programs.asSlice()[i].id)
+    if let .None = t.findProgram(id) { emptyProgram(file, id) }
+  }
+  return .Ok()
+}
+
+/// `parse_stream_identifier_desc` plus 1: 0 when no descriptor has a number for the stream.
+fn findIdentifier(from: &Cursor, listEnd: usize) -> i32 {
+  var c: Cursor = { from.bytes, from.at }
+  const size = c.word(listEnd)
+  if (size < 0) return 0
+  const end = c.at + (@cast<usize>(size) & 0xFFF)
+  if (end > listEnd) return 0
+  while (true) {
+    const kind = c.byte(end)
+    if (kind < 0) return 0
+    const len = c.byte(end)
+    if (len < 0) return 0
+    const next = c.at + @cast<usize>(len)
+    if (next > end) return 0
+    if (@cast<u32>(kind) == DESCRIBES_STREAM_ID) return c.byte(next) + 1
+    c.at = next
+  }
+}
+
+/// `find_matching_stream`: the stream that a new PID goes on with. `place` is where it is in the PMT.
+fn findMatch(identifier: i32, place: usize, old: &[Listed]) -> Option<u32> {
+  if (identifier == 0) return place < old.len ? .Some(old[place].stream) : .None
+  var found: Option<u32> = .None
+  for (var i: usize = 0; i < old.len; i++) if (old[i].identifier == identifier) {
+    if let .Some(_) = found { if (i != place) continue }
+    found = .Some(old[i].stream)
+  }
+  return found
+}
+
+/// `is_pes_stream`. Several organizations use the number of SCTE-35 for different things.
+fn hasPes(streamType: u32, registration: u32) -> bool {
+  return streamType != TYPE_PRIVATE_SECTION && streamType != TYPE_OBJECT_SECTION && (streamType != TYPE_SCTE_35 || registration != tag("CUEI"))
+}
+
+/// `pmt_cb`.
+fn readMap(t: &mut Ts, file: &mut Container, h: &SectionHeader, c: &mut Cursor, end: usize) -> Result<void, Error> {
+  if (t.scanAllPmts == 0 && t.skipChanges) return .Ok()
+  const id = @cast<u32>(h.id)
+  const place = t.findProgram(id)
+  const own = t.pid
+  var old = Vec<Listed>.new(t.a.asAllocRef())
+  if let .Some(i) = place {
+    const p = &mut t.programs.asMutSlice()[i]
+    if (p.pids.len() > 0 && p.pids.asSlice()[0] != own) return .Ok()
+    _ = try (old.pushSlice(p.streams.asSlice()) |> Result.mapErr(noMemory))
+    if (!t.skipClear) emptyProgram(file, id)
+    p.clear()
+    try p.addPid(own)
+  } else {
+    if (t.skipUnknownPmt) return .Ok()
+    if (!t.skipClear) emptyProgram(file, id)
+  }
+  const clock = c.word(end)
+  if (clock < 0) return .Ok()
+  const clockPid = @cast<u32>(clock) & 0x1FFF
+  if let .Some(i) = place { try t.programs.asMutSlice()[i].addPid(clockPid) }
+  // `update_av_program_info`.
+  for (var i: usize = 0; i < file.programs.len(); i++) if (@cast<u32>(file.programs.asSlice()[i].id) == id) {
+    file.programs.asMutSlice()[i].pcrPid = @cast<i32>(clockPid)
+    break
+  }
+
+  const size = c.word(end)
+  if (size < 0 || c.at + (@cast<usize>(size) & 0xFFF) > end) return .Ok()
+  var left = @cast<usize>(size) & 0xFFF
+  var objects = Vec<ObjectDescription>.new(t.a.asAllocRef())
+  var registration: u32 = 0
+  while (left >= 2) {
+    const kind = @cast<u32>(c.byte(end))
+    const len = @cast<usize>(c.byte(end))
+    left -= 2
+    if (len > left) break
+    left -= len
+    const next = c.at + len
+    // In front of the descriptions are a scope and a label.
+    if (kind == DESCRIBES_OBJECTS && len >= 2) try readObjects(t.a, c.bytes[c.at + 2..next], true, &mut objects)
+    else if (kind == DESCRIBES_REGISTRATION && len >= 4) registration = c.le32()
+    c.at = next
+  }
+  c.at += left
+  if (c.at < end) try readStreams(t, file, id, place, clockPid, registration, objects.asSlice(), old.asSlice(), c, end)
+  if let .Some(i) = place {
+    if (registration == tag("HDMV")) try findBlurayLayers(t, file, i)
+    try makeGroups(t, file, i)
+  }
+  return .Ok()
+}
+
+/// The streams of a PMT.
+fn readStreams(
+  t: &mut Ts, file: &mut Container, program: u32, place: Option<usize>, clockPid: u32, registration: u32, objects: &[ObjectDescription],
+  old: &[Listed], c: &mut Cursor, end: usize
+) -> Result<void, Error> {
+  const a = t.a
+  // The header is found.
+  if (!t.isReading) t.stop = 2
+  if let .Some(i) = place { t.programs.asMutSlice()[i].hasMap = true }
+  for (var i: usize = 0; i < MOST_STREAMS; i++) {
+    const kind = c.byte(end)
+    if (kind < 0) break
+    const streamType = @cast<u32>(kind)
+    const word = c.word(end)
+    if (word < 0) return .Ok()
+    const pid = @cast<u32>(word) & 0x1FFF
+    if (pid == t.pid) return .Ok()
+    const identifier = findIdentifier(c, end)
+
+    var stream: Option<u32> = .None
+    var isPes = false
+    var wasPes = false
+    if let .Some(_) = t.pes(pid) {
+      isPes = true
+      wasPes = true
+    } else if (hasPes(streamType, registration)) {
+      // Somebody else listened there without a reason.
+      t.close(pid)
+      isPes = try t.addPes(pid)
+    }
+    if (isPes) {
+      if let .Some(p) = t.pes(pid) {
+        stream = p.stream
+        if (t.mergePmtVersions) if let .None = stream {
+          stream = findMatch(identifier, i, old)
+          if let .Some(_) = stream {
+            if let .Some(q) = t.pes(pid) {
+              q.stream = stream
+              q.streamType = streamType
+            }
+          }
+        }
+      }
+      if let .None = stream {
+        stream = .Some(try addStream(file, pid))
+        // As in C, a new PID has no stream here yet when its number is 0.
+        if (wasPes) if let .Some(p) = t.pes(pid) { p.stream = stream }
+      }
+    } else {
+      stream = findStream(file, pid)
+      if (t.mergePmtVersions) if let .None = stream { stream = findMatch(identifier, i, old) }
+      if let .None = stream {
+        const new = try addStream(file, pid)
+        stream = .Some(new)
+        const s = file.stream(new)
+        s.params.kind = .Data
+        if (streamType == TYPE_SCTE_35 && registration == tag("CUEI")) {
+          findType(s, streamType, SCTE_TYPES[..])
+          try t.listenTo(pid, .Splice)
+        }
+      }
+    }
+    const own = match stream { .Some(s) => s, .None => { return .Ok() }, }
+    if (isPes) {
+      var isNew = false
+      if let .Some(p) = t.pes(pid) { isNew = p.streamType != streamType }
+      if (isNew) try setStreamInfo(t, file, pid, own, streamType, registration)
+    }
+    if let .Some(k) = place {
+      const p = &mut t.programs.asMutSlice()[k]
+      try p.addPid(pid)
+      try append(&mut p.streams, { .stream = own, .identifier = identifier })
+    }
+    try addToProgram(a, file, program, own)
+
+    const size = c.word(end)
+    if (size < 0) return .Ok()
+    const listEnd = c.at + (@cast<usize>(size) & 0xFFF)
+    if (listEnd > end) return .Ok()
+    const about: Described = { .stream = own, .pid = pid, .streamType = streamType, .program = program }
+    while (true) {
+      if let .Err(e) = readDescription(t, file, about, c, listEnd, objects) {
+        if (e.isKind(.OutOfMemory)) return .Err(e)
+        break
+      }
+      if (isPes && registration == tag("HDMV") && streamType == TYPE_BLURAY_TRUEHD) {
+        var sub: Option<u32> = .None
+        if let .Some(p) = t.pes(pid) { sub = p.sub }
+        if let .Some(k) = sub {
+          try addToProgram(a, file, program, k)
+          const number = file.stream(own).params.tag
+          file.stream(k).params.tag = number
+        }
+      }
+    }
+    c.at = listEnd
+  }
+  if (!t.has(clockPid)) _ = try t.listen(clockPid, .Clock)
+  return .Ok()
+}
+
+/// `sdt_cb`: the names of programs.
+fn readServices(t: &mut Ts, file: &mut Container, c: &mut Cursor, end: usize) -> Result<void, Error> {
+  if (c.word(end) < 0 || c.byte(end) < 0) return .Ok()
+  while (true) {
+    const id = c.word(end)
+    if (id < 0 || c.byte(end) < 0) return .Ok()
+    const size = c.word(end)
+    if (size < 0) return .Ok()
+    const listEnd = c.at + (@cast<usize>(size) & 0xFFF)
+    if (listEnd > end) return .Ok()
+    while (true) {
+      const kind = c.byte(listEnd)
+      if (kind < 0) break
+      const len = c.byte(listEnd)
+      if (len < 0 || c.at + @cast<usize>(len) > listEnd) break
+      const next = c.at + @cast<usize>(len)
+      if (@cast<u32>(kind) == DESCRIBES_SERVICE && c.byte(next) >= 0) try readService(t, file, id, c, next)
+      c.at = next
+    }
+    c.at = listEnd
+  }
+}
+
+fn readService(t: &mut Ts, file: &mut Container, id: i32, c: &mut Cursor, end: usize) -> Result<void, Error> {
+  const provider = match try readText(t.a, c, end) { .Some(v) => v, .None => { return .Ok() }, }
+  const name = match try readText(t.a, c, end) { .Some(v) => v, .None => { return .Ok() }, }
+  const p = try file.program(t.a, id)
+  try p.metadata.set(t.a, "service_name", untilZero(name.asSlice()), 0)
+  return p.metadata.set(t.a, "service_provider", untilZero(provider.asSlice()), 0)
+}
+
+/// `new_data_packet`.
+fn give(t: &mut Ts, stream: u32, b: &[u8]) -> Result<void, Error> {
+  var p = Packet.over(try Buffer.from(t.a, b))
+  p.stream = stream
+  t.out = .Some(p)
+  t.stop = 1
+  return .Ok()
+}
+
+/// `eit_cb`: the guide of programs is a stream. The SDT does not always say that it is there.
+fn readEvents(t: &mut Ts, file: &mut Container, c: &mut Cursor, end: usize) -> Result<void, Error> {
+  var stream: u32 = 0
+  if let .Some(s) = t.events {
+    stream = s
+  } else {
+    stream = try addStream(file, EIT_PID)
+    t.events = .Some(stream)
+    const s = file.stream(stream)
+    s.params.kind = .Data
+    s.params.codec = .Epg
+  }
+  if (file.stream(stream).discard == Discard.All) return .Ok()
+  const h = match readSectionHeader(c, end) { .Some(h) => h, .None => { return .Ok() }, }
+  // 0xFFFF says that the table is scrambled.
+  if (h.table < EIT_TABLE || h.table > LAST_EIT_TABLE || h.id == 0xFFFF || !t.isReading) return .Ok()
+  return give(t, stream, c.bytes)
+}
+
+/// `scte_data_cb`: a section of SCTE-35 is a packet, at the time that the clock of the program has.
+fn readSplice(t: &mut Ts, file: &mut Container, pid: u32, b: &[u8]) -> Result<void, Error> {
+  const stream = match findStream(file, pid) { .Some(s) => s, .None => { return .Ok() }, }
+  if (!t.isReading) return .Ok()
+  try give(t, stream, b)
+  const at = match nextProgram(file, 0, stream) { .Some(i) => i, .None => { return .Ok() }, }
+  const g = &file.programs.asSlice()[at]
+  if (g.pcrPid == -1 || g.discard == Discard.All) return .Ok()
+  var clock: i64 = -1
+  if let .Some(f) = t.filter(@cast<u32>(g.pcrPid)) { clock = f.lastPcr }
+  if (clock == -1) return .Ok()
+  if let .Some(p) = &mut t.out {
+    p.pts = .Some(clock / CLOCK)
+    p.dts = p.pts
+  }
+  return .Ok()
+}
+
+/// `m4sl_cb`: descriptions of MPEG-4 objects for streams that have named theirs.
+fn readObjectTable(t: &mut Ts, file: &mut Container, b: &[u8]) -> Result<void, Error> {
+  const a = t.a
+  var found = Vec<ObjectDescription>.new(a.asAllocRef())
+  try readObjects(a, b, false, &mut found)
+  for (var pid: u32 = 0; pid < PIDS; pid++) {
+    const objectId = match t.filter(pid) { .Some(f) => f.objectId, .None => { continue }, }
+    for (var i: usize = 0; i < found.len(); i++) {
+      const o = &found.asSlice()[i]
+      if (objectId != @cast<i32>(o.id)) continue
+      const p = match t.pes(pid) { .Some(p) => p, .None => { continue }, }
+      const stream = match p.stream { .Some(s) => s, .None => { continue }, }
+      p.layer = o.layer
+      const s = file.stream(stream)
+      try applyObject(a, s, o.config.asSlice())
+      if ((s.params.codec == CodecId.Aac || s.params.codec == CodecId.H264) && s.params.extra().len() > 0) s.parsing = .None
+      s.params.kind = s.params.codec == CodecId.Mpeg4systems ? MediaKind.Unknown : codecKind(s.params.codec)
+      s.isChanged = true
+    }
+  }
+  return .Ok()
+}

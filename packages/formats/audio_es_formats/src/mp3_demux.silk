@@ -1,0 +1,428 @@
+/*
+ * MP3 demuxer
+ * Copyright (c) 2003 Fabrice Bellard
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/mp3dec.c (FFmpeg 9.1).
+import av_core {
+  AnyDemuxer, CodecParams, Container, Demuxer, DEMUXER_GENERIC_INDEX, DEMUXER_ID3, DemuxerDesc, Dictionary, Env, Error, FileOpening, IndexEntry,
+  OptionDesc, Packet, PACKET_CORRUPT, Parsing, Probing, Rational, Reader, rescale, rescaleTime, sameText, SeekMode, setOptions, Stream, untilZero
+}
+import av_hash { crc }
+import av_headers { MP3_MASK, MPEG_AUDIO_MAX_FRAME, MpegAudioHeader, readMpegAudioHeader }
+import av_tags { id3Size, isId3, readGapless, readId3v1, readReplayGain, setReplayGain }
+import std.mem.allocator { SyncAllocRef }
+
+/// `MP3_PACKET_SIZE` and `SEEK_WINDOW`
+const PACKET: usize = 1024
+const WINDOW: i64 = 4096
+/// How far the first two frames are looked for.
+const JUNK: u32 = 0x10000
+const NONE: i32 = -0x7FFFFFFF - 1
+const I64_MAX: i64 = 0x7FFFFFFFFFFFFFFF
+
+fn be32(b: &[u8], at: usize) -> u32 {
+  const d = b[at..][..4]
+  return @cast<u32>(d[0]) << 24 | @cast<u32>(d[1]) << 16 | @cast<u32>(d[2]) << 8 | d[3]
+}
+
+/// `avpriv_mpegaudio_decode_header2` with an answer of 0: the free format has no size and does not count.
+fn headerOf(v: u32) -> Option<MpegAudioHeader> {
+  if let .Some(h) = readMpegAudioHeader(v) { if (h.frameSize != 0) return .Some(h) }
+  return .None
+}
+
+/// `mp3_read_probe`
+fn probe(p: &Probing) -> u32 {
+  const b = p.head
+  if (b.len < 4) return 0
+  const end = b.len - 4
+  var start: usize = 0
+  while (start < end && b[start] == 0) start++
+  var most: u32 = 0
+  var mostBytes: usize = 0
+  var first: u32 = 0
+  var isWhole = false
+  var from = start
+  while (from < end) {
+    var at = from
+    var frames: u32 = 0
+    var bytes: usize = 0
+    while (at < end) {
+      const v = be32(b, at)
+      const h = match headerOf(v) { .Some(h) => h, .None => { break }, }
+      const size: usize = h.frameSize
+      const have = size < end - at ? size : end - at
+      // The start of another frame inside of this one.
+      var others: u32 = 0
+      for (var i = at + 4; i < at + have; i++) if ((be32(b, i) & MP3_MASK) == (v & MP3_MASK)) others++
+      if (others > 2) break
+      bytes += size
+      frames++
+      if (have < size) break
+      at += size
+    }
+    if (frames > most) most = frames
+    if (bytes > mostBytes) mostBytes = bytes
+    if (from == start) {
+      first = frames
+      isWhole = at == b.len
+    }
+    from = at + 1
+  }
+  // The scores fit those of AC-3, and both must not take MPEG files.
+  if (first >= 7) return 52
+  if (most > 200 && b.len < 2 * mostBytes) return 50
+  if (most >= 4 && b.len < 2 * mostBytes) return 25
+  const head = b[start..]
+  if (head.len >= 10 && isId3(head, "ID3") && 2 * @cast<usize>(id3Size(head)) >= b.len) return b.len < 0x100000 ? 12 : 48
+  if (first > 1 && isWhole) return 5
+  return most >= 1 && b.len < 10 * mostBytes ? 1 : 0
+}
+
+/// `MP3DecContext`
+struct Mp3 {
+  usetoc: bool,
+  seeksFast: bool,
+  /// `filesize`, 0 when it is not known.
+  size: u64,
+  /// `data_offset`
+  start: u64,
+  /// `xing_toc`
+  hasTable: bool,
+  startPad: u32,
+  endPad: u32,
+  frames: u32,
+  /// `header_filesize`: the bytes of the sound.
+  bytes: u32,
+  /// `frame_duration`
+  duration: i64,
+  isConstant: bool,
+}
+
+/// The frame with the numbers, byte by byte. What is behind the end of the file is 0.
+struct Fields<'a> { all: &'a [u8], at: usize }
+impl<'a> Fields<'a> {
+  fn number(self: &mut Self, bytes: usize) -> u32 {
+    var v: u32 = 0
+    for (var i: usize = 0; i < bytes; i++) {
+      v = v << 8 | (self.at < self.all.len ? self.all[self.at] : 0u8)
+      self.at++
+    }
+    return v
+  }
+}
+
+/// A gain of LAME: a kind, a sign and tenths of a decibel. `NONE` for another kind.
+fn gainOf(v: u32, kind: u32) -> i32 {
+  if (v >> 13 != kind) return NONE
+  const size = @cast<i32>(v & 0x1FF) * 10000
+  return (v & 0x200) != 0 ? -size : size
+}
+
+impl Mp3 {
+  /// `read_xing_toc`: 100 places, each as a part of 256 of the file.
+  fn readTable(self: &mut Self, a: SyncAllocRef, s: &mut Stream, io: &mut Reader, f: &mut Fields, duration: i64) -> Result<void, Error> {
+    const size: i64 = self.bytes != 0 ? @cast<i64>(self.bytes) : @cast<i64>(io.size() |> Option.unwrapOr(0u64))
+    const isUsed = (self.usetoc || self.seeksFast) && duration > 0 && size > 0
+    for (var i: i64 = 0; i < 100; i++) {
+      const b = @cast<i64>(f.number(1))
+      if (!isUsed) continue
+      const entry: IndexEntry = {
+        .position = rescale(b, size, 256, .NearInf) |> Option.unwrapOr(0i64), .time = rescale(i, duration, 100, .NearInf) |> Option.unwrapOr(0i64),
+        .size = 0, .distance = 0, .isKey = true, .isDiscard = false
+      }
+      try s.index.add(a, entry)
+    }
+    if (isUsed) self.hasTable = true
+    return .Ok()
+  }
+
+  /// `mp3_parse_info_tag`: what Xing and LAME write into the first frame. `base` is where it starts.
+  fn readInfo(self: &mut Self, a: SyncAllocRef, s: &mut Stream, io: &mut Reader, h: &MpegAudioHeader, base: u64) -> Result<void, Error> {
+    var bytes: [256]u8 = {}
+    io.seek(base)
+    const have = io.read(bytes[..])
+    var f: Fields = {
+      .all = bytes[..have], .at = 4 + (h.isLowRate ? h.channels == 1 ? 9usize : 17 : h.channels == 1 ? 17 : 32)
+    }
+    const name = f.number(4)
+    self.isConstant = name == 0x496E666F
+    if (name != 0x58696E67 && !self.isConstant) return .Ok()
+    const samples = @cast<i64>(h.samples())
+    const flags = f.number(4)
+    if ((flags & 1) != 0) self.frames = f.number(4)
+    if ((flags & 2) != 0) self.bytes = f.number(4)
+    const total = io.size() |> Option.unwrapOr(0u64)
+    const size = total >= base + 4 ? total - base - 4 : 0
+    if (size != 0 && self.bytes != 0) {
+      const mine: u64 = self.bytes
+      const difference = size > mine ? size - mine : mine - size
+      // "invalid concatenated file detected - using bitrate for duration"
+      if (size > mine && difference > mine >> 4) self.frames = 0
+    }
+    if ((flags & 4) != 0) {
+      const duration = rescaleTime(self.frames, { @cast<i32>(h.samples()), @cast<i32>(h.sampleRate) }, s.timeUnit, .NearInf) |> Option.unwrapOr(0i64)
+      try self.readTable(a, s, io, &mut f, duration)
+    }
+    if ((flags & 8) != 0) _ = f.number(4)
+    var version: [10]u8 = {}
+    for (var i: usize = 0; i < 9; i++) version[i] = @cast<u8>(f.number(1))
+    // The revision of the tag, and the limit of the low pass.
+    _ = f.number(2)
+    const peak = @cast<u32>(rescale(f.number(4), 100000, 1 << 23, .NearInf) |> Option.unwrapOr(0i64))
+    const track = gainOf(f.number(2), 1)
+    const album = gainOf(f.number(2), 2)
+    // Flags and the bit rate.
+    _ = f.number(2)
+    const delays = f.number(3)
+    if (sameText(version[..4], "LAME") || sameText(version[..4], "Lavf") || sameText(version[..4], "Lavc")) {
+      self.startPad = delays >> 12
+      self.endPad = delays & 4095
+      s.skip.start = @cast<i64>(self.startPad) + 528 + 1
+      if (self.frames != 0) {
+        s.skip.lastDiscard = @cast<i64>(self.frames) * samples
+        s.skip.firstDiscard = s.skip.lastDiscard - @cast<i64>(self.endPad) + 528 + 1
+      }
+    }
+    // More flags, a gain, the preset, the length of the sound and its checksum.
+    f.at += 10
+    const end = f.at
+    const sum = f.number(2)
+    // `av_crc` over what C read since the header.
+    var v: u32 = 0
+    v = crc(.N16AnsiLe, v, bytes[..end < have ? end : have])
+    if ((v & 0xFFFF) != sum) return .Ok()
+    try setReplayGain(a, s, { .trackGain = track, .trackPeak = peak, .albumGain = album, .albumPeak = 0 })
+    return s.metadata.set(a, "encoder", untilZero(version[..]), 0)
+  }
+
+  /// `mp3_parse_vbri_tag`: always 32 bytes behind the header.
+  fn readVbri(self: &mut Self, io: &mut Reader, base: u64) {
+    io.seek(base + 4 + 32)
+    if (io.be32() != 0x56425249 || io.be16() != 1) return
+    io.skip(4)
+    self.bytes = io.be32()
+    self.frames = io.be32()
+  }
+
+  /// `mp3_parse_itunes_smpb`: the padding in a comment, as Apple's encoders write it.
+  fn readItunes(self: &Self, s: &mut Stream, m: &Dictionary, h: &MpegAudioHeader) {
+    // LAME has said it already.
+    if (s.skip.start != 0) return
+    const text = match findItunes(m) { .Some(t) => t, .None => { return }, }
+    const g = match readGapless(text) { .Some(g) => g, .None => { return }, }
+    const priming = g[1]
+    const remainder = g[2]
+    const samples = g[3]
+    if (priming > 16384 || samples == 0) return
+    const all = priming + samples + remainder
+    if (self.frames != 0 && all != @cast<i64>(self.frames) * @cast<i64>(h.samples())) return
+    // Here the delay of the decoder is part of it.
+    s.skip = { .now = 0, .start = priming, .firstDiscard = priming + samples, .lastDiscard = all }
+    s.duration = rescaleTime(samples, { 1, @cast<i32>(h.sampleRate) }, s.timeUnit, .NearInf)
+  }
+
+  /// `mp3_parse_vbr_tags`. False when the first frame has nothing of this, and then it is sound.
+  fn readTags(self: &mut Self, a: SyncAllocRef, file: &mut Container, io: &mut Reader, base: u64) -> Result<bool, Error> {
+    const h = match readMpegAudioHeader(io.be32()) { .Some(h) => h, .None => { return .Ok(false) }, }
+    if (h.layer != 3) return .Ok(false)
+    const s = &mut file.streams.asMutSlice()[0]
+    const unit: Rational = { 1, @cast<i32>(h.sampleRate) }
+    self.duration = rescaleTime(h.samples(), unit, s.timeUnit, .NearInf) |> Option.unwrapOr(0i64)
+    try self.readInfo(a, s, io, &h, base)
+    self.readVbri(io, base)
+    self.readItunes(s, &file.metadata, &h)
+    // Packets keep the samples that are skipped, so the time starts later.
+    if (s.skip.start != 0) s.start = rescaleTime(s.skip.start, unit, s.timeUnit, .NearInf)
+    if (self.frames == 0 && self.bytes == 0) return .Ok(false)
+    io.seek(base + h.frameSize)
+    if (self.frames != 0) {
+      const all = @cast<i64>(self.frames) * @cast<i64>(h.samples())
+      if let .None = s.duration {
+        s.duration = rescaleTime(all - @cast<i64>(self.startPad) - @cast<i64>(self.endPad), unit, s.timeUnit, .NearInf)
+      }
+      if (self.bytes != 0 && !self.isConstant) {
+        s.params.bitRate = rescale(self.bytes, 8 * @cast<i64>(h.sampleRate), all, .NearInf) |> Option.unwrapOr(0i64)
+      }
+    }
+    return .Ok(true)
+  }
+}
+
+/// `find_itunes_smpb`: a comment has its language in the name, and each program writes its own. Files that older versions wrote have the bare
+/// name.
+fn findItunes(m: &Dictionary) -> Option<&[u8]> {
+  const name = "comment-iTunSMPB"
+  for (var i: usize = 0; i < m.len(); i++) {
+    const key = m.at(i).key
+    if (key.len != name.len && (key.len != name.len + 4 || key[name.len] != '-')) continue
+    var isSame = true
+    for (var k: usize = 0; k < name.len; k++) if (lower(key[k]) != lower(name[k])) isSame = false
+    if (isSame) return .Some(m.at(i).value)
+  }
+  return m.get("iTunSMPB")
+}
+fn lower(c: u8) -> u8 { return c >= 'A' && c <= 'Z' ? c + 32 : c }
+
+/// What is at a place: `check`.
+enum Place {
+  Frame(MpegAudioHeader, u32),
+  Wrong,
+  /// No four bytes to read there.
+  Unreachable,
+}
+fn look(io: &mut Reader, at: u64) -> Place {
+  if (!io.trySeek(at)) return .Unreachable
+  var b: [4]u8 = {}
+  if (io.read(b[..]) < 4) return .Unreachable
+  const v = be32(b[..], 0)
+  return match headerOf(v) { .Some(h) => .Frame(h, v), .None => .Wrong, }
+}
+
+struct Options { usetoc: bool }
+const OPTIONS: [1]OptionDesc = { { .name = "usetoc", .kind = .Bool, .usual = .Number(0), .max = 1.0 } }
+
+/// `mp3_read_header`
+fn open(env: &Env, io: &mut Reader, o: &mut FileOpening) -> Result<AnyDemuxer, Error> {
+  const a = env.alloc
+  var given: Options = { .usetoc = false }
+  try setOptions<Options>(a, &mut given, OPTIONS[..], o.options)
+  const file = &mut *o.file
+  file.metadata = o.early.share()
+  // The rate comes from the frames: this unit fits all of them.
+  var stream = Stream.new(CodecParams.new(.Mp3), { 1, 14112000 })
+  stream.parsing = Parsing.FullRaw
+  stream.start = .Some(0)
+  _ = try file.add(stream)
+  var m: Mp3 = {
+    .usetoc = given.usetoc, .seeksFast = o.seeksFast, .size = 0, .start = 0, .hasTable = false, .startPad = 0, .endPad = 0, .frames = 0, .bytes = 0,
+    .duration = 0, .isConstant = false,
+  }
+  const base = io.position()
+  if (file.metadata.len() == 0) try readId3v1(a, io, &mut file.metadata)
+  if (io.isSeekable()) m.size = io.size() |> Option.unwrapOr(0u64)
+  if (!try m.readTags(a, file, io, base)) io.seek(base)
+  const tags = file.metadata.share()
+  try readReplayGain(a, file.stream(0), &tags)
+
+  try io.keepBack(JUNK + MPEG_AUDIO_MAX_FRAME + 4)
+  const from = io.position()
+  var junk: u32 = 0
+  while (junk < JUNK) {
+    match look(io, from + junk) {
+      .Frame(h, v) => {
+        if let .Frame(_, w) = look(io, from + junk + h.frameSize) { if ((v & MP3_MASK) == (w & MP3_MASK)) break }
+      },
+      .Wrong => {},
+      // "Failed to find two consecutive MPEG audio frames."
+      .Unreachable => { return .Err(.InvalidData) },
+    }
+    junk++
+  }
+  m.start = junk == JUNK ? from : from + junk
+  if (!io.trySeek(m.start)) return .Err(.EndOfFile)
+  // The table counts from the end of the frame that has it.
+  if (m.hasTable) {
+    const places = (try file.stream(0).index.own(a)).asMutSlice()
+    for (var i: usize = 0; i < places.len; i++) places[i].position += @cast<i64>(m.start)
+  }
+  return AnyDemuxer.new<Mp3>(a, m)
+}
+
+/// `mp3_sync`: goes to a frame near `wanted` that others follow.
+fn synchronize(io: &mut Reader, wanted: i64, isBackward: bool) -> Result<i64, Error> {
+  io.seek(@cast<u64>(wanted > WINDOW ? wanted - WINDOW : 0))
+  if (wanted < 0 || !io.trySeek(@cast<u64>(wanted))) return .Err(.InvalidArgument)
+  var best = wanted
+  var least: i32 = 999
+  for (var i: i64 = 0; i < WINDOW; i++) {
+    var at = isBackward ? wanted - i : wanted + i - WINDOW / 4
+    if (at < 0) continue
+    var candidate: i64 = -1
+    var score: i32 = 999
+    var j: i32 = 0
+    while (j < 3) {
+      const size = match look(io, @cast<u64>(at)) {
+        .Frame(h, _) => @cast<i64>(h.frameSize),
+        .Wrong => -1i64,
+        .Unreachable => { return .Err(.InvalidArgument) },
+      }
+      if (size < 0) break
+      const far: i32 = j == 1 ? 0 : 1
+      if ((isBackward ? at <= wanted : at >= wanted) && far < score) {
+        candidate = at
+        score = far
+      }
+      at += size
+      j++
+    }
+    if (least > score && j == 3) {
+      best = candidate
+      least = score
+      if (score == 0) break
+    }
+  }
+  return io.trySeek(@cast<u64>(best)) ? .Ok(best) : .Err(.InvalidArgument)
+}
+
+impl Demuxer for Mp3 {
+  /// `mp3_read_packet`
+  fn next(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader) -> Result<Option<Packet>, Error> {
+    var size = PACKET
+    const at = io.position()
+    if (self.size > 128 && at < self.size && self.size - at < PACKET) size = @cast<usize>(self.size - at)
+    var p = match io.packet(env.alloc, size) {
+      .Ok(p) => p,
+      .Err(e) => { return e.isKind(.EndOfFile) ? .Ok(.None) : .Err(e) },
+    }
+    p.flags &= ~PACKET_CORRUPT
+    return .Ok(.Some(p))
+  }
+
+  /// `mp3_seek`
+  fn seek(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader, stream: u32, time: i64, mode: SeekMode) -> Result<Option<i64>, Error> {
+    const s = file.stream(0)
+    var size: i64 = self.bytes
+    if (size <= 0) if let .Some(n) = io.size() { if (n > self.start) size = @cast<i64>(n - self.start) }
+    const duration = s.duration |> Option.unwrapOr(0i64)
+    var place: i64 = 0
+    var found: i64 = 0
+    const isTable = self.hasTable && (self.usetoc || self.seeksFast && !self.isConstant)
+    if (isTable) {
+      const i = match s.index.find(time, mode.isBackward, mode.anyFrame) { .Some(i) => i, .None => { return .Err(.NotSeekable) }, }
+      const e = s.index.entries()[i]
+      place = e.position
+      found = e.time
+    } else if (self.seeksFast && duration > 0 && size > 0) {
+      found = time < 0 ? 0 : time > duration ? duration : time
+      place = (rescale(found, size, duration, .NearInf) |> Option.unwrapOr(0i64)) + @cast<i64>(self.start)
+    } else return .Err(.NotSeekable)
+    const best = try synchronize(io, place, mode.isBackward)
+    if (!isTable && self.isConstant && self.frames != 0 && self.bytes > 0) {
+      found = self.duration * (rescale(best - @cast<i64>(self.start), self.frames, self.bytes, .NearInf) |> Option.unwrapOr(0i64))
+    }
+    return .Ok(.Some(found))
+  }
+}
+
+pub const MP3_DEMUXER: DemuxerDesc = {
+  .name = "mp3", .license = 0, .flags = DEMUXER_GENERIC_INDEX | DEMUXER_ID3, .options = OPTIONS[..], .extensions = "mp2,mp3,m2a,mpa",
+  .probe = .Some(probe), .open = open,
+}

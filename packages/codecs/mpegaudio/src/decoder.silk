@@ -1,0 +1,300 @@
+/*
+ * MPEG Audio decoder
+ * Copyright (c) 2001, 2002 Fabrice Bellard
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of the frames of libavcodec/mpegaudiodec_template.c (FFmpeg 9.1).
+import av_bits { BigEndian, BitReader }
+import av_core {
+  AudioFrame, ChannelLayout, CodecParams, Error, FrameSink, MONO, noMemory, Padded, SampleFormat, STEREO
+}
+import av_headers { Mpeg4Audio, MPEG_AUDIO_MAX_FRAME, MpegAudioHeader, readMpegAudioHeader }
+import checksum { FrameCheck }
+import layer12 { readLayer1, readLayer2 }
+import layer3 { BACKSTEP, Layer3, LINES }
+import spectrum_tables { SpectrumTables }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import synthesis { SUBBANDS, synthesize }
+
+/// `HEADER_SIZE`
+pub const HEADER: usize = 4
+/// The samples of the longest frame.
+pub const LONGEST: usize = 36 * SUBBANDS
+
+[[gnu::always_inline]]
+fn word(b: &[u8]) -> u32 {
+  const d = b[..4]
+  return @cast<u32>(d[0]) << 24 | @cast<u32>(d[1]) << 16 | @cast<u32>(d[2]) << 8 | d[3]
+}
+
+/// `MPADecodeContext`: one stream of up to two channels.
+pub owned struct Part<S> {
+  header: MpegAudioHeader,
+  layer3: Layer3,
+  /// `synth_buf` with `synth_buf_offset`, `sb_samples`, `mdct_buf`, and `sb_hybrid` of the granule at hand. Two channels each.
+  synth: Vec<S>,
+  offsets: [2]u32,
+  samples: Vec<S>,
+  overlap: Vec<S>,
+  lines: Vec<S>,
+  dither: i32,
+}
+
+pub fn zeros<S>(a: SyncAllocRef, n: usize) -> Result<Vec<S>, Error> {
+  var v = Vec<S>.new(a.asAllocRef())
+  _ = try (v.pushRepeated(@cast<S>(0), n) |> Result.mapErr(noMemory))
+  return .Ok(v)
+}
+
+impl<S> Part<S> {
+  fn new(a: SyncAllocRef) -> Result<Self, Error> {
+    return .Ok({
+      .header = {}, .layer3 = {}, .synth = try zeros<S>(a, 2 * 1024), .offsets = {}, .samples = try zeros<S>(a, 2 * LONGEST),
+      .overlap = try zeros<S>(a, 2 * LINES), .lines = try zeros<S>(a, 2 * LINES), .dither = 0,
+    })
+  }
+
+  /// `mp_flush`
+  fn forget(self: &mut Self) {
+    const s = self.synth.asMutSlice()
+    for (var i: usize = 0; i < s.len; i++) s[i] = @cast<S>(0)
+    const o = self.overlap.asMutSlice()
+    for (var i: usize = 0; i < o.len; i++) o[i] = @cast<S>(0)
+    self.layer3.reservoir.size = 0
+    self.dither = 0
+  }
+
+  /// `mp_decode_frame` up to the samples of the subbands. The frame has `size` bytes of `data`, 4 at least. Gives the rows of samples.
+  fn read(self: &mut Self, data: Padded, size: usize, isAdu: bool, detect: u32, t: &mut SpectrumTables<S>, a: SyncAllocRef) -> Result<usize, Error> {
+    const own = data.first(size).after(HEADER)
+    var r = try BitReader<BigEndian>.new(own)
+    const h = &self.header
+    const check: FrameCheck = { .data = data.bytes(), .detect = detect, .expected = h.hasCrc ? r.read(16) : 0 }
+    const samples = self.samples.asMutSlice()
+    if (h.layer == 1) return readLayer1<S>(&mut r, h, &check, samples)
+    if (h.layer == 2) return readLayer2<S>(&mut r, h, &check, samples)
+    try t.fill(a)
+    const b = own.bytes()
+    const rows = self.layer3.read<S>(&mut r, h, &check, isAdu, t, samples, self.lines.asMutSlice(), self.overlap.asMutSlice(), b)
+    var isWrong = false
+    if let .Err(_) = &rows {
+      isWrong = true
+      self.layer3.reservoir.size = 0
+    }
+    // What the next frame may need.
+    _ = r.align()
+    const left = r.left() >> 3
+    const most = b.len < BACKSTEP ? b.len : BACKSTEP
+    const n = isWrong || left < 0 || left > 512 ? most : @cast<usize>(@cast<u32>(left))
+    const at = self.layer3.reservoir.size
+    const from = b[b.len - n..]
+    for (var i: usize = 0; i < n; i++) self.layer3.reservoir.bytes[at + i] = from[i]
+    self.layer3.reservoir.size = at + n
+    return rows
+  }
+
+  /// The end of `mp_decode_frame`: `rows` times 32 samples of one channel.
+  fn write<T, O>(self: &mut Self, channel: usize, rows: usize, out: &mut [O]) {
+    const synth = self.synth.asMutSlice()[channel * 1024..][..1024]
+    const samples = self.samples.asSlice()[channel * LONGEST..][..LONGEST]
+    for (var i: usize = 0; i < rows; i++) {
+      synthesize<S, T, O>(synth, &mut self.offsets[channel], &mut self.dither, out[i * SUBBANDS..][..SUBBANDS], samples[i * SUBBANDS..][..SUBBANDS])
+    }
+  }
+}
+
+/// `mp3Frames`, `chan_offset` and `chan_layout`: for each configuration the streams of two channels or one, where their channels go, and what the
+/// channels are.
+pub const PARTS: [8]u8 = { 0, 1, 1, 2, 3, 3, 4, 5 }
+pub const PLACES: [8][5]u8 = {
+  { 0, 0, 0, 0, 0 }, { 0, 0, 0, 0, 0 }, { 0, 0, 0, 0, 0 }, { 2, 0, 0, 0, 0 }, { 2, 0, 3, 0, 0 }, { 2, 0, 3, 0, 0 }, { 2, 0, 4, 3, 0 }, { 2, 0, 6, 4, 3 }
+}
+pub const MASKS: [8]u64 = { 0, 0x4, 0x3, 0x7, 0x107, 0x607, 0x60F, 0x63F }
+
+pub enum Framing : u8 {
+  /// Frames with their headers, as in a file.
+  Plain,
+  /// `mp3adu`: each packet has the bits of its own frame.
+  Adu,
+  /// `mp3on4`: several of these make up more channels.
+  Joined,
+}
+
+/// The decoder. `S` is the sample of the arithmetic, `T` a sum of products and `O` what comes out: `i32`, `i64` and `i16`, or three times `f32`.
+pub owned struct MpegAudio<S, T, O> {
+  pub params: CodecParams,
+  alloc: SyncAllocRef,
+  framing: Framing,
+  detect: u32,
+  tables: SpectrumTables<S>,
+  parts: Vec<Part<S>>,
+  /// `coff` and `syncword`
+  places: [5]u8,
+  sync: u32,
+}
+
+impl<S, T, O> MpegAudio<S, T, O> {
+  /// `decode_init` and `decode_init_mp3on4`
+  pub fn new(a: SyncAllocRef, params: &CodecParams, framing: Framing, detect: u32) -> Result<Self, Error> {
+    var d: Self = {
+      .params = params.share(), .alloc = a, .framing = framing, .detect = detect, .tables = SpectrumTables<S>.new(a),
+      .parts = Vec<Part<S>>.new(a.asAllocRef()), .places = {}, .sync = 0,
+    }
+    static if (Type.same<O, i16>()) { d.params.sampleFormat = .S16p }
+    else { d.params.sampleFormat = .Fltp }
+    var count: usize = 1
+    if (framing == Framing.Joined) {
+      const extra = params.extra()
+      if (extra.len() < 2) return .Err(.InvalidData)
+      var m4: Mpeg4Audio = {}
+      var r = try BitReader<BigEndian>.new(extra)
+      _ = m4.read(&mut r, true)
+      const i: usize = m4.channelConfig
+      if (i == 0 || i > 7) return .Err(.InvalidData)
+      count = PARTS[i]
+      d.places = PLACES[i]
+      if let .Some(l) = ChannelLayout.fromMask(MASKS[i]) { d.params.layout = l }
+      d.sync = m4.sampleRate < 16000 ? 0xFFE00000 : 0xFFF00000
+    }
+    for (var i: usize = 0; i < count; i++) _ = try (d.parts.push(try Part<S>.new(a)) |> Result.mapErr(noMemory))
+    return .Ok(d)
+  }
+
+  pub fn forget(self: &mut Self) {
+    for (var i: usize = 0; i < self.parts.len(); i++) self.parts.asMutSlice()[i].forget()
+  }
+
+  pub fn read(self: &mut Self, data: Padded, a: SyncAllocRef, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    return match self.framing {
+      .Plain => self.readPlain(data, a, out),
+      .Adu => self.readAdu(data, a, out),
+      .Joined => self.readJoined(data, a, out),
+    }
+  }
+
+  /// The samples of the first part, a frame of its own. As in C, the frame has the rate that was known before.
+  fn give(self: &mut Self, rows: usize, a: SyncAllocRef, out: &mut dyn FrameSink) -> Result<void, Error> {
+    const part = &mut self.parts.asMutSlice()[0]
+    const rate = self.params.sampleRate != 0 ? self.params.sampleRate : part.header.sampleRate
+    var f = try AudioFrame.new(a, self.params.sampleFormat, self.params.layout, rate, @cast<u32>(rows * SUBBANDS))
+    if let .Some(planes) = f.samplePlanesMut<O>() {
+      var p = planes
+      for (var c: usize = 0; c < part.header.channels; c++) part.write<T, O>(c, rows, p.row(c))
+    }
+    return out.frame(.Audio(f))
+  }
+
+  /// What a header says for the whole stream.
+  fn takeHeader(self: &mut Self, h: &MpegAudioHeader) {
+    self.params.layout = h.channels == 1 ? MONO : STEREO
+    if (self.params.bitRate == 0) self.params.bitRate = @cast<i64>(h.bitRate)
+  }
+
+  /// `decode_frame`
+  fn readPlain(self: &mut Self, data: Padded, a: SyncAllocRef, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const all = data.bytes()
+    var skipped: usize = 0
+    while (skipped < all.len && all[skipped] == 0) skipped++
+    const b = all[skipped..]
+    if (b.len < HEADER) return .Err(.InvalidData)
+    const v = word(b)
+    // An ID3 tag.
+    if (v >> 8 == 0x544147) return .Ok(all.len)
+    const h = match readMpegAudioHeader(v) { .Some(h) => h, .None => { return .Err(.InvalidData) }, }
+    const part = &mut self.parts.asMutSlice()[0]
+    part.header = h
+    // Free format needs a parser that finds the size, and there is none.
+    if (h.bitRateIndex == 0) return .Err(.InvalidData)
+    self.takeHeader(&h)
+    if (h.frameSize == 0) return .Err(.InvalidData)
+    const size: usize = h.frameSize < b.len ? @cast<usize>(h.frameSize) : b.len
+    self.params.frameSize = h.samples()
+    const rows = self.parts.asMutSlice()[0].read(data.after(skipped), size, false, self.detect, &mut self.tables, self.alloc)
+    if let .Err(e) = &rows {
+      const isInvalid = match *e { .InvalidData => true, _ => false, }
+      // More frames in the packet are worth a try.
+      if (size == all.len || !isInvalid) return .Err(*e)
+      return .Ok(size + skipped)
+    }
+    try self.give(try rows, a, out)
+    self.params.sampleRate = h.sampleRate
+    return .Ok(size + skipped)
+  }
+
+  /// `decode_frame_adu`
+  fn readAdu(self: &mut Self, data: Padded, a: SyncAllocRef, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    if (data.len() < HEADER) return .Err(.InvalidData)
+    const h = match readMpegAudioHeader(word(data.bytes()) | 0xFFE00000) { .Some(h) => h, .None => { return .Err(.InvalidData) }, }
+    self.params.sampleRate = h.sampleRate
+    self.takeHeader(&h)
+    self.params.frameSize = h.samples()
+    const part = &mut self.parts.asMutSlice()[0]
+    part.header = h
+    const rows = try part.read(data, data.len(), true, self.detect, &mut self.tables, self.alloc)
+    try self.give(rows, a, out)
+    return .Ok(data.len())
+  }
+
+  /// `decode_frame_mp3on4`
+  fn readJoined(self: &mut Self, data: Padded, a: SyncAllocRef, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    if (data.len() < HEADER) return .Err(.InvalidData)
+    const channels = self.params.layout.channels
+    var f = try AudioFrame.new(a, self.params.sampleFormat, self.params.layout, self.params.sampleRate, @cast<u32>(LONGEST))
+    self.params.bitRate = 0
+    var known: u32 = 0
+    var samples: usize = 0
+    var at: usize = 0
+    for (var i: usize = 0; i < self.parts.len(); i++) {
+      const rest = data.after(at)
+      const v = word(rest.withPadding())
+      var size = @cast<usize>(v >> 20)
+      if (size > rest.len()) size = rest.len()
+      if (size > MPEG_AUDIO_MAX_FRAME) size = MPEG_AUDIO_MAX_FRAME
+      if (size < HEADER) return .Err(.InvalidData)
+      const h = match readMpegAudioHeader(v & 0x000FFFFF | self.sync) { .Some(h) => h, .None => { return .Err(.InvalidData) }, }
+      const place: u32 = self.places[i]
+      const part = &mut self.parts.asMutSlice()[i]
+      part.header = h
+      if (known + h.channels > channels || place + h.channels > channels) return .Err(.InvalidData)
+      known += h.channels
+      self.params.frameSize = h.samples()
+      // C passes `err_recognition` only to the first of them.
+      match part.read(rest, size, true, i == 0 ? self.detect : 0, &mut self.tables, self.alloc) {
+        .Ok(rows) => {
+          if let .Some(planes) = f.samplePlanesMut<O>() {
+            var p = planes
+            for (var c: usize = 0; c < h.channels; c++) part.write<T, O>(c, rows, p.row(place + c))
+          }
+          samples += rows * SUBBANDS * h.channels
+        },
+        // The channels stay silent.
+        .Err(_) => { samples += LONGEST * h.channels },
+      }
+      at += size
+      self.params.bitRate += @cast<i64>(h.bitRate)
+    }
+    if (known != channels) return .Err(.InvalidData)
+    self.params.sampleRate = self.parts.asSlice()[0].header.sampleRate
+    if (f.sampleRate == 0) f.sampleRate = self.params.sampleRate
+    f.samples = @cast<u32>(samples / channels)
+    try out.frame(.Audio(f))
+    return .Ok(data.len())
+  }
+}
