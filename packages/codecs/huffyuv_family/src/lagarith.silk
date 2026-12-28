@@ -1,0 +1,631 @@
+/*
+ * Lagarith lossless decoder
+ * Copyright (c) 2009 Nathan Caldwell <saintdev (at) gmail.com>
+ *
+ * Lagarith range decoder
+ * Copyright (c) 2009 Nathan Caldwell <saintdev (at) gmail.com>
+ * Copyright (c) 2009 David Conrad
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/lagarithrac.h, libavcodec/lagarithrac.c, and libavcodec/lagarith.c (FFmpeg 9.1).
+import av_bits { BigEndian, BitReader, Column, Vlc }
+import av_core {
+  AnyDecoder, Buffer, CodecParams, Decoder, DecoderDesc, DecoderOpening, DECODER_SETS_PROPERTIES,
+  Env, Error, FramePool, FrameSink, log2, median3, noMemory, Packet, Padded, PixelFormat, setPictureProperties
+}
+import av_dsp { losslessVideoDsp, LosslessVideoDsp, MedianState }
+import std.mem.allocator { SyncAllocRef }
+
+const VLC_BITS: u32 = 7
+const MAX_OVERREAD: i32 = 4
+
+const FRAME_U_RGB24: u8 = 2
+const FRAME_ARITH_YUY2: u8 = 3
+const FRAME_ARITH_RGB24: u8 = 4
+const FRAME_SOLID_GRAY: u8 = 5
+const FRAME_SOLID_COLOR: u8 = 6
+const FRAME_ARITH_RGBA: u8 = 8
+const FRAME_SOLID_RGBA: u8 = 9
+const FRAME_ARITH_YV12: u8 = 10
+
+const LAG_BITS: [53]u8 = {
+  7, 7, 2, 7, 3, 4, 5, 6, 7, 7, 7, 7, 7, 6, 7, 4, 5, 7, 7, 7, 7,
+  5, 6, 7, 7, 7, 7, 7, 7, 6, 7, 7, 7, 7, 7, 6, 7, 7, 7, 7, 7, 7, 7,
+  7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+}
+const LAG_CODES: [53]u8 = {
+  0x01, 0x02, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x04, 0x05,
+  0x08, 0x09, 0x0A, 0x0B, 0x0B, 0x0B, 0x0B, 0x10, 0x11, 0x12, 0x13,
+  0x13, 0x13, 0x14, 0x15, 0x20, 0x21, 0x22, 0x23, 0x23, 0x24, 0x25,
+  0x28, 0x29, 0x2A, 0x2B, 0x2B, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45,
+  0x48, 0x49, 0x4A, 0x4B, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55,
+}
+const LAG_SYMBOLS: [53]u8 = {
+  20, 12, 0, 12, 1, 2, 4, 7, 7, 28, 4, 25, 17,
+  10, 17, 3, 6, 2, 23, 15, 15, 5, 9, 10, 31, 1, 22,
+  14, 14, 8, 9, 30, 6, 27, 19, 11, 19, 0, 21, 13, 13,
+  8, 29, 5, 26, 18, 18, 3, 24, 16, 16, 11, 32,
+}
+
+fn readU32Le(b: &[u8], off: usize) -> u32 {
+  return @cast<u32>(b[off]) | (@cast<u32>(b[off + 1]) << 8) | (@cast<u32>(b[off + 2]) << 16) | (@cast<u32>(b[off + 3]) << 24)
+}
+
+fn softfloatReciprocal(denom: u32) -> u64 {
+  const shift = @cast<u32>(log2(denom - 1) + 1)
+  const d64 = @cast<u64>(denom)
+  var ret: u64 = (1u64 << 52) / d64
+  var err: u64 = (1u64 << 52) - ret * d64
+  ret <<= shift
+  err <<= shift
+  err += d64 / 2
+  return ret + err / d64
+}
+
+fn softfloatMul(x: u32, mantissa: u64) -> u32 {
+  var l: u64 = @cast<u64>(x) * (mantissa & 0xFFFFFFFFu64)
+  var h: u64 = @cast<u64>(x) * (mantissa >> 32)
+  h += l >> 32
+  l &= 0xFFFFFFFFu64
+  l += 1u64 << @cast<u32>(log2(@cast<u32>(h >> 21)))
+  h += l >> 32
+  return @cast<u32>(h >> 20)
+}
+
+fn calcZeroRun(x: i8) -> i32 {
+  const xi: i32 = x
+  return (xi * 2) ^ (xi >> 7)
+}
+
+struct LagRac {
+  low: u32,
+  range: u32,
+  scale: u32,
+  hashShift: u32,
+  pos: usize,
+  end: usize,
+  overread: i32,
+  prob: [258]u32,
+  rangeHash: [1024]u8,
+}
+
+impl LagRac {
+  fn init(self: &mut Self, src: &[u8], startPos: usize) {
+    self.pos = startPos
+    self.end = src.len
+    self.range = 0x80
+    self.low = startPos < src.len ? @cast<u32>(src[startPos] >> 1) : 0u32
+    self.hashShift = (self.scale > 10 ? self.scale : 10u32) - 10u32
+    self.overread = 0
+    var j: usize = 0
+    for (var i: usize = 0; i < 1024; i++) {
+      const r: u32 = @cast<u32>(i) << self.hashShift
+      while (j < 257 && self.prob[j + 1] <= r) j++
+      self.rangeHash[i] = @cast<u8>(j)
+    }
+  }
+
+  fn getByte(self: &mut Self, src: &[u8]) -> u8 {
+    while (self.range <= 0x800000u32) {
+      self.low <<= 8
+      self.range <<= 8
+      const b0: u32 = self.pos < src.len ? src[self.pos] : 0u32
+      const b1: u32 = self.pos + 1 < src.len ? src[self.pos + 1] : 0u32
+      self.low |= 0xFFu32 & (((b0 << 8) | b1) >> 1)
+      if (self.pos < self.end) self.pos++
+      else self.overread++
+    }
+    const rangeScaled = self.range >> self.scale
+    var val: usize = 255
+    if (self.low < rangeScaled * self.prob[255]) {
+      if (self.low < rangeScaled * self.prob[1]) {
+        val = 0
+      } else {
+        const div = rangeScaled << self.hashShift
+        if (div == 0) {
+          val = 0
+        } else {
+          const lowScaled = self.low / div
+          val = lowScaled < 1024 ? @cast<usize>(self.rangeHash[@cast<usize>(lowScaled)]) : 254usize
+          while (val < 254 && self.low >= rangeScaled * self.prob[val + 1]) val++
+        }
+      }
+      self.range = rangeScaled * (self.prob[val + 1] - self.prob[val])
+    } else {
+      val = 255
+      self.range -= rangeScaled * self.prob[255]
+    }
+    if (self.range == 0) self.range = 0x80
+    self.low -= rangeScaled * self.prob[val]
+    return @cast<u8>(val)
+  }
+}
+
+fn decodeProb(br: &mut BitReader<BigEndian>, tab: &Vlc) -> Result<u32, Error> {
+  const b = br.readVlc(tab.table(), VLC_BITS, 1)
+  if (b < 0 || b > 31) return .Err(.InvalidData)
+  if (b == 0) return .Ok(0)
+  const bits = @cast<u32>(b)
+  var val = br.read(bits)
+  val |= 1u32 << bits
+  return .Ok(val - 1)
+}
+
+fn readProbHeader(rac: &mut LagRac, br: &mut BitReader<BigEndian>, tab: &Vlc) -> Result<void, Error> {
+  rac.prob[0] = 0
+  rac.prob[257] = 0xFFFFFFFFu32
+  var cumul: u64 = 0
+  var nnz: i32 = 0
+  var i: usize = 1
+  while (i < 257) {
+    const p = try decodeProb(br, tab)
+    rac.prob[i] = p
+    if (cumul + @cast<u64>(p) > 0xFFFFFFFFu64) return .Err(.InvalidData)
+    cumul += @cast<u64>(p)
+    if (p == 0) {
+      var run = try decodeProb(br, tab)
+      const rem: u32 = @cast<u32>(256 - i)
+      if (run > rem) run = rem
+      for (var j: u32 = 0; j < run; j++) {
+        i++
+        rac.prob[i] = 0
+      }
+    } else {
+      nnz++
+    }
+    i++
+  }
+  if (cumul == 0) return .Err(.InvalidData)
+  const cumul32 = @cast<u32>(cumul)
+  if (nnz == 1 && (br.show(32) & 0xFFFFFFu32) != 0) return .Err(.InvalidData)
+
+  var scaleFactor = @cast<u32>(log2(cumul32))
+  if ((cumul32 & (cumul32 - 1)) != 0) {
+    const mul = softfloatReciprocal(cumul32)
+    var scaledCumul: u64 = 0
+    for (var k: usize = 1; k <= 128; k++) {
+      rac.prob[k] = softfloatMul(rac.prob[k], mul)
+      scaledCumul += @cast<u64>(rac.prob[k])
+    }
+    if (scaledCumul == 0) return .Err(.InvalidData)
+    for (var k: usize = 129; k < 257; k++) {
+      rac.prob[k] = softfloatMul(rac.prob[k], mul)
+      scaledCumul += @cast<u64>(rac.prob[k])
+    }
+    scaleFactor++
+    if (scaleFactor >= 32) return .Err(.InvalidData)
+    const target: u64 = 1u64 << scaleFactor
+    if (scaledCumul > target) return .Err(.InvalidData)
+    var left: u64 = target - scaledCumul
+    var idx: usize = 1
+    while (left > 0) {
+      if (rac.prob[idx] != 0) {
+        rac.prob[idx]++
+        left--
+      }
+      idx = (idx & 0x7F) + 1
+    }
+  }
+  if (scaleFactor > 23) return .Err(.InvalidData)
+  rac.scale = scaleFactor
+  for (var k: usize = 1; k < 257; k++) rac.prob[k] += rac.prob[k - 1]
+  return .Ok()
+}
+
+fn addLagMedianPred(dst: &mut [u8], rowOff: usize, topOff: usize, w: usize, left: i32, leftTop: i32) {
+  var l = @cast<u8>(left & 0xFF)
+  var lt = @cast<u8>(leftTop & 0xFF)
+  for (var i: usize = 0; i < w; i++) {
+    const t = dst[topOff + i]
+    const pred = median3(@cast<i32>(l), @cast<i32>(t), @cast<i32>(l) + @cast<i32>(t) - @cast<i32>(lt))
+    l = @cast<u8>((pred + @cast<i32>(dst[rowOff + i])) & 0xFF)
+    lt = t
+    dst[rowOff + i] = l
+  }
+}
+
+owned struct LagarithDecoder {
+  alloc: SyncAllocRef,
+  params: CodecParams,
+  pool: FramePool,
+  llviddsp: LosslessVideoDsp,
+  tab: Vlc,
+  zeros: i32,
+  zerosRem: i32,
+}
+
+fn openDecoder(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  const w = @cast<i32>(o.params.width)
+  const h = @cast<i32>(o.params.height)
+  if (w <= 0 || h <= 0 || w > 32768 || h > 32768) return .Err(.InvalidArgument)
+  const tab = try Vlc.fromCodes(
+    o.alloc,
+    VLC_BITS,
+    Column.of(LAG_BITS[..]),
+    Column.of(LAG_CODES[..]),
+    Column.of(LAG_SYMBOLS[..]),
+    0
+  )
+  const d: LagarithDecoder = {
+    .alloc = o.alloc,
+    .params = o.params.share(),
+    .pool = FramePool.new(),
+    .llviddsp = losslessVideoDsp(),
+    .tab = tab,
+    .zeros = 0,
+    .zerosRem = 0,
+  }
+  return AnyDecoder.new<LagarithDecoder>(o.alloc, d)
+}
+
+impl LagarithDecoder {
+  fn predLine(self: &Self, dst: &mut [u8], rowOff: usize, stride: isize, w: usize, line: usize, isYuv420: bool) {
+    if (line == 0) {
+      var prev: u8 = 0
+      for (var i: usize = 0; i < w; i++) {
+        prev = @cast<u8>(prev + dst[rowOff + i])
+        dst[rowOff + i] = prev
+      }
+      return
+    }
+    const prevOff = @cast<usize>(@cast<isize>(rowOff) - stride)
+    const l: i32 = dst[prevOff + w - 1]
+    var tl: i32 = l
+    if (line == 1) {
+      tl = isYuv420 ? @cast<i32>(dst[prevOff]) : l
+    } else {
+      const prev2Off = @cast<usize>(@cast<isize>(rowOff) - 2 * stride)
+      tl = @cast<i32>(dst[prev2Off + w - 1])
+    }
+    addLagMedianPred(dst, rowOff, prevOff, w, l, tl)
+  }
+
+  fn predLineYuy2(self: &Self, dst: &mut [u8], rowOff: usize, stride: isize, w: usize, line: usize, isLuma: bool) {
+    if (line == 0) {
+      const l0 = dst[rowOff]
+      if (isLuma) dst[rowOff] = 0
+      var prev: u8 = 0
+      for (var i: usize = 0; i < w; i++) {
+        prev = @cast<u8>(prev + dst[rowOff + i])
+        dst[rowOff + i] = prev
+      }
+      if (isLuma) dst[rowOff] = l0
+      return
+    }
+    const prevOff = @cast<usize>(@cast<isize>(rowOff) - stride)
+    if (line == 1) {
+      const head: usize = isLuma ? 4 : 2
+      var l: i32 = dst[prevOff + w - 1]
+      var tl: i32 = dst[prevOff + head - 1]
+      var i: usize = 0
+      while (i < head && i < w) {
+        l = (l + @cast<i32>(dst[rowOff + i])) & 0xFF
+        dst[rowOff + i] = @cast<u8>(l)
+        i++
+      }
+      while (i < w) {
+        const t: i32 = dst[prevOff + i]
+        const pred = median3(l & 0xFF, t, (l + t - tl) & 0xFF)
+        l = (pred + @cast<i32>(dst[rowOff + i])) & 0xFF
+        tl = t
+        dst[rowOff + i] = @cast<u8>(l)
+        i++
+      }
+    } else {
+      const prev2Off = @cast<usize>(@cast<isize>(rowOff) - 2 * stride)
+      var st: MedianState = { .left = dst[prevOff + w - 1], .leftTop = dst[prev2Off + w - 1] }
+      var l = st.left & 0xFF
+      var lt = st.leftTop & 0xFF
+      for (var i: usize = 0; i < w; i++) {
+        const t: i32 = dst[prevOff + i]
+        const pred = median3(l, t, (l + t - lt) & 0xFF)
+        l = (pred + @cast<i32>(dst[rowOff + i])) & 0xFF
+        lt = t
+        dst[rowOff + i] = @cast<u8>(l)
+      }
+    }
+  }
+
+  fn decodeLine(self: &mut Self, rac: &mut LagRac, racSrc: &[u8], dst: &mut [u8], rowOff: usize, w: usize, escIn: i32) {
+    const escCount = escIn == 0 ? -1 : escIn
+    var i: usize = 0
+    while (i < w) {
+      if (self.zerosRem > 0) {
+        const rem = w - i
+        const cnt = @cast<usize>(self.zerosRem) < rem ? @cast<usize>(self.zerosRem) : rem
+        for (var k: usize = 0; k < cnt; k++) dst[rowOff + i + k] = 0
+        i += cnt
+        self.zerosRem -= @cast<i32>(cnt)
+        if (i >= w) break
+      }
+      const b = rac.getByte(racSrc)
+      dst[rowOff + i] = b
+      if (b != 0) self.zeros = 0
+      else self.zeros++
+      i++
+      if (self.zeros == escCount) {
+        const idx = @cast<i8>(rac.getByte(racSrc))
+        self.zeros = 0
+        self.zerosRem = calcZeroRun(idx)
+      }
+    }
+    if (self.zerosRem > 0) {
+      // Carry remaining zeros to next line (handled at top of loop).
+    }
+  }
+
+  fn decodeZeroRunLine(self: &mut Self, dst: &mut [u8], rowOff: usize, src: &[u8], w: usize, escCount: usize) -> Result<usize, Error> {
+    if (w < 2) return .Err(.InvalidData)
+    for (var z: usize = 0; z < w; z++) dst[rowOff + z] = 0
+    const mask1: u8 = escCount < 2 ? 0xFFu8 : 0u8
+    const mask2: u8 = escCount < 3 ? 0xFFu8 : 0u8
+    var dp: usize = 0
+    const endD: usize = w - 2
+    var sp: usize = 0
+    while (true) {
+      if (self.zerosRem > 0) {
+        const cnt = @cast<usize>(self.zerosRem)
+        if (dp > endD || endD - dp < cnt) return .Err(.InvalidData)
+        for (var k: usize = 0; k < cnt; k++) dst[rowOff + dp + k] = 0
+        dp += cnt
+        self.zerosRem = 0
+      }
+      if (dp >= endD) break
+      var i: usize = 0
+      var zeroRun = false
+      while (!zeroRun && dp + i < endD) {
+        i++
+        if (sp + i + 2 >= src.len) return .Err(.InvalidData)
+        zeroRun = (src[sp + i] | (src[sp + i + 1] & mask1) | (src[sp + i + 2] & mask2)) == 0
+      }
+      if (zeroRun) {
+        i += escCount
+        if (i > endD - dp || sp + i >= src.len) return .Err(.InvalidData)
+        for (var k: usize = 0; k < i; k++) dst[rowOff + dp + k] = src[sp + k]
+        dp += i
+        self.zerosRem = calcZeroRun(@cast<i8>(src[sp + i]))
+        sp += i + 1
+      } else {
+        for (var k: usize = 0; k < i; k++) dst[rowOff + dp + k] = src[sp + k]
+        sp += i
+        dp += i
+      }
+    }
+    return .Ok(sp)
+  }
+
+  fn decodeArithPlane(
+    self: &mut Self, dst: &mut [u8], base: usize, stride: isize,
+    w: usize, h: usize, src: &[u8], fmt: PixelFormat, isLuma: bool,
+  ) -> Result<void, Error> {
+    self.zeros = 0
+    self.zerosRem = 0
+    if (src.len < 2) return .Err(.InvalidData)
+    const escCount: i32 = src[0]
+    if (escCount < 4) {
+      var off: usize = 1
+      if (src.len < 5) return .Err(.InvalidData)
+      const fullLen = @cast<u32>(w * h)
+      if (escCount != 0 && readU32Le(src, 1) < fullLen) off += 4
+      var pBuf = try Buffer.zeroed(self.alloc, src.len - off)
+      const pb = match pBuf.bytesMut() { .Some(b) => b, .None => { return .Err(.OutOfMemory) }, }
+      for (var k: usize = 0; k < pb.len; k++) pb[k] = src[off + k]
+      var br = try BitReader<BigEndian>.new(pBuf.padded())
+      var rac: LagRac = {}
+      try readProbHeader(&mut rac, &mut br, &self.tab)
+      br.align()
+      const startPos = @cast<usize>(br.position() >> 3)
+      rac.init(pBuf.bytes(), startPos)
+      for (var i: usize = 0; i < h; i++) {
+        if (rac.overread > MAX_OVERREAD) return .Err(.InvalidData)
+        const rowOff = @cast<usize>(@cast<isize>(base) + @cast<isize>(i) * stride)
+        self.decodeLine(&mut rac, pBuf.bytes(), dst, rowOff, w, escCount)
+      }
+    } else if (escCount < 8) {
+      const ec = @cast<usize>(escCount - 4)
+      var sp: usize = 1
+      if (ec > 0) {
+        for (var i: usize = 0; i < h; i++) {
+          const rowOff = @cast<usize>(@cast<isize>(base) + @cast<isize>(i) * stride)
+          sp += try self.decodeZeroRunLine(dst, rowOff, src[sp..], w, ec)
+        }
+      } else {
+        if (src.len - 1 < w * h) return .Err(.InvalidData)
+        for (var i: usize = 0; i < h; i++) {
+          const rowOff = @cast<usize>(@cast<isize>(base) + @cast<isize>(i) * stride)
+          for (var x: usize = 0; x < w; x++) dst[rowOff + x] = src[sp + x]
+          sp += w
+        }
+      }
+    } else if (escCount == 0xFF) {
+      const val = src[1]
+      for (var i: usize = 0; i < h; i++) {
+        const rowOff = @cast<usize>(@cast<isize>(base) + @cast<isize>(i) * stride)
+        for (var x: usize = 0; x < w; x++) dst[rowOff + x] = val
+      }
+      return .Ok()
+    } else {
+      return .Err(.InvalidData)
+    }
+
+    if (fmt != .Yuv422p) {
+      for (var i: usize = 0; i < h; i++) {
+        const rowOff = @cast<usize>(@cast<isize>(base) + @cast<isize>(i) * stride)
+        self.predLine(dst, rowOff, stride, w, i, fmt == .Yuv420p)
+      }
+    } else {
+      for (var i: usize = 0; i < h; i++) {
+        const rowOff = @cast<usize>(@cast<isize>(base) + @cast<isize>(i) * stride)
+        self.predLineYuy2(dst, rowOff, stride, w, i, isLuma)
+      }
+    }
+    return .Ok()
+  }
+}
+
+impl Decoder for LagarithDecoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn flush(self: &mut Self) {}
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const src = data.bytes()
+    if (src.len < 1) return .Err(.InvalidData)
+    const w = @cast<usize>(self.params.width)
+    const h = @cast<usize>(self.params.height)
+    const bpc = self.params.bitsPerCodedSample
+    const frameType = src[0]
+    var offGu: usize = 0
+    var offBv: usize = 0
+    var offRy: usize = 9
+    var fmt: PixelFormat = .Gbrp
+    var planes: usize = 3
+
+    if (frameType == FRAME_SOLID_RGBA) {
+      if (src.len < 5) return .Err(.InvalidData)
+      fmt = .Gbrap
+      planes = 4
+    } else if (frameType == FRAME_SOLID_GRAY) {
+      if (src.len < 2) return .Err(.InvalidData)
+      if (bpc == 24) fmt = .Gbrp
+      else {
+        fmt = .Gbrap
+        planes = 4
+      }
+    } else if (frameType == FRAME_SOLID_COLOR) {
+      if (src.len < 4) return .Err(.InvalidData)
+      fmt = bpc == 24 ? .Gbrp : .Gbrap
+      planes = fmt == .Gbrap ? 4 : 3
+    } else if (frameType == FRAME_ARITH_RGBA) {
+      if (src.len < 13) return .Err(.InvalidData)
+      offGu = @cast<usize>(readU32Le(src, 1))
+      offBv = @cast<usize>(readU32Le(src, 5))
+      fmt = .Gbrap
+      planes = 4
+      offRy = 13
+    } else if (frameType == FRAME_ARITH_RGB24 || frameType == FRAME_U_RGB24) {
+      if (src.len < 9) return .Err(.InvalidData)
+      offGu = @cast<usize>(readU32Le(src, 1))
+      offBv = @cast<usize>(readU32Le(src, 5))
+      fmt = .Gbrp
+    } else if (frameType == FRAME_ARITH_YUY2) {
+      if (src.len < 9) return .Err(.InvalidData)
+      offGu = @cast<usize>(readU32Le(src, 1))
+      offBv = @cast<usize>(readU32Le(src, 5))
+      fmt = .Yuv422p
+    } else if (frameType == FRAME_ARITH_YV12) {
+      if (src.len < 9) return .Err(.InvalidData)
+      offGu = @cast<usize>(readU32Le(src, 1))
+      offBv = @cast<usize>(readU32Le(src, 5))
+      fmt = .Yuv420p
+    } else {
+      return .Err(.PatchWelcome)
+    }
+
+    self.params.pixelFormat = fmt
+    var vf = try self.pool.get(env.alloc, fmt, @cast<u32>(w), @cast<u32>(h))
+    try vf.show(@cast<u32>(w), @cast<u32>(h))
+    try setPictureProperties(&mut vf, env.alloc, &self.params, .Some(packet))
+    vf.isKey = true
+    vf.isLossless = true
+    vf.kind = .I
+    const bytes = match vf.data.bytesMut() { .Some(b) => b, .None => { return .Err(.OutOfMemory) }, }
+
+    if (frameType == FRAME_SOLID_RGBA) {
+      for (var y: usize = 0; y < h; y++) {
+        for (var x: usize = 0; x < w; x++) {
+          bytes[vf.planes[0].first + y * @cast<usize>(vf.planes[0].stride) + x] = src[2]
+          bytes[vf.planes[1].first + y * @cast<usize>(vf.planes[1].stride) + x] = src[1]
+          bytes[vf.planes[2].first + y * @cast<usize>(vf.planes[2].stride) + x] = src[3]
+          bytes[vf.planes[3].first + y * @cast<usize>(vf.planes[3].stride) + x] = src[4]
+        }
+      }
+    } else if (frameType == FRAME_SOLID_GRAY) {
+      for (var pl: usize = 0; pl < planes; pl++) {
+        const pf = vf.planes[pl].first
+        const st = @cast<usize>(vf.planes[pl].stride)
+        for (var y: usize = 0; y < h; y++) {
+          for (var x: usize = 0; x < w; x++) bytes[pf + y * st + x] = src[1]
+        }
+      }
+    } else if (frameType == FRAME_SOLID_COLOR) {
+      for (var y: usize = 0; y < h; y++) {
+        for (var x: usize = 0; x < w; x++) {
+          bytes[vf.planes[0].first + y * @cast<usize>(vf.planes[0].stride) + x] = src[2]
+          bytes[vf.planes[1].first + y * @cast<usize>(vf.planes[1].stride) + x] = src[1]
+          bytes[vf.planes[2].first + y * @cast<usize>(vf.planes[2].stride) + x] = src[3]
+          if (fmt == .Gbrap) bytes[vf.planes[3].first + y * @cast<usize>(vf.planes[3].stride) + x] = 0xFF
+        }
+      }
+    } else if (frameType == FRAME_ARITH_RGBA || frameType == FRAME_ARITH_RGB24 || frameType == FRAME_U_RGB24) {
+      // FFmpeg decodes [bv, gu, ry(, a)] bottom-up, adds gu to bv & ry, swaps (0,1), then swaps (2,1) -> dst planes [G, R, B(, A)].
+      var offs: [4]usize = { offBv, offGu, offRy, 0 }
+      if (planes == 4) offs[3] = @cast<usize>(readU32Le(src, 9))
+      for (var i: usize = 0; i < planes; i++) {
+        if (offs[i] >= src.len) return .Err(.InvalidData)
+      }
+      const dstMap: [4]usize = { 2, 0, 1, 3 }
+      for (var i: usize = 0; i < planes; i++) {
+        const dp = dstMap[i]
+        const st = @cast<usize>(vf.planes[dp].stride)
+        const base = vf.planes[dp].first + (h - 1) * st
+        try self.decodeArithPlane(bytes, base, -@cast<isize>(st), w, h, src[offs[i]..], fmt, false)
+      }
+      const gF = vf.planes[0].first
+      const gS = @cast<usize>(vf.planes[0].stride)
+      const rF = vf.planes[1].first
+      const rS = @cast<usize>(vf.planes[1].stride)
+      const bF = vf.planes[2].first
+      const bS = @cast<usize>(vf.planes[2].stride)
+      for (var y: usize = 0; y < h; y++) {
+        for (var x: usize = 0; x < w; x++) {
+          const g = bytes[gF + y * gS + x]
+          bytes[bF + y * bS + x] = @cast<u8>(bytes[bF + y * bS + x] + g)
+          bytes[rF + y * rS + x] = @cast<u8>(bytes[rF + y * rS + x] + g)
+        }
+      }
+    } else if (frameType == FRAME_ARITH_YUY2) {
+      if (offRy >= src.len || offGu >= src.len || offBv >= src.len) return .Err(.InvalidData)
+      const cw = (w + 1) / 2
+      try self.decodeArithPlane(bytes, vf.planes[0].first, vf.planes[0].stride, w, h, src[offRy..], fmt, true)
+      try self.decodeArithPlane(bytes, vf.planes[1].first, vf.planes[1].stride, cw, h, src[offGu..], fmt, false)
+      try self.decodeArithPlane(bytes, vf.planes[2].first, vf.planes[2].stride, cw, h, src[offBv..], fmt, false)
+    } else if (frameType == FRAME_ARITH_YV12) {
+      if (offRy >= src.len || offGu >= src.len || offBv >= src.len) return .Err(.InvalidData)
+      const cw = (w + 1) / 2
+      const ch = (h + 1) / 2
+      try self.decodeArithPlane(bytes, vf.planes[0].first, vf.planes[0].stride, w, h, src[offRy..], fmt, true)
+      try self.decodeArithPlane(bytes, vf.planes[2].first, vf.planes[2].stride, cw, ch, src[offGu..], fmt, false)
+      try self.decodeArithPlane(bytes, vf.planes[1].first, vf.planes[1].stride, cw, ch, src[offBv..], fmt, false)
+    }
+
+    try out.frame(.Video(vf))
+    return .Ok(src.len)
+  }
+}
+
+pub const LAGARITH_DECODER: DecoderDesc = {
+  .name = "lagarith",
+  .codec = .Lagarith,
+  .license = 0,
+  .flags = DECODER_SETS_PROPERTIES,
+  .options = {},
+  .filters = "",
+  .open = openDecoder,
+}

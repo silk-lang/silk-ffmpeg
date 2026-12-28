@@ -1,0 +1,359 @@
+/*
+ * Ut Video encoder
+ * Copyright (c) 2012 Jan Ekström
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/utvideoenc.c (FFmpeg 9.1).
+import av_bits { BigEndian, BitWriter, huffmanLengths, quicksort }
+import av_core {
+  AnyEncoder, Buffer, CodecParams, ColorRange, Encoder, EncoderDesc, EncoderOpening, Env, Error, Frame,
+  noMemory, OptionDesc, Packet, PACKET_KEY, PacketSink, PixelFormat, pixelInfo, setOptions
+}
+import av_dsp { losslessVideoEncoderDsp, LosslessVideoEncoderDsp, MedianState }
+import huffyuv_common { bswap32Buf }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+
+const PRED_NONE: i32 = 0
+const PRED_LEFT: i32 = 1
+const PRED_MEDIAN: i32 = 3
+
+const UT_FORMATS: [5]PixelFormat = { .Gbrp, .Gbrap, .Yuv422p, .Yuv420p, .Yuv444p }
+const RANGES: [1]ColorRange = { .Mpeg }
+
+struct UtOptions {
+  pred: i32,
+}
+
+const UT_OPTIONS: [4]OptionDesc = {
+  {
+    .name = "pred", .help = "Prediction method", .kind = .Int, .usual = .Number(PRED_LEFT),
+    .min = @cast<f64>(PRED_NONE), .max = @cast<f64>(PRED_MEDIAN), .unit = "pred",
+  },
+  { .name = "none", .kind = .Constant, .usual = .Number(PRED_NONE), .unit = "pred" },
+  { .name = "left", .kind = .Constant, .usual = .Number(PRED_LEFT), .unit = "pred" },
+  { .name = "median", .kind = .Constant, .usual = .Number(PRED_MEDIAN), .unit = "pred" },
+}
+
+struct UtHuffEntry {
+  sym: u16,
+  len: u8,
+  code: u32,
+}
+
+fn cmpLen(a: &UtHuffEntry, b: &UtHuffEntry) -> i32 {
+  const ka = @cast<i32>(a.len) * 256 + @cast<i32>(a.sym)
+  const kb = @cast<i32>(b.len) * 256 + @cast<i32>(b.sym)
+  return ka - kb
+}
+
+fn cmpSym(a: &UtHuffEntry, b: &UtHuffEntry) -> i32 {
+  return @cast<i32>(a.sym) - @cast<i32>(b.sym)
+}
+
+fn fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
+  return @cast<u32>(a) | (@cast<u32>(b) << 8) | (@cast<u32>(c) << 16) | (@cast<u32>(d) << 24)
+}
+
+fn writeU32Le(dst: &mut [u8], off: usize, v: u32) {
+  dst[off] = @cast<u8>(v & 0xFF)
+  dst[off + 1] = @cast<u8>((v >> 8) & 0xFF)
+  dst[off + 2] = @cast<u8>((v >> 16) & 0xFF)
+  dst[off + 3] = @cast<u8>((v >> 24) & 0xFF)
+}
+
+fn writeU32Be(dst: &mut [u8], off: usize, v: u32) {
+  dst[off] = @cast<u8>((v >> 24) & 0xFF)
+  dst[off + 1] = @cast<u8>((v >> 16) & 0xFF)
+  dst[off + 2] = @cast<u8>((v >> 8) & 0xFF)
+  dst[off + 3] = @cast<u8>(v & 0xFF)
+}
+
+fn calculateCodes(he: &mut [256]UtHuffEntry) {
+  quicksort<UtHuffEntry>(he[..], cmpLen)
+  var last: isize = 255
+  while (last > 0 && he[@cast<usize>(last)].len == 255) last--
+  var code: u32 = 0
+  var i = last
+  while (i >= 0) {
+    const idx = @cast<usize>(i)
+    const l: u32 = he[idx].len
+    he[idx].code = code >> (32 - l)
+    code += 0x80000000u32 >> (l - 1)
+    i--
+  }
+  quicksort<UtHuffEntry>(he[..], cmpSym)
+}
+
+fn medianPredictSlice(dsp: &LosslessVideoEncoderDsp, src: &[u8], srcBase: usize, stride: usize, dst: &mut [u8], dstOff: usize, w: usize, h: usize) {
+  if (h == 0) return
+  var prev: u8 = 0x80
+  for (var i: usize = 0; i < w; i++) {
+    const v = src[srcBase + i]
+    dst[dstOff + i] = @cast<u8>(v - prev)
+    prev = v
+  }
+  if (h == 1) return
+  var state: MedianState = { .left = 0, .leftTop = 0 }
+  for (var j: usize = 1; j < h; j++) {
+    const sOff = srcBase + j * stride
+    const upOff = sOff - stride
+    const dOff = dstOff + j * w
+    dsp.subMedian(dst[dOff..dOff + w], src[upOff..upOff + w], src[sOff..sOff + w], &mut state)
+  }
+}
+
+owned struct UtVideoEncoder {
+  alloc: SyncAllocRef,
+  params: CodecParams,
+  dsp: LosslessVideoEncoderDsp,
+  pred: i32,
+  planes: usize,
+  slices: usize,
+}
+
+fn openEncoder(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> {
+  const a = o.alloc
+  const fmt = o.params.pixelFormat
+  const w = @cast<i32>(o.params.width)
+  const h = @cast<i32>(o.params.height)
+  if (w <= 0 || h <= 0 || w > 32768 || h > 32768) return .Err(.InvalidArgument)
+  const info = match pixelInfo(fmt) { .Some(x) => x, .None => { return .Err(.InvalidArgument) }, }
+  var opts: UtOptions = { .pred = PRED_LEFT }
+  try setOptions<UtOptions>(a, &mut opts, UT_OPTIONS[..], o.options)
+  if (opts.pred == 2) return .Err(.PatchWelcome) // PRED_GRADIENT not supported by FFmpeg encoder
+  const isBt709 = o.params.color.space == .Bt709
+  var planes: usize = 3
+  var tag: u32 = 0
+  var origFmt: u32 = 0
+  var bpc: u32 = 0
+  if (fmt == .Gbrp) {
+    tag = fourcc(85, 76, 82, 71)
+    origFmt = 0x18010000u32 // MKTAG(0,0,1,0x18)
+  } else if (fmt == .Gbrap) {
+    planes = 4
+    tag = fourcc(85, 76, 82, 65)
+    origFmt = 0x18020000u32 // MKTAG(0,0,2,0x18)
+    bpc = 32
+  } else if (fmt == .Yuv420p) {
+    if ((w & 1) != 0 || (h & 1) != 0) return .Err(.InvalidData)
+    tag = isBt709 ? fourcc(85, 76, 72, 48) : fourcc(85, 76, 89, 48)
+    origFmt = fourcc(89, 86, 49, 50) // YV12
+  } else if (fmt == .Yuv422p) {
+    if ((w & 1) != 0) return .Err(.InvalidData)
+    tag = isBt709 ? fourcc(85, 76, 72, 50) : fourcc(85, 76, 89, 50)
+    origFmt = fourcc(89, 85, 89, 50) // YUY2
+  } else if (fmt == .Yuv444p) {
+    tag = isBt709 ? fourcc(85, 76, 72, 52) : fourcc(85, 76, 89, 52)
+    origFmt = fourcc(89, 86, 50, 52) // YV24
+  } else {
+    return .Err(.InvalidArgument)
+  }
+
+  const subH = @cast<usize>(h) >> @cast<u32>(info.log2ChromaHeight)
+  const reqSlices = @cast<usize>(o.settings.slices)
+  if (reqSlices > 256 || reqSlices > subH) return .Err(.InvalidArgument)
+  var slices: usize = reqSlices
+  if (slices == 0) {
+    slices = subH / 120
+    if (slices == 0) slices = 1
+    else if (slices > 256) slices = 256
+  }
+
+  var params = o.params.share()
+  params.tag = tag
+  if (bpc != 0) params.bitsPerCodedSample = bpc
+  var extra = try Buffer.zeroed(a, 16)
+  const ex = match extra.bytesMut() { .Some(b) => b, .None => { return .Err(.OutOfMemory) }, }
+  writeU32Be(ex, 0, fourcc(1, 0, 0, 0xF0))
+  writeU32Le(ex, 4, origFmt)
+  writeU32Le(ex, 8, 4)
+  const flags: u32 = (@cast<u32>(slices - 1) << 24) | 1u32
+  writeU32Le(ex, 12, flags)
+  params.extradata = .Some(extra)
+
+  const e: UtVideoEncoder = {
+    .alloc = a,
+    .params = params,
+    .dsp = losslessVideoEncoderDsp(),
+    .pred = opts.pred,
+    .planes = planes,
+    .slices = slices,
+  }
+  return AnyEncoder.new<UtVideoEncoder>(a, e)
+}
+
+impl UtVideoEncoder {
+  fn encodePlane(
+    self: &Self, src: &[u8], srcBase: usize, stride: usize, planeNo: usize,
+    w: usize, h: usize, fmt: PixelFormat, out: &mut Vec<u8>,
+  ) -> Result<void, Error> {
+    var work = Vec<u8>.new(self.alloc.asAllocRef())
+    _ = try (work.pushRepeated(0, w * h) |> Result.mapErr(noMemory))
+    const cmask: usize = ~(planeNo == 0 && fmt == .Yuv420p ? 1usize : 0usize)
+    var send: usize = 0
+    for (var i: usize = 0; i < self.slices; i++) {
+      const sstart = send
+      send = (h * (i + 1) / self.slices) & cmask
+      const sh = send - sstart
+      if (self.pred == PRED_NONE) {
+        for (var y: usize = 0; y < sh; y++) {
+          const sOff = srcBase + (sstart + y) * stride
+          const dOff = (sstart + y) * w
+          for (var x: usize = 0; x < w; x++) work.asMutSlice()[dOff + x] = src[sOff + x]
+        }
+      } else if (self.pred == PRED_LEFT) {
+        self.dsp.subLeft(work.asMutSlice()[sstart * w..], src, srcBase + sstart * stride, @cast<isize>(stride), w, sh)
+      } else {
+        medianPredictSlice(&self.dsp, src, srcBase + sstart * stride, stride, work.asMutSlice(), sstart * w, w, sh)
+      }
+    }
+
+    var counts: [256]u64 = {}
+    const ws = work.asSlice()
+    for (var i: usize = 0; i < w * h; i++) counts[@cast<usize>(ws[i])]++
+
+    for (var sym: usize = 0; sym < 256; sym++) {
+      if (counts[sym] != 0) {
+        if (counts[sym] == @cast<u64>(w) * @cast<u64>(h)) {
+          for (var i: usize = 0; i < 256; i++) _ = try (out.push(i == sym ? 0u8 : 0xFFu8) |> Result.mapErr(noMemory))
+          for (var i: usize = 0; i < self.slices; i++) {
+            for (var k: usize = 0; k < 4; k++) _ = try (out.push(0) |> Result.mapErr(noMemory))
+          }
+          return .Ok()
+        }
+        break
+      }
+    }
+
+    var lengths: [256]u8 = {}
+    try huffmanLengths(self.alloc, lengths[..], counts[..], true)
+    var he: [256]UtHuffEntry = {}
+    for (var i: usize = 0; i < 256; i++) {
+      _ = try (out.push(lengths[i]) |> Result.mapErr(noMemory))
+      he[i] = { .sym = @cast<u16>(i), .len = lengths[i], .code = 0 }
+    }
+    calculateCodes(&mut he)
+
+    var offsets = Vec<u32>.new(self.alloc.asAllocRef())
+    var dataAll = Vec<u8>.new(self.alloc.asAllocRef())
+    var sBuf = Vec<u8>.new(self.alloc.asAllocRef())
+    _ = try (sBuf.pushRepeated(0, w * h + 16) |> Result.mapErr(noMemory))
+    var totalOff: usize = 0
+    send = 0
+    for (var i: usize = 0; i < self.slices; i++) {
+      const sstart = send
+      send = (h * (i + 1) / self.slices) & cmask
+      const sl = sBuf.asMutSlice()
+      for (var z: usize = 0; z < sl.len; z++) sl[z] = 0
+      var bw = BitWriter<BigEndian>.new(sl)
+      for (var y = sstart; y < send; y++) {
+        for (var x: usize = 0; x < w; x++) {
+          const sym: usize = ws[y * w + x]
+          bw.put(he[sym].len, he[sym].code)
+        }
+      }
+      const rem = bw.count() & 0x1F
+      if (rem != 0) bw.put(@cast<u32>(32 - rem), 0)
+      bw.flush()
+      const sLen = bw.count() >> 3
+      var sw = Vec<u8>.new(self.alloc.asAllocRef())
+      _ = try (sw.pushRepeated(0, sLen) |> Result.mapErr(noMemory))
+      bswap32Buf(sw.asMutSlice(), sBuf.asSlice(), sLen >> 2)
+      totalOff += sLen
+      _ = try (offsets.push(@cast<u32>(totalOff)) |> Result.mapErr(noMemory))
+      _ = try (dataAll.pushSlice(sw.asSlice()) |> Result.mapErr(noMemory))
+    }
+
+    var offBytes: [4]u8 = {}
+    for (var i: usize = 0; i < self.slices; i++) {
+      writeU32Le(&mut offBytes, 0, offsets.asSlice()[i])
+      _ = try (out.pushSlice(offBytes[..]) |> Result.mapErr(noMemory))
+    }
+    _ = try (out.pushSlice(dataAll.asSlice()) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+}
+
+impl Encoder for UtVideoEncoder {
+  fn params(self: &Self) -> &CodecParams { return &self.params }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> { return .Ok() }
+
+  fn encode(self: &mut Self, env: &Env, f: &Frame, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const vf = match f { .Video(v) => v, _ => { return .Err(.InvalidArgument) }, }
+    const w = @cast<usize>(vf.width)
+    const h = @cast<usize>(vf.height)
+    const bytes = vf.data.bytes()
+    var pktVec = Vec<u8>.new(env.alloc.asAllocRef())
+
+    if (vf.format == .Gbrp || vf.format == .Gbrap) {
+      var mangled: [4]Vec<u8> = {
+        Vec<u8>.new(env.alloc.asAllocRef()), Vec<u8>.new(env.alloc.asAllocRef()),
+        Vec<u8>.new(env.alloc.asAllocRef()), Vec<u8>.new(env.alloc.asAllocRef()),
+      }
+      for (var p: usize = 0; p < self.planes; p++) _ = try (mangled[p].pushRepeated(0, w * h) |> Result.mapErr(noMemory))
+      const gStr = @cast<usize>(vf.planes[0].stride)
+      const bStr = @cast<usize>(vf.planes[1].stride)
+      const rStr = @cast<usize>(vf.planes[2].stride)
+      const aStr = self.planes == 4 ? @cast<usize>(vf.planes[3].stride) : 0usize
+      for (var y: usize = 0; y < h; y++) {
+        for (var x: usize = 0; x < w; x++) {
+          const g = bytes[vf.planes[0].first + y * gStr + x]
+          const gOff = @cast<u8>(g + 0x80)
+          mangled[0].asMutSlice()[y * w + x] = g
+          mangled[1].asMutSlice()[y * w + x] = @cast<u8>(bytes[vf.planes[1].first + y * bStr + x] - gOff)
+          mangled[2].asMutSlice()[y * w + x] = @cast<u8>(bytes[vf.planes[2].first + y * rStr + x] - gOff)
+          if (self.planes == 4) mangled[3].asMutSlice()[y * w + x] = bytes[vf.planes[3].first + y * aStr + x]
+        }
+      }
+      for (var p: usize = 0; p < self.planes; p++) {
+        try self.encodePlane(mangled[p].asSlice(), 0, w, p, w, h, vf.format, &mut pktVec)
+      }
+    } else {
+      for (var p: usize = 0; p < 3; p++) {
+        const hs: u32 = (vf.format == .Yuv420p || vf.format == .Yuv422p) && p > 0 ? 1 : 0
+        const vs: u32 = vf.format == .Yuv420p && p > 0 ? 1 : 0
+        try self.encodePlane(bytes, vf.planes[p].first, @cast<usize>(vf.planes[p].stride), p, w >> hs, h >> vs, vf.format, &mut pktVec)
+      }
+    }
+
+    var fi: [4]u8 = {}
+    writeU32Le(&mut fi, 0, @cast<u32>(self.pred << 8))
+    _ = try (pktVec.pushSlice(fi[..]) |> Result.mapErr(noMemory))
+
+    const buf = try Buffer.from(env.alloc, pktVec.asSlice())
+    var pkt = Packet.over(buf)
+    pkt.pts = vf.pts
+    pkt.dts = vf.pts
+    pkt.duration = vf.duration
+    pkt.flags = PACKET_KEY
+    return out.packet(pkt)
+  }
+}
+
+pub const UTVIDEO_ENCODER: EncoderDesc = {
+  .name = "utvideo",
+  .codec = .Utvideo,
+  .license = 0,
+  .flags = 0,
+  .options = UT_OPTIONS[..],
+  .pixelFormats = UT_FORMATS[..],
+  .ranges = RANGES[..],
+  .open = openEncoder,
+}
