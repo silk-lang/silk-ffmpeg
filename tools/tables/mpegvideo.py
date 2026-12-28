@@ -67,6 +67,12 @@ def write(file, sources, wanted):
         dims = shape(v)
         if kind == "f32":
             v = [float(x) for x in v]
+        if len(dims) == 2 and dims[1] == 2 and kind in ("u8", "u16") and ours not in ("FORMATS", "PIXEL_ASPECTS"):
+            # A `const` of rows cannot be passed as a slice of rows: TODO(silk const_rows).
+            for part, row in (("CODES", 0), ("BITS", 1)):
+                w = "u8" if row else kind
+                out += f"/// `{name}`: {what}\npub const {ours}_{part}: [{dims[0]}]{w} = {fill([x[row] for x in v], dims[:1])}\n\n"
+            continue
         out += f"/// `{name}`: {what}\npub const {ours}: {''.join(f'[{d}]' for d in dims)}{kind} = {fill(v, dims)}\n\n"
     path = packages / file
     path.write_text(out)
