@@ -1,0 +1,1636 @@
+/*
+ * MXF demuxer.
+ * Copyright (c) 2006 SmartJog S.A., Baptiste Coudurier <baptiste dot coudurier at smartjog dot com>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/mxfdec.c (FFmpeg 9.1): structural metadata, index tables, packet read, seek, probe.
+import av_core {
+  AnyDemuxer, bitsPerSample, Buffer, ChannelLayout, CodecId, CodecParams, ColorPrimaries, ColorRange, ColorSpace, ColorTransfer, Container,
+  copyBytes, Demuxer, DEMUXER_NO_GENERIC_SEARCH, DEMUXER_SEEKS_TO_PTS, DemuxerDesc, Discard, Env, Error, FieldOrder, FileOpening,
+  Line, MediaKind, noMemory, NO_TIME, Packet, Parsing, PixelFormat, Probing, Rational, Reader, rescaleTime,
+  SeekMode, setOptions, Stream, tag, Timecode, TIMECODE_DROP
+}
+import av_tags { avcIntraHeaders, convertLanguage }
+import mxf {
+  AVID_ESSENCE_ELEMENT_KEY, CANOPUS_ESSENCE_ELEMENT_KEY, CHANNEL_ORDERING, CODEC_TAG_ULS, CODEC_ULS, COLOR_PRIMARIES_ULS,
+  COLOR_SPACE_ULS, COLOR_TRC_ULS, DATA_DEF_ULS, DATA_ESSENCE_CONTAINER_ULS, ENCRYPTED_ESSENCE_CONTAINER, ENCRYPTED_TRIPLET_KEY,
+  eqBytes, ESSENCE_ELEMENT_KEY, getCodecUl, HEADER_PARTITION_PACK_KEY, INTRA_ONLY_CODED_WIDTH, INTRA_ONLY_EC_ULS,
+  INTRA_ONLY_PEC_ULS, isPcmCodec, isSt422, matchUid, PICTURE_ESSENCE_CONTAINER_ULS, PIXEL_FORMAT_ULS,
+  RANDOM_INDEX_PACK_KEY, SOUND_ESSENCE_CONTAINER_ULS, SYSTEM_ITEM_KEY_CP, SYSTEM_ITEM_KEY_GC, Uid
+}
+import mxf_meta {
+  CryptoCtx, Descriptor, emptyKlv, EssenceData, EssenceGroup, FakeIndexEntry, Ffv1SubDesc, formatUmid, I64_MAX, IndexSeg,
+  IndexTable, isPartitionPackKey, klvReadPacket, KlvPacket, LocalTag, McaKind, McaSubDesc, META_TABLE, MetaKind,
+  MXF_MAX_CHUNK_SIZE, MXF_OPTIONS, MxfDemuxer, MxfOp, MxfOptions, MxfTrack, Package, parseKlv, Partition, PulldownComp,
+  readBytesExact, readRandomIndexPack, readSync, RUN_IN_MAX, Sequence, SourceClip, StreamState, TaggedValue, TimecodeComp,
+  Wrapping
+}
+import std.collections.vec { Vec }
+import std.encoding.endian { readU16Be, readU32Be, writeU32Le }
+import std.mem.allocator { SyncAllocRef }
+
+struct BodyOffset { offset: i64, partIdx: usize }
+struct EditUnitPos { eu: i64, offset: i64, partIdx: usize }
+
+fn kindOf(v: u32) -> MediaKind { return Type.enumFrom<MediaKind>(v) |> Option.unwrapOr(.Unknown) }
+fn codecOf(v: u32) -> CodecId { return Type.enumFrom<CodecId>(v) |> Option.unwrapOr(.None) }
+fn fmtOf(v: u32) -> PixelFormat { return Type.enumFrom<PixelFormat>(v) |> Option.unwrapOr(.None) }
+fn primOf(v: u32) -> ColorPrimaries { return Type.enumFrom<ColorPrimaries>(v) |> Option.unwrapOr(.Unspecified) }
+fn trcOf(v: u32) -> ColorTransfer { return Type.enumFrom<ColorTransfer>(v) |> Option.unwrapOr(.Unspecified) }
+fn spcOf(v: u32) -> ColorSpace { return Type.enumFrom<ColorSpace>(v) |> Option.unwrapOr(.Unspecified) }
+
+fn mediaKindName(k: MediaKind) -> &'static [u8] {
+  return match k {
+    .Video => "video",
+    .Audio => "audio",
+    .Data => "data",
+    .Subtitle => "subtitle",
+    .Attachment => "attachment",
+    _ => "",
+  }
+}
+
+fn satAdd64(a: i64, b: i64) -> i64 {
+  if (b > 0 && a > I64_MAX - b) return I64_MAX
+  if (b < 0 && a < (-I64_MAX - 1) - b) return -I64_MAX - 1
+  return a + b
+}
+
+fn satSub64(a: i64, b: i64) -> i64 {
+  if (b < 0 && a > I64_MAX + b) return I64_MAX
+  if (b > 0 && a < (-I64_MAX - 1) + b) return -I64_MAX - 1
+  return a - b
+}
+
+fn rescaleQ(a: i64, b: Rational, c: Rational) -> i64 {
+  return rescaleTime(a, b, c, .NearInf) |> Option.unwrapOr(0i64)
+}
+
+fn invQ(q: Rational) -> Rational {
+  return { q.den, q.num }
+}
+
+fn findPackage(mxf: &MxfDemuxer, uid: &Uid, wantMaterial: bool) -> Option<usize> {
+  const list = mxf.packages.asSlice()
+  var i = list.len
+  while (i > 0) {
+    i--
+    if (list[i].isMaterial == wantMaterial && eqBytes(list[i].uid[..], uid[..])) return .Some(i)
+  }
+  return .None
+}
+
+fn findSourcePackageByUmid(mxf: &MxfDemuxer, ul: &Uid, uid: &Uid) -> Option<usize> {
+  const refs = mxf.packagesRefs.asSlice()
+  for (var i: usize = 0; i < refs.len; i++) {
+    if let .Some(pi) = findPackage(mxf, &refs[i], false) {
+      const p = &mxf.packages.asSlice()[pi]
+      if (eqBytes(p.packageUl[..], ul[..]) && eqBytes(p.packageUid[..], uid[..])) return .Some(pi)
+    }
+  }
+  return .None
+}
+
+fn findTrack(mxf: &MxfDemuxer, uid: &Uid) -> Option<usize> {
+  const list = mxf.tracks.asSlice()
+  var i = list.len
+  while (i > 0) {
+    i--
+    if (eqBytes(list[i].uid[..], uid[..])) return .Some(i)
+  }
+  return .None
+}
+
+fn findSequence(mxf: &MxfDemuxer, uid: &Uid) -> Option<usize> {
+  const list = mxf.sequences.asSlice()
+  var i = list.len
+  while (i > 0) {
+    i--
+    if (eqBytes(list[i].uid[..], uid[..])) return .Some(i)
+  }
+  return .None
+}
+
+fn findSourceClipByUid(mxf: &MxfDemuxer, uid: &Uid) -> Option<usize> {
+  const list = mxf.sourceClips.asSlice()
+  var i = list.len
+  while (i > 0) {
+    i--
+    if (eqBytes(list[i].uid[..], uid[..])) return .Some(i)
+  }
+  return .None
+}
+
+fn findEssenceGroup(mxf: &MxfDemuxer, uid: &Uid) -> Option<usize> {
+  const list = mxf.essenceGroups.asSlice()
+  var i = list.len
+  while (i > 0) {
+    i--
+    if (eqBytes(list[i].uid[..], uid[..])) return .Some(i)
+  }
+  return .None
+}
+
+fn findTimecode(mxf: &MxfDemuxer, uid: &Uid) -> Option<usize> {
+  const list = mxf.timecodes.asSlice()
+  var i = list.len
+  while (i > 0) {
+    i--
+    if (eqBytes(list[i].uid[..], uid[..])) return .Some(i)
+  }
+  return .None
+}
+
+fn resolveTimecode(mxf: &MxfDemuxer, uid: &Uid) -> Option<usize> {
+  if let .Some(ti) = findTimecode(mxf, uid) { return .Some(ti) }
+  const pds = mxf.pulldowns.asSlice()
+  var i = pds.len
+  while (i > 0) {
+    i--
+    if (eqBytes(pds[i].uid[..], uid[..])) return findTimecode(mxf, &pds[i].inputSegmentRef)
+  }
+  return .None
+}
+
+fn findDescriptorRaw(mxf: &MxfDemuxer, uid: &Uid, wantMultiple: bool) -> Option<usize> {
+  const list = mxf.descriptors.asSlice()
+  var i = list.len
+  while (i > 0) {
+    i--
+    if (list[i].isMultiple == wantMultiple && eqBytes(list[i].uid[..], uid[..])) return .Some(i)
+  }
+  return .None
+}
+
+fn resolveDescriptor(mxf: &MxfDemuxer, uid: &Uid, trackId: i32) -> Option<usize> {
+  if let .Some(di) = findDescriptorRaw(mxf, uid, false) { return .Some(di) }
+  if let .Some(mi) = findDescriptorRaw(mxf, uid, true) {
+    const mrefs = mxf.descriptors.asSlice()[mi].fileDescRefs.asSlice()
+    for (var i: usize = 0; i < mrefs.len; i++) {
+      if let .Some(fd) = findDescriptorRaw(mxf, &mrefs[i], false) {
+        if (mxf.descriptors.asSlice()[fd].linkedTrackId == trackId) return .Some(fd)
+      }
+    }
+  }
+  return .None
+}
+
+fn resolveSourceClip(mxf: &MxfDemuxer, uid: &Uid) -> Option<usize> {
+  if let .Some(ci) = findSourceClipByUid(mxf, uid) { return .Some(ci) }
+  if let .Some(ei) = findEssenceGroup(mxf, uid) {
+    const refs = mxf.essenceGroups.asSlice()[ei].compRefs.asSlice()
+    for (var i: usize = 0; i < refs.len; i++) {
+      if let .Some(ci) = findSourceClipByUid(mxf, &refs[i]) {
+        const sc = &mxf.sourceClips.asSlice()[ci]
+        if let .Some(pi) = findSourcePackageByUmid(mxf, &sc.sourcePackageUl, &sc.sourcePackageUid) {
+          if let .Some(_) = findDescriptorRaw(mxf, &mxf.packages.asSlice()[pi].descriptorRef, false) { return .Some(ci) }
+        }
+      }
+    }
+  }
+  return .None
+}
+
+fn findTaggedValue(mxf: &MxfDemuxer, uid: &Uid) -> Option<usize> {
+  const list = mxf.taggedValues.asSlice()
+  var i = list.len
+  while (i > 0) {
+    i--
+    if (eqBytes(list[i].uid[..], uid[..])) return .Some(i)
+  }
+  return .None
+}
+
+fn findEssenceData(mxf: &MxfDemuxer, uid: &Uid) -> Option<usize> {
+  const list = mxf.essenceDatas.asSlice()
+  var i = list.len
+  while (i > 0) {
+    i--
+    if (eqBytes(list[i].uid[..], uid[..])) return .Some(i)
+  }
+  return .None
+}
+
+fn findMcaByUid(mxf: &MxfDemuxer, uid: &Uid, kind: McaKind) -> Option<usize> {
+  const list = mxf.mcaSubs.asSlice()
+  var i = list.len
+  while (i > 0) {
+    i--
+    if (list[i].kind == kind && eqBytes(list[i].uid[..], uid[..])) return .Some(i)
+  }
+  return .None
+}
+
+fn findMcaByLinkId(mxf: &MxfDemuxer, linkId: &Uid, kind: McaKind) -> Option<usize> {
+  const list = mxf.mcaSubs.asSlice()
+  for (var i: usize = 0; i < list.len; i++) {
+    if (list[i].kind == kind && eqBytes(list[i].mcaLinkId[..], linkId[..])) return .Some(i)
+  }
+  return .None
+}
+
+fn findFfv1Sub(mxf: &MxfDemuxer, uid: &Uid) -> Option<usize> {
+  const list = mxf.ffv1Subs.asSlice()
+  var i = list.len
+  while (i > 0) {
+    i--
+    if (eqBytes(list[i].uid[..], uid[..])) return .Some(i)
+  }
+  return .None
+}
+
+fn getWrappingKind(ecUl: &Uid) -> Wrapping {
+  var u = getCodecUl(PICTURE_ESSENCE_CONTAINER_ULS[..], ecUl)
+  if (u.uid[0] == 0) u = getCodecUl(SOUND_ESSENCE_CONTAINER_ULS[..], ecUl)
+  if (u.uid[0] == 0) u = getCodecUl(DATA_ESSENCE_CONTAINER_ULS[..], ecUl)
+  if (u.uid[0] == 0 || u.wrapPos == 0) return .Unknown
+  var val = ecUl[u.wrapPos]
+  match u.wrapType {
+    .RawV => { val = val % 4 },
+    .RawA => { if (val == 3 || val == 4) val -= 2 },
+    .D10D11 => { if (val == 2) val = 1 },
+    .J2k => { if (val != 2) val = 1 },
+    _ => {},
+  }
+  if (val == 1) return .Frame
+  if (val == 2) return .Clip
+  return .Unknown
+}
+
+fn isIntraOnly(ecUl: &Uid, codecUl: &Uid) -> bool {
+  return getCodecUl(INTRA_ONLY_EC_ULS[..], ecUl).id != @cast<u32>(CodecId.None)
+  || getCodecUl(INTRA_ONLY_PEC_ULS[..], codecUl).id != @cast<u32>(CodecId.None)
+}
+
+fn getColorRange(d: &Descriptor) -> ColorRange {
+  if (d.blackRefLevel == 0 && d.whiteRefLevel == 0 && d.colorRange == 0) return .Unspecified
+  if (d.componentDepth == 0 || d.componentDepth >= 31) return .Unspecified
+  const maxVal = (1u32 << d.componentDepth) - 1
+  if (d.blackRefLevel == 0 && d.whiteRefLevel == maxVal && (d.colorRange == (1u32 << d.componentDepth) || d.colorRange == maxVal)) {
+    return .Jpeg
+  }
+  if (d.componentDepth >= 8 && d.blackRefLevel == (1u32 << (d.componentDepth - 4))
+    && d.whiteRefLevel == (235u32 << (d.componentDepth - 8))
+    && d.colorRange == ((14u32 << (d.componentDepth - 4)) + 1)) {
+    return .Mpeg
+  }
+  return .Unspecified
+}
+
+fn parsePackageComments(mxf: &MxfDemuxer, file: &mut Container, pi: usize) -> Result<void, Error> {
+  const refs = mxf.packages.asSlice()[pi].commentRefs.asSlice()
+  for (var i: usize = 0; i < refs.len; i++) {
+    if let .Some(ti) = findTaggedValue(mxf, &refs[i]) {
+      const tv = &mxf.taggedValues.asSlice()[ti]
+      if (tv.name.len() == 0 || tv.value.len() == 0) continue
+      var key = Line.new()
+      key.text("comment_")
+      key.text(tv.name.asSlice())
+      try file.metadata.set(mxf.syncAlloc, key.asBytes(), tv.value.asSlice(), 0)
+    }
+  }
+  return .Ok()
+}
+
+fn parsePhysicalSourcePackage(mxf: &mut MxfDemuxer, srcTrackIdx: usize, st: &mut Stream) -> Result<void, Error> {
+  const seqIdx = match mxf.tracks.asSlice()[srcTrackIdx].seqIdx { .Some(v) => v, .None => { return .Ok() }, }
+  const compRefsLen = mxf.sequences.asSlice()[seqIdx].compRefs.len()
+  for (var i: usize = 0; i < compRefsLen; i++) {
+    const refUid = mxf.sequences.asSlice()[seqIdx].compRefs.asSlice()[i]
+    const ci = match findSourceClipByUid(mxf, &refUid) { .Some(v) => v, .None => { continue }, }
+    const scUl = mxf.sourceClips.asSlice()[ci].sourcePackageUl
+    const scUid = mxf.sourceClips.asSlice()[ci].sourcePackageUid
+    const scStart = mxf.sourceClips.asSlice()[ci].startPosition
+    const ppi = match findSourcePackageByUmid(mxf, &scUl, &scUid) { .Some(v) => v, .None => { break }, }
+    const umid = formatUmid(&mxf.packages.asSlice()[ppi].packageUl, &mxf.packages.asSlice()[ppi].packageUid)
+    try st.metadata.set(mxf.syncAlloc, "reel_umid", umid[..], 0)
+    if (mxf.packages.asSlice()[ppi].name.len() != 0) {
+      try st.metadata.set(mxf.syncAlloc, "reel_name", mxf.packages.asSlice()[ppi].name.asSlice(), 0)
+    }
+    const pTrkLen = mxf.packages.asSlice()[ppi].tracksRefs.len()
+    for (var j: usize = 0; j < pTrkLen; j++) {
+      const trkRef = mxf.packages.asSlice()[ppi].tracksRefs.asSlice()[j]
+      const pti = match findTrack(mxf, &trkRef) { .Some(v) => v, .None => { continue }, }
+      const pSeqRef = mxf.tracks.asSlice()[pti].sequenceRef
+      const pSeqIdx = match findSequence(mxf, &pSeqRef) { .Some(v) => v, .None => { continue }, }
+      mxf.tracks.asMutSlice()[pti].seqIdx = .Some(pSeqIdx)
+      if (mxf.tracks.asSlice()[pti].editRate.num <= 0 || mxf.tracks.asSlice()[pti].editRate.den <= 0) {
+        mxf.tracks.asMutSlice()[pti].editRate = { 25, 1 }
+      }
+      const pRate = mxf.tracks.asSlice()[pti].editRate
+      const sRate = mxf.tracks.asSlice()[srcTrackIdx].editRate
+      const pCompLen = mxf.sequences.asSlice()[pSeqIdx].compRefs.len()
+      for (var k: usize = 0; k < pCompLen; k++) {
+        const cRef = mxf.sequences.asSlice()[pSeqIdx].compRefs.asSlice()[k]
+        if let .Some(tci) = resolveTimecode(mxf, &cRef) {
+          const mtc = &mxf.timecodes.asSlice()[tci]
+          const flags: u32 = mtc.dropFrame == 1 ? TIMECODE_DROP : 0
+          const startPos = rescaleQ(scStart, pRate, sRate)
+          if (satAdd64(startPos, mtc.startFrame) != startPos + mtc.startFrame) return .Err(.InvalidData)
+          if let .Ok(tcObj) = Timecode.new(mtc.rate, flags, @cast<i32>(startPos + mtc.startFrame)) {
+            var line = Line.new()
+            tcObj.describe(0, &mut line)
+            try st.metadata.set(mxf.syncAlloc, "timecode", line.asBytes(), 0)
+            return .Ok()
+          }
+        }
+      }
+    }
+  }
+  return .Ok()
+}
+
+fn addMetadataStream(mxf: &mut MxfDemuxer, file: &mut Container, matTrackIdx: usize) -> Result<void, Error> {
+  const seqIdx = match mxf.tracks.asSlice()[matTrackIdx].seqIdx { .Some(v) => v, .None => { return .Ok() }, }
+  const refs = mxf.sequences.asSlice()[seqIdx].compRefs.asSlice()
+  var foundCi: Option<usize> = .None
+  for (var i: usize = 0; i < refs.len; i++) {
+    if let .Some(ci) = resolveSourceClip(mxf, &refs[i]) {
+      foundCi = .Some(ci)
+      break
+    }
+  }
+  const ci = match foundCi { .Some(v) => v, .None => { return .Ok() }, }
+  const sc = &mxf.sourceClips.asSlice()[ci]
+  const mt = &mxf.tracks.asSlice()[matTrackIdx]
+  const newSi = try file.add(Stream.new(CodecParams.new(.None), { 1, 1 }))
+  var st = file.stream(newSi)
+  st.params.kind = .Data
+  st.params.codec = .None
+  st.id = mt.trackId
+  const umid = formatUmid(&sc.sourcePackageUl, &sc.sourcePackageUid)
+  try st.metadata.set(mxf.syncAlloc, "file_package_umid", umid[..], 0)
+  if (mt.name.len() != 0) try st.metadata.set(mxf.syncAlloc, "track_name", mt.name.asSlice(), 0)
+  const ddUl = getCodecUl(DATA_DEF_ULS[..], &mxf.sequences.asSlice()[seqIdx].dataDefUl)
+  try st.metadata.set(mxf.syncAlloc, "data_type", mediaKindName(kindOf(ddUl.id)), 0)
+  _ = try (mxf.streams.push({ .trackIdx = .None, .currentDts = NO_TIME }) |> Result.mapErr(noMemory))
+  return .Ok()
+}
+
+fn parseMcaLabels(mxf: &MxfDemuxer, descIdx: usize, st: &mut Stream) -> Result<void, Error> {
+  const desc = &mxf.descriptors.asSlice()[descIdx]
+  const subRefs = desc.subDescRefs.asSlice()
+  var chIds = Vec<i32>.new(mxf.alloc)
+  var hasCustom = false
+  var lang: Option<usize> = .None
+  var ambigLang = false
+  var svcType: u32 = 99
+  var ambigSvc = false
+
+  for (var i: usize = 0; i < subRefs.len; i++) {
+    const li = match findMcaByUid(mxf, &subRefs[i], .Channel) { .Some(v) => v, .None => { continue }, }
+    const label = &mxf.mcaSubs.asSlice()[li]
+    if (!hasCustom) {
+      hasCustom = true
+      chIds = try (Vec<i32>.zeroed(mxf.alloc, @cast<usize>(desc.channels)) |> Result.mapErr(noMemory))
+    }
+    for (var c: usize = 0; c < CHANNEL_ORDERING[..].len; c++) {
+      if (eqBytes(CHANNEL_ORDERING[c].uid[..], label.mcaLabelDictId[..])) {
+        var target = label.mcaChannelId
+        if (target == 0 && desc.channels == 1) target = 1
+        if (target <= 0 || target > desc.channels) return .Err(.InvalidData)
+        chIds.asMutSlice()[@cast<usize>(target - 1)] = CHANNEL_ORDERING[c].channel
+        if (svcType == 99) svcType = CHANNEL_ORDERING[c].serviceType
+        else if (svcType != CHANNEL_ORDERING[c].serviceType) ambigSvc = true
+        break
+      }
+    }
+    var chanLang: Option<usize> = label.language.len() != 0 ? .Some(li) : .None
+    if let .None = chanLang {
+      if let .Some(gi) = findMcaByLinkId(mxf, &label.soundfieldGroupLinkId, .Soundfield) {
+        const grp = &mxf.mcaSubs.asSlice()[gi]
+        if (grp.language.len() != 0) chanLang = .Some(gi)
+        else if (grp.supergroupLinkIdRefs.len() != 0) {
+          if let .Some(si) = findMcaByLinkId(mxf, &grp.supergroupLinkIdRefs.asSlice()[0], .Supergroup) {
+            if (mxf.mcaSubs.asSlice()[si].language.len() != 0) chanLang = .Some(si)
+          }
+        }
+      }
+    }
+    if let .Some(cl) = chanLang {
+      if let .Some(prev) = lang {
+        if (!eqBytes(mxf.mcaSubs.asSlice()[prev].language.asSlice(), mxf.mcaSubs.asSlice()[cl].language.asSlice())) ambigLang = true
+      } else {
+        lang = .Some(cl)
+      }
+    }
+  }
+  if (hasCustom) {
+    st.params.layout = try ChannelLayout.ofChannels(chIds.asSlice())
+  }
+  if (!ambigLang) {
+    if let .Some(li) = lang {
+      const ls = mxf.mcaSubs.asSlice()[li].language.asSlice()
+      if (ls.len >= 2) {
+        var tagBuf: [3]u8 = {}
+        tagBuf[0] = ls[0]
+        tagBuf[1] = ls[1]
+        const tlen: usize = ls.len >= 3 && ls[2] != '-' ? 3 : 2
+        if (tlen == 3) tagBuf[2] = ls[2]
+        if let .Some(iso) = convertLanguage(tagBuf[..tlen], .Library) {
+          try st.metadata.set(mxf.syncAlloc, "language", iso, 0)
+        }
+      }
+    }
+  }
+  if (svcType != 99 && svcType != 0 && !ambigSvc) {
+    var b: [4]u8 = {}
+    writeU32Le(b[..], 0, svcType)
+    try st.params.side.set(mxf.syncAlloc, .AudioServiceType, try Buffer.from(mxf.syncAlloc, b[..]))
+  }
+  return .Ok()
+}
+
+fn parseStructuralMetadata(mxf: &mut MxfDemuxer, file: &mut Container) -> Result<void, Error> {
+  var matPkgIdx: Option<usize> = .None
+  const pkgRefsLen = mxf.packagesRefs.len()
+  for (var i: usize = 0; i < pkgRefsLen; i++) {
+    const r = mxf.packagesRefs.asSlice()[i]
+    if let .Some(pi) = findPackage(mxf, &r, true) {
+      matPkgIdx = .Some(pi)
+      break
+    }
+  }
+  const mpi = match matPkgIdx { .Some(v) => v, .None => { return .Err(.InvalidData) }, }
+  const matUmid = formatUmid(&mxf.packages.asSlice()[mpi].packageUl, &mxf.packages.asSlice()[mpi].packageUid)
+  try file.metadata.set(mxf.syncAlloc, "material_package_umid", matUmid[..], 0)
+  if (mxf.packages.asSlice()[mpi].name.len() != 0) {
+    try file.metadata.set(mxf.syncAlloc, "material_package_name", mxf.packages.asSlice()[mpi].name.asSlice(), 0)
+  }
+  try parsePackageComments(mxf, file, mpi)
+
+  const matTrackCount = mxf.packages.asSlice()[mpi].tracksRefs.len()
+  for (var i: usize = 0; i < matTrackCount; i++) {
+    const trkRef = mxf.packages.asSlice()[mpi].tracksRefs.asSlice()[i]
+    const mti = match findTrack(mxf, &trkRef) { .Some(v) => v, .None => { continue }, }
+    const matSeqRef = mxf.tracks.asSlice()[mti].sequenceRef
+    if let .Some(tci) = findTimecode(mxf, &matSeqRef) {
+      const mtc = &mxf.timecodes.asSlice()[tci]
+      const flags: u32 = mtc.dropFrame == 1 ? TIMECODE_DROP : 0
+      if let .Ok(tcObj) = Timecode.new(mtc.rate, flags, @cast<i32>(mtc.startFrame)) {
+        var line = Line.new()
+        tcObj.describe(0, &mut line)
+        try file.metadata.set(mxf.syncAlloc, "timecode", line.asBytes(), 0)
+      }
+    }
+    const mSeqIdx = match findSequence(mxf, &matSeqRef) { .Some(v) => v, .None => { continue }, }
+    mxf.tracks.asMutSlice()[mti].seqIdx = .Some(mSeqIdx)
+
+    const mCompLen = mxf.sequences.asSlice()[mSeqIdx].compRefs.len()
+    for (var j: usize = 0; j < mCompLen; j++) {
+      const cref = mxf.sequences.asSlice()[mSeqIdx].compRefs.asSlice()[j]
+      if let .Some(tci) = findTimecode(mxf, &cref) {
+        const mtc = &mxf.timecodes.asSlice()[tci]
+        const flags: u32 = mtc.dropFrame == 1 ? TIMECODE_DROP : 0
+        if let .Ok(tcObj) = Timecode.new(mtc.rate, flags, @cast<i32>(mtc.startFrame)) {
+          var line = Line.new()
+          tcObj.describe(0, &mut line)
+          try file.metadata.set(mxf.syncAlloc, "timecode", line.asBytes(), 0)
+          break
+        }
+      }
+    }
+
+    var srcPkgOpt: Option<usize> = .None
+    var srcTrkOpt: Option<usize> = .None
+    var compOpt: Option<usize> = .None
+    for (var j: usize = 0; j < mCompLen; j++) {
+      const cref = mxf.sequences.asSlice()[mSeqIdx].compRefs.asSlice()[j]
+      const ci = match resolveSourceClip(mxf, &cref) { .Some(v) => v, .None => { continue }, }
+      compOpt = .Some(ci)
+      const scUl = mxf.sourceClips.asSlice()[ci].sourcePackageUl
+      const scUid = mxf.sourceClips.asSlice()[ci].sourcePackageUid
+      const scTrkId = mxf.sourceClips.asSlice()[ci].sourceTrackId
+      const spi = match findSourcePackageByUmid(mxf, &scUl, &scUid) { .Some(v) => v, .None => { continue }, }
+      srcPkgOpt = .Some(spi)
+      const sTrksLen = mxf.packages.asSlice()[spi].tracksRefs.len()
+      for (var k: usize = 0; k < sTrksLen; k++) {
+        const sRef = mxf.packages.asSlice()[spi].tracksRefs.asSlice()[k]
+        const sti = match findTrack(mxf, &sRef) { .Some(v) => v, .None => { return .Err(.InvalidData) }, }
+        if (mxf.tracks.asSlice()[sti].trackId == scTrkId) {
+          srcTrkOpt = .Some(sti)
+          break
+        }
+      }
+      if let .None = srcTrkOpt { break }
+      const sti = srcTrkOpt |> Option.unwrapOr(0usize)
+      const ecLen = mxf.essenceDataRefs.len()
+      for (var k: usize = 0; k < ecLen; k++) {
+        const eRef = mxf.essenceDataRefs.asSlice()[k]
+        if let .Some(edi) = findEssenceData(mxf, &eRef) {
+          const ed = &mxf.essenceDatas.asSlice()[edi]
+          if (eqBytes(scUl[..], ed.packageUl[..]) && eqBytes(scUid[..], ed.packageUid[..])) {
+            mxf.tracks.asMutSlice()[sti].bodySid = ed.bodySid
+            mxf.tracks.asMutSlice()[sti].indexSid = ed.indexSid
+            break
+          }
+        }
+      }
+      break
+    }
+
+    if (match srcTrkOpt { .Some(_) => false, .None => true, }
+      || match compOpt { .Some(_) => false, .None => true, }
+      || match srcPkgOpt { .Some(_) => false, .None => true, }) {
+      try addMetadataStream(mxf, file, mti)
+      continue
+    }
+    const sti = srcTrkOpt |> Option.unwrapOr(0usize)
+    const ci = compOpt |> Option.unwrapOr(0usize)
+    const spi = srcPkgOpt |> Option.unwrapOr(0usize)
+    const sSeqRef = mxf.tracks.asSlice()[sti].sequenceRef
+    const sSeqIdx = match findSequence(mxf, &sSeqRef) { .Some(v) => v, .None => { return .Err(.InvalidData) }, }
+    mxf.tracks.asMutSlice()[sti].seqIdx = .Some(sSeqIdx)
+    if (!eqBytes(mxf.sequences.asSlice()[mSeqIdx].dataDefUl[..], mxf.sequences.asSlice()[sSeqIdx].dataDefUl[..])) continue
+
+    var matRate = mxf.tracks.asSlice()[mti].editRate
+    if (matRate.num <= 0 || matRate.den <= 0) {
+      matRate = { 25, 1 }
+      mxf.tracks.asMutSlice()[mti].editRate = matRate
+    }
+    mxf.tracks.asMutSlice()[sti].editRate = matRate
+
+    const newSi = try file.add(Stream.new(CodecParams.new(.None), { matRate.den, matRate.num }))
+    var st = file.stream(newSi)
+    st.id = mxf.tracks.asSlice()[mti].trackId
+    const descRef = mxf.packages.asSlice()[spi].descriptorRef
+    const descOpt = resolveDescriptor(mxf, &descRef, mxf.tracks.asSlice()[sti].trackId)
+    const compDur = mxf.sourceClips.asSlice()[ci].duration
+    const origDur: i64 = match descOpt {
+      .Some(di) => mxf.descriptors.asSlice()[di].duration != NO_TIME && mxf.descriptors.asSlice()[di].duration < compDur ? mxf.descriptors.asSlice()[di].duration : compDur,
+      .None => compDur,
+    }
+    mxf.tracks.asMutSlice()[sti].originalDuration = origDur
+    st.duration = origDur == -1 ? .None : .Some(origDur)
+    st.start = .Some(mxf.sourceClips.asSlice()[ci].startPosition)
+    const ddUl = getCodecUl(DATA_DEF_ULS[..], &mxf.sequences.asSlice()[sSeqIdx].dataDefUl)
+    st.params.kind = kindOf(ddUl.id)
+    _ = try (mxf.streams.push({ .trackIdx = .Some(sti), .currentDts = NO_TIME }) |> Result.mapErr(noMemory))
+
+    const di = match descOpt { .Some(v) => v, .None => { continue }, }
+    var ecUl = mxf.descriptors.asSlice()[di].essenceContainerUl
+    var wrapping: Wrapping = mxf.op == MxfOp.OpAtom ? .Clip : getWrappingKind(&ecUl)
+    mxf.tracks.asMutSlice()[sti].wrapping = wrapping
+    if (eqBytes(ecUl[..], ENCRYPTED_ESSENCE_CONTAINER[..]) && mxf.cryptos.len() != 0) {
+      ecUl = mxf.cryptos.asSlice()[0].sourceContainerUl
+    }
+
+    var cUl = getCodecUl(CODEC_ULS[..], &mxf.descriptors.asSlice()[di].essenceCodecUl)
+    st.params.codec = codecOf(cUl.id)
+    if (st.params.codec == CodecId.None) {
+      cUl = getCodecUl(CODEC_ULS[..], &mxf.descriptors.asSlice()[di].codecUl)
+      st.params.codec = codecOf(cUl.id)
+    }
+
+    const srcUmid = formatUmid(&mxf.packages.asSlice()[spi].packageUl, &mxf.packages.asSlice()[spi].packageUid)
+    try st.metadata.set(mxf.syncAlloc, "file_package_umid", srcUmid[..], 0)
+    if (mxf.packages.asSlice()[spi].name.len() != 0) {
+      try st.metadata.set(mxf.syncAlloc, "file_package_name", mxf.packages.asSlice()[spi].name.asSlice(), 0)
+    }
+    if (mxf.tracks.asSlice()[mti].name.len() != 0) {
+      try st.metadata.set(mxf.syncAlloc, "track_name", mxf.tracks.asSlice()[mti].name.asSlice(), 0)
+    }
+    try parsePhysicalSourcePackage(mxf, sti, st)
+
+    const desc = &mxf.descriptors.asSlice()[di]
+    if (st.params.kind == MediaKind.Video) {
+      const intra = isIntraOnly(&desc.essenceContainerUl, &desc.essenceCodecUl)
+      mxf.tracks.asMutSlice()[sti].intraOnly = intra
+      const contUl = getCodecUl(PICTURE_ESSENCE_CONTAINER_ULS[..], &ecUl)
+      if (st.params.codec == CodecId.None) st.params.codec = codecOf(contUl.id)
+      st.params.width = desc.width
+      st.params.height = desc.height
+      match desc.frameLayout {
+        0 => { st.params.fieldOrder = .Progressive },
+        4 | 1 => {
+          if (desc.frameLayout == 4) st.params.fieldOrder = .Progressive
+          if (desc.videoLineMap[0] > 0 && desc.videoLineMap[1] > 0) {
+            if (((desc.videoLineMap[0] + desc.videoLineMap[1]) & 1) != 0) {
+              if (desc.fieldDominance == 0 || desc.fieldDominance == 1) st.params.fieldOrder = .TopTop
+              else if (desc.fieldDominance == 2) st.params.fieldOrder = .TopBottom
+            } else {
+              if (desc.fieldDominance == 0 || desc.fieldDominance == 1) st.params.fieldOrder = .BottomBottom
+              else if (desc.fieldDominance == 2) st.params.fieldOrder = .BottomTop
+            }
+          }
+          st.params.height *= 2
+        },
+        _ => {},
+      }
+      if (isSt422(&ecUl)) {
+        match ecUl[14] {
+          2 | 3 | 4 | 6 => {
+            st.averageRate = matRate
+            st.realRate = matRate
+          },
+          5 => {
+            st.averageRate = { matRate.num * 2, matRate.den }
+            st.realRate = st.averageRate
+          },
+          _ => {},
+        }
+      }
+      if (st.params.codec == CodecId.Prores) {
+        st.params.tag = match desc.essenceCodecUl[14] {
+          1 => tag("apco"),
+          2 => tag("apcs"),
+          3 => tag("apcn"),
+          4 => tag("apch"),
+          5 => tag("ap4h"),
+          6 => tag("ap4x"),
+          _ => st.params.tag,
+        }
+      }
+      if (st.params.codec == CodecId.Rawvideo) {
+        st.params.pixelFormat = desc.pixFmt
+        if (st.params.pixelFormat == PixelFormat.None) {
+          st.params.pixelFormat = fmtOf(getCodecUl(PIXEL_FORMAT_ULS[..], &desc.essenceCodecUl).id)
+          if (st.params.pixelFormat == PixelFormat.None) {
+            st.params.tag = getCodecUl(CODEC_TAG_ULS[..], &desc.essenceCodecUl).id
+            if (st.params.tag == 0 && desc.horizSubsampling == 2 && desc.vertSubsampling == 1 && desc.componentDepth == 8) {
+              st.params.pixelFormat = .Uyvy422
+            }
+          }
+        }
+      }
+      st.parsing = .Headers
+      if (mxf.tracks.asSlice()[mti].origin != 0) try st.metadata.setNumber(mxf.syncAlloc, "material_track_origin", mxf.tracks.asSlice()[mti].origin, 0)
+      if (mxf.tracks.asSlice()[sti].origin != 0) try st.metadata.setNumber(mxf.syncAlloc, "source_track_origin", mxf.tracks.asSlice()[sti].origin, 0)
+      if (desc.aspectRatio.num != 0 && desc.aspectRatio.den != 0) st.displayAspect = desc.aspectRatio
+      st.params.color.range = getColorRange(desc)
+      st.params.color.primaries = primOf(getCodecUl(COLOR_PRIMARIES_ULS[..], &desc.colorPrimariesUl).id)
+      st.params.color.transfer = trcOf(getCodecUl(COLOR_TRC_ULS[..], &desc.colorTrcUl).id)
+      st.params.color.space = spcOf(getCodecUl(COLOR_SPACE_ULS[..], &desc.colorSpaceUl).id)
+      if (desc.hasMastering) {
+        const mb = desc.mastering.toBytes()
+        try st.params.side.set(mxf.syncAlloc, .MasteringDisplayMetadata, try Buffer.from(mxf.syncAlloc, mb.asBytes()))
+      }
+      if (desc.hasColl) {
+        const cb = desc.coll.toBytes()
+        try st.params.side.set(mxf.syncAlloc, .ContentLightLevel, try Buffer.from(mxf.syncAlloc, cb.asBytes()))
+      }
+    } else if (st.params.kind == MediaKind.Audio) {
+      const contUl = getCodecUl(SOUND_ESSENCE_CONTAINER_ULS[..], &ecUl)
+      if (st.params.codec == CodecId.None || (st.params.codec == CodecId.PcmAlaw && codecOf(contUl.id) != CodecId.None)) {
+        st.params.codec = codecOf(contUl.id)
+      }
+      st.params.layout = ChannelLayout.unspecified(@cast<u32>(desc.channels > 0 ? desc.channels : 0))
+      if (desc.sampleRate.den > 0) {
+        st.params.sampleRate = @cast<u32>(desc.sampleRate.num / desc.sampleRate.den)
+        st.timeUnit = { desc.sampleRate.den, desc.sampleRate.num }
+      } else {
+        st.timeUnit = { 1, 48000 }
+      }
+      if let .Some(dur) = st.duration {
+        st.duration = .Some(rescaleQ(dur, invQ(matRate), st.timeUnit))
+      }
+      if (st.params.codec == CodecId.PcmS16le) {
+        if (desc.bitsPerSample > 16 && desc.bitsPerSample <= 24) st.params.codec = .PcmS24le
+        else if (desc.bitsPerSample == 32) st.params.codec = .PcmS32le
+      } else if (st.params.codec == CodecId.PcmS16be) {
+        if (desc.bitsPerSample > 16 && desc.bitsPerSample <= 24) st.params.codec = .PcmS24be
+        else if (desc.bitsPerSample == 32) st.params.codec = .PcmS32be
+      } else if (st.params.codec == CodecId.Mp2 || st.params.codec == CodecId.Aac) {
+        st.parsing = .Full
+      }
+      st.params.bitsPerCodedSample = bitsPerSample(st.params.codec)
+      if (desc.channels <= 0 || desc.channels >= 512) return .Err(.InvalidData)
+      try parseMcaLabels(mxf, di, st)
+    } else if (st.params.kind == MediaKind.Data) {
+      const contUl = getCodecUl(DATA_ESSENCE_CONTAINER_ULS[..], &ecUl)
+      if (st.params.codec == CodecId.None) st.params.codec = codecOf(contUl.id)
+      if (st.params.codec == CodecId.Ttml) st.params.kind = .Subtitle
+      if (contUl.desc.len != 0) try st.metadata.set(mxf.syncAlloc, "data_type", contUl.desc, 0)
+      if (mxf.opts.eia608Extract && st.params.codec == CodecId.Smpte436mAnc) {
+        st.params.kind = .Subtitle
+        st.params.codec = .Eia608
+      }
+    }
+
+    if (desc.hasExtradata) {
+      st.params.extradata = .Some(try Buffer.from(mxf.syncAlloc, desc.extradata.asSlice()))
+    } else {
+      var gotFfv1 = false
+      const srefs = desc.subDescRefs.asSlice()
+      for (var k: usize = 0; k < srefs.len; k++) {
+        if let .Some(fi) = findFfv1Sub(mxf, &srefs[k]) {
+          st.params.extradata = .Some(try Buffer.from(mxf.syncAlloc, mxf.ffv1Subs.asSlice()[fi].extradata.asSlice()))
+          gotFfv1 = true
+          break
+        }
+      }
+      if (!gotFfv1 && st.params.codec == CodecId.H264 && mxf.tracks.asSlice()[sti].intraOnly) {
+        const cw = getCodecUl(INTRA_ONLY_CODED_WIDTH[..], &desc.essenceCodecUl).id
+        if (cw != 0) st.params.width = cw
+        const hdrs = avcIntraHeaders(st.params.width, st.params.fieldOrder == FieldOrder.Progressive)
+        if (hdrs.len != 0) st.params.extradata = .Some(try Buffer.from(mxf.syncAlloc, hdrs))
+      }
+    }
+    if (st.params.kind != MediaKind.Data && wrapping != Wrapping.Frame) st.parsing = .Timestamps
+  }
+
+  // Propagate known wrapping to UnknownWrapped tracks sharing BodySID.
+  const nst = mxf.streams.len()
+  for (var i: usize = 0; i < nst; i++) {
+    const t1Opt = mxf.streams.asSlice()[i].trackIdx
+    if let .Some(t1) = t1Opt {
+      const b1 = mxf.tracks.asSlice()[t1].bodySid
+      if (b1 == 0) continue
+      for (var j: usize = i + 1; j < nst; j++) {
+        if let .Some(t2) = mxf.streams.asSlice()[j].trackIdx {
+          if (mxf.tracks.asSlice()[t2].bodySid == b1 && mxf.tracks.asSlice()[t1].wrapping != mxf.tracks.asSlice()[t2].wrapping) {
+            const w1 = mxf.tracks.asSlice()[t1].wrapping
+            const w2 = mxf.tracks.asSlice()[t2].wrapping
+            if (w1 == Wrapping.Unknown) mxf.tracks.asMutSlice()[t1].wrapping = w2
+            else if (w2 == Wrapping.Unknown) mxf.tracks.asMutSlice()[t2].wrapping = w1
+          }
+        }
+      }
+    }
+  }
+  return .Ok()
+}
+
+fn handleMissingIndexSegment(mxf: &mut MxfDemuxer, file: &Container, sIdx: usize) -> Result<void, Error> {
+  const ti = match mxf.streams.asSlice()[sIdx].trackIdx { .Some(v) => v, .None => { return .Ok() }, }
+  if (mxf.tracks.asSlice()[ti].wrapping != Wrapping.Clip) return .Ok()
+  const bodySid = mxf.tracks.asSlice()[ti].bodySid
+  const segs = mxf.indexSegs.asSlice()
+  for (var i: usize = 0; i < segs.len; i++) {
+    if (segs[i].bodySid == bodySid) return .Ok()
+  }
+  var pOpt: Option<usize> = .None
+  var count: usize = 0
+  const parts = mxf.partitions.asSlice()
+  for (var i: usize = 0; i < parts.len; i++) {
+    if (parts[i].bodySid == bodySid) {
+      pOpt = .Some(i)
+      count++
+    }
+  }
+  if (count != 1) return .Ok()
+  const pi = pOpt |> Option.unwrapOr(0usize)
+  const st = &file.streams.asSlice()[sIdx]
+  const dur = st.duration |> Option.unwrapOr(0i64)
+  var eubc: u32 = 0
+  if (st.params.kind == MediaKind.Audio && isPcmCodec(st.params.codec)) {
+    eubc = (bitsPerSample(st.params.codec) * st.params.layout.channels) >> 3
+  } else if (dur > 0 && parts[pi].firstEssenceKlv.length > 0 && parts[pi].firstEssenceKlv.length % @cast<u64>(dur) == 0) {
+    eubc = @cast<u32>(parts[pi].firstEssenceKlv.length / @cast<u64>(dur))
+  }
+  if (eubc == 0) return .Ok()
+  if (mxf.tracks.asSlice()[ti].indexSid == 0) mxf.tracks.asMutSlice()[ti].indexSid = bodySid
+  const seg: IndexSeg = {
+    .uid = {}, .score = 0, .editUnitByteCount = eubc, .indexSid = mxf.tracks.asSlice()[ti].indexSid,
+    .bodySid = bodySid, .indexEditRate = invQ(st.timeUnit), .indexStartPosition = 0,
+    .indexDuration = @cast<u64>(dur > 0 ? dur : 0),
+    .temporalOffsets = Vec<i8>.new(mxf.alloc), .flagEntries = Vec<u8>.new(mxf.alloc),
+    .streamOffsets = Vec<u64>.new(mxf.alloc), .offset = 0,
+  }
+  _ = try (mxf.indexSegs.push(seg) |> Result.mapErr(noMemory))
+  return .Ok()
+}
+
+fn getSortedTableSegments(mxf: &MxfDemuxer) -> Result<Vec<usize>, Error> {
+  const segs = mxf.indexSegs.asSlice()
+  var unsorted = Vec<usize>.new(mxf.alloc)
+  for (var i: usize = 0; i < segs.len; i++) {
+    if (segs[i].editUnitByteCount != 0 || segs[i].temporalOffsets.len() != 0) {
+      _ = try (unsorted.push(i) |> Result.mapErr(noMemory))
+    }
+  }
+  var sorted = Vec<usize>.new(mxf.alloc)
+  if (unsorted.len() == 0) return .Ok(sorted)
+  var lastBody: i32 = -1
+  var lastIdx: i32 = -1
+  var lastStart: u64 = 0
+  const ul = unsorted.asSlice()
+  for (var i: usize = 0; i < ul.len; i++) {
+    var best: Option<usize> = .None
+    var bestBody: i32 = -1
+    var bestIdx: i32 = -1
+    var bestStart: u64 = 0
+    var bestDur: u64 = 0
+    for (var j: usize = 0; j < ul.len; j++) {
+      const s = &segs[ul[j]]
+      const afterLast = i == 0 || s.bodySid > lastBody
+        || (s.bodySid == lastBody && s.indexSid > lastIdx)
+      || (s.bodySid == lastBody && s.indexSid == lastIdx && s.indexStartPosition > lastStart)
+      if (!afterLast) continue
+      const better = match best {
+        .None => true,
+        .Some(_) => s.bodySid < bestBody
+          || (s.bodySid == bestBody && s.indexSid < bestIdx)
+        || (s.bodySid == bestBody && s.indexSid == bestIdx && s.indexStartPosition < bestStart)
+        || (s.bodySid == bestBody && s.indexSid == bestIdx && s.indexStartPosition == bestStart && s.indexDuration > bestDur),
+      }
+      if (better) {
+        best = .Some(ul[j])
+        bestBody = s.bodySid
+        bestIdx = s.indexSid
+        bestStart = s.indexStartPosition
+        bestDur = s.indexDuration
+      }
+    }
+    if let .Some(b) = best {
+      _ = try (sorted.push(b) |> Result.mapErr(noMemory))
+      lastBody = bestBody
+      lastIdx = bestIdx
+      lastStart = bestStart
+    } else {
+      break
+    }
+  }
+  return .Ok(sorted)
+}
+
+fn computePtsesFakeIndex(mxf: &MxfDemuxer, t: &mut IndexTable) -> Result<void, Error> {
+  const segs = mxf.indexSegs.asSlice()
+  const si = t.segIndices.asSlice()
+  var total: i64 = 0
+  for (var i: usize = 0; i < si.len; i++) {
+    const s = &segs[si[i]]
+    if (s.temporalOffsets.len() == 0) {
+      t.nbPtses = 0
+      return .Ok()
+    }
+    if (s.indexDuration > @cast<u64>(0x7FFFFFFF - total)) {
+      t.nbPtses = 0
+      return .Ok()
+    }
+    const n = s.temporalOffsets.len()
+    const d = @cast<usize>(s.indexDuration)
+    if (n != d && n != d + 1 && n != d * 2 + 1) {
+      t.nbPtses = 0
+      return .Ok()
+    }
+    total += @cast<i64>(s.indexDuration)
+  }
+  if (total <= 0) return .Ok()
+  t.nbPtses = total
+  const cnt = @cast<usize>(total)
+  t.ptses = try (Vec<i64>.zeroed(mxf.alloc, cnt) |> Result.mapErr(noMemory))
+  t.offsets = try (Vec<i8>.zeroed(mxf.alloc, cnt) |> Result.mapErr(noMemory))
+  t.fakeIndex = Vec<FakeIndexEntry>.new(mxf.alloc)
+  var flags = try (Vec<bool>.zeroed(mxf.alloc, cnt) |> Result.mapErr(noMemory))
+  for (var x: usize = 0; x < cnt; x++) {
+    t.ptses.asMutSlice()[x] = NO_TIME
+    _ = try (t.fakeIndex.push({ .timestamp = @cast<i64>(x), .isKey = false }) |> Result.mapErr(noMemory))
+  }
+  var maxOff: i32 = -128
+  var x: isize = 0
+  for (var i: usize = 0; i < si.len; i++) {
+    const s = &segs[si[i]]
+    var delta: usize = 1
+    var n = s.temporalOffsets.len()
+    const d = @cast<usize>(s.indexDuration)
+    if (n == 2 * d + 1) delta = 2
+    if (n == delta * d + 1) n--
+    var j: usize = 0
+    while (j < n) {
+      if (x >= @cast<isize>(cnt)) break
+      const off = @cast<i32>(s.temporalOffsets.asSlice()[j]) / @cast<i32>(delta)
+      const idx = x + @cast<isize>(off)
+      flags.asMutSlice()[@cast<usize>(x)] = (s.flagEntries.asSlice()[j] & 0x30) == 0
+      if (idx >= 0 && idx < @cast<isize>(cnt)) {
+        t.offsets.asMutSlice()[@cast<usize>(x)] = @cast<i8>(off)
+        t.ptses.asMutSlice()[@cast<usize>(idx)] = @cast<i64>(x)
+        if (off > maxOff) maxOff = off
+      }
+      j += delta
+      x++
+    }
+  }
+  for (var k: usize = 0; k < cnt; k++) {
+    const pt = t.ptses.asSlice()[k]
+    if (pt != NO_TIME) t.fakeIndex.asMutSlice()[@cast<usize>(pt)].isKey = flags.asSlice()[k]
+  }
+  t.firstDts = -@cast<i64>(maxOff)
+  return .Ok()
+}
+
+fn computeIndexTables(mxf: &mut MxfDemuxer) -> Result<void, Error> {
+  const sorted = try getSortedTableSegments(mxf)
+  if (sorted.len() == 0) return .Ok()
+  const sl = sorted.asSlice()
+  for (var i: usize = 1; i < sl.len; i++) {
+    const prev = &mxf.indexSegs.asSlice()[sl[i - 1]]
+    const cur = &mxf.indexSegs.asSlice()[sl[i]]
+    if (prev.indexSid == cur.indexSid && prev.bodySid != cur.bodySid) return .Err(.InvalidData)
+  }
+  var i: usize = 0
+  while (i < sl.len) {
+    const sid = mxf.indexSegs.asSlice()[sl[i]].indexSid
+    const bsid = mxf.indexSegs.asSlice()[sl[i]].bodySid
+    var tbl: IndexTable = {
+      .indexSid = sid, .bodySid = bsid, .nbPtses = 0, .firstDts = 0,
+      .ptses = Vec<i64>.new(mxf.alloc), .segIndices = Vec<usize>.new(mxf.alloc),
+      .fakeIndex = Vec<FakeIndexEntry>.new(mxf.alloc), .offsets = Vec<i8>.new(mxf.alloc),
+    }
+    while (i < sl.len && mxf.indexSegs.asSlice()[sl[i]].indexSid == sid) {
+      _ = try (tbl.segIndices.push(sl[i]) |> Result.mapErr(noMemory))
+      i++
+    }
+    try computePtsesFakeIndex(mxf, &mut tbl)
+    var mxfTrkOpt: Option<usize> = .None
+    for (var k: usize = 0; k < mxf.streams.len(); k++) {
+      if let .Some(ti) = mxf.streams.asSlice()[k].trackIdx {
+        if (mxf.tracks.asSlice()[ti].indexSid == sid) {
+          mxfTrkOpt = .Some(ti)
+          break
+        }
+      }
+    }
+    var offTemp: i64 = 0
+    const segList = tbl.segIndices.asSlice()
+    for (var k: usize = 0; k < segList.len; k++) {
+      const sIdx = segList[k]
+      if (mxf.indexSegs.asSlice()[sIdx].indexEditRate.num == 0 || mxf.indexSegs.asSlice()[sIdx].indexEditRate.den == 0) {
+        if let .Some(ti) = mxfTrkOpt {
+          mxf.indexSegs.asMutSlice()[sIdx].indexEditRate = mxf.tracks.asSlice()[ti].editRate
+        }
+      }
+      mxf.indexSegs.asMutSlice()[sIdx].offset = offTemp
+      const eubc = @cast<u64>(mxf.indexSegs.asSlice()[sIdx].editUnitByteCount)
+      const idur = mxf.indexSegs.asSlice()[sIdx].indexDuration
+      if (eubc != 0 && (idur > @cast<u64>(I64_MAX) / eubc || @cast<i64>(eubc * idur) > I64_MAX - offTemp)) {
+        return .Err(.InvalidData)
+      }
+      offTemp += @cast<i64>(eubc * idur)
+      if (idur == 0) {
+        if let .Some(ti) = mxfTrkOpt {
+          mxf.indexSegs.asMutSlice()[sIdx].indexDuration = @cast<u64>(mxf.tracks.asSlice()[ti].originalDuration)
+        }
+        break
+      }
+    }
+    _ = try (mxf.indexTables.push(tbl) |> Result.mapErr(noMemory))
+  }
+  return .Ok()
+}
+
+fn findIndexTable(mxf: &MxfDemuxer, indexSid: i32) -> Option<usize> {
+  const list = mxf.indexTables.asSlice()
+  for (var i: usize = 0; i < list.len; i++) if (list[i].indexSid == indexSid) return .Some(i)
+  return .None
+}
+
+fn getWrappingByBodySid(mxf: &MxfDemuxer, bodySid: i32) -> Wrapping {
+  for (var i: usize = 0; i < mxf.streams.len(); i++) {
+    if let .Some(ti) = mxf.streams.asSlice()[i].trackIdx {
+      const t = &mxf.tracks.asSlice()[ti]
+      if (t.bodySid == bodySid && t.wrapping != Wrapping.Unknown) return t.wrapping
+    }
+  }
+  return .Unknown
+}
+
+fn computeEssenceContainers(mxf: &mut MxfDemuxer) {
+  const n = mxf.partitions.len()
+  for (var x: usize = 0; x < n; x++) {
+    const bsid = mxf.partitions.asSlice()[x].bodySid
+    if (bsid == 0) continue
+    const wrap: Wrapping = mxf.op == MxfOp.OpAtom ? .Clip : getWrappingByBodySid(mxf, bsid)
+    if (wrap == Wrapping.Clip) {
+      const p = &mut mxf.partitions.asMutSlice()[x]
+      p.essenceOffset = p.firstEssenceKlv.nextKlv - @cast<i64>(p.firstEssenceKlv.length)
+      p.essenceLength = @cast<i64>(p.firstEssenceKlv.length)
+    } else {
+      const nextOfs = x + 1 < n ? mxf.partitions.asSlice()[x + 1].packOfs : 0i64
+      const p = &mut mxf.partitions.asMutSlice()[x]
+      p.essenceOffset = p.firstEssenceKlv.offset
+      if (x + 1 < n) {
+        const len = nextOfs - mxf.runIn - p.essenceOffset
+        p.essenceLength = len < 0 ? 0 : len
+      }
+    }
+  }
+}
+
+fn computeEditUnitsPerPacket(mxf: &mut MxfDemuxer, file: &Container, sIdx: usize) {
+  const ti = match mxf.streams.asSlice()[sIdx].trackIdx { .Some(v) => v, .None => { return }, }
+  mxf.tracks.asMutSlice()[ti].editUnitsPerPacket = 1
+  if (mxf.tracks.asSlice()[ti].wrapping != Wrapping.Clip) return
+  const itIdx = match findIndexTable(mxf, mxf.tracks.asSlice()[ti].indexSid) { .Some(v) => v, .None => { return }, }
+  const st = &file.streams.asSlice()[sIdx]
+  const tbl = &mxf.indexTables.asSlice()[itIdx]
+  if (st.params.kind != MediaKind.Audio || !isPcmCodec(st.params.codec) || tbl.segIndices.len() != 1) return
+  const seg = &mxf.indexSegs.asSlice()[tbl.segIndices.asSlice()[0]]
+  if (seg.editUnitByteCount >= 32) return
+  const er = mxf.tracks.asSlice()[ti].editRate
+  if (er.den <= 0) return
+  const v = @cast<i64>(er.num / er.den / 25)
+  mxf.tracks.asMutSlice()[ti].editUnitsPerPacket = v > 1 ? v : 1
+}
+
+fn absoluteBodySidOffset(mxf: &MxfDemuxer, bodySid: i32, offset: i64) -> Option<BodyOffset> {
+  if (offset < 0) return .None
+  const parts = mxf.partitions.asSlice()
+  var a: isize = -1
+  var b: isize = @cast<isize>(parts.len)
+  while (b - a > 1) {
+    const m0 = (a + b) >> 1
+    var m = m0
+    while (m < b && parts[@cast<usize>(m)].bodySid != bodySid) m++
+    if (m < b && parts[@cast<usize>(m)].bodyOffset <= offset) a = m
+    else b = m0
+  }
+  if (a < 0) return .None
+  const p = &parts[@cast<usize>(a)]
+  if (p.essenceLength == 0 || p.essenceLength > offset - p.bodyOffset) {
+    return .Some({ .offset = p.essenceOffset + (offset - p.bodyOffset), .partIdx = @cast<usize>(a) })
+  }
+  return .None
+}
+
+fn essenceContainerEnd(mxf: &MxfDemuxer, bodySid: i32) -> i64 {
+  const parts = mxf.partitions.asSlice()
+  var x = parts.len
+  while (x > 0) {
+    x--
+    if (parts[x].bodySid != bodySid) continue
+    if (parts[x].essenceLength == 0) return 0
+    return parts[x].essenceOffset + parts[x].essenceLength
+  }
+  return 0
+}
+
+fn editUnitAbsoluteOffset(mxf: &MxfDemuxer, itIdx: usize, editUnitIn: i64, editRate: Rational) -> Result<EditUnitPos, Error> {
+  const tbl = &mxf.indexTables.asSlice()[itIdx]
+  const segList = tbl.segIndices.asSlice()
+  if (segList.len == 0) return .Err(.InvalidData)
+  const segs = mxf.indexSegs.asSlice()
+  const first = &segs[segList[0]]
+  const last = &segs[segList[segList.len - 1]]
+  var eu = rescaleQ(editUnitIn, first.indexEditRate, editRate)
+  const idxEnd = satAdd64(@cast<i64>(last.indexStartPosition), @cast<i64>(last.indexDuration))
+  const firstStart = @cast<i64>(first.indexStartPosition)
+  if (eu > idxEnd) eu = idxEnd
+  if (eu < firstStart) eu = firstStart
+  if (eu < 0) return .Err(.PatchWelcome)
+  const idxDur = satSub64(idxEnd, firstStart)
+  var i: isize = 0
+  if (idxDur > 0 && eu <= I64_MAX / @cast<i64>(segList.len)) {
+    var guess = (@cast<i64>(segList.len) * eu) / idxDur
+    if (guess < 0) guess = 0
+    if (guess >= @cast<i64>(segList.len)) guess = @cast<i64>(segList.len - 1)
+    i = @cast<isize>(guess)
+  }
+  var dir: isize = 0
+  while (i >= 0 && i < @cast<isize>(segList.len)) {
+    const s = &segs[segList[@cast<usize>(i)]]
+    const sStart = @cast<i64>(s.indexStartPosition)
+    const sEnd = satAdd64(sStart, @cast<i64>(s.indexDuration))
+    if (sStart <= eu && eu < sEnd) {
+      var idx = eu - sStart
+      var offTemp = s.offset
+      if (s.editUnitByteCount != 0) {
+        const eubc = @cast<i64>(s.editUnitByteCount)
+        if (idx > I64_MAX / eubc || eubc * idx > I64_MAX - offTemp) return .Err(.InvalidData)
+        offTemp += eubc * idx
+      } else {
+        if (s.streamOffsets.len() == @cast<usize>(2 * s.indexDuration + 1)) idx *= 2
+        if (idx < 0 || @cast<usize>(idx) >= s.streamOffsets.len()) return .Err(.InvalidData)
+        offTemp = @cast<i64>(s.streamOffsets.asSlice()[@cast<usize>(idx)])
+      }
+      const euOut = rescaleQ(eu, editRate, s.indexEditRate)
+      if let .Some(bo) = absoluteBodySidOffset(mxf, tbl.bodySid, offTemp) { return .Ok({ .eu = euOut, .offset = bo.offset, .partIdx = bo.partIdx }) }
+      return .Err(.InvalidData)
+    } else if (dir == 0) {
+      dir = eu < sStart ? -1 : 1
+    }
+    i += dir
+  }
+  return .Err(.InvalidData)
+}
+
+fn findBodySidByAbsOffset(mxf: &MxfDemuxer, offset: i64) -> i32 {
+  const parts = mxf.partitions.asSlice()
+  var a: isize = -1
+  var b: isize = @cast<isize>(parts.len)
+  while (b - a > 1) {
+    const m = (a + b) >> 1
+    if (parts[@cast<usize>(m)].packOfs <= offset) a = m
+    else b = m
+  }
+  return a < 0 ? 0 : parts[@cast<usize>(a)].bodySid
+}
+
+fn getStreamIndex(mxf: &MxfDemuxer, klv: &KlvPacket, bodySid: i32) -> Option<usize> {
+  const list = mxf.streams.asSlice()
+  for (var i: usize = 0; i < list.len; i++) {
+    if let .Some(ti) = list[i].trackIdx {
+      const t = &mxf.tracks.asSlice()[ti]
+      if ((bodySid == 0 || t.bodySid == 0 || t.bodySid == bodySid) && eqBytes(klv.key[12..16], t.trackNumber[..])) {
+        return .Some(i)
+      }
+    }
+  }
+  if (list.len == 1) {
+    if let .Some(_) = list[0].trackIdx { return .Some(0) }
+  }
+  return .None
+}
+
+fn getNextTrackEditUnit(mxf: &MxfDemuxer, ti: usize, currentOffset: i64) -> Option<i64> {
+  const t = &mxf.tracks.asSlice()[ti]
+  const itIdx = try findIndexTable(mxf, t.indexSid)
+  if (t.originalDuration <= 0) return .None
+  var a: i64 = -1
+  var b: i64 = t.originalDuration
+  while (b - 1 > a) {
+    const m = @cast<i64>((@cast<u64>(a) + @cast<u64>(b)) >> 1)
+    if let .Ok(ep) = editUnitAbsoluteOffset(mxf, itIdx, m, t.editRate) {
+      if (ep.offset < currentOffset) a = m
+      else b = m
+    } else {
+      return .None
+    }
+  }
+  return .Some(b)
+}
+
+fn computeSampleCount(st: &Stream, t: &MxfTrack, editUnit: i64) -> i64 {
+  if (st.params.kind != MediaKind.Audio) return editUnit
+  const sr = invQ(st.timeUnit)
+  return rescaleQ(editUnit, sr, t.editRate)
+}
+
+fn setCurrentEditUnit(mxf: &mut MxfDemuxer, st: &Stream, sIdx: usize, currentOffset: i64, resync: bool) -> i64 {
+  const ti = match mxf.streams.asSlice()[sIdx].trackIdx { .Some(v) => v, .None => { return -1 }, }
+  const t = &mxf.tracks.asSlice()[ti]
+  const eu = rescaleQ(t.sampleCount, st.timeUnit, invQ(t.editRate))
+  const itIdx = match findIndexTable(mxf, t.indexSid) { .Some(v) => v, .None => { return -1 }, }
+  if (t.wrapping == Wrapping.Unknown || eu > I64_MAX - t.editUnitsPerPacket) return -1
+  var nextOfs: i64 = -1
+  if let .Ok(ep) = editUnitAbsoluteOffset(mxf, itIdx, eu + t.editUnitsPerPacket, t.editRate) {
+    nextOfs = ep.offset
+  } else {
+    nextOfs = essenceContainerEnd(mxf, mxf.indexTables.asSlice()[itIdx].bodySid)
+    if (nextOfs <= 0) return -1
+  }
+  if (nextOfs > currentOffset) return nextOfs
+  if (!resync) return -1
+  const newEu = match getNextTrackEditUnit(mxf, ti, currentOffset + 1) { .Some(v) => v, .None => { return -1 }, }
+  if (newEu <= 0) return -1
+  const scNew = computeSampleCount(st, &mxf.tracks.asSlice()[ti], newEu - 1)
+  mxf.tracks.asMutSlice()[ti].sampleCount = scNew
+  return setCurrentEditUnit(mxf, st, sIdx, currentOffset, false)
+}
+
+fn readD10Aes3Packet(mxf: &MxfDemuxer, st: &Stream, io: &mut Reader, length: usize) -> Result<Packet, Error> {
+  if (length > 61444 || length < 4) return .Err(.InvalidData)
+  var pkt = try Packet.new(mxf.syncAlloc, length)
+  var dst = match pkt.data.bytesMut() { .Some(v) => v, .None => { return .Err(.OutOfMemory) }, }
+  if (io.read(dst) != length) return .Err(.EndOfFile)
+  const ch = @cast<usize>(st.params.layout.channels)
+  if (ch == 0 || ch > 8) return .Err(.InvalidData)
+  const is24 = st.params.bitsPerCodedSample == 24
+  var inOff: usize = 4
+  var outOff: usize = 0
+  while (length - inOff >= ch * 4) {
+    for (var i: usize = 0; i < ch; i++) {
+      const s = @cast<u32>(dst[inOff]) | (@cast<u32>(dst[inOff + 1]) << 8) | (@cast<u32>(dst[inOff + 2]) << 16) | (@cast<u32>(dst[inOff + 3]) << 24)
+      inOff += 4
+      if (is24) {
+        const v = (s >> 4) & 0xFFFFFF
+        dst[outOff] = @cast<u8>(v)
+        dst[outOff + 1] = @cast<u8>(v >> 8)
+        dst[outOff + 2] = @cast<u8>(v >> 16)
+        outOff += 3
+      } else {
+        const v = (s >> 12) & 0xFFFF
+        dst[outOff] = @cast<u8>(v)
+        dst[outOff + 1] = @cast<u8>(v >> 8)
+        outOff += 2
+      }
+    }
+    inOff += 32 - ch * 4
+  }
+  pkt.data.shorten(outOff)
+  return .Ok(pkt)
+}
+
+fn readEia608Packet(mxf: &MxfDemuxer, io: &mut Reader, lengthIn: i64) -> Result<Packet, Error> {
+  var length = lengthIn
+  if (length < 2) return .Err(.InvalidData)
+  const count = io.be16()
+  for (var i: u32 = 0; i < count; i++) {
+    if (length < 6) return .Err(.InvalidData)
+    const lineNum = io.be16()
+    _ = io.byte()
+    const sampleCoding = io.byte()
+    const sampleCount = io.be16()
+    length -= 6 + 8 + @cast<i64>(sampleCount)
+    if (lineNum != 9 && lineNum != 11) continue
+    if (sampleCoding == 7 || sampleCoding == 8 || sampleCoding == 9) continue
+    if (length < 0) return .Err(.InvalidData)
+    _ = io.be32()
+    _ = io.be32()
+    const did = io.byte()
+    const sdid = io.byte()
+    const dataLen = @cast<i64>(io.byte())
+    if (did != 0x61 || sdid != 1) continue
+    if (io.be16() != 0x9669) return .Err(.InvalidData)
+    const cdpLen = @cast<i64>(io.byte())
+    io.skip(4)
+    if (io.byte() != 0x72) return .Err(.InvalidData)
+    const ccCount = @cast<i64>(io.byte() & 0x1F)
+    const payLen = @cast<usize>(ccCount * 3)
+    var pkt = try Packet.new(mxf.syncAlloc, payLen)
+    if (payLen != 0) {
+      if let .Some(b) = pkt.data.bytesMut() {
+        if (io.read(b) != payLen) return .Err(.EndOfFile)
+      }
+    }
+    if (cdpLen - 9 - 4 < ccCount * 3) return .Err(.InvalidData)
+    const skipMore = dataLen - 9 - 4 - ccCount * 3
+    if (skipMore > 0) io.skip(@cast<u64>(skipMore))
+    if (io.byte() != 0x74) return .Err(.InvalidData)
+    io.skip(3)
+    return .Ok(pkt)
+  }
+  return Packet.new(mxf.syncAlloc, 0)
+}
+
+fn seekToPreviousPartition(mxf: &mut MxfDemuxer, file: &mut Container, io: &mut Reader) -> Result<bool, Error> {
+  const pi = match mxf.currentPartition { .Some(v) => v, .None => { return .Ok(false) }, }
+  const prev = mxf.partitions.asSlice()[pi].previousPartition
+  if (mxf.runIn + @cast<i64>(prev) <= mxf.lastForwardTell) return .Ok(false)
+  const curOfs = mxf.partitions.asSlice()[pi].packOfs
+  io.seek(@cast<u64>(mxf.runIn) + prev)
+  mxf.currentPartition = .None
+  const klv = try klvReadPacket(mxf, io)
+  if (!isPartitionPackKey(&klv.key) || klv.offset >= curOfs) return .Err(.InvalidData)
+  try parseKlv(mxf, file, io, &klv, .PartitionPack)
+  return .Ok(true)
+}
+
+fn parseHandleEssence(mxf: &mut MxfDemuxer, file: &mut Container, io: &mut Reader) -> Result<bool, Error> {
+  if (mxf.parsingBackward) return seekToPreviousPartition(mxf, file, io)
+  if (mxf.footerPartition == 0) return .Ok(false)
+  mxf.lastForwardTell = @cast<i64>(io.position())
+  if (!io.isSeekable()) return .Err(.InvalidData)
+  io.seek(@cast<u64>(mxf.runIn) + mxf.footerPartition)
+  mxf.currentPartition = .None
+  mxf.parsingBackward = true
+  return .Ok(true)
+}
+
+fn indexSearchTimestamp(entries: &[FakeIndexEntry], wanted: i64, mode: SeekMode) -> Option<usize> {
+  if (entries.len == 0) return .None
+  var a: isize = -1
+  var b: isize = @cast<isize>(entries.len)
+  while (b - a > 1) {
+    const m = (a + b) >> 1
+    if (entries[@cast<usize>(m)].timestamp >= wanted) b = m
+    else a = m
+  }
+  var m = mode.isBackward ? a : b
+  if (mode.isBackward && b < @cast<isize>(entries.len) && entries[@cast<usize>(b)].timestamp == wanted) m = b
+  if (!mode.anyFrame) {
+    while (m >= 0 && m < @cast<isize>(entries.len) && !entries[@cast<usize>(m)].isKey) {
+      m += mode.isBackward ? -1 : 1
+    }
+  }
+  if (m < 0 || m >= @cast<isize>(entries.len)) return .None
+  return .Some(@cast<usize>(m))
+}
+
+fn probe(p: &Probing) -> u32 {
+  if (p.head.len < HEADER_PARTITION_PACK_KEY[..].len) return 0
+  const lim = p.head.len < @cast<usize>(RUN_IN_MAX) + 1 + HEADER_PARTITION_PACK_KEY[..].len ? p.head.len : @cast<usize>(RUN_IN_MAX) + 1 + HEADER_PARTITION_PACK_KEY[..].len
+  const end = lim - HEADER_PARTITION_PACK_KEY[..].len
+  var i: usize = 0
+  while (i < end) {
+    if (((p.head[i + 13] - 1) & 0xF2) == 0) {
+      if (eqBytes(p.head[i..i + 14], HEADER_PARTITION_PACK_KEY[..])) return i == 0 ? 100 : 99
+      i++
+    } else {
+      i += 10
+    }
+  }
+  return 0
+}
+
+owned struct Mxf { d: MxfDemuxer }
+
+fn readRawPacket(a: SyncAllocRef, io: &mut Reader, len: usize) -> Result<Packet, Error> {
+  var p = try Packet.new(a, len)
+  if (len != 0) {
+    if let .Some(b) = p.data.bytesMut() {
+      const got = io.read(b)
+      if (got == 0) return .Err(.EndOfFile)
+      if (got < b.len) p.data.shorten(got)
+    }
+  }
+  return .Ok(p)
+}
+
+fn open(env: &Env, io: &mut Reader, o: &mut FileOpening) -> Result<AnyDemuxer, Error> {
+  var opts: MxfOptions = { .eia608Extract = false }
+  try setOptions(env.alloc, &mut opts, MXF_OPTIONS[..], o.options)
+  if (!readSync(io, HEADER_PARTITION_PACK_KEY[..])) return .Err(.InvalidData)
+  const cur = io.position()
+  if (cur < 14) return .Err(.InvalidData)
+  io.seek(cur - 14)
+  const runIn = @cast<i64>(io.position())
+  if (runIn < 0 || runIn > RUN_IN_MAX) return .Err(.InvalidData)
+
+  const a = env.alloc.asAllocRef()
+  var mxf: MxfDemuxer = {
+    .alloc = a, .syncAlloc = env.alloc, .opts = opts,
+    .partitions = Vec<Partition>.new(a), .op = .Unknown,
+    .packagesRefs = Vec<Uid>.new(a), .essenceDataRefs = Vec<Uid>.new(a),
+    .packages = Vec<Package>.new(a), .sourceClips = Vec<SourceClip>.new(a),
+    .timecodes = Vec<TimecodeComp>.new(a), .pulldowns = Vec<PulldownComp>.new(a),
+    .sequences = Vec<Sequence>.new(a), .descriptors = Vec<Descriptor>.new(a),
+    .tracks = Vec<MxfTrack>.new(a), .cryptos = Vec<CryptoCtx>.new(a),
+    .indexSegs = Vec<IndexSeg>.new(a), .essenceDatas = Vec<EssenceData>.new(a),
+    .essenceGroups = Vec<EssenceGroup>.new(a), .taggedValues = Vec<TaggedValue>.new(a),
+    .mcaSubs = Vec<McaSubDesc>.new(a), .ffv1Subs = Vec<Ffv1SubDesc>.new(a),
+    .localTags = Vec<LocalTag>.new(a), .footerPartition = 0, .currentKlv = emptyKlv(),
+    .runIn = runIn, .currentPartition = .None, .parsingBackward = false,
+    .lastForwardTell = I64_MAX, .lastForwardPartition = 0,
+    .indexTables = Vec<IndexTable>.new(a), .streams = Vec<StreamState>.new(a),
+    .bitRate = o.file.bitRate,
+  }
+  readRandomIndexPack(&mut mxf, io)
+
+  var essenceOffset: i64 = 0
+  var iterLimit: u32 = 0
+  while (!io.isEnd() && iterLimit < 200000) {
+    iterLimit++
+    const klvRes = klvReadPacket(&mxf, io)
+    var stop = false
+    var isRip = false
+    if let .Ok(klv) = klvRes {
+      if (eqBytes(klv.key[..], RANDOM_INDEX_PACK_KEY[..])) isRip = true
+      if (!isRip) {
+        if (eqBytes(klv.key[..], ENCRYPTED_TRIPLET_KEY[..])
+          || eqBytes(klv.key[0..12], ESSENCE_ELEMENT_KEY[..])
+          || eqBytes(klv.key[0..12], CANOPUS_ESSENCE_ELEMENT_KEY[..])
+          || eqBytes(klv.key[0..12], AVID_ESSENCE_ELEMENT_KEY[..])
+          || eqBytes(klv.key[0..13], SYSTEM_ITEM_KEY_CP[..])
+          || eqBytes(klv.key[0..13], SYSTEM_ITEM_KEY_GC[..])) {
+          const pi = match mxf.currentPartition { .Some(v) => v, .None => { return .Err(.InvalidData) }, }
+          if (mxf.partitions.asSlice()[pi].firstEssenceKlv.offset == 0) {
+            mxf.partitions.asMutSlice()[pi].firstEssenceKlv = klv
+          }
+          if (essenceOffset == 0) essenceOffset = klv.offset
+          if (!(try parseHandleEssence(&mut mxf, o.file, io))) break
+          continue
+        } else if (isPartitionPackKey(&klv.key)) {
+          if let .Some(_) = mxf.currentPartition {
+            const cont = mxf.parsingBackward ? (try seekToPreviousPartition(&mut mxf, o.file, io)) : true
+            if (!cont) break
+            if (mxf.parsingBackward) continue
+          }
+        }
+        var found = false
+        for (var x: usize = 0; x < META_TABLE[..].len; x++) {
+          if (eqBytes(klv.key[..], META_TABLE[x].key[..])) {
+            found = true
+            if (META_TABLE[x].kind != MetaKind.Skip) try parseKlv(&mut mxf, o.file, io, &klv, META_TABLE[x].kind)
+            else io.skip(klv.length)
+            break
+          }
+        }
+        if (!found) io.skip(klv.length)
+        continue
+      }
+    }
+    const cont = mxf.parsingBackward ? (try seekToPreviousPartition(&mut mxf, o.file, io)) : false
+    if (!cont) stop = true
+    if (stop) break
+  }
+
+  if (essenceOffset == 0) return .Err(.InvalidData)
+  io.seek(@cast<u64>(essenceOffset))
+  try parseStructuralMetadata(&mut mxf, o.file)
+  for (var i: usize = 0; i < o.file.streams.len(); i++) try handleMissingIndexSegment(&mut mxf, o.file, i)
+  try computeIndexTables(&mut mxf)
+  computeEssenceContainers(&mut mxf)
+  for (var i: usize = 0; i < o.file.streams.len(); i++) computeEditUnitsPerPacket(&mut mxf, o.file, i)
+  return AnyDemuxer.new<Mxf>(env.alloc, { .d = mxf })
+}
+
+impl Demuxer for Mxf {
+  fn next(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader) -> Result<Option<Packet>, Error> {
+    const m = &mut self.d
+    while (true) {
+      var pos = @cast<i64>(io.position())
+      var klv = m.currentKlv
+      var maxDataSize: i64 = 0
+      const curStart = klv.nextKlv - @cast<i64>(klv.length)
+      if (pos < curStart || pos >= klv.nextKlv) {
+        m.currentKlv = emptyKlv()
+        const kr = klvReadPacket(m, io)
+        klv = match kr { .Ok(v) => v, .Err(e) => { return io.isEnd() ? .Ok(.None) : .Err(e) }, }
+        maxDataSize = @cast<i64>(klv.length)
+        pos = klv.nextKlv - @cast<i64>(klv.length)
+        if (eqBytes(klv.key[..], ENCRYPTED_TRIPLET_KEY[..])) return .Err(.PatchWelcome)
+      } else {
+        maxDataSize = klv.nextKlv - pos
+      }
+
+      if (eqBytes(klv.key[0..12], ESSENCE_ELEMENT_KEY[..])
+        || eqBytes(klv.key[0..12], CANOPUS_ESSENCE_ELEMENT_KEY[..])
+        || eqBytes(klv.key[0..12], AVID_ESSENCE_ELEMENT_KEY[..])) {
+        const bodySid = findBodySidByAbsOffset(m, klv.offset)
+        const sOpt = getStreamIndex(m, &klv, bodySid)
+        if let .None = sOpt {
+          io.skip(@cast<u64>(maxDataSize))
+          m.currentKlv = emptyKlv()
+          continue
+        }
+        const sIdx = sOpt |> Option.unwrapOr(0usize)
+        if (file.streams.asSlice()[sIdx].discard == Discard.All) {
+          io.skip(@cast<u64>(maxDataSize))
+          m.currentKlv = emptyKlv()
+          continue
+        }
+        const stSnapshot = &file.streams.asSlice()[sIdx]
+        const nextOfs = setCurrentEditUnit(m, stSnapshot, sIdx, pos, true)
+        const ti = m.streams.asSlice()[sIdx].trackIdx |> Option.unwrapOr(0usize)
+        const wrap = m.tracks.asSlice()[ti].wrapping
+        if (wrap != Wrapping.Frame) {
+          var sz: i64 = 0
+          if (nextOfs <= 0) {
+            sz = maxDataSize < MXF_MAX_CHUNK_SIZE ? maxDataSize : MXF_MAX_CHUNK_SIZE
+          } else {
+            sz = nextOfs - pos
+            if (sz <= 0) {
+              m.currentKlv = emptyKlv()
+              return .Err(.InvalidData)
+            }
+            if (sz > maxDataSize) sz = maxDataSize
+          }
+          m.currentKlv = klv
+          klv.offset = pos
+          klv.length = @cast<u64>(sz)
+          klv.nextKlv = klv.offset + sz
+        }
+
+        const st = &file.streams.asSlice()[sIdx]
+        var pkt = try Packet.new(m.syncAlloc, 0)
+        if (klv.key[12] == 0x06 && klv.key[13] == 0x01 && klv.key[14] == 0x10) {
+          pkt = try readD10Aes3Packet(m, st, io, @cast<usize>(klv.length))
+        } else if (m.opts.eia608Extract && st.params.codec == CodecId.Eia608) {
+          pkt = try readEia608Packet(m, io, @cast<i64>(klv.length))
+        } else {
+          pkt = try readRawPacket(m.syncAlloc, io, @cast<usize>(klv.length))
+        }
+        pkt.stream = @cast<u32>(sIdx)
+        pkt.position = .Some(@cast<u64>(klv.offset))
+
+        const tSc = m.tracks.asSlice()[ti].sampleCount
+        const tSid = m.tracks.asSlice()[ti].indexSid
+        const tIntra = m.tracks.asSlice()[ti].intraOnly
+        const tEdit = m.tracks.asSlice()[ti].editRate
+        if (st.params.kind == MediaKind.Video) {
+          if let .Some(itIdx) = findIndexTable(m, tSid) {
+            const tbl = &m.indexTables.asSlice()[itIdx]
+            if (tSc >= 0 && tSc < tbl.nbPtses) {
+              pkt.dts = .Some(tSc + tbl.firstDts)
+              const pv = tbl.ptses.asSlice()[@cast<usize>(tSc)]
+              pkt.pts = pv == NO_TIME ? .None : .Some(pv)
+            } else if (tIntra) {
+              pkt.pts = .Some(tSc)
+            }
+          } else if (tIntra) {
+            pkt.pts = .Some(tSc)
+          }
+          m.tracks.asMutSlice()[ti].sampleCount++
+        } else if (st.params.kind == MediaKind.Audio) {
+          var bps = st.params.bitsPerCodedSample
+          if (bps == 0) bps = bitsPerSample(st.params.codec)
+          pkt.pts = .Some(tSc)
+          const ch = @cast<i64>(st.params.layout.channels)
+          if (ch <= 0 || bps == 0 || ch * @cast<i64>(bps) < 8) {
+            const nextEu = rescaleQ(tSc, st.timeUnit, invQ(tEdit)) + 1
+            const scNew = computeSampleCount(st, &m.tracks.asSlice()[ti], nextEu)
+            m.tracks.asMutSlice()[ti].sampleCount = scNew
+          } else {
+            m.tracks.asMutSlice()[ti].sampleCount += @cast<i64>(pkt.data.len()) / (ch * @cast<i64>(bps) / 8)
+          }
+        } else {
+          pkt.dts = .Some(tSc)
+          pkt.pts = .Some(tSc)
+          pkt.duration = 1
+          m.tracks.asMutSlice()[ti].sampleCount++
+        }
+        io.seek(@cast<u64>(klv.nextKlv))
+        return .Ok(.Some(pkt))
+      } else {
+        io.skip(@cast<u64>(maxDataSize))
+        m.currentKlv = emptyKlv()
+      }
+    }
+    return .Ok(.None)
+  }
+
+  fn seek(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader, stream: u32, wanted: i64, mode: SeekMode) -> Result<Option<i64>, Error> {
+    const m = &mut self.d
+    var sIdx = @cast<usize>(stream)
+    if (sIdx >= m.streams.len()) return .Err(.InvalidArgument)
+    var ti = match m.streams.asSlice()[sIdx].trackIdx { .Some(v) => v, .None => { return .Ok(.Some(wanted)) }, }
+    var sampleTime = wanted
+    if (file.streams.asSlice()[sIdx].params.kind == MediaKind.Audio) {
+      sampleTime = rescaleQ(sampleTime, file.streams.asSlice()[sIdx].timeUnit, invQ(m.tracks.asSlice()[ti].editRate))
+    }
+    var seekPos: i64 = 0
+    if (m.indexTables.len() == 0) {
+      if (file.bitRate == 0) return .Err(.InvalidData)
+      if (sampleTime < 0) sampleTime = 0
+      const tu = file.streams.asSlice()[sIdx].timeUnit
+      const secs = rescaleTime(sampleTime, tu, { 1, 1 }, .NearInf) |> Option.unwrapOr(0i64)
+      seekPos = (file.bitRate * secs) >> 3
+      io.seek(@cast<u64>(seekPos))
+      m.streams.asMutSlice()[sIdx].currentDts = sampleTime
+      m.currentKlv = emptyKlv()
+    } else {
+      const tblSid = m.indexTables.asSlice()[0].indexSid
+      if (tblSid != m.tracks.asSlice()[ti].indexSid) {
+        var found = false
+        for (var i: usize = 0; i < m.streams.len(); i++) {
+          if let .Some(nti) = m.streams.asSlice()[i].trackIdx {
+            if (m.tracks.asSlice()[nti].indexSid == tblSid) {
+              sampleTime = rescaleQ(sampleTime, m.tracks.asSlice()[nti].editRate, m.tracks.asSlice()[ti].editRate)
+              ti = nti
+              sIdx = i
+              found = true
+              break
+            }
+          }
+        }
+        if (!found) return .Err(.InvalidData)
+      }
+      if (sampleTime < 0) sampleTime = 0
+      const tbl = &m.indexTables.asSlice()[0]
+      if (tbl.fakeIndex.len() != 0) {
+        if (!mode.anyFrame && mode.isBackward && tbl.ptses.asSlice()[0] != NO_TIME
+          && sampleTime < tbl.ptses.asSlice()[0]
+          && tbl.fakeIndex.asSlice()[@cast<usize>(tbl.ptses.asSlice()[0])].isKey) {
+          sampleTime = tbl.ptses.asSlice()[0]
+        }
+        const hit = match indexSearchTimestamp(tbl.fakeIndex.asSlice(), sampleTime, mode) { .Some(v) => v, .None => { return .Err(.InvalidData) }, }
+        sampleTime = @cast<i64>(hit) + @cast<i64>(tbl.offsets.asSlice()[hit])
+      } else {
+        const lim = m.tracks.asSlice()[ti].originalDuration - 1
+        if (lim >= 0 && sampleTime > lim) sampleTime = lim
+      }
+      const ep = try editUnitAbsoluteOffset(m, 0, sampleTime, m.tracks.asSlice()[ti].editRate)
+      const pIdx = ep.partIdx
+      sampleTime = ep.eu
+      seekPos = ep.offset
+      m.streams.asMutSlice()[sIdx].currentDts = sampleTime
+      if (m.tracks.asSlice()[ti].wrapping == Wrapping.Clip) {
+        const klv = m.partitions.asSlice()[pIdx].firstEssenceKlv
+        if (seekPos < klv.nextKlv - @cast<i64>(klv.length) || seekPos >= klv.nextKlv) return .Err(.InvalidData)
+        m.currentKlv = klv
+      } else {
+        m.currentKlv = emptyKlv()
+      }
+      io.seek(@cast<u64>(seekPos))
+    }
+
+    for (var i: usize = 0; i < m.streams.len(); i++) {
+      if let .Some(cti) = m.streams.asSlice()[i].trackIdx {
+        var te = sampleTime
+        if (i != sIdx) {
+          if let .Some(v) = getNextTrackEditUnit(m, cti, seekPos) { te = v }
+        }
+        const scNew = computeSampleCount(&file.streams.asSlice()[i], &m.tracks.asSlice()[cti], te)
+        m.tracks.asMutSlice()[cti].sampleCount = scNew
+      }
+    }
+    return .Ok(.Some(sampleTime))
+  }
+}
+
+pub const MXF_DEMUXER: DemuxerDesc = {
+  .name = "mxf",
+  .license = 0,
+  .flags = DEMUXER_SEEKS_TO_PTS | DEMUXER_NO_GENERIC_SEARCH,
+  .options = MXF_OPTIONS[..],
+  .extensions = "",
+  .probe = .Some(probe),
+  .open = open,
+}
