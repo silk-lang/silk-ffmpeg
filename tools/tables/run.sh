@@ -80,3 +80,6 @@ silk fmt "$here"/../../packages/codecs/{vp9/src/tables,vp8_webp/src/vp8_tables}.
 
 python3 -I "$here/xiph.py" "$1" "$here/../../packages/codecs"
 silk fmt "$here"/../../packages/codecs/{opus/src/tables,vorbis/src/tables,vorbis/src/encoder_tables}.silk
+
+# This one formats what it writes.
+python3 -I "$here/mpegvideo.py" "$1" "$here/../../packages/codecs"
