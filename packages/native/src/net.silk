@@ -1,0 +1,403 @@
+/*
+ * TCP protocol
+ * Copyright (c) 2002 Fabrice Bellard
+ *
+ * UDP prototype streaming system
+ * Copyright (c) 2000, 2001, 2002 Fabrice Bellard
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Native socket and host helper backend for libavformat tcp.c, udp.c, ip.c, and tls.c (FFmpeg 9.1).
+//! POSIX TCP/UDP sockets and host utilities implementing `av_core.Network`.
+import av_core {
+  AnyStream, Error, IpAddr, Network, noMemory, StreamIo, TcpOptions, TlsOptions, UdpOptions
+}
+import file { randomSeed }
+import std.collections.vec { Vec }
+import std.env { get }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.system { SystemAllocator }
+import std.net { Endpoint, IpAddress, NetError, resolve, TcpListener, TcpStream, UdpSocket }
+import std.time { unixNowNs }
+import tls { TlsStream }
+
+extern fn setsockopt(fd: i32, level: i32, optname: i32, optval: *const void, optlen: u32) -> i32
+extern fn getsockopt(fd: i32, level: i32, optname: i32, optval: *void, optlen: *u32) -> i32
+extern fn shutdown(fd: i32, how: i32) -> i32
+extern fn usleep(usec: u32) -> i32
+
+const SOL_SOCKET: i32 = 1
+const SO_REUSEADDR: i32 = 2
+const SO_BROADCAST: i32 = 6
+const SO_SNDBUF: i32 = 7
+const SO_RCVBUF: i32 = 8
+const SO_KEEPALIVE: i32 = 9
+const IPPROTO_IP: i32 = 0
+const IPPROTO_IPV6: i32 = 41
+const IPPROTO_TCP: i32 = 6
+const TCP_NODELAY: i32 = 1
+const TCP_MAXSEG: i32 = 2
+const IP_TOS: i32 = 1
+const IP_MULTICAST_TTL: i32 = 33
+const IP_ADD_MEMBERSHIP: i32 = 35
+const IP_DROP_MEMBERSHIP: i32 = 36
+const IP_ADD_SOURCE_MEMBERSHIP: i32 = 39
+const IP_BLOCK_SOURCE: i32 = 38
+const IPV6_MULTICAST_HOPS: i32 = 18
+const IPV6_JOIN_GROUP: i32 = 20
+const IPV6_LEAVE_GROUP: i32 = 21
+
+fn timeoutMs(us: i64) -> i32 {
+  if (us < 0) return -1
+  if (us == 0) return 0
+  const ms = (us + 999) / 1000
+  return ms > 0x7FFFFFFF ? 0x7FFFFFFF : @cast<i32>(ms)
+}
+
+fn netErr(e: NetError) -> Error {
+  return match e {
+    .Timeout => .Io(110),
+    .ConnectFailed => .Io(111),
+    .InvalidAddress | .InvalidHost | .InvalidPort => .InvalidArgument,
+    .ResolveFailed => .Io(5),
+    _ => .Io(5),
+  }
+}
+
+fn setIntOpt(fd: i32, level: i32, opt: i32, val: i32) {
+  var v = val
+  unsafe { _ = setsockopt(fd, level, opt, @cast<*const void>(&v), 4) }
+}
+
+fn ipToAddr(ip: &IpAddress) -> IpAddr {
+  var out: IpAddr = { .isV6 = ip.v6, .bytes = {} }
+  const n: usize = ip.v6 ? 16 : 4
+  for (var i: usize = 0; i < n; i++) out.bytes[i] = ip.bytes[i]
+  return out
+}
+
+fn addrToIp(a: &IpAddr) -> IpAddress {
+  var ip: IpAddress = {}
+  ip.v6 = a.isV6
+  const n: usize = a.isV6 ? 16 : 4
+  for (var i: usize = 0; i < n; i++) ip.bytes[i] = a.bytes[i]
+  return ip
+}
+
+fn sameIp(a: &IpAddr, b: &IpAddr) -> bool {
+  if (a.isV6 != b.isV6) return false
+  const n: usize = a.isV6 ? 16 : 4
+  for (var i: usize = 0; i < n; i++) if (a.bytes[i] != b.bytes[i]) return false
+  return true
+}
+
+fn matchesFilters(from: &IpAddr, include: &[IpAddr], exclude: &[IpAddr]) -> bool {
+  for (var i: usize = 0; i < exclude.len; i++) if (sameIp(from, &exclude[i])) return false
+  if (include.len != 0) {
+    for (var i: usize = 0; i < include.len; i++) if (sameIp(from, &include[i])) return true
+    return false
+  }
+  return true
+}
+
+fn isMulticast(ip: &IpAddress) -> bool {
+  if (ip.v6) return ip.bytes[0] == 0xFF
+  return (ip.bytes[0] & 0xF0) == 0xE0
+}
+
+fn joinOrLeaveMulticast(fd: i32, group: &IpAddress, local: &IpAddress, isJoin: bool) {
+  if (!group.v6) {
+    var mreq: [8]u8 = {}
+    for (var i: usize = 0; i < 4; i++) mreq[i] = group.bytes[i]
+    if (!local.v6) for (var i: usize = 0; i < 4; i++) mreq[4 + i] = local.bytes[i]
+    unsafe {
+      _ = setsockopt(fd, IPPROTO_IP, isJoin ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP, @cast<*const void>(&mreq[0]), 8)
+    }
+  } else {
+    var mreq6: [20]u8 = {}
+    for (var i: usize = 0; i < 16; i++) mreq6[i] = group.bytes[i]
+    unsafe {
+      _ = setsockopt(fd, IPPROTO_IPV6, isJoin ? IPV6_JOIN_GROUP : IPV6_LEAVE_GROUP, @cast<*const void>(&mreq6[0]), 20)
+    }
+  }
+}
+
+fn applyMulticastSources(fd: i32, group: &IpAddress, local: &IpAddress, sources: &[IpAddr], isInclude: bool) -> Result<void, Error> {
+  if (group.v6) return .Err(.InvalidArgument)
+  for (var i: usize = 0; i < sources.len; i++) {
+    if (sources[i].isV6) return .Err(.InvalidArgument)
+    var mreqs: [12]u8 = {}
+    for (var k: usize = 0; k < 4; k++) mreqs[k] = group.bytes[k]
+    if (!local.v6) for (var k: usize = 0; k < 4; k++) mreqs[4 + k] = local.bytes[k]
+    for (var k: usize = 0; k < 4; k++) mreqs[8 + k] = sources[i].bytes[k]
+    const rc = unsafe {
+      setsockopt(fd, IPPROTO_IP, isInclude ? IP_ADD_SOURCE_MEMBERSHIP : IP_BLOCK_SOURCE, @cast<*const void>(&mreqs[0]), 12)
+    }
+    if (rc != 0) return .Err(.Io(5))
+  }
+  return .Ok()
+}
+
+fn applyTcpOptions(fd: i32, opts: &TcpOptions) {
+  if (opts.recvBufSize > 0) setIntOpt(fd, SOL_SOCKET, SO_RCVBUF, opts.recvBufSize)
+  if (opts.sendBufSize > 0) setIntOpt(fd, SOL_SOCKET, SO_SNDBUF, opts.sendBufSize)
+  setIntOpt(fd, IPPROTO_TCP, TCP_NODELAY, opts.nodelay ? 1 : 0)
+  if (opts.keepalive) setIntOpt(fd, SOL_SOCKET, SO_KEEPALIVE, 1)
+  if (opts.mss > 0) setIntOpt(fd, IPPROTO_TCP, TCP_MAXSEG, opts.mss)
+}
+
+owned struct NativeTcp { stream: TcpStream }
+impl StreamIo for NativeTcp {
+  fn read(self: &mut Self, out: &mut [u8]) -> Result<usize, Error> {
+    return self.stream.read(out) |> Result.mapErr(netErr)
+  }
+  fn write(self: &mut Self, bytes: &[u8]) -> Result<usize, Error> {
+    return self.stream.write(bytes) |> Result.mapErr(netErr)
+  }
+  fn shutdown(self: &mut Self, how: u32) -> Result<void, Error> {
+    const ch: i32 = how == 1 ? 0 : how == 2 ? 1 : 2
+    return unsafe { shutdown(self.stream.fd(), ch) } == 0 ? .Ok() : .Err(.Io(5))
+  }
+  fn windowSize(self: &Self) -> i32 {
+    var avail: i32 = 0
+    var len: u32 = 4
+    if (unsafe {
+      getsockopt(self.stream.fd(), SOL_SOCKET, SO_RCVBUF, @cast<*void>(&mut avail), &mut len)
+    }
+      != 0) return 0
+    return avail
+  }
+  fn setTimeout(self: &mut Self, timeoutUs: i64) {
+    const ms = timeoutMs(timeoutUs)
+    self.stream.setReadTimeoutMs(ms)
+    self.stream.setWriteTimeoutMs(ms)
+  }
+}
+
+owned struct NativeUdp {
+  sock: UdpSocket,
+  dest: Option<Endpoint>,
+  isRead: bool,
+  isWrite: bool,
+  isMulticast: bool,
+  group: IpAddress,
+  local: IpAddress,
+  includeAddrs: Vec<IpAddr>,
+  excludeAddrs: Vec<IpAddr>,
+}
+impl Drop for NativeUdp {
+  fn drop(self: &mut Self) {
+    if (self.isMulticast && self.isRead) joinOrLeaveMulticast(self.sock.fd(), &self.group, &self.local, false)
+  }
+}
+impl StreamIo for NativeUdp {
+  fn read(self: &mut Self, out: &mut [u8]) -> Result<usize, Error> {
+    while (true) {
+      const dg = try (self.sock.receiveFrom(out) |> Result.mapErr(netErr))
+      const from = ipToAddr(&dg.from.ip)
+      if (!matchesFilters(&from, self.includeAddrs.asSlice(), self.excludeAddrs.asSlice())) continue
+      return .Ok(dg.len)
+    }
+    return .Ok(0)
+  }
+  fn write(self: &mut Self, bytes: &[u8]) -> Result<usize, Error> {
+    const ep = match self.dest { .Some(d) => d, .None => { return .Err(.InvalidArgument) }, }
+    return self.sock.sendTo(ep, bytes) |> Result.mapErr(netErr)
+  }
+  fn shutdown(self: &mut Self, how: u32) -> Result<void, Error> { return .Ok() }
+  fn windowSize(self: &Self) -> i32 { return 0 }
+  fn setTimeout(self: &mut Self, timeoutUs: i64) {
+    const ms = timeoutUs > 0 ? timeoutMs(timeoutUs) : -1
+    self.sock.setReadTimeoutMs(ms)
+  }
+}
+
+fn resolveOne(host: &[u8], port: u16) -> Result<Endpoint, Error> {
+  var eps: [8]Endpoint = {}
+  const n = try (resolve(host, port, eps[..]) |> Result.mapErr(netErr))
+  if (n == 0) return .Err(.Io(5))
+  return .Ok(eps[0])
+}
+
+pub struct NativeNet {}
+pub const NATIVE_NET: NativeNet = {}
+
+impl Network for NativeNet {
+  fn connectTcp(self: &Self, alloc: SyncAllocRef, opts: &TcpOptions) -> Result<AnyStream, Error> {
+    if (opts.listen == 2) return .Err(.PatchWelcome)
+    if (opts.listen == 0 && (opts.localAddr.len != 0 || opts.localPort.len != 0)) return .Err(.PatchWelcome)
+    var ep = Endpoint.any(opts.port)
+    if (opts.host.len != 0) {
+      var eps: [8]Endpoint = {}
+      const n = try (resolve(opts.host, opts.port, eps[..]) |> Result.mapErr(netErr))
+      if (n == 0) return .Err(.Io(5))
+      if (opts.listen > 0) {
+        ep = eps[0]
+        const listener = try (TcpListener.bindReusable(ep, 1) |> Result.mapErr(netErr))
+        applyTcpOptions(listener.fd(), opts)
+        const waitMs = opts.listenTimeoutMs < 0 ? -1 : opts.listenTimeoutMs
+        const accepted = match listener.acceptTimeoutMs(waitMs) {
+          .Ok(o) => match o { .Some(s) => s, .None => { return .Err(.Io(110)) }, },
+          .Err(e) => { return .Err(netErr(e)) },
+        }
+        var stream = accepted
+        const rwMs = opts.rwTimeoutUs >= 0 ? timeoutMs(opts.rwTimeoutUs) : -1
+        stream.setReadTimeoutMs(rwMs)
+        stream.setWriteTimeoutMs(rwMs)
+        applyTcpOptions(stream.fd(), opts)
+        return AnyStream.new<NativeTcp>(alloc, { stream })
+      }
+      const openMs = opts.rwTimeoutUs >= 0 ? timeoutMs(opts.rwTimeoutUs) : timeoutMs(opts.openTimeoutUs)
+      var lastErr: Error = .Io(111)
+      for (var i: usize = 0; i < n; i++) {
+        match TcpStream.connectTimeoutMs(eps[i], openMs) {
+          .Ok(s) => {
+            var stream = s
+            const rwMs = opts.rwTimeoutUs >= 0 ? timeoutMs(opts.rwTimeoutUs) : -1
+            stream.setReadTimeoutMs(rwMs)
+            stream.setWriteTimeoutMs(rwMs)
+            applyTcpOptions(stream.fd(), opts)
+            return AnyStream.new<NativeTcp>(alloc, { stream })
+          },
+          .Err(e) => { lastErr = netErr(e) },
+        }
+      }
+      return .Err(lastErr)
+    }
+    if (opts.listen > 0) {
+      const listener = try (TcpListener.bindReusable(ep, 1) |> Result.mapErr(netErr))
+      applyTcpOptions(listener.fd(), opts)
+      const waitMs = opts.listenTimeoutMs < 0 ? -1 : opts.listenTimeoutMs
+      const accepted = match listener.acceptTimeoutMs(waitMs) {
+        .Ok(o) => match o { .Some(s) => s, .None => { return .Err(.Io(110)) }, },
+        .Err(e) => { return .Err(netErr(e)) },
+      }
+      var stream = accepted
+      const rwMs = opts.rwTimeoutUs >= 0 ? timeoutMs(opts.rwTimeoutUs) : -1
+      stream.setReadTimeoutMs(rwMs)
+      stream.setWriteTimeoutMs(rwMs)
+      applyTcpOptions(stream.fd(), opts)
+      return AnyStream.new<NativeTcp>(alloc, { stream })
+    }
+    return .Err(.InvalidArgument)
+  }
+
+  fn openUdp(self: &Self, alloc: SyncAllocRef, opts: &UdpOptions) -> Result<AnyStream, Error> {
+    if (opts.udpliteCoverage != 0) return .Err(.PatchWelcome)
+    var dest: Option<Endpoint> = .None
+    var mcast = false
+    var group: IpAddress = {}
+    if (opts.host.len != 0) {
+      const ep = try resolveOne(opts.host, opts.port)
+      dest = .Some(ep)
+      mcast = isMulticast(&ep.ip)
+      group = ep.ip
+    } else if (!opts.isRead) {
+      return .Err(.InvalidArgument)
+    }
+    const localPortNum: u16 = (mcast || opts.localPort < 0) && opts.isRead ? opts.port : opts.localPort > 0 ? @cast<u16>(opts.localPort) : 0u16
+    var bindIp: IpAddress = IpAddress.v4(0, 0, 0, 0)
+    if let .Some(d) = dest { if (d.ip.v6) bindIp = { .v6 = true, .bytes = {} } }
+    if (opts.localAddr.len != 0) {
+      bindIp = (try resolveOne(opts.localAddr, localPortNum)).ip
+    } else if (mcast && opts.isRead) {
+      bindIp = group
+    } else if (!mcast && opts.isRead && !opts.isWrite && opts.host.len != 0) {
+      if let .Some(d) = dest { bindIp = d.ip }
+    }
+    const bindEp = Endpoint.new(bindIp, localPortNum)
+    var sock = try (UdpSocket.bind(bindEp) |> Result.mapErr(netErr))
+    const fd = sock.fd()
+    if (opts.reuse > 0 || (mcast && opts.reuse < 0)) setIntOpt(fd, SOL_SOCKET, SO_REUSEADDR, 1)
+    if (opts.broadcast) setIntOpt(fd, SOL_SOCKET, SO_BROADCAST, 1)
+    if (opts.dscp >= 0) setIntOpt(fd, IPPROTO_IP, IP_TOS, opts.dscp << 2)
+    if (mcast) {
+      if (opts.isWrite) {
+        if (group.v6) setIntOpt(fd, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, opts.ttl)
+        else setIntOpt(fd, IPPROTO_IP, IP_MULTICAST_TTL, opts.ttl)
+      }
+      if (opts.isRead) {
+        if (opts.includeAddrs.len != 0) try applyMulticastSources(fd, &group, &bindIp, opts.includeAddrs, true)
+        else joinOrLeaveMulticast(fd, &group, &bindIp, true)
+        if (opts.excludeAddrs.len != 0) try applyMulticastSources(fd, &group, &bindIp, opts.excludeAddrs, false)
+      }
+    }
+    if (opts.bufferSize > 0) {
+      setIntOpt(fd, SOL_SOCKET, opts.isWrite && !opts.isRead ? SO_SNDBUF : SO_RCVBUF, opts.bufferSize)
+    }
+    sock.setReadTimeoutMs(opts.timeoutUs > 0 ? timeoutMs(opts.timeoutUs) : -1)
+    var inc = Vec<IpAddr>.new(alloc.asAllocRef())
+    _ = try (inc.pushSlice(opts.includeAddrs) |> Result.mapErr(noMemory))
+    var exc = Vec<IpAddr>.new(alloc.asAllocRef())
+    _ = try (exc.pushSlice(opts.excludeAddrs) |> Result.mapErr(noMemory))
+    return AnyStream.new<NativeUdp>(alloc, {
+      .sock = sock, .dest = dest, .isRead = opts.isRead, .isWrite = opts.isWrite,
+      .isMulticast = mcast, .group = group, .local = bindIp, .includeAddrs = inc, .excludeAddrs = exc,
+    })
+  }
+
+  fn wrapTls(self: &Self, alloc: SyncAllocRef, lower: AnyStream, opts: &TlsOptions) -> Result<AnyStream, Error> {
+    var ipBytes: [16]u8 = {}
+    var ipSlice: Option<&[u8]> = .None
+    if (!opts.listen && opts.host.len != 0) {
+      if let .Ok(ip) = IpAddress.parse(opts.host) {
+        const n: usize = ip.v6 ? 16 : 4
+        for (var i: usize = 0; i < n; i++) ipBytes[i] = ip.bytes[i]
+        ipSlice = .Some(ipBytes[..n])
+      }
+    }
+    const ts = try TlsStream.open(alloc, lower, opts, ipSlice, randomSeed(alloc))
+    return AnyStream.new<TlsStream>(alloc, ts)
+  }
+
+  fn resolveIp(self: &Self, host: &[u8]) -> Result<IpAddr, Error> {
+    const ep = try resolveOne(host, 0)
+    return .Ok(ipToAddr(&ep.ip))
+  }
+
+  fn isNumericHost(self: &Self, host: &[u8]) -> bool {
+    return match IpAddress.parse(host) { .Ok(_) => true, .Err(_) => false, }
+  }
+
+  fn envVar(self: &Self, alloc: SyncAllocRef, name: &[u8]) -> Option<Vec<u8>> {
+    return match get(alloc.asAllocRef(), name) {
+      .Ok(o) => match o {
+        .Some(v) => {
+          var out = Vec<u8>.new(alloc.asAllocRef())
+          if let .Err(_) = out.pushSlice(v.asStr()) { return .None }
+          .Some(out)
+        },
+        .None => .None,
+      },
+      .Err(_) => .None,
+    }
+  }
+
+  fn nowSeconds(self: &Self) -> i64 { return @cast<i64>(unixNowNs() / 1000000000) }
+  fn nowMicros(self: &Self) -> i64 { return @cast<i64>(unixNowNs() / 1000) }
+  fn randomSeed(self: &Self) -> u32 { return @cast<u32>(randomSeed(SystemAllocator.new().syncAllocRef())) }
+  fn sleepMicros(self: &Self, us: i64) {
+    if (us <= 0) return
+    var left = us
+    while (left > 0) {
+      const step: u32 = left > 1000000 ? 1000000u32 : @cast<u32>(left)
+      unsafe { _ = usleep(step) }
+      left -= step
+    }
+  }
+}

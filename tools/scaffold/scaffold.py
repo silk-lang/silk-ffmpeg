@@ -40,7 +40,7 @@ def manifest(name, directory, depends_on):
 
 
 def has_components(p):
-    return re.match(r"packages/(codecs|formats|filters|net|gpl|bsf|cbs)\b|packages/core/(codec|demux|mux|tags)$|packages/cli/lavfi$", p["directory"]) is not None
+    return re.match(r"packages/(codecs|formats|filters|net|gpl|bsf|cbs)\b|packages/core/(codec|demux|mux|protocols|tags)$|packages/cli/lavfi$", p["directory"]) is not None
 
 
 def is_stub(p):

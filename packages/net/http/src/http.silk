@@ -1,0 +1,1751 @@
+/*
+ * HTTP protocol for ffmpeg client
+ * Copyright (c) 2000, 2001 Fabrice Bellard
+ *
+ * HTTP definitions
+ * Copyright (c) 2010 Josh Allmann
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/http.h and http.c (FFmpeg 9.1), without zlib gzip/deflate (returns ENOSYS as in non-zlib builds) or listen=2 multi-client.
+//! `http://`, `https://`, and `httpproxy://` protocols. Uses `Network` on native OS targets and delegates `http`/`https` to `Files` on wasm.
+import av_core {
+  AGAIN, AnyInput, AnyOutput, AnyStream, copyBytes, Dictionary, Error, Finish, getToken, hasByte, Input, isAgain, isSpace, Network, noMemory, OptionDesc,
+  Output, parseInteger, ProtocolOpening, sameText, sameTextAnyCase, setDefaults, setGiven, STREAM_READ_WRITE, StreamIo
+}
+import http_auth { HTTP_AUTH_BASIC, HTTP_AUTH_NONE, HttpAuthState }
+import http_cookie { bindCookiesToHost, cookieDomain, cookieExpiry, parseHttpDate, parseSetCookie }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { replace, swap }
+import tcp { openTcpDirect }
+import tls { openTlsDirect }
+import url {
+  escapePath, findByte, findSubAnyCase, isDigit, isHexDigit, joinUrl, makeAbsoluteUrl, matchNoProxy, pushByte, pushBytes, pushU64Dec, splitUrl,
+  startsWithAnyCase, trimSpaces
+}
+test import std.testing { expectEqual, expectFalse, expectOk, expectTrue }
+
+const MAX_URL_SIZE: usize = 4096
+const HTTP_HEADERS_SIZE: usize = 4096
+const BUFFER_SIZE: usize = MAX_URL_SIZE + HTTP_HEADERS_SIZE
+const MAX_CACHED_REDIRECTS: usize = 32
+const UINT64_MAX: u64 = 0xFFFFFFFFFFFFFFFF
+const INT64_MAX: i64 = 0x7FFFFFFFFFFFFFFF
+const DEFAULT_USER_AGENT: &'static [u8] = "Lavf/63.16.100"
+const HTTP_DEFAULT_WHITELIST: &'static [u8] = "http,https,tls,rtp,tcp,udp,crypto,httpproxy,data"
+const HTTPS_DEFAULT_WHITELIST: &'static [u8] = "http,https,tls,rtp,tcp,udp,crypto,httpproxy"
+
+const HTTP_SINGLE: i32 = 1
+
+/// `HTTPStatusLine` from `http.h`.
+pub struct StatusLine<'a> {
+  pub version: [3]u8,
+  pub code: i32,
+  pub reason: &'a [u8],
+  pub willClose: bool,
+}
+
+/// `ff_http_parse_status_line`.
+pub fn parseStatusLine<'a>(line: &'a [u8]) -> Result<StatusLine<'a>, Error> {
+  if (line.len < 9 || !sameText(line[..5], "HTTP/")) return .Err(.InvalidData)
+  if (!isDigit(line[5]) || line[6] != '.' || !isDigit(line[7]) || !isSpace(line[8])) return .Err(.InvalidData)
+  const version: [3]u8 = { line[5], line[6], line[7] }
+  const willClose = version[0] == '1' && version[1] == '.' && version[2] == '0'
+  var p: usize = 8
+  while (p < line.len && isSpace(line[p])) p++
+  if (p + 3 > line.len) return .Err(.InvalidData)
+  if (!isDigit(line[p]) || !isDigit(line[p + 1]) || !isDigit(line[p + 2])) return .Err(.InvalidData)
+  if (p + 3 < line.len && !isSpace(line[p + 3])) return .Err(.InvalidData)
+  const code = 100 * @cast<i32>(line[p] - '0') + 10 * @cast<i32>(line[p + 1] - '0') + @cast<i32>(line[p + 2] - '0')
+  if (code < 100 || code > 599) return .Err(.InvalidData)
+  p += 3
+  while (p < line.len && isSpace(line[p])) p++
+  return .Ok({ version, code, line[p..], willClose })
+}
+
+/// `ff_http_parse_icy_packet`.
+pub fn parseIcyPacket(a: SyncAllocRef, metadata: &mut Dictionary, data: &[u8]) -> Result<void, Error> {
+  var p: usize = 0
+  while (p < data.len && data[p] != 0) {
+    const valRel = match findSubAnyCase(data[p..], "='") { .Some(r) => r, .None => { break }, }
+    const key = data[p..p + valRel]
+    const valStart = p + valRel + 2
+    const endRel = match findSubAnyCase(data[valStart..], "';") { .Some(r) => r, .None => { break }, }
+    try metadata.set(a, key, data[valStart..valStart + endRel], 0)
+    p = valStart + endRel + 2
+  }
+  return .Ok()
+}
+
+/// `ff_http_averror`: maps HTTP status to `Error`. Exit code 8 matches all `AVERROR_HTTP_*` tags.
+fn httpErrorCode(status: i32) -> Error {
+  if (status >= 400 && status <= 599) return .NotFound
+  return .Io(5)
+}
+
+fn isHttpStatusError(e: Error, code: i32) -> bool {
+  return match e { .NotFound => code >= 400 && code <= 599, _ => false, }
+}
+
+fn isRedirect(code: i32) -> bool {
+  return code == 301 || code == 302 || code == 303 || code == 307 || code == 308
+}
+
+fn isListed(list: &[u8], name: &[u8]) -> bool {
+  var from: usize = 0
+  for (var i: usize = 0; i <= list.len; i++) {
+    if (i < list.len && list[i] != ',') continue
+    if (sameText(list[from..i], name) || sameText(list[from..i], "ALL")) return true
+    from = i + 1
+  }
+  return false
+}
+
+fn hasHeader(headers: &[u8], needleWithCrlf: &[u8]) -> bool {
+  if (headers.len == 0 || needleWithCrlf.len < 2) return false
+  return startsWithAnyCase(headers, needleWithCrlf[2..]) || match findSubAnyCase(headers, needleWithCrlf) {
+    .Some(_) => true,
+    .None => false,
+  }
+}
+
+fn parseU64Dec(s: &[u8]) -> u64 {
+  var v: u64 = 0
+  var p: usize = 0
+  while (p < s.len && isSpace(s[p])) p++
+  while (p < s.len && isDigit(s[p])) {
+    const d: u64 = s[p] - '0'
+    if (v > (UINT64_MAX - d) / 10) return UINT64_MAX
+    v = v * 10 + d
+    p++
+  }
+  return v
+}
+
+fn parseU64Hex(s: &[u8]) -> u64 {
+  var v: u64 = 0
+  var p: usize = 0
+  while (p < s.len && isSpace(s[p])) p++
+  while (p < s.len && isHexDigit(s[p])) {
+    const c = s[p]
+    const d: u64 = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c - 'A' + 10
+    if (v > (UINT64_MAX - d) / 16) return UINT64_MAX
+    v = v * 16 + d
+    p++
+  }
+  return v
+}
+
+fn setVec(a: SyncAllocRef, dst: &mut Vec<u8>, s: &[u8]) -> Result<void, Error> {
+  dst.clear()
+  return pushBytes(dst, s)
+}
+
+fn optSlice<'a>(o: &'a Option<Vec<u8>>) -> &'a [u8] {
+  return match o { .Some(v) => v.asSlice(), .None => "", }
+}
+
+fn writeAllStream(stream: &mut AnyStream, data: &[u8]) -> Result<void, Error> {
+  var off: usize = 0
+  while (off < data.len) {
+    const n = try stream.get().write(data[off..])
+    if (n == 0) return .Err(.Io(5))
+    off += n
+  }
+  return .Ok()
+}
+
+fn formatU64(v: u64, dst: &mut [20]u8) -> &[u8] {
+  var tmp: [20]u8 = {}
+  var n: usize = 0
+  var u = v
+  while (n == 0 || u != 0) {
+    tmp[n] = @cast<u8>('0' + u % 10)
+    n++
+    u /= 10
+  }
+  for (var i: usize = 0; i < n; i++) dst[i] = tmp[n - 1 - i]
+  return dst[..n]
+}
+
+fn formatHexUsize(v: usize, dst: &mut [16]u8) -> &[u8] {
+  const hex = "0123456789abcdef"
+  var tmp: [16]u8 = {}
+  var n: usize = 0
+  var u = v
+  while (n == 0 || u != 0) {
+    tmp[n] = hex[u & 15]
+    n++
+    u >>= 4
+  }
+  for (var i: usize = 0; i < n; i++) dst[i] = tmp[n - 1 - i]
+  return dst[..n]
+}
+
+fn hostInCookieDomain(host: &[u8], domain: &[u8]) -> bool {
+  if (domain.len > host.len) return false
+  const off = host.len - domain.len
+  if (!sameTextAnyCase(host[off..], domain)) return false
+  return off == 0 || (host[off - 1] == '.' && !hostIsIpLiteral(host))
+}
+
+fn hostIsIpLiteral(host: &[u8]) -> bool {
+  if (hasByte(host, ':')) return true
+  for (var i: usize = 0; i < host.len; i++) if (!isDigit(host[i]) && host[i] != '.') return false
+  return true
+}
+
+owned struct HttpConfig {
+  seekable: i32,
+  chunkedPost: bool,
+  httpProxy: Option<Vec<u8>>,
+  headers: Option<Vec<u8>>,
+  contentType: Option<Vec<u8>>,
+  userAgent: Option<Vec<u8>>,
+  referer: Option<Vec<u8>>,
+  multipleRequests: i32,
+  requestSize: i64,
+  initialRequestSize: i64,
+  postData: Option<Vec<u8>>,
+  cookies: Option<Vec<u8>>,
+  icy: bool,
+  authType: i32,
+  sendExpect100: i32,
+  location: Option<Vec<u8>>,
+  offset: i64,
+  endOffset: i64,
+  method: Option<Vec<u8>>,
+  reconnect: bool,
+  reconnectAtEof: bool,
+  reconnectOnNetworkError: bool,
+  reconnectOnHttpError: Option<Vec<u8>>,
+  reconnectStreamed: bool,
+  reconnectDelayMax: i32,
+  reconnectMaxRetries: i32,
+  reconnectDelayTotalMax: i32,
+  respectRetryAfter: bool,
+  listen: i32,
+  resource: Option<Vec<u8>>,
+  replyCode: i32,
+  shortSeekSize: i32,
+  maxRedirects: i32,
+}
+
+pub const HTTP_OPTIONS: [35]OptionDesc = {
+  {
+    .name = "seekable", .help = "control seekability of connection", .kind = .Bool, .usual = .Number(-1), .min = -1.0, .max = 1.0
+  },
+  {
+    .name = "chunked_post", .help = "use chunked transfer-encoding for posts", .kind = .Bool, .usual = .Number(1), .min = 0.0, .max = 1.0
+  },
+  { .name = "http_proxy", .help = "set HTTP proxy to tunnel through", .kind = .Text },
+  { .name = "headers", .help = "set custom HTTP headers", .kind = .Text },
+  {
+    .name = "content_type", .help = "set a specific content type for POST messages", .kind = .Text
+  },
+  {
+    .name = "user_agent", .help = "override User-Agent header", .kind = .Text, .usual = .Text(DEFAULT_USER_AGENT)
+  },
+  { .name = "referer", .help = "override referer header", .kind = .Text },
+  {
+    .name = "multiple_requests", .help = "use persistent connections", .kind = .Bool, .usual = .Number(-1), .min = -1.0, .max = 1.0
+  },
+  {
+    .name = "request_size", .help = "size (in bytes) of requests to make", .kind = .Int64, .usual = .Number(0), .min = 0.0, .max = 9223372036854775807.0
+  },
+  {
+    .name = "initial_request_size", .help = "size (in bytes) of initial requests", .kind = .Int64, .usual = .Number(0), .min = 0.0, .max = 9223372036854775807.0
+  },
+  { .name = "post_data", .help = "set custom HTTP post data", .kind = .Binary },
+  {
+    .name = "cookies", .help = "set cookies to be sent in applicable future requests", .kind = .Text
+  },
+  {
+    .name = "icy", .help = "request ICY metadata", .kind = .Bool, .usual = .Number(1), .min = 0.0, .max = 1.0
+  },
+  {
+    .name = "auth_type", .help = "HTTP authentication type", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 1.0, .unit = "auth_type"
+  },
+  {
+    .name = "none", .help = "No auth method set, autodetect", .kind = .Constant, .usual = .Number(HTTP_AUTH_NONE), .unit = "auth_type"
+  },
+  {
+    .name = "basic", .help = "HTTP basic authentication", .kind = .Constant, .usual = .Number(HTTP_AUTH_BASIC), .unit = "auth_type"
+  },
+  {
+    .name = "send_expect_100", .help = "Force sending Expect: 100-continue header for POST", .kind = .Bool, .usual = .Number(-1), .min = -1.0, .max = 1.0
+  },
+  { .name = "location", .help = "The actual location of the data received", .kind = .Text },
+  {
+    .name = "offset", .help = "initial byte offset", .kind = .Int64, .usual = .Number(0), .min = 0.0, .max = 9223372036854775807.0
+  },
+  {
+    .name = "end_offset", .help = "try to limit the request to bytes preceding this offset", .kind = .Int64, .usual = .Number(0), .min = 0.0, .max = 9223372036854775807.0
+  },
+  { .name = "method", .help = "Override the HTTP method", .kind = .Text },
+  {
+    .name = "reconnect", .help = "auto reconnect after disconnect before EOF", .kind = .Bool, .usual = .Number(0), .min = 0.0, .max = 1.0
+  },
+  {
+    .name = "reconnect_at_eof", .help = "auto reconnect at EOF", .kind = .Bool, .usual = .Number(0), .min = 0.0, .max = 1.0
+  },
+  {
+    .name = "reconnect_on_network_error", .help = "auto reconnect on tcp/tls error during connect", .kind = .Bool, .usual = .Number(0), .min = 0.0, .max = 1.0
+  },
+  {
+    .name = "reconnect_on_http_error", .help = "list of http status codes to reconnect on", .kind = .Text
+  },
+  {
+    .name = "reconnect_streamed", .help = "auto reconnect streamed / non seekable streams", .kind = .Bool, .usual = .Number(0), .min = 0.0, .max = 1.0
+  },
+  {
+    .name = "reconnect_delay_max", .help = "max reconnect delay in seconds", .kind = .Int, .usual = .Number(120), .min = 0.0, .max = 4294.0
+  },
+  {
+    .name = "reconnect_max_retries", .help = "max number of times to retry a connection", .kind = .Int, .usual = .Number(-1), .min = -1.0, .max = 2147483647.0
+  },
+  {
+    .name = "reconnect_delay_total_max", .help = "max total reconnect delay in seconds", .kind = .Int, .usual = .Number(256), .min = 0.0, .max = 4294.0
+  },
+  {
+    .name = "respect_retry_after", .help = "respect the Retry-After header", .kind = .Bool, .usual = .Number(1), .min = 0.0, .max = 1.0
+  },
+  {
+    .name = "listen", .help = "listen on HTTP", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 2.0
+  },
+  { .name = "resource", .help = "The resource requested by a client", .kind = .Text },
+  {
+    .name = "reply_code", .help = "The http status code to return to a client", .kind = .Int, .usual = .Number(200), .min = -2147483648.0, .max = 599.0
+  },
+  {
+    .name = "short_seek_size", .help = "Threshold to favor readahead over seek", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 2147483647.0
+  },
+  {
+    .name = "max_redirects", .help = "Maximum number of redirects", .kind = .Int, .usual = .Number(8), .min = 0.0, .max = 2147483647.0
+  },
+}
+
+fn emptyConfig() -> HttpConfig {
+  return {
+    .seekable = -1, .chunkedPost = true, .httpProxy = .None, .headers = .None, .contentType = .None, .userAgent = .None,
+    .referer = .None, .multipleRequests = -1, .requestSize = 0, .initialRequestSize = 0, .postData = .None, .cookies = .None,
+    .icy = true, .authType = HTTP_AUTH_NONE, .sendExpect100 = -1, .location = .None, .offset = 0, .endOffset = 0,
+    .method = .None, .reconnect = false, .reconnectAtEof = false, .reconnectOnNetworkError = false, .reconnectOnHttpError = .None,
+    .reconnectStreamed = false, .reconnectDelayMax = 120, .reconnectMaxRetries = -1, .reconnectDelayTotalMax = 256,
+    .respectRetryAfter = true, .listen = 0, .resource = .None, .replyCode = 200, .shortSeekSize = 0, .maxRedirects = 8,
+  }
+}
+
+/// Keeps over-read bytes from `CONNECT` response before forwarding to the underlying stream.
+owned struct PrefixedStream {
+  lower: AnyStream,
+  prefix: Vec<u8>,
+  pos: usize,
+}
+impl StreamIo for PrefixedStream {
+  fn read(self: &mut Self, out: &mut [u8]) -> Result<usize, Error> {
+    if (self.pos < self.prefix.len()) {
+      const rem = self.prefix.len() - self.pos
+      const n = rem < out.len ? rem : out.len
+      copyBytes(out[..n], self.prefix.asSlice()[self.pos..self.pos + n])
+      self.pos += n
+      return .Ok(n)
+    }
+    return self.lower.get().read(out)
+  }
+  fn write(self: &mut Self, bytes: &[u8]) -> Result<usize, Error> { return self.lower.get().write(bytes) }
+  fn shutdown(self: &mut Self, how: u32) -> Result<void, Error> { return self.lower.get().shutdown(how) }
+  fn windowSize(self: &Self) -> i32 { return 0 }
+  fn setTimeout(self: &mut Self, timeoutUs: i64) { self.lower.get().setTimeout(timeoutUs) }
+}
+
+owned struct HttpState {
+  alloc: SyncAllocRef,
+  net: &'static dyn Network,
+  isWrite: bool,
+  isStreamed: bool,
+  allowed: Vec<u8>,
+  refused: Vec<u8>,
+  chainedOptions: Dictionary,
+
+  buf: Vec<u8>,
+  bufPtr: usize,
+  bufEnd: usize,
+
+  off: u64,
+  endOff: u64,
+  filesize: u64,
+  ocFilesize: u64,
+  filesizeFromContentRange: u64,
+  contentRangeUnknownSize: bool,
+  endOfResource: bool,
+  isAkamai: bool,
+  isMediagateway: bool,
+
+  location: Vec<u8>,
+  uri: Vec<u8>,
+  host: Vec<u8>,
+  newLocation: Vec<u8>,
+  hasNewLocation: bool,
+  httpProxy: Vec<u8>,
+  headers: Vec<u8>,
+  contentType: Vec<u8>,
+  userAgent: Vec<u8>,
+  referer: Vec<u8>,
+  cookies: Vec<u8>,
+  hasCookies: bool,
+  method: Vec<u8>,
+  hasMethod: bool,
+  postData: Vec<u8>,
+  hasPostData: bool,
+  reconnectOnHttpError: Vec<u8>,
+  resource: Vec<u8>,
+  mimeType: Vec<u8>,
+  httpVersion: [3]u8,
+  icyMetadataHeaders: Vec<u8>,
+  icyMetadataPacket: Vec<u8>,
+  metadata: Dictionary,
+  cookieDict: Dictionary,
+  redirectCache: Dictionary,
+
+  seekable: i32,
+  chunkedPost: bool,
+  multipleRequests: i32,
+  requestSize: u64,
+  initialRequestSize: u64,
+  initialRequests: bool,
+  icy: bool,
+  sendExpect100: i32,
+  reconnect: bool,
+  reconnectAtEof: bool,
+  reconnectOnNetworkError: bool,
+  reconnectStreamed: bool,
+  reconnectDelayMax: i32,
+  reconnectMaxRetries: i32,
+  reconnectDelayTotalMax: i32,
+  respectRetryAfter: bool,
+  listen: i32,
+  replyCode: i32,
+  shortSeekSize: i32,
+  maxRedirects: i32,
+
+  authState: HttpAuthState,
+  proxyAuthState: HttpAuthState,
+
+  hd: Option<AnyStream>,
+  hdName: Vec<u8>,
+  httpCode: i32,
+  expires: i64,
+  chunksize: u64,
+  chunkend: bool,
+  rangeEnd: u64,
+  willClose: bool,
+  endChunkedPost: bool,
+  endHeader: bool,
+  icyDataRead: u64,
+  icyMetaint: u64,
+  retryAfter: u32,
+  lineCount: i32,
+  isConnectedServer: bool,
+  userReadPos: u64,
+}
+
+impl HttpState {
+  fn new(a: SyncAllocRef, net: &'static dyn Network, isWrite: bool) -> Result<Self, Error> {
+    var buf = Vec<u8>.new(a.asAllocRef())
+    _ = try (buf.pushRepeated(0u8, BUFFER_SIZE) |> Result.mapErr(noMemory))
+    return .Ok({
+      .alloc = a, .net = net, .isWrite = isWrite, .isStreamed = true,
+      .allowed = Vec<u8>.new(a.asAllocRef()), .refused = Vec<u8>.new(a.asAllocRef()),
+      .chainedOptions = Dictionary.new(),
+      .buf = buf, .bufPtr = 0, .bufEnd = 0,
+      .off = 0, .endOff = 0, .filesize = UINT64_MAX, .ocFilesize = UINT64_MAX,
+      .filesizeFromContentRange = UINT64_MAX, .contentRangeUnknownSize = false,
+      .endOfResource = false, .isAkamai = false, .isMediagateway = false,
+      .location = Vec<u8>.new(a.asAllocRef()), .uri = Vec<u8>.new(a.asAllocRef()),
+      .host = Vec<u8>.new(a.asAllocRef()), .newLocation = Vec<u8>.new(a.asAllocRef()),
+      .hasNewLocation = false, .httpProxy = Vec<u8>.new(a.asAllocRef()),
+      .headers = Vec<u8>.new(a.asAllocRef()), .contentType = Vec<u8>.new(a.asAllocRef()),
+      .userAgent = Vec<u8>.new(a.asAllocRef()), .referer = Vec<u8>.new(a.asAllocRef()),
+      .cookies = Vec<u8>.new(a.asAllocRef()), .hasCookies = false,
+      .method = Vec<u8>.new(a.asAllocRef()), .hasMethod = false,
+      .postData = Vec<u8>.new(a.asAllocRef()), .hasPostData = false,
+      .reconnectOnHttpError = Vec<u8>.new(a.asAllocRef()), .resource = Vec<u8>.new(a.asAllocRef()),
+      .mimeType = Vec<u8>.new(a.asAllocRef()), .httpVersion = { '1', '.', '1' },
+      .icyMetadataHeaders = Vec<u8>.new(a.asAllocRef()), .icyMetadataPacket = Vec<u8>.new(a.asAllocRef()),
+      .metadata = Dictionary.new(), .cookieDict = Dictionary.new(), .redirectCache = Dictionary.new(),
+      .seekable = -1, .chunkedPost = true, .multipleRequests = -1,
+      .requestSize = 0, .initialRequestSize = 0, .initialRequests = false,
+      .icy = true, .sendExpect100 = -1, .reconnect = false, .reconnectAtEof = false,
+      .reconnectOnNetworkError = false, .reconnectStreamed = false,
+      .reconnectDelayMax = 120, .reconnectMaxRetries = -1, .reconnectDelayTotalMax = 256,
+      .respectRetryAfter = true, .listen = 0, .replyCode = 200, .shortSeekSize = 0, .maxRedirects = 8,
+      .authState = HttpAuthState.new(), .proxyAuthState = HttpAuthState.new(),
+      .hd = .None, .hdName = Vec<u8>.new(a.asAllocRef()),
+      .httpCode = 0, .expires = 0, .chunksize = UINT64_MAX, .chunkend = false, .rangeEnd = 0,
+      .willClose = false, .endChunkedPost = false, .endHeader = false,
+      .icyDataRead = 0, .icyMetaint = 0, .retryAfter = 0, .lineCount = 0, .isConnectedServer = false,
+      .userReadPos = 0,
+    })
+  }
+
+  fn checkScheme(self: &Self, proto: &[u8]) -> Result<void, Error> {
+    if (self.allowed.len() != 0 && !isListed(self.allowed.asSlice(), proto)) return .Err(.InvalidArgument)
+    if (self.refused.len() != 0 && isListed(self.refused.asSlice(), proto)) return .Err(.InvalidArgument)
+    return .Ok()
+  }
+
+  fn closeHd(self: &mut Self) {
+    self.hd = .None
+    self.hdName.clear()
+  }
+
+  fn requestedEnd(self: &Self) -> u64 {
+    return self.endOff != 0 && self.endOff < self.filesize ? self.endOff : self.filesize
+  }
+
+  fn currentReqSize(self: &Self) -> u64 {
+    return self.initialRequests ? self.initialRequestSize : self.requestSize
+  }
+
+  fn isEndOfResource(self: &Self, err: Error, off: u64) -> bool {
+    return isHttpStatusError(err, self.httpCode) && self.httpCode == 416 && self.ocFilesize == UINT64_MAX &&
+      (self.filesizeFromContentRange == UINT64_MAX || self.filesizeFromContentRange <= off)
+  }
+
+  fn markEndOfResource(self: &mut Self, err: Error) -> bool {
+    if (!self.isEndOfResource(err, self.off)) return false
+    self.ocFilesize = self.filesizeFromContentRange
+    self.filesize = self.ocFilesize
+    self.endOfResource = true
+    return true
+  }
+
+  fn getByte(self: &mut Self) -> Result<u8, Error> {
+    if (self.bufPtr >= self.bufEnd) {
+      const n = match &mut self.hd {
+        .Some(hd) => try hd.get().read(self.buf.asMutSlice()),
+        .None => { return .Err(.Io(5)) },
+      }
+      if (n == 0) return .Err(.EndOfFile)
+      self.bufPtr = 0
+      self.bufEnd = n
+    }
+    const ch = self.buf.asSlice()[self.bufPtr]
+    self.bufPtr++
+    return .Ok(ch)
+  }
+
+  fn getLine(self: &mut Self, out: &mut Vec<u8>, maxLen: usize) -> Result<void, Error> {
+    out.clear()
+    while (true) {
+      const ch = try self.getByte()
+      if (ch == '\n') {
+        if (out.len() != 0 && out.asSlice()[out.len() - 1] == '\r') out.truncate(out.len() - 1)
+        return .Ok()
+      }
+      if (out.len() + 1 < maxLen) try pushByte(out, ch)
+    }
+    return .Ok()
+  }
+
+  fn shouldReconnect(self: &Self, err: Error) -> bool {
+    if (!isHttpStatusError(err, self.httpCode)) return self.reconnectOnNetworkError
+    const list = self.reconnectOnHttpError.asSlice()
+    if (list.len == 0) return false
+    const group: &[u8] = self.httpCode >= 400 && self.httpCode <= 499 ? "4xx" : "5xx"
+    if (isListed(list, group)) return true
+    var numBuf: [20]u8 = {}
+    return isListed(list, formatU64(@cast<u64>(self.httpCode), &mut numBuf))
+  }
+
+  fn redirectCacheGet(self: &Self) -> Option<&[u8]> {
+    const idx = try self.redirectCache.find(self.location.asSlice(), 0, 1)
+    const val = self.redirectCache.at(idx).value
+    const semi = try findByte(val, ';')
+    const parsed = parseInteger(val[..semi], 10)
+    if (self.net.nowSeconds() > parsed.value) return .None
+    return .Some(val[semi + 1..])
+  }
+
+  fn redirectCacheSet(self: &mut Self, src: &[u8], dst: &[u8], expiry: i64) -> Result<void, Error> {
+    var val = Vec<u8>.new(self.alloc.asAllocRef())
+    if (expiry < 0) try pushByte(&mut val, '-')
+    try pushU64Dec(&mut val, expiry < 0 ? 0u64 - @cast<u64>(expiry) : @cast<u64>(expiry))
+    try pushByte(&mut val, ';')
+    try pushBytes(&mut val, dst)
+    return self.redirectCache.set(self.alloc, src, val.asSlice(), 1)
+  }
+
+  fn parseContentRange(self: &mut Self, p: &[u8]) -> Result<void, Error> {
+    if (startsWithAnyCase(p, "bytes ")) {
+      const rest = p[6..]
+      self.off = parseU64Dec(rest)
+      self.rangeEnd = 0
+      if let .Some(dash) = findByte(rest, '-') {
+        if (dash + 1 < rest.len) {
+          const endVal = parseU64Dec(rest[dash + 1..])
+          if (endVal < UINT64_MAX) self.rangeEnd = endVal + 1
+          if (self.rangeEnd <= self.off) return .Err(.InvalidData)
+        }
+      }
+      if let .Some(sl) = findByte(rest, '/') {
+        if (sl + 1 < rest.len && isDigit(rest[sl + 1])) {
+          self.filesizeFromContentRange = parseU64Dec(rest[sl + 1..])
+        } else {
+          self.contentRangeUnknownSize = true
+        }
+      }
+    }
+    if (self.seekable == -1 && (!self.isAkamai || self.filesize != 2147483647)) {
+      self.isStreamed = false
+    }
+    return .Ok()
+  }
+
+  fn parseCookieHeader(self: &mut Self, p: &[u8], host: &[u8]) -> Result<void, Error> {
+    var newCookie = Dictionary.new()
+    var newParams = Dictionary.new()
+    try parseSetCookie(self.alloc, p, &mut newCookie, &mut newParams)
+    if (newCookie.len() == 0) return .Err(.InvalidData)
+    const entry = newCookie.at(0)
+    if let .Some(exp) = newParams.get("expires") {
+      if let .Ok(tNew) = parseHttpDate(exp) {
+        if (tNew < self.net.nowSeconds()) return .Ok()
+      }
+    }
+    const dom: Option<&[u8]> = host.len != 0 ? cookieDomain(&newParams) : .None
+    const hostOnly = host.len != 0 && match dom { .Some(_) => false, .None => true, }
+    if let .Some(d) = dom {
+      if (!hostInCookieDomain(host, d)) return .Ok()
+    }
+    const eq = match findByte(p, '=') { .Some(i) => i, .None => { return .Err(.InvalidArgument) }, }
+    const name = p[..eq]
+    var valPart = p[eq..]
+    while (valPart.len != 0 && hasByte(" \n\t\r", valPart[valPart.len - 1])) valPart = valPart[..valPart.len - 1]
+    var val = Vec<u8>.new(self.alloc.asAllocRef())
+    try pushBytes(&mut val, valPart)
+    if (hostOnly) {
+      try pushBytes(&mut val, "; @hostonly=")
+      try pushBytes(&mut val, host)
+    }
+    return self.cookieDict.set(self.alloc, name, val.asSlice(), 0)
+  }
+
+  fn rebuildCookieString(self: &mut Self) -> Result<void, Error> {
+    if (self.cookieDict.len() == 0) return .Ok()
+    var out = Vec<u8>.new(self.alloc.asAllocRef())
+    for (var i: usize = 0; i < self.cookieDict.len(); i++) {
+      const p = self.cookieDict.at(i)
+      try pushBytes(&mut out, p.key)
+      try pushBytes(&mut out, p.value)
+      try pushByte(&mut out, '\n')
+    }
+    self.cookies = out
+    self.hasCookies = true
+    return .Ok()
+  }
+
+  fn buildCookieHeader(self: &mut Self, path: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+    self.cookieDict = Dictionary.new()
+    if (!self.hasCookies || self.cookies.len() == 0) return .Ok(.None)
+    const now = self.net.nowSeconds()
+    var out = Vec<u8>.new(self.alloc.asAllocRef())
+    var copy = Vec<u8>.new(self.alloc.asAllocRef())
+    try pushBytes(&mut copy, self.cookies.asSlice())
+    const all = copy.asSlice()
+    var p: usize = 0
+    while (p < all.len) {
+      while (p < all.len && all[p] == '\n') p++
+      if (p >= all.len) break
+      const start = p
+      while (p < all.len && all[p] != '\n') p++
+      const line = all[start..p]
+      _ = self.parseCookieHeader(line, "")
+      var cPair = Dictionary.new()
+      var cAttrs = Dictionary.new()
+      if let .Err(_) = parseSetCookie(self.alloc, line, &mut cPair, &mut cAttrs) { continue }
+      if (cPair.len() == 0) continue
+      const ce = cPair.at(0)
+      if let .Some(_) = cAttrs.get("secure") {
+        if (!startsWithAnyCase(self.location.asSlice(), "https:")) continue
+      }
+      const exp = cookieExpiry(&cAttrs, now)
+      if (exp != 0 && exp < now) continue
+      if let .Some(dom) = cookieDomain(&cAttrs) {
+        if (!hostInCookieDomain(self.host.asSlice(), dom)) continue
+      }
+      if let .Some(ho) = cAttrs.get("@hostonly") {
+        if (!sameTextAnyCase(ho, self.host.asSlice())) continue
+      }
+      if let .Some(cp) = cAttrs.get("path") {
+        if (path.len < cp.len || !sameText(path[..cp.len], cp)) continue
+        if (cp.len != 0 && cp.len < path.len && path[cp.len] != '/' && path[cp.len] != '?' && cp[cp.len - 1] != '/') continue
+      }
+      if (out.len() != 0) try pushBytes(&mut out, "; ")
+      try pushBytes(&mut out, ce.key)
+      try pushByte(&mut out, '=')
+      try pushBytes(&mut out, ce.value)
+    }
+    return out.len() != 0 ? .Ok(.Some(out)) : .Ok(.None)
+  }
+
+  fn processLine(self: &mut Self, line: &[u8], parsedCode: &mut bool) -> Result<i32, Error> {
+    if (line.len == 0) {
+      self.endHeader = true
+      return .Ok(0)
+    }
+    if (self.lineCount == 0) {
+      if (self.isConnectedServer) {
+        var p: usize = 0
+        while (p < line.len && !isSpace(line[p])) p++
+        if (p >= line.len) return .Err(httpErrorCode(400))
+        const m = line[..p]
+        if (self.hasMethod) {
+          if (!sameTextAnyCase(self.method.asSlice(), m)) return .Err(httpErrorCode(400))
+        } else {
+          const autoMethod: &[u8] = !self.isWrite ? "POST" : "GET"
+          if (!sameTextAnyCase(autoMethod, m)) return .Err(httpErrorCode(400))
+          try setVec(self.alloc, &mut self.method, m)
+          self.hasMethod = true
+        }
+        while (p < line.len && isSpace(line[p])) p++
+        const rs = p
+        while (p < line.len && !isSpace(line[p])) p++
+        if (p >= line.len) return .Err(httpErrorCode(400))
+        try setVec(self.alloc, &mut self.resource, line[rs..p])
+        while (p < line.len && isSpace(line[p])) p++
+        const vs = p
+        while (p < line.len && !isSpace(line[p])) p++
+        if (!startsWithAnyCase(line[vs..p], "HTTP/")) return .Err(httpErrorCode(400))
+        return .Ok(1)
+      }
+      const st = try parseStatusLine(line)
+      if (st.willClose) self.willClose = true
+      self.httpVersion = st.version
+      self.httpCode = st.code
+      *parsedCode = true
+      if (st.code >= 400 && st.code < 600 &&
+        (st.code != 401 || self.authState.authType != HTTP_AUTH_NONE) &&
+        (st.code != 407 || self.proxyAuthState.authType != HTTP_AUTH_NONE)) {
+        return .Err(httpErrorCode(st.code))
+      }
+      return .Ok(1)
+    }
+    const col = match findByte(line, ':') { .Some(i) => i, .None => { return .Ok(1) }, }
+    const tag = line[..col]
+    var p = col + 1
+    while (p < line.len && isSpace(line[p])) p++
+    const val = line[p..]
+    if (sameTextAnyCase(tag, "Location")) {
+      const abs = try makeAbsoluteUrl(self.alloc, self.location.asSlice(), val)
+      self.newLocation = abs
+      self.hasNewLocation = true
+    } else if (sameTextAnyCase(tag, "Content-Length") && self.filesize == UINT64_MAX) {
+      self.filesize = parseU64Dec(val)
+    } else if (sameTextAnyCase(tag, "Content-Range")) {
+      try self.parseContentRange(val)
+    } else if (sameTextAnyCase(tag, "Accept-Ranges") && startsWithAnyCase(val, "bytes") && self.seekable == -1) {
+      self.isStreamed = false
+    } else if (sameTextAnyCase(tag, "Transfer-Encoding") && startsWithAnyCase(val, "chunked")) {
+      self.filesize = UINT64_MAX
+      self.chunksize = 0
+    } else if (sameTextAnyCase(tag, "WWW-Authenticate") || sameTextAnyCase(tag, "Authentication-Info")) {
+      self.authState.handleHeader(self.alloc, tag, val)
+    } else if (sameTextAnyCase(tag, "Proxy-Authenticate")) {
+      self.proxyAuthState.handleHeader(self.alloc, tag, val)
+    } else if (sameTextAnyCase(tag, "Connection")) {
+      if (sameTextAnyCase(val, "close")) self.willClose = true
+    } else if (sameTextAnyCase(tag, "Server")) {
+      if (sameTextAnyCase(val, "AkamaiGHost")) self.isAkamai = true
+      else if (startsWithAnyCase(val, "MediaGateway")) self.isMediagateway = true
+    } else if (sameTextAnyCase(tag, "Content-Type")) {
+      var at: usize = 0
+      self.mimeType = try getToken(self.alloc, val, &mut at, ";")
+    } else if (sameTextAnyCase(tag, "Set-Cookie")) {
+      var hostCopy = Vec<u8>.new(self.alloc.asAllocRef())
+      _ = pushBytes(&mut hostCopy, self.host.asSlice())
+      _ = self.parseCookieHeader(val, hostCopy.asSlice())
+    } else if (sameTextAnyCase(tag, "Icy-MetaInt")) {
+      self.icyMetaint = parseU64Dec(val)
+    } else if (startsWithAnyCase(tag, "Icy-")) {
+      try self.metadata.set(self.alloc, tag, val, 0)
+      try pushBytes(&mut self.icyMetadataHeaders, tag)
+      try pushBytes(&mut self.icyMetadataHeaders, ": ")
+      try pushBytes(&mut self.icyMetadataHeaders, val)
+      try pushByte(&mut self.icyMetadataHeaders, '\n')
+    } else if (sameTextAnyCase(tag, "Content-Encoding")) {
+      if (startsWithAnyCase(val, "gzip") || startsWithAnyCase(val, "deflate")) return .Err(.Io(38))
+    } else if (sameTextAnyCase(tag, "Expires")) {
+      if let .Ok(t) = parseHttpDate(val) { self.expires = t }
+    } else if (sameTextAnyCase(tag, "Cache-Control")) {
+      if (self.expires == 0) {
+        if (match findSubAnyCase(val, "no-cache") { .Some(_) => true, .None => false, } ||
+          match findSubAnyCase(val, "no-store") { .Some(_) => true, .None => false, }) {
+          self.expires = -1
+        } else {
+          var hit: Option<usize> = .None
+          if let .Some(i) = findSubAnyCase(val, "s-maxage=") {
+            hit = .Some(i + 9)
+          } else if let .Some(i) = findSubAnyCase(val, "max-age=") {
+            hit = .Some(i + 8)
+          }
+          if let .Some(pos) = hit {
+            const parsed = parseInteger(val[pos..], 10)
+            self.expires = self.net.nowSeconds() + parsed.value
+          }
+        }
+      }
+    } else if (sameTextAnyCase(tag, "Retry-After")) {
+      match parseHttpDate(val) {
+        .Ok(rt) => {
+          const diff = rt - self.net.nowSeconds()
+          self.retryAfter = diff > 0 ? @cast<u32>(diff) : 0u32
+        },
+        .Err(_) => {
+          const v = parseU64Dec(val)
+          self.retryAfter = v > 0xFFFFFFFF ? 0xFFFFFFFF : @cast<u32>(v)
+        },
+      }
+    }
+    return .Ok(1)
+  }
+
+  fn readHeader(self: &mut Self) -> Result<void, Error> {
+    self.hasNewLocation = false
+    self.newLocation.clear()
+    self.expires = 0
+    self.chunksize = UINT64_MAX
+    self.filesizeFromContentRange = UINT64_MAX
+    self.contentRangeUnknownSize = false
+    var httpErr: Option<Error> = .None
+    var line = Vec<u8>.new(self.alloc.asAllocRef())
+    while (true) {
+      var parsedCode = false
+      try self.getLine(&mut line, MAX_URL_SIZE)
+      match self.processLine(line.asSlice(), &mut parsedCode) {
+        .Ok(rc) => { if (rc == 0) break },
+        .Err(e) => {
+          if (parsedCode) httpErr = .Some(e)
+          else return match httpErr { .Some(he) => .Err(he), .None => .Err(e), }
+        },
+      }
+      self.lineCount++
+    }
+    if let .Some(he) = httpErr { return .Err(he) }
+    if (self.filesizeFromContentRange != UINT64_MAX) self.filesize = self.filesizeFromContentRange
+    else if (self.contentRangeUnknownSize) self.filesize = self.ocFilesize
+    if (self.filesizeFromContentRange != UINT64_MAX) self.ocFilesize = self.filesizeFromContentRange
+    else if (self.httpCode == 200 && self.filesize != UINT64_MAX) self.ocFilesize = self.filesize
+    if (self.seekable == -1 && self.isMediagateway && self.filesize == 2000000000) self.isStreamed = true
+    if (self.isStreamed) self.initialRequests = false
+    try self.rebuildCookieString()
+    self.cookieDict = Dictionary.new()
+    return .Ok()
+  }
+
+  fn connectInternal(self: &mut Self, opts: &mut Dictionary) -> Result<void, Error> {
+    var locCopy = Vec<u8>.new(self.alloc.asAllocRef())
+    try pushBytes(&mut locCopy, self.location.asSlice())
+    const loc = locCopy.asSlice()
+    const u = splitUrl(loc)
+    if (hasByte(u.host, '\r') || hasByte(u.host, '\n')) return .Err(.InvalidArgument)
+    try setVec(self.alloc, &mut self.host, u.host)
+    var tmpHost = u.host
+    if (hasByte(tmpHost, ':')) {
+      if let .Some(pct) = findByte(tmpHost, '%') { tmpHost = tmpHost[..pct] }
+    }
+    const hostStr = try joinUrl(self.alloc, "", "", tmpHost, u.port, "")
+    const envProxy = self.net.envVar(self.alloc, "http_proxy")
+    var proxyCopy = Vec<u8>.new(self.alloc.asAllocRef())
+    try pushBytes(&mut proxyCopy, self.httpProxy.len() != 0 ? self.httpProxy.asSlice() : optSlice(&envProxy))
+    const proxyPath = proxyCopy.asSlice()
+    const envNoProxy = self.net.envVar(self.alloc, "no_proxy")
+    var useProxy = !matchNoProxy(optSlice(&envNoProxy), u.host) && proxyPath.len != 0 && startsWithAnyCase(proxyPath, "http://")
+    try self.checkScheme(u.proto)
+    var lowerProto: &[u8] = "tcp"
+    var port = u.port
+    if (sameText(u.proto, "https")) {
+      lowerProto = "tls"
+      useProxy = false
+      if (port < 0) port = 443
+      if (self.httpProxy.len() != 0) try opts.set(self.alloc, "http_proxy", self.httpProxy.asSlice(), 0)
+    } else if (!sameText(u.proto, "http")) {
+      return .Err(.InvalidArgument)
+    }
+    if (port < 0) port = 80
+    var path1 = u.path
+    if let .Some(h) = findByte(path1, '#') { path1 = path1[..h] }
+    var sanPath = Vec<u8>.new(self.alloc.asAllocRef())
+    var localPath: &[u8] = "/"
+    if (path1.len == 0) {
+      localPath = "/"
+    } else if (path1[0] == '?') {
+      try pushByte(&mut sanPath, '/')
+      try pushBytes(&mut sanPath, path1)
+      localPath = sanPath.asSlice()
+    } else {
+      localPath = path1
+    }
+    var targetHost = u.host
+    var targetPort = port
+    var reqPathVec = Vec<u8>.new(self.alloc.asAllocRef())
+    var proxyAuth: &[u8] = ""
+    if (useProxy) {
+      reqPathVec = try joinUrl(self.alloc, u.proto, "", u.host, port, path1)
+      const pu = splitUrl(proxyPath)
+      proxyAuth = pu.auth
+      targetHost = pu.host
+      targetPort = pu.port
+    } else {
+      try pushBytes(&mut reqPathVec, localPath)
+    }
+    const lowerUrl = try joinUrl(self.alloc, lowerProto, "", targetHost, targetPort, "")
+    if (!sameText(self.hdName.asSlice(), lowerUrl.asSlice())) self.closeHd()
+    if let .None = self.hd {
+      try self.checkScheme(lowerProto)
+      const s = sameText(lowerProto, "tls")
+      ? try openTlsDirect(self.alloc, self.net, lowerUrl.asSlice(), opts, openProxyDirect, openTcpDirect)
+      : try openTcpDirect(self.alloc, self.net, lowerUrl.asSlice(), opts, .None)
+      self.hd = .Some(s)
+      self.hdName = lowerUrl
+    }
+    return self.sendRequest(reqPathVec.asSlice(), localPath, hostStr.asSlice(), u.auth, proxyAuth)
+  }
+
+  fn sendRequest(self: &mut Self, path: &[u8], localPath: &[u8], hostStr: &[u8], auth: &[u8], proxyAuth: &[u8]) -> Result<void, Error> {
+    var post = self.isWrite
+    if (self.hasPostData) {
+      post = true
+      self.chunkedPost = false
+    }
+    const method: &[u8] = self.hasMethod ? self.method.asSlice() : post ? "POST" : "GET"
+    const s1 = self.net.randomSeed()
+    const s2 = self.net.randomSeed()
+    const authStr = try self.authState.createResponse(self.alloc, auth, localPath, method, s1, s2)
+    const proxyAuthStr = try self.proxyAuthState.createResponse(self.alloc, proxyAuth, localPath, method, s1, s2)
+    var sendExpect = false
+    if (post && !self.hasPostData) {
+      if (self.sendExpect100 != -1) sendExpect = self.sendExpect100 != 0
+      else if (auth.len != 0 && self.authState.authType == HTTP_AUTH_NONE) sendExpect = true
+    }
+
+    var req = Vec<u8>.new(self.alloc.asAllocRef())
+    try pushBytes(&mut req, method)
+    try pushByte(&mut req, ' ')
+    try escapePath(&mut req, path)
+    try pushBytes(&mut req, " HTTP/1.1\r\n")
+    if (post && self.chunkedPost) try pushBytes(&mut req, "Transfer-Encoding: chunked\r\n")
+    var hdrsCopy = Vec<u8>.new(self.alloc.asAllocRef())
+    try pushBytes(&mut hdrsCopy, self.headers.asSlice())
+    const hdrs = hdrsCopy.asSlice()
+    if (!hasHeader(hdrs, "\r\nUser-Agent: ")) {
+      try pushBytes(&mut req, "User-Agent: ")
+      try pushBytes(&mut req, self.userAgent.len() != 0 ? self.userAgent.asSlice() : DEFAULT_USER_AGENT)
+      try pushBytes(&mut req, "\r\n")
+    }
+    if (self.referer.len() != 0 && !hasHeader(hdrs, "\r\nReferer: ")) {
+      try pushBytes(&mut req, "Referer: ")
+      try pushBytes(&mut req, self.referer.asSlice())
+      try pushBytes(&mut req, "\r\n")
+    }
+    if (!hasHeader(hdrs, "\r\nAccept: ")) try pushBytes(&mut req, "Accept: */*\r\n")
+    var isPartial = false
+    if (!hasHeader(hdrs, "\r\nRange: ") && !post && (self.off > 0 || self.endOff != 0 || self.seekable != 0)) {
+      try pushBytes(&mut req, "Range: bytes=")
+      try pushU64Dec(&mut req, self.off)
+      try pushByte(&mut req, '-')
+      const reqSize = self.currentReqSize()
+      if (reqSize != 0 && self.seekable != 0) {
+        var target = self.off > UINT64_MAX - reqSize ? UINT64_MAX : self.off + reqSize
+        if (self.endOff != 0 && self.endOff < target) target = self.endOff
+        if (target != UINT64_MAX) {
+          try pushU64Dec(&mut req, target - 1)
+          isPartial = true
+        }
+      } else if (self.endOff != 0) {
+        try pushU64Dec(&mut req, self.endOff - 1)
+      }
+      try pushBytes(&mut req, "\r\n")
+    }
+    if (sendExpect && !hasHeader(hdrs, "\r\nExpect: ")) try pushBytes(&mut req, "Expect: 100-continue\r\n")
+    var keepAlive = true
+    if (!hasHeader(hdrs, "\r\nConnection: ")) {
+      keepAlive = self.multipleRequests > 0 || (self.multipleRequests < 0 && isPartial)
+      try pushBytes(&mut req, keepAlive ? "Connection: keep-alive\r\n" : "Connection: close\r\n")
+    }
+    if (!hasHeader(hdrs, "\r\nHost: ")) {
+      try pushBytes(&mut req, "Host: ")
+      try pushBytes(&mut req, hostStr)
+      try pushBytes(&mut req, "\r\n")
+    }
+    if (!hasHeader(hdrs, "\r\nContent-Length: ") && self.hasPostData) {
+      try pushBytes(&mut req, "Content-Length: ")
+      try pushU64Dec(&mut req, self.postData.len())
+      try pushBytes(&mut req, "\r\n")
+    }
+    if (!hasHeader(hdrs, "\r\nContent-Type: ") && self.contentType.len() != 0) {
+      try pushBytes(&mut req, "Content-Type: ")
+      try pushBytes(&mut req, self.contentType.asSlice())
+      try pushBytes(&mut req, "\r\n")
+    }
+    if (!hasHeader(hdrs, "\r\nCookie: ") && self.hasCookies) {
+      if let .Some(ck) = try self.buildCookieHeader(localPath) {
+        try pushBytes(&mut req, "Cookie: ")
+        try pushBytes(&mut req, ck.asSlice())
+        try pushBytes(&mut req, "\r\n")
+      }
+    }
+    if (!hasHeader(hdrs, "\r\nIcy-MetaData: ") && self.icy) try pushBytes(&mut req, "Icy-MetaData: 1\r\n")
+    if (hdrs.len != 0) try pushBytes(&mut req, hdrs)
+    if let .Some(ah) = &authStr { try pushBytes(&mut req, ah.asSlice()) }
+    if let .Some(pas) = &proxyAuthStr {
+      try pushBytes(&mut req, "Proxy-")
+      try pushBytes(&mut req, pas.asSlice())
+    }
+    try pushBytes(&mut req, "\r\n")
+    if (req.len() >= BUFFER_SIZE) return .Err(.InvalidArgument)
+    if let .Some(hd) = &mut self.hd {
+      try writeAllStream(hd, req.asSlice())
+      if (self.hasPostData && self.postData.len() != 0) try writeAllStream(hd, self.postData.asSlice())
+    } else return .Err(.Io(5))
+
+    const savedOff = self.off
+    self.bufPtr = 0
+    self.bufEnd = 0
+    self.lineCount = 0
+    self.off = 0
+    self.icyDataRead = 0
+    self.chunkend = false
+    self.filesize = UINT64_MAX
+    self.rangeEnd = 0
+    self.willClose = !keepAlive
+    self.endChunkedPost = false
+    self.endHeader = false
+    if (post && !self.hasPostData && !sendExpect) {
+      self.httpCode = 200
+      return .Ok()
+    }
+    try self.readHeader()
+    if ((self.hasNewLocation && isRedirect(self.httpCode)) || self.httpCode == 401 || self.httpCode == 407) {
+      self.off = savedOff
+    }
+    if (savedOff != self.off) return .Err(.Io(5))
+    return .Ok()
+  }
+
+  fn openCnx(self: &mut Self, endIsEof: bool) -> Result<void, Error> {
+    var connAttempts: i32 = 1
+    var authAttempts: i32 = 0
+    var redirects: i32 = 0
+    var reconnectDelay: i32 = 0
+    var reconnectDelayTotal: i32 = 0
+    const savedOff = self.off
+    const savedFilesize = self.filesize
+    const savedOcFilesize = self.ocFilesize
+
+    while (true) {
+      self.ocFilesize = savedOcFilesize
+      var hitCache = false
+      var cachedLoc = Vec<u8>.new(self.alloc.asAllocRef())
+      if let .Some(c) = self.redirectCacheGet() {
+        try pushBytes(&mut cachedLoc, c)
+        hitCache = true
+      }
+      if (hitCache) {
+        if (redirects >= self.maxRedirects) return .Err(.Io(5))
+        redirects++
+        self.location = cachedLoc
+        continue
+      }
+      var opts = self.chainedOptions.share()
+      const curAuth = self.authState.authType
+      const curProxyAuth = self.proxyAuthState.authType
+      self.httpCode = 0
+      if let .Err(e) = self.connectInternal(&mut opts) {
+        const isEor = endIsEof && self.isEndOfResource(e, self.off) && !isListed(self.reconnectOnHttpError.asSlice(), "416")
+        if (!self.shouldReconnect(e) || isEor ||
+          reconnectDelay > self.reconnectDelayMax ||
+          (self.reconnectMaxRetries >= 0 && connAttempts > self.reconnectMaxRetries) ||
+          reconnectDelayTotal > self.reconnectDelayTotalMax) {
+          self.off = savedOff
+          self.filesize = savedFilesize
+          self.ocFilesize = savedOcFilesize
+          self.closeHd()
+          return .Err(e)
+        }
+        if (self.respectRetryAfter && self.retryAfter > 0) {
+          if (self.retryAfter > @cast<u32>(self.reconnectDelayMax)) {
+            self.off = savedOff
+            self.filesize = savedFilesize
+            self.ocFilesize = savedOcFilesize
+            self.closeHd()
+            return .Err(e)
+          }
+          reconnectDelay = @cast<i32>(self.retryAfter)
+          self.retryAfter = 0
+        }
+        self.net.sleepMicros(@cast<i64>(reconnectDelay) * 1000000)
+        reconnectDelayTotal += reconnectDelay
+        reconnectDelay = 1 + 2 * reconnectDelay
+        connAttempts++
+        self.off = savedOff
+        self.closeHd()
+        continue
+      }
+      authAttempts++
+      if (self.httpCode == 401) {
+        if ((curAuth == HTTP_AUTH_NONE || self.authState.stale) && self.authState.authType != HTTP_AUTH_NONE && authAttempts < 4) {
+          self.closeHd()
+          continue
+        }
+        self.off = savedOff
+        self.filesize = savedFilesize
+        self.ocFilesize = savedOcFilesize
+        self.closeHd()
+        return .Err(httpErrorCode(401))
+      }
+      if (self.httpCode == 407) {
+        if ((curProxyAuth == HTTP_AUTH_NONE || self.proxyAuthState.stale) && self.proxyAuthState.authType != HTTP_AUTH_NONE && authAttempts < 4) {
+          self.closeHd()
+          continue
+        }
+        self.off = savedOff
+        self.filesize = savedFilesize
+        self.ocFilesize = savedOcFilesize
+        self.closeHd()
+        return .Err(httpErrorCode(407))
+      }
+      if (isRedirect(self.httpCode) && self.hasNewLocation) {
+        self.closeHd()
+        if (redirects >= self.maxRedirects) {
+          self.off = savedOff
+          self.filesize = savedFilesize
+          self.ocFilesize = savedOcFilesize
+          return .Err(.Io(5))
+        }
+        redirects++
+        if (self.expires == 0) {
+          self.expires = (self.httpCode == 301 || self.httpCode == 308) ? INT64_MAX : -1
+        }
+        if (self.expires > self.net.nowSeconds() && self.redirectCache.len() < MAX_CACHED_REDIRECTS) {
+          var srcCopy = Vec<u8>.new(self.alloc.asAllocRef())
+          var dstCopy = Vec<u8>.new(self.alloc.asAllocRef())
+          if let .Ok(_) = pushBytes(&mut srcCopy, self.location.asSlice()) {
+            if let .Ok(_) = pushBytes(&mut dstCopy, self.newLocation.asSlice()) {
+              _ = self.redirectCacheSet(srcCopy.asSlice(), dstCopy.asSlice(), self.expires)
+            }
+          }
+        }
+        const nextLoc = replace(&mut self.newLocation, Vec<u8>.new(self.alloc.asAllocRef()))
+        self.location = nextLoc
+        self.hasNewLocation = false
+        self.authState.reset()
+        authAttempts = 0
+        continue
+      }
+      return .Ok()
+    }
+    return .Ok()
+  }
+
+  fn bufRead(self: &mut Self, out: &mut [u8]) -> Result<usize, Error> {
+    if let .None = self.hd { return .Err(.Io(5)) }
+    var maxRead = out.len
+    if (self.chunksize != UINT64_MAX) {
+      if (self.chunkend) return .Err(.EndOfFile)
+      if (self.chunksize == 0) {
+        var line = Vec<u8>.new(self.alloc.asAllocRef())
+        while (true) {
+          try self.getLine(&mut line, 32)
+          if (line.len() != 0) break
+        }
+        self.chunksize = parseU64Hex(line.asSlice())
+        if (self.chunksize == 0) {
+          const more = self.rangeEnd != 0 && self.off == self.rangeEnd && self.rangeEnd < self.requestedEnd()
+          if (self.multipleRequests > 0) {
+            while (true) {
+              try self.getLine(&mut line, 32)
+              if (line.len() == 0) break
+            }
+            self.chunkend = !more
+          } else {
+            self.closeHd()
+          }
+          if (!more) self.endOfResource = true
+          return more ? .Err(AGAIN) : .Ok(0)
+        } else if (self.chunksize == UINT64_MAX) {
+          return .Err(.InvalidArgument)
+        }
+      }
+      if (@cast<u64>(maxRead) > self.chunksize) maxRead = @cast<usize>(self.chunksize)
+    }
+    var n: usize = 0
+    if (self.bufPtr < self.bufEnd) {
+      const avail = self.bufEnd - self.bufPtr
+      n = avail < maxRead ? avail : maxRead
+      copyBytes(out[..n], self.buf.asSlice()[self.bufPtr..self.bufPtr + n])
+      self.bufPtr += n
+    } else {
+      const fileEnd = self.requestedEnd()
+      const targetEnd = self.rangeEnd != 0 ? self.rangeEnd : fileEnd
+      if ((!self.willClose || self.chunksize == UINT64_MAX) && self.off >= fileEnd) return .Err(.EndOfFile)
+      if (self.off == targetEnd && targetEnd < fileEnd) return .Err(AGAIN)
+      n = match &mut self.hd {
+        .Some(hd) => try hd.get().read(out[..maxRead]),
+        .None => { return .Err(.Io(5)) },
+      }
+      if (n == 0 && (!self.willClose || self.chunksize == UINT64_MAX) && self.off < targetEnd) {
+        return .Err(.Io(5))
+      }
+    }
+    if (n > 0) {
+      self.off += n
+      if (self.chunksize != UINT64_MAX && self.chunksize > 0) self.chunksize -= n
+    }
+    return .Ok(n)
+  }
+
+  fn seekInternal(self: &mut Self, off: u64, forceReconnect: bool) -> Result<u64, Error> {
+    if (!forceReconnect && off == self.off) {
+      if let .Some(_) = self.hd { return .Ok(self.off) }
+    }
+    if (off != 0 && self.isStreamed) return .Err(.Io(38))
+    const oldOff = self.off
+    const oldRangeEnd = self.rangeEnd
+    const oldChunksize = self.chunksize
+    const oldChunkend = self.chunkend
+    const oldWillClose = self.willClose
+    const oldEndOfResource = self.endOfResource
+    self.off = off
+    self.endOfResource = false
+    if (self.off >= self.requestedEnd()) {
+      self.closeHd()
+      self.bufPtr = 0
+      self.bufEnd = 0
+      return .Ok(self.off)
+    }
+    if (!sameText(self.uri.asSlice(), self.location.asSlice())) {
+      try setVec(self.alloc, &mut self.location, self.uri.asSlice())
+    }
+    const oldBufSize = self.bufEnd - self.bufPtr
+    var oldBuf = Vec<u8>.new(self.alloc.asAllocRef())
+    if (oldBufSize != 0) try pushBytes(&mut oldBuf, self.buf.asSlice()[self.bufPtr..self.bufEnd])
+
+    var shortSeek = self.shortSeekSize
+    if (shortSeek <= 0) {
+      if let .Some(hd) = &mut self.hd { shortSeek = hd.get().windowSize() }
+    }
+    const oldReadPos = oldOff + oldBufSize
+    var hasHd = false
+    if let .Some(_) = self.hd { hasHd = true }
+    if (hasHd && !self.willClose && self.rangeEnd != 0 && shortSeek > 0 && oldReadPos + @cast<u64>(shortSeek) >= self.rangeEnd) {
+      var remaining = self.rangeEnd - oldReadPos
+      var discard: [4096]u8 = {}
+      while (remaining > 0) {
+        const want = remaining < 4096 ? @cast<usize>(remaining) : 4096usize
+        const got = match &mut self.hd {
+          .Some(hd) => match hd.get().read(discard[..want]) {
+            .Ok(k) => k,
+            .Err(_) => {
+              self.closeHd()
+              break
+            },
+          },
+          .None => 0usize,
+        }
+        if (got == 0) {
+          self.closeHd()
+          break
+        }
+        remaining -= got
+      }
+      match self.openCnx(true) {
+        .Ok(_) => { return .Ok(off) },
+        .Err(e) => {
+          if (self.markEndOfResource(e)) return .Ok(off)
+          self.closeHd()
+        },
+      }
+    } else {
+      var oldHd: Option<AnyStream> = .None
+      // Temporarily park previous handle in case reconnect fails.
+      if let .Some(h) = self.takeHd() { oldHd = .Some(h) }
+      match self.openCnx(true) {
+        .Ok(_) => { return .Ok(off) },
+        .Err(e) => {
+          if (self.markEndOfResource(e)) return .Ok(off)
+          if let .Some(prev) = oldHd {
+            copyBytes(self.buf.asMutSlice()[..oldBufSize], oldBuf.asSlice())
+            self.bufPtr = 0
+            self.bufEnd = oldBufSize
+            self.hd = .Some(prev)
+            self.rangeEnd = oldRangeEnd
+            self.chunksize = oldChunksize
+            self.chunkend = oldChunkend
+            self.willClose = oldWillClose
+          }
+          self.off = oldOff
+          self.endOfResource = oldEndOfResource
+          return .Err(e)
+        },
+      }
+    }
+    match self.openCnx(true) {
+      .Ok(_) => { return .Ok(off) },
+      .Err(e) => {
+        if (self.markEndOfResource(e)) return .Ok(off)
+        self.off = oldOff
+        self.endOfResource = oldEndOfResource
+        return .Err(e)
+      },
+    }
+  }
+
+  fn takeHd(self: &mut Self) -> Option<AnyStream> {
+    var tmp: Option<AnyStream> = .None
+    swap(&mut self.hd, &mut tmp)
+    return tmp
+  }
+
+  fn readStream(self: &mut Self, out: &mut [u8]) -> Result<usize, Error> {
+    if (self.endOfResource) return .Ok(0)
+    if let .None = self.hd {
+      return self.off < self.requestedEnd() ? .Err(.Io(5)) : .Ok(0)
+    }
+    if (self.endChunkedPost && !self.endHeader) try self.readHeader()
+    var reconnectDelay: i32 = 0
+    var reconnectDelayTotal: i32 = 0
+    var connAttempts: i32 = 1
+    while (true) {
+      var readRes = self.bufRead(out)
+      match readRes {
+        .Ok(n) => { return .Ok(n) },
+        .Err(err) => {
+          if (err.isKind(.EndOfFile)) return .Ok(0)
+          const target = self.isStreamed ? 0u64 : self.off
+          const fileEnd = self.requestedEnd()
+          const isPremature = fileEnd > 0 && self.off < fileEnd
+          if (isAgain(err)) {
+            if (self.willClose) self.closeHd()
+            self.initialRequests = false
+            match self.openCnx(true) {
+              .Ok(_) => { continue },
+              .Err(e) => {
+                if (self.markEndOfResource(e)) return .Ok(0)
+                readRes = .Err(e)
+              },
+            }
+          }
+          const lastErr: Error = match readRes { .Err(e) => e, .Ok(_) => .Io(5), }
+          if (self.isStreamed && !self.reconnectStreamed) return .Err(lastErr)
+          if (!(self.reconnect && isPremature) && !(self.reconnectAtEof && lastErr.isKind(.EndOfFile))) {
+            return isPremature ? .Err(.Io(5)) : .Err(lastErr)
+          }
+          if (reconnectDelay > self.reconnectDelayMax ||
+            (self.reconnectMaxRetries >= 0 && connAttempts > self.reconnectMaxRetries) ||
+            reconnectDelayTotal > self.reconnectDelayTotalMax) {
+            return .Err(.Io(5))
+          }
+          self.net.sleepMicros(@cast<i64>(reconnectDelay) * 1000000)
+          reconnectDelayTotal += reconnectDelay
+          reconnectDelay = 1 + 2 * reconnectDelay
+          connAttempts++
+          const seekTarget = try self.seekInternal(target, true)
+          if (seekTarget != target) {
+            self.closeHd()
+            return .Err(lastErr)
+          }
+          if (self.endOfResource) return .Ok(0)
+        },
+      }
+    }
+    return .Ok(0)
+  }
+
+  fn readStreamAll(self: &mut Self, out: &mut [u8]) -> Result<void, Error> {
+    var pos: usize = 0
+    while (pos < out.len) {
+      const n = try self.readStream(out[pos..])
+      if (n == 0) return .Err(.EndOfFile)
+      pos += n
+    }
+    return .Ok()
+  }
+
+  fn readIcy(self: &mut Self, out: &mut [u8]) -> Result<usize, Error> {
+    var want = out.len
+    if (self.icyMetaint > 0) {
+      if (self.icyMetaint < self.icyDataRead) return .Err(.InvalidData)
+      var remaining = self.icyMetaint - self.icyDataRead
+      if (remaining == 0) {
+        var hdr: [1]u8 = {}
+        try self.readStreamAll(hdr[..])
+        if (hdr[0] > 0) {
+          const metaLen = @cast<usize>(hdr[0]) * 16
+          var meta = Vec<u8>.new(self.alloc.asAllocRef())
+          _ = try (meta.pushRepeated(0u8, metaLen) |> Result.mapErr(noMemory))
+          try self.readStreamAll(meta.asMutSlice())
+          self.icyMetadataPacket = meta
+          _ = parseIcyPacket(self.alloc, &mut self.metadata, self.icyMetadataPacket.asSlice())
+        }
+        self.icyDataRead = 0
+        remaining = self.icyMetaint
+      }
+      if (@cast<u64>(want) > remaining) want = @cast<usize>(remaining)
+    }
+    const n = try self.readStream(out[..want])
+    self.icyDataRead += n
+    return .Ok(n)
+  }
+
+  fn writeReply(self: &mut Self, statusCode: i32) -> Result<void, Error> {
+    var replyCode = statusCode
+    var replyText: &[u8] = "OK"
+    var ct: &[u8] = self.contentType.len() != 0 ? self.contentType.asSlice() : "application/octet-stream"
+    var hasBody = false
+    if (statusCode < 0) {
+      hasBody = true
+      replyCode = 500
+      replyText = "Internal server error"
+      ct = "text/plain"
+    } else if (statusCode == 400) {
+      replyText = "Bad Request"
+    } else if (statusCode == 403) {
+      replyText = "Forbidden"
+    } else if (statusCode == 404) {
+      replyText = "Not Found"
+    } else if (statusCode == 429) {
+      replyText = "Too Many Requests"
+    } else if (statusCode == 500) {
+      replyText = "Internal server error"
+    } else if (statusCode != 200) {
+      return .Err(.InvalidArgument)
+    }
+    var msg = Vec<u8>.new(self.alloc.asAllocRef())
+    try pushBytes(&mut msg, "HTTP/1.1 ")
+    var codeBuf: [20]u8 = {}
+    const codeStr = formatU64(@cast<u64>(replyCode), &mut codeBuf)
+    for (var i = codeStr.len; i < 3; i++) try pushByte(&mut msg, '0')
+    try pushBytes(&mut msg, codeStr)
+    try pushByte(&mut msg, ' ')
+    try pushBytes(&mut msg, replyText)
+    try pushBytes(&mut msg, "\r\nContent-Type: ")
+    try pushBytes(&mut msg, ct)
+    try pushBytes(&mut msg, "\r\n")
+    if (hasBody) {
+      self.chunkedPost = false
+      try pushBytes(&mut msg, "Content-Length: ")
+      try pushU64Dec(&mut msg, replyText.len + 6)
+      try pushBytes(&mut msg, "\r\n")
+    } else {
+      self.chunkedPost = true
+      try pushBytes(&mut msg, "Transfer-Encoding: chunked\r\n")
+    }
+    if (self.headers.len() != 0) try pushBytes(&mut msg, self.headers.asSlice())
+    try pushBytes(&mut msg, "\r\n")
+    if (hasBody) {
+      try pushBytes(&mut msg, codeStr)
+      try pushByte(&mut msg, ' ')
+      try pushBytes(&mut msg, replyText)
+      try pushBytes(&mut msg, "\r\n")
+    }
+    if let .Some(hd) = &mut self.hd { return writeAllStream(hd, msg.asSlice()) }
+    return .Err(.Io(5))
+  }
+
+  fn finishChunked(self: &mut Self) -> Result<void, Error> {
+    if (self.endChunkedPost) return .Ok()
+    if ((self.isWrite && self.chunkedPost) || (!self.isWrite && self.chunkedPost && self.listen != 0)) {
+      if let .Some(hd) = &mut self.hd {
+        try writeAllStream(hd, "0\r\n\r\n")
+        if (!self.isWrite) {
+          // ignore
+        } else {
+          hd.get().setTimeout(100000)
+          var tmp: [1024]u8 = {}
+          _ = hd.get().read(tmp[..])
+        }
+      }
+      self.endChunkedPost = true
+    }
+    return .Ok()
+  }
+
+  fn applyConfig(self: &mut Self, cfg: &mut HttpConfig, name: &[u8]) -> Result<void, Error> {
+    self.seekable = cfg.seekable
+    self.chunkedPost = cfg.chunkedPost
+    self.multipleRequests = cfg.multipleRequests
+    self.requestSize = @cast<u64>(cfg.requestSize)
+    self.initialRequestSize = @cast<u64>(cfg.initialRequestSize)
+    self.initialRequests = self.seekable != 0 && self.initialRequestSize > 0
+    self.icy = cfg.icy
+    self.authState.authType = cfg.authType
+    self.sendExpect100 = cfg.sendExpect100
+    self.off = @cast<u64>(cfg.offset)
+    self.endOff = @cast<u64>(cfg.endOffset)
+    self.reconnect = cfg.reconnect
+    self.reconnectAtEof = cfg.reconnectAtEof
+    self.reconnectOnNetworkError = cfg.reconnectOnNetworkError
+    self.reconnectStreamed = cfg.reconnectStreamed
+    self.reconnectDelayMax = cfg.reconnectDelayMax
+    self.reconnectMaxRetries = cfg.reconnectMaxRetries
+    self.reconnectDelayTotalMax = cfg.reconnectDelayTotalMax
+    self.respectRetryAfter = cfg.respectRetryAfter
+    self.listen = cfg.listen
+    self.replyCode = cfg.replyCode
+    self.shortSeekSize = cfg.shortSeekSize
+    self.maxRedirects = cfg.maxRedirects
+    self.isStreamed = self.seekable != 1
+    try setVec(self.alloc, &mut self.httpProxy, optSlice(&cfg.httpProxy))
+    try setVec(self.alloc, &mut self.headers, optSlice(&cfg.headers))
+    if (self.headers.len() != 0) {
+      const n = self.headers.len()
+      if (n < 2 || self.headers.asSlice()[n - 2] != '\r' || self.headers.asSlice()[n - 1] != '\n') {
+        try pushBytes(&mut self.headers, "\r\n")
+      }
+    }
+    try setVec(self.alloc, &mut self.contentType, optSlice(&cfg.contentType))
+    try setVec(self.alloc, &mut self.userAgent, optSlice(&cfg.userAgent))
+    try setVec(self.alloc, &mut self.referer, optSlice(&cfg.referer))
+    if let .Some(ck) = &cfg.cookies {
+      try setVec(self.alloc, &mut self.cookies, ck.asSlice())
+      self.hasCookies = true
+    }
+    if let .Some(m) = &cfg.method {
+      if (m.len() != 0) {
+        try setVec(self.alloc, &mut self.method, m.asSlice())
+        self.hasMethod = true
+      }
+    }
+    if let .Some(pd) = &cfg.postData {
+      try setVec(self.alloc, &mut self.postData, pd.asSlice())
+      self.hasPostData = true
+    }
+    try setVec(self.alloc, &mut self.reconnectOnHttpError, optSlice(&cfg.reconnectOnHttpError))
+    try setVec(self.alloc, &mut self.resource, optSlice(&cfg.resource))
+    try setVec(self.alloc, &mut self.location, name)
+    try setVec(self.alloc, &mut self.uri, name)
+    if (self.hasCookies) {
+      const u = splitUrl(self.location.asSlice())
+      self.cookies = try bindCookiesToHost(self.alloc, self.cookies.asSlice(), u.host)
+    }
+    return .Ok()
+  }
+
+  fn openListen(self: &mut Self, name: &[u8], opts: &mut Dictionary) -> Result<void, Error> {
+    if (self.listen != HTTP_SINGLE) return .Err(.PatchWelcome)
+    const u = splitUrl(name)
+    const lowerProto: &[u8] = sameText(u.proto, "https") ? "tls" : "tcp"
+    const lowerUrl = try joinUrl(self.alloc, lowerProto, "", u.host, u.port, "")
+    try opts.set(self.alloc, "listen", "1", 0)
+    const s = sameText(lowerProto, "tls")
+    ? try openTlsDirect(self.alloc, self.net, lowerUrl.asSlice(), opts, openProxyDirect, openTcpDirect)
+    : try openTcpDirect(self.alloc, self.net, lowerUrl.asSlice(), opts, .None)
+    self.hd = .Some(s)
+    self.hdName = lowerUrl
+    self.isConnectedServer = true
+    if let .Err(e) = self.readHeader() {
+      _ = self.writeReply(-1)
+      return .Err(e)
+    }
+    return self.writeReply(200)
+  }
+}
+
+/// `httpproxy://[auth@]host:port/target_host:target_port` tunnel opener.
+pub fn openProxyDirect(a: SyncAllocRef, net: &'static dyn Network, name: &[u8], options: &mut Dictionary) -> Result<AnyStream, Error> {
+  const u = splitUrl(name)
+  const hostStr = try joinUrl(a, "", "", u.host, u.port, "")
+  var path = u.path
+  if (path.len != 0 && path[0] == '/') path = path[1..]
+  for (var i: usize = 0; i < path.len; i++) if (path[i] <= ' ' || path[i] == 0x7F) return .Err(.InvalidArgument)
+  const lowerUrl = try joinUrl(a, "tcp", "", u.host, u.port, "")
+  var st = try HttpState.new(a, net, false)
+  var authAttempts: i32 = 0
+  while (true) {
+    var none = Dictionary.new()
+    var hd = try openTcpDirect(a, net, lowerUrl.asSlice(), &mut none, .None)
+    const curAuth = st.proxyAuthState.authType
+    const s1 = net.randomSeed()
+    const s2 = net.randomSeed()
+    const authHdr = try st.proxyAuthState.createResponse(a, u.auth, path, "CONNECT", s1, s2)
+    var req = Vec<u8>.new(a.asAllocRef())
+    try pushBytes(&mut req, "CONNECT ")
+    try pushBytes(&mut req, path)
+    try pushBytes(&mut req, " HTTP/1.1\r\nHost: ")
+    try pushBytes(&mut req, hostStr.asSlice())
+    try pushBytes(&mut req, "\r\nConnection: close\r\n")
+    if let .Some(ah) = &authHdr {
+      try pushBytes(&mut req, "Proxy-")
+      try pushBytes(&mut req, ah.asSlice())
+    }
+    try pushBytes(&mut req, "\r\n")
+    try writeAllStream(&mut hd, req.asSlice())
+    st.hd = .Some(hd)
+    st.bufPtr = 0
+    st.bufEnd = 0
+    st.lineCount = 0
+    st.filesize = UINT64_MAX
+    try st.readHeader()
+    authAttempts++
+    if (st.httpCode == 407 && (curAuth == HTTP_AUTH_NONE || st.proxyAuthState.stale) &&
+      st.proxyAuthState.authType != HTTP_AUTH_NONE && authAttempts < 2) {
+      st.closeHd()
+      continue
+    }
+    if (st.httpCode >= 400) return .Err(httpErrorCode(st.httpCode))
+    var prefix = Vec<u8>.new(a.asAllocRef())
+    if (st.bufPtr < st.bufEnd) try pushBytes(&mut prefix, st.buf.asSlice()[st.bufPtr..st.bufEnd])
+    if let .Some(conn) = st.takeHd() {
+      return AnyStream.new<PrefixedStream>(a, { conn, prefix, 0 })
+    }
+    return .Err(.Io(5))
+  }
+  return .Err(.Io(5))
+}
+
+pub fn openProxyStream(o: &mut ProtocolOpening, flags: u32) -> Result<AnyStream, Error> {
+  const net = match o.others.net() {
+    .Some(n) => n,
+    .None => {
+      o.others.say("httpproxy: network sockets are not available on this target")
+      return .Err(.PatchWelcome)
+    },
+  }
+  return openProxyDirect(o.alloc, net, o.name, o.options)
+}
+
+owned struct HttpInput { state: HttpState }
+impl Input for HttpInput {
+  fn size(self: &mut Self) -> Option<u64> {
+    return self.state.filesize == UINT64_MAX ? .None : .Some(self.state.filesize)
+  }
+  fn readAt(self: &mut Self, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+    if (offset != self.state.userReadPos) {
+      _ = try self.state.seekInternal(offset, false)
+      self.state.userReadPos = offset
+    }
+    const n = try self.state.readIcy(out)
+    self.state.userReadPos += n
+    return .Ok(n)
+  }
+}
+
+owned struct HttpOutput { state: HttpState, created: bool }
+impl Output for HttpOutput {
+  fn create(self: &mut Self) -> Result<void, Error> {
+    if (!self.created) {
+      try self.state.openCnx(false)
+      self.created = true
+    }
+    return .Ok()
+  }
+  fn write(self: &mut Self, bytes: &[u8]) -> Result<void, Error> {
+    if (bytes.len == 0) return .Ok()
+    if let .Some(hd) = &mut self.state.hd {
+      if (!self.state.chunkedPost) return writeAllStream(hd, bytes)
+      var hexBuf: [16]u8 = {}
+      try writeAllStream(hd, formatHexUsize(bytes.len, &mut hexBuf))
+      try writeAllStream(hd, "\r\n")
+      try writeAllStream(hd, bytes)
+      return writeAllStream(hd, "\r\n")
+    }
+    return .Err(.Io(5))
+  }
+  fn rewrite(self: &mut Self, offset: u64, bytes: &[u8]) -> Result<void, Error> { return .Err(.NotSeekable) }
+  fn isSeekable(self: &Self) -> bool { return false }
+  fn readBack(self: &mut Self, offset: u64, out: &mut [u8]) -> Result<usize, Error> { return .Err(.NotSeekable) }
+}
+impl Finish for HttpOutput {
+  fn finish(self: &mut Self) -> Result<void, Error> {
+    try self.state.finishChunked()
+    self.state.closeHd()
+    return .Ok()
+  }
+}
+
+fn openHttpState(o: &mut ProtocolOpening, net: &'static dyn Network, isWrite: bool) -> Result<HttpState, Error> {
+  var cfg = emptyConfig()
+  try setDefaults<HttpConfig>(o.alloc, &mut cfg, HTTP_OPTIONS[..])
+  try setGiven<HttpConfig>(o.alloc, &mut cfg, HTTP_OPTIONS[..], o.options)
+  var st = try HttpState.new(o.alloc, net, isWrite)
+  try st.applyConfig(&mut cfg, o.name)
+  const u = splitUrl(o.name)
+  const defWl = sameText(u.proto, "https") ? HTTPS_DEFAULT_WHITELIST : HTTP_DEFAULT_WHITELIST
+  const wl = o.others.allowed().len != 0 ? o.others.allowed() : defWl
+  try setVec(o.alloc, &mut st.allowed, wl)
+  try setVec(o.alloc, &mut st.refused, o.others.refused())
+  st.chainedOptions = o.options.share()
+  if (st.listen != 0) try st.openListen(o.name, o.options)
+  else try st.openCnx(false)
+  return .Ok(st)
+}
+
+pub fn openHttp(o: &mut ProtocolOpening) -> Result<AnyInput, Error> {
+  const net = match o.others.net() {
+    .Some(n) => n,
+    .None => {
+      // On WebAssembly, delegate HTTP(S) reads to host `Files` (`apps/web/av.mjs`).
+      return o.others.plain().open(o.name)
+    },
+  }
+  const st = try openHttpState(o, net, false)
+  return AnyInput.new<HttpInput>(o.alloc, { st })
+}
+
+pub fn createHttp(o: &mut ProtocolOpening) -> Result<AnyOutput, Error> {
+  const net = match o.others.net() {
+    .Some(n) => n,
+    .None => {
+      o.others.say("http: writing over HTTP is not available on this target")
+      return .Err(.PatchWelcome)
+    },
+  }
+  const st = try openHttpState(o, net, true)
+  return AnyOutput.new<HttpOutput>(o.alloc, { st, true })
+}
+
+test "parseStatusLine matches FFmpeg fate-http-status-line" {
+  const s1 = expectOk(parseStatusLine("HTTP/1.1 200 OK"))
+  expectEqual(s1.code, 200)
+  expectFalse(s1.willClose)
+  expectTrue(sameText(s1.reason, "OK"))
+  const s2 = expectOk(parseStatusLine("HTTP/1.0 404 Not Found"))
+  expectEqual(s2.code, 404)
+  expectTrue(s2.willClose)
+  expectTrue(sameText(s2.reason, "Not Found"))
+  const s3 = expectOk(parseStatusLine("HTTP/1.1 200"))
+  expectEqual(s3.code, 200)
+  expectEqual(s3.reason.len, 0usize)
+  expectTrue(match parseStatusLine("HTTP/1.1 OK") { .Err(_) => true, _ => false, })
+  expectTrue(match parseStatusLine("HTTP") { .Err(_) => true, _ => false, })
+  expectTrue(match parseStatusLine("200 OK") { .Err(_) => true, _ => false, })
+  expectTrue(match parseStatusLine("NOT A STATUS LINE") { .Err(_) => true, _ => false, })
+  expectTrue(match parseStatusLine("") { .Err(_) => true, _ => false, })
+  expectTrue(match parseStatusLine("ICY 200 OK") { .Err(_) => true, _ => false, })
+  expectTrue(match parseStatusLine("HTTP/1.1 200OK") { .Err(_) => true, _ => false, })
+  expectTrue(match parseStatusLine("HTTP/1.1 +200 Plus") { .Err(_) => true, _ => false, })
+  expectTrue(match parseStatusLine("HTTP/1.1 20 Short") { .Err(_) => true, _ => false, })
+  expectTrue(match parseStatusLine("HTTP/1.1 2000 Four") { .Err(_) => true, _ => false, })
+  expectTrue(match parseStatusLine("HTTP/x 200 Bad version") { .Err(_) => true, _ => false, })
+  expectTrue(match parseStatusLine("http/1.1 200 lowercase") { .Err(_) => true, _ => false, })
+  expectTrue(match parseStatusLine("HTTP/1.1 099 Too low") { .Err(_) => true, _ => false, })
+  expectTrue(match parseStatusLine("HTTP/1.1 600 Too high") { .Err(_) => true, _ => false, })
+}

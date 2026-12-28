@@ -1,6 +1,6 @@
 # Packages
 
-All 151 packages, written by `tools/scaffold/scaffold.py`. `python3 -I tools/scaffold/scaffold.py --status` lists those that have
+All 152 packages, written by `tools/scaffold/scaffold.py`. `python3 -I tools/scaffold/scaffold.py --status` lists those that have
 code. The numbers of lines are those of the C source that belongs to a package, and `docs/inventory/work.json` lists its files.
 "Legacy" is the number of components of tier 4 in a package of an earlier tier: leave them for the end.
 
@@ -57,7 +57,7 @@ code. The numbers of lines are those of the C source that belongs to a package, 
 | av_aiff_caf | packages/formats/aiff_caf | 1 | LGPL | 3878 | wav-aiff-caf | 2 |
 | av_audio_es_formats | packages/formats/audio_es_formats | 1 | LGPL | 5228 | audio-es-formats | 1 |
 | av_current_formats | packages/formats/current_formats | 1 | LGPL | 3121 | current-formats |  |
-| av_framehash | packages/formats/framehash | 1 | LGPL |  | framecrcenc.c, framehash.c and hashenc.c |  |
+| av_framehash | packages/formats/framehash | 1 | LGPL |  | framecrcenc.c, framehash.c, hashenc.c and uncodedframecrcenc.c |  |
 | av_matroska_demux | packages/formats/matroska_demux | 1 | LGPL | 4570 | matroska-demux |  |
 | av_matroska_mux | packages/formats/matroska_mux | 1 | LGPL | 3784 | matroska-mux |  |
 | av_mp4_demux | packages/formats/mp4_demux | 1 | LGPL | 10850 | mov-demux-1, mov-demux-2 |  |
@@ -75,6 +75,7 @@ code. The numbers of lines are those of the C source that belongs to a package, 
 | av_wasm | packages/wasm | 1 | LGPL |  | memory and files of a page |  |
 | av_cbs_other | packages/cbs/other | 2 | LGPL | 4435 | cbs-other |  |
 | av_ffprobe | packages/cli/ffprobe | 2 | LGPL | 5608 | tool-ffprobe-text |  |
+| av_text_format | packages/cli/text_format | 2 | LGPL | 3400 | tool-ffprobe-text |  |
 | av_ac3_eac3_dec | packages/codecs/ac3_eac3_dec | 2 | LGPL | 4041 | ac3-eac3-dec |  |
 | av_ac3_eac3_enc | packages/codecs/ac3_eac3_enc | 2 | LGPL | 2755 | ac3-eac3-enc |  |
 | av_bitmap_subtitles | packages/codecs/bitmap_subtitles | 2 | LGPL | 1545 | bitmap-subtitles |  |
