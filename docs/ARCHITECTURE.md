@@ -566,7 +566,7 @@ pub fn join<'a>(self: &'a mut Self, next: Option<i32>, data: Padded<'a>) -> Resu
 
 // av_demux, av_mux
 pub fn findFormat(a: SyncAllocRef, sets: &[ComponentSet], input: &mut dyn Input, name: &[u8]) -> Result<Found, Error>
-pub fn findStreamInfo(d: &mut Demuxing, env: &Env, input: &mut dyn Input) -> Result<bool, Error>
+pub fn findStreamInfo(d: &mut Demuxing, env: &Env, input: &mut dyn Input) -> Result<void, Error>
 pub fn next(self, env: &Env, input: &mut dyn Input) -> Result<Option<Packet>, Error>
 pub fn seek(d: &mut Demuxing, env: &Env, input: &mut dyn Input, stream: Option<u32>, time: i64, mode: SeekMode) -> Result<void, Error>
 pub fn begin(self, env: &Env, output: &mut dyn Output) -> Result<void, Error>
