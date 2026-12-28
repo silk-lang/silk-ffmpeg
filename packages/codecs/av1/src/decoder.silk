@@ -1,0 +1,527 @@
+/*
+ * Copyright © 2018-2025, VideoLAN and dav1d authors
+ * Copyright © 2018, Two Orioles, LLC
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice, this
+ *    list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ *    this list of conditions and the following disclaimer in the documentation
+ *    and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
+ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ */
+
+// Single-threaded AV1 decoder matching dav1d 1.5.3 and FFmpeg 9.1 libavcodec/libdav1d.c.
+import av_core {
+  AnyDecoder, ChromaLocation, CodecParams, Color, ColorPrimaries, ColorRange, ColorSpace, ColorTransfer,
+  DecodeSettings, DECODER_SETS_PROPERTIES, DecoderDesc, DecoderOpening, Env, Error, FramePool, noMemory, Packet,
+  PixelFormat, setPictureProperties, StepDecoder, StepSink, VideoFrame
+}
+import dec_headers { ContentLightLevel, FrameHeader, MasteringDisplay, SequenceHeader }
+import decode { decodeFrameImpl }
+import filmgrain { applyFilmGrain }
+import frame { DecTables, PlaneSet, RefSlot, SharedPlanes, TileGroupData }
+import getbits { GetBits }
+import levels {
+  CHR_COLOCATED, CHR_VERTICAL, Depth8, Depth16, FRAME_TYPE_KEY, LAYOUT_I400, LAYOUT_I420, LAYOUT_I422, LAYOUT_I444,
+  OBU_FRAME, OBU_FRAME_HDR, OBU_METADATA, OBU_PADDING, OBU_REDUNDANT_FH, OBU_SEQ_HDR, OBU_TD, OBU_TILE_GRP,
+  ulog2
+}
+import obu { checkObuTrailingBits, parseFrameHdr, parseObuHeader, parseSeqHdr, parseTileHdr, seqHdrSame }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { replace }
+import std.sync.arc { Arc }
+
+const OBU_META_HDR_CLL: u64 = 1
+const OBU_META_HDR_MDCV: u64 = 2
+
+fn pixFmtFor(seq: &SequenceHeader) -> PixelFormat {
+  const hbd = seq.hbd
+  if (seq.layout == LAYOUT_I444 && seq.mtrx == 0) {
+    return hbd == 0 ? .Gbrp : hbd == 1 ? .Gbrp10le : .Gbrp12le
+  }
+  if (seq.layout == LAYOUT_I400) return hbd == 0 ? .Gray : hbd == 1 ? .Gray10le : .Gray12le
+  if (seq.layout == LAYOUT_I420) return hbd == 0 ? .Yuv420p : hbd == 1 ? .Yuv420p10le : .Yuv420p12le
+  if (seq.layout == LAYOUT_I422) return hbd == 0 ? .Yuv422p : hbd == 1 ? .Yuv422p10le : .Yuv422p12le
+  return hbd == 0 ? .Yuv444p : hbd == 1 ? .Yuv444p10le : .Yuv444p12le
+}
+
+fn colorFor(seq: &SequenceHeader) -> Color {
+  const range: ColorRange = seq.colorRange != 0 ? .Jpeg : .Mpeg
+  var loc: ChromaLocation = .Unspecified
+  if (seq.layout == LAYOUT_I420) {
+    if (seq.chr == CHR_VERTICAL) loc = .Left
+    else if (seq.chr == CHR_COLOCATED) loc = .Topleft
+  }
+  return {
+    .range = range,
+    .primaries = Type.enumFrom<ColorPrimaries>(@cast<u16>(seq.pri)) |> Option.unwrapOr(.Unspecified),
+    .transfer = Type.enumFrom<ColorTransfer>(@cast<u16>(seq.trc)) |> Option.unwrapOr(.Unspecified),
+    .space = Type.enumFrom<ColorSpace>(@cast<u16>(seq.mtrx)) |> Option.unwrapOr(.Unspecified),
+    .location = loc,
+    .alpha = .Unspecified,
+  }
+}
+
+fn copyPlaneU8(dst: &mut [u8], dOff: usize, dStride: usize, src: &[u8], sStride: usize, w: usize, h: usize) {
+  for (var y: usize = 0; y < h; y++) {
+    const dr = dOff + y * dStride
+    const sr = y * sStride
+    for (var x: usize = 0; x < w; x++) dst[dr + x] = src[sr + x]
+  }
+}
+
+fn copyPlaneU16Le(dst: &mut [u8], dOff: usize, dStride: usize, src: &[u16], sStride: usize, w: usize, h: usize) {
+  for (var y: usize = 0; y < h; y++) {
+    const dr = dOff + y * dStride
+    const sr = y * sStride
+    for (var x: usize = 0; x < w; x++) {
+      const v = src[sr + x]
+      dst[dr + x * 2] = @cast<u8>(v & 0xFF)
+      dst[dr + x * 2 + 1] = @cast<u8>(v >> 8)
+    }
+  }
+}
+
+fn buildFrame(
+  a: SyncAllocRef, pool: &mut FramePool, params: &mut CodecParams,
+  seq: &SequenceHeader, hdr: &FrameHeader, planes: &SharedPlanes,
+  packet: &Packet, applyGrain: bool,
+) -> Result<VideoFrame, Error> {
+  const fmt = pixFmtFor(seq)
+  const w = @cast<u32>(hdr.width[1])
+  const h = @cast<u32>(hdr.height)
+  params.pixelFormat = fmt
+  params.width = w
+  params.height = h
+  params.codedWidth = @cast<u32>(hdr.width[0])
+  params.codedHeight = h
+  params.profile = .Some(@cast<i32>(seq.profile))
+  params.level = .Some(@cast<i32>(seq.operatingPoints[0].majorLevel) * 4 + seq.operatingPoints[0].minorLevel)
+  params.color = colorFor(seq)
+  var vf = try pool.get(a, fmt, w, h)
+  try vf.show(w, h)
+  try setPictureProperties(&mut vf, a, params, .Some(packet))
+  vf.isKey = hdr.frameType == FRAME_TYPE_KEY
+  vf.isLossless = hdr.allLossless != 0
+  vf.kind = hdr.frameType == FRAME_TYPE_KEY ? .I : hdr.frameType == 2 ? .I : .P
+  const ssHor: u32 = seq.layout != LAYOUT_I444 ? 1 : 0
+  const ssVer: u32 = seq.layout == LAYOUT_I420 ? 1 : 0
+  const wu = @cast<usize>(w)
+  const hu = @cast<usize>(h)
+  const cwu = (wu + @cast<usize>(ssHor)) >> ssHor
+  const chu = (hu + @cast<usize>(ssVer)) >> ssVer
+  const isMono = seq.layout == LAYOUT_I400
+  const isId = seq.mtrx == 0
+  const useFg = applyGrain && hdr.fgPresent != 0
+  const bdMax = (1 << @cast<u32>(planes.bpc)) - 1
+
+  if (!planes.isHighBd) {
+    const p = (match &planes.p8 { .Some(p) => p.get(), .None => { return .Err(.InvalidData) }, })
+    if (useFg) {
+      var sy = try (Vec<u8>.zeroed(a.asAllocRef(), p.y.len()) |> Result.mapErr(noMemory))
+      var dy = try (Vec<u8>.zeroed(a.asAllocRef(), p.y.len()) |> Result.mapErr(noMemory))
+      var du = try (Vec<u8>.zeroed(a.asAllocRef(), p.u.len()) |> Result.mapErr(noMemory))
+      var dv = try (Vec<u8>.zeroed(a.asAllocRef(), p.v.len()) |> Result.mapErr(noMemory))
+      for (var i: usize = 0; i < p.y.len(); i++) sy.asMutSlice()[i] = p.y.asSlice()[i]
+      applyFilmGrain<u8, Depth8>(dy.asMutSlice(), du.asMutSlice(), dv.asMutSlice(), sy.asMutSlice(), p.u.asSlice(), p.v.asSlice(), p.yStride, p.uvStride, wu, hu, ssHor != 0, ssVer != 0, isMono, isId, planes.bpc, bdMax, &hdr.fgData)
+      copyPlaneU8((match vf.data.bytesMut() { .Some(b) => b, .None => { return .Err(.InvalidData) }, }), vf.planes[0].first, @cast<usize>(vf.planes[0].stride), dy.asSlice(), p.yStride, wu, hu)
+      if (!isMono) {
+        copyPlaneU8((match vf.data.bytesMut() { .Some(b) => b, .None => { return .Err(.InvalidData) }, }), vf.planes[1].first, @cast<usize>(vf.planes[1].stride), du.asSlice(), p.uvStride, cwu, chu)
+        copyPlaneU8((match vf.data.bytesMut() { .Some(b) => b, .None => { return .Err(.InvalidData) }, }), vf.planes[2].first, @cast<usize>(vf.planes[2].stride), dv.asSlice(), p.uvStride, cwu, chu)
+      }
+    } else {
+      copyPlaneU8((match vf.data.bytesMut() { .Some(b) => b, .None => { return .Err(.InvalidData) }, }), vf.planes[0].first, @cast<usize>(vf.planes[0].stride), p.y.asSlice(), p.yStride, wu, hu)
+      if (!isMono) {
+        copyPlaneU8((match vf.data.bytesMut() { .Some(b) => b, .None => { return .Err(.InvalidData) }, }), vf.planes[1].first, @cast<usize>(vf.planes[1].stride), p.u.asSlice(), p.uvStride, cwu, chu)
+        copyPlaneU8((match vf.data.bytesMut() { .Some(b) => b, .None => { return .Err(.InvalidData) }, }), vf.planes[2].first, @cast<usize>(vf.planes[2].stride), p.v.asSlice(), p.uvStride, cwu, chu)
+      }
+    }
+  } else {
+    const p = (match &planes.p16 { .Some(p) => p.get(), .None => { return .Err(.InvalidData) }, })
+    if (useFg) {
+      var sy = try (Vec<u16>.zeroed(a.asAllocRef(), p.y.len()) |> Result.mapErr(noMemory))
+      var dy = try (Vec<u16>.zeroed(a.asAllocRef(), p.y.len()) |> Result.mapErr(noMemory))
+      var du = try (Vec<u16>.zeroed(a.asAllocRef(), p.u.len()) |> Result.mapErr(noMemory))
+      var dv = try (Vec<u16>.zeroed(a.asAllocRef(), p.v.len()) |> Result.mapErr(noMemory))
+      for (var i: usize = 0; i < p.y.len(); i++) sy.asMutSlice()[i] = p.y.asSlice()[i]
+      applyFilmGrain<u16, Depth16>(dy.asMutSlice(), du.asMutSlice(), dv.asMutSlice(), sy.asMutSlice(), p.u.asSlice(), p.v.asSlice(), p.yStride, p.uvStride, wu, hu, ssHor != 0, ssVer != 0, isMono, isId, planes.bpc, bdMax, &hdr.fgData)
+      copyPlaneU16Le((match vf.data.bytesMut() { .Some(b) => b, .None => { return .Err(.InvalidData) }, }), vf.planes[0].first, @cast<usize>(vf.planes[0].stride), dy.asSlice(), p.yStride, wu, hu)
+      if (!isMono) {
+        copyPlaneU16Le((match vf.data.bytesMut() { .Some(b) => b, .None => { return .Err(.InvalidData) }, }), vf.planes[1].first, @cast<usize>(vf.planes[1].stride), du.asSlice(), p.uvStride, cwu, chu)
+        copyPlaneU16Le((match vf.data.bytesMut() { .Some(b) => b, .None => { return .Err(.InvalidData) }, }), vf.planes[2].first, @cast<usize>(vf.planes[2].stride), dv.asSlice(), p.uvStride, cwu, chu)
+      }
+    } else {
+      copyPlaneU16Le((match vf.data.bytesMut() { .Some(b) => b, .None => { return .Err(.InvalidData) }, }), vf.planes[0].first, @cast<usize>(vf.planes[0].stride), p.y.asSlice(), p.yStride, wu, hu)
+      if (!isMono) {
+        copyPlaneU16Le((match vf.data.bytesMut() { .Some(b) => b, .None => { return .Err(.InvalidData) }, }), vf.planes[1].first, @cast<usize>(vf.planes[1].stride), p.u.asSlice(), p.uvStride, cwu, chu)
+        copyPlaneU16Le((match vf.data.bytesMut() { .Some(b) => b, .None => { return .Err(.InvalidData) }, }), vf.planes[2].first, @cast<usize>(vf.planes[2].stride), p.v.asSlice(), p.uvStride, cwu, chu)
+      }
+    }
+  }
+  return .Ok(vf)
+}
+
+owned struct Decoder {
+  params: CodecParams,
+  settings: DecodeSettings,
+  tables: DecTables,
+  pool: FramePool,
+  seq: Option<SequenceHeader>,
+  hdr: Option<FrameHeader>,
+  refs: [8]RefSlot,
+  operatingPoint: usize,
+  operatingPointIdc: u16,
+  maxSpatialId: u32,
+  allLayers: bool,
+  cached: Option<VideoFrame>,
+  applyGrain: bool,
+  strict: bool,
+  contentLight: Option<ContentLightLevel>,
+  mastering: Option<MasteringDisplay>,
+  // Pending tile group slices copied across OBU_TILE_GRP OBUs within one packet/across packets.
+  pendingTiles: Vec<Vec<u8>>,
+  pendingStarts: Vec<i32>,
+  pendingEnds: Vec<i32>,
+  nTiles: i32,
+}
+
+impl Decoder {
+  fn clearRefs(self: &mut Self) {
+    for (var i: usize = 0; i < 8; i++) self.refs[i] = RefSlot.empty()
+  }
+
+  fn clearPending(self: &mut Self) {
+    self.pendingTiles.clear()
+    self.pendingStarts.clear()
+    self.pendingEnds.clear()
+    self.nTiles = 0
+  }
+
+  fn refHeaders(self: &Self) -> [8]Option<FrameHeader> {
+    return {
+      self.refs[0].hdr, self.refs[1].hdr, self.refs[2].hdr, self.refs[3].hdr,
+      self.refs[4].hdr, self.refs[5].hdr, self.refs[6].hdr, self.refs[7].hdr,
+    }
+  }
+
+  fn flushCached(self: &mut Self, out: &mut dyn StepSink) -> Result<void, Error> {
+    const c = replace(&mut self.cached, .None)
+    if let .Some(vf) = c {
+      self.params.pixelFormat = vf.format
+      self.params.width = vf.width
+      self.params.height = vf.height
+      return out.frame(.Video(vf))
+    }
+    return .Ok()
+  }
+
+  fn emitOrCache(
+    self: &mut Self, a: SyncAllocRef, seq: &SequenceHeader, hdr: &FrameHeader,
+    planes: &SharedPlanes, packet: &Packet, out: &mut dyn StepSink,
+  ) -> Result<void, Error> {
+    const vf = try buildFrame(a, &mut self.pool, &mut self.params, seq, hdr, planes, packet, self.applyGrain)
+    if (self.allLayers || self.maxSpatialId == 0 || @cast<u32>(hdr.spatialId) >= self.maxSpatialId) {
+      self.cached = .None
+      return out.frame(.Video(vf))
+    }
+    self.cached = .Some(vf)
+    return .Ok()
+  }
+
+  fn handleSeqHdr(self: &mut Self, payload: &[u8]) -> Result<void, Error> {
+    var gb = GetBits.new(payload)
+    var s: SequenceHeader = {}
+    try parseSeqHdr(&mut s, &mut gb, self.strict)
+    const opIdx = self.operatingPoint < @cast<usize>(s.numOperatingPoints) ? self.operatingPoint : 0
+    self.operatingPointIdc = s.operatingPoints[opIdx].idc
+    const spMask: u32 = self.operatingPointIdc >> 8
+    self.maxSpatialId = spMask != 0 ? @cast<u32>(ulog2(spMask)) : 0
+    match &self.seq {
+      .Some(old) => {
+        if (!seqHdrSame(&s, old)) {
+          self.hdr = .None
+          self.contentLight = .None
+          self.mastering = .None
+          self.clearRefs()
+          self.clearPending()
+        }
+      },
+      .None => {
+        self.hdr = .None
+      },
+    }
+    self.seq = .Some(s)
+    self.params.pixelFormat = pixFmtFor(&s)
+    self.params.width = @cast<u32>(s.maxWidth)
+    self.params.height = @cast<u32>(s.maxHeight)
+    self.params.color = colorFor(&s)
+    return .Ok()
+  }
+
+  fn parseExtradata(self: &mut Self) -> Result<void, Error> {
+    const buf = match &self.params.extradata {
+      .Some(b) => b.share(),
+      .None => { return .Ok() },
+    }
+    const data = buf.bytes()
+    if (data.len == 0) return .Ok()
+    var off: usize = 0
+    if ((data[0] & 0x80) != 0) {
+      if (data.len < 4 || (data[0] & 0x7F) != 1) return .Err(.InvalidData)
+      off = 4
+    }
+    while (off < data.len) {
+      const oh = try parseObuHeader(data[off..], false)
+      const pStart = off + oh.payloadStart
+      const pEnd = off + oh.payloadEnd
+      if (oh.kind == OBU_SEQ_HDR) {
+        try self.handleSeqHdr(data[pStart..pEnd])
+      }
+      off = pEnd
+    }
+    return .Ok()
+  }
+
+  fn handleMetadata(self: &mut Self, payload: &[u8]) -> Result<void, Error> {
+    var gb = GetBits.new(payload)
+    const metaType = gb.getUleb128()
+    if (gb.error != 0) return .Err(.InvalidData)
+    if (metaType == OBU_META_HDR_CLL) {
+      const maxCll = @cast<u16>(gb.getBits(16))
+      const maxFall = @cast<u16>(gb.getBits(16))
+      try checkObuTrailingBits(&mut gb, self.strict)
+      self.contentLight = .Some({ .maxContentLightLevel = maxCll, .maxFrameAverageLightLevel = maxFall })
+    } else if (metaType == OBU_META_HDR_MDCV) {
+      var md: MasteringDisplay = {}
+      for (var i: usize = 0; i < 3; i++) {
+        md.primaries[i][0] = @cast<u16>(gb.getBits(16))
+        md.primaries[i][1] = @cast<u16>(gb.getBits(16))
+      }
+      md.whitePoint[0] = @cast<u16>(gb.getBits(16))
+      md.whitePoint[1] = @cast<u16>(gb.getBits(16))
+      md.maxLuminance = gb.getBits(32)
+      md.minLuminance = gb.getBits(32)
+      try checkObuTrailingBits(&mut gb, self.strict)
+      self.mastering = .Some(md)
+    }
+    return .Ok()
+  }
+
+  fn decodePacket(self: &mut Self, env: &Env, packet: &Packet, out: &mut dyn StepSink) -> Result<void, Error> {
+    const a = env.alloc
+    const data = packet.data.bytes()
+    var off: usize = 0
+    while (off < data.len) {
+      const oh = try parseObuHeader(data[off..], self.strict)
+      const pStart = off + oh.payloadStart
+      const pEnd = off + oh.payloadEnd
+      const payload = data[pStart..pEnd]
+      off = pEnd
+
+      if (oh.kind != OBU_SEQ_HDR && oh.kind != OBU_TD && oh.hasExtension && self.operatingPointIdc != 0) {
+        const inT = ((self.operatingPointIdc >> @cast<u32>(oh.temporalId)) & 1) != 0
+        const inS = ((self.operatingPointIdc >> (@cast<u32>(oh.spatialId) + 8)) & 1) != 0
+        if (!inT || !inS) continue
+      }
+
+      if (oh.kind == OBU_SEQ_HDR) {
+        try self.handleSeqHdr(payload)
+      } else if (oh.kind == OBU_METADATA) {
+        try self.handleMetadata(payload)
+      } else if (oh.kind == OBU_TD) {
+        try self.flushCached(out)
+      } else if (oh.kind == OBU_PADDING) {
+        // nothing
+      } else if (oh.kind == OBU_REDUNDANT_FH && (match &self.hdr { .Some(_) => true, .None => false, })) {
+        // skip redundant header
+      } else if (oh.kind == OBU_FRAME_HDR || oh.kind == OBU_REDUNDANT_FH || oh.kind == OBU_FRAME) {
+        const seq = match &self.seq { .Some(s) => *s, .None => { return .Err(.InvalidData) }, }
+        var fh: FrameHeader = {}
+        fh.temporalId = oh.temporalId
+        fh.spatialId = oh.spatialId
+        const refHdrs = self.refHeaders()
+        var gb = GetBits.new(payload)
+        try parseFrameHdr(&seq, &mut fh, &refHdrs, &mut gb, self.strict)
+        self.clearPending()
+        if (oh.kind != OBU_FRAME) {
+          try checkObuTrailingBits(&mut gb, self.strict)
+          self.hdr = .Some(fh)
+        } else {
+          if (fh.showExistingFrame != 0) return .Err(.InvalidData)
+          gb.bytealign()
+          const tg = parseTileHdr(&fh, &mut gb)
+          gb.bytealign()
+          if (gb.error != 0) return .Err(.InvalidData)
+          if (tg.start > tg.end || tg.start != self.nTiles) {
+            self.clearPending()
+            return .Err(.InvalidData)
+          }
+          const bp = gb.bytePos()
+          var copy = try (Vec<u8>.withCapacity(a.asAllocRef(), payload.len - bp) |> Result.mapErr(noMemory))
+          for (var i = bp; i < payload.len; i++) try (copy.push(payload[i]) |> Result.mapErr(noMemory))
+          try (self.pendingTiles.push(copy) |> Result.mapErr(noMemory))
+          try (self.pendingStarts.push(tg.start) |> Result.mapErr(noMemory))
+          try (self.pendingEnds.push(tg.end) |> Result.mapErr(noMemory))
+          self.nTiles += 1 + tg.end - tg.start
+          self.hdr = .Some(fh)
+        }
+      } else if (oh.kind == OBU_TILE_GRP) {
+        const fh = match &self.hdr { .Some(h) => *h, .None => { return .Err(.InvalidData) }, }
+        var gb = GetBits.new(payload)
+        const tg = parseTileHdr(&fh, &mut gb)
+        gb.bytealign()
+        if (gb.error != 0) return .Err(.InvalidData)
+        if (tg.start > tg.end || tg.start != self.nTiles) {
+          self.clearPending()
+          return .Err(.InvalidData)
+        }
+        const bp = gb.bytePos()
+        var copy = try (Vec<u8>.withCapacity(a.asAllocRef(), payload.len - bp) |> Result.mapErr(noMemory))
+        for (var i = bp; i < payload.len; i++) try (copy.push(payload[i]) |> Result.mapErr(noMemory))
+        try (self.pendingTiles.push(copy) |> Result.mapErr(noMemory))
+        try (self.pendingStarts.push(tg.start) |> Result.mapErr(noMemory))
+        try (self.pendingEnds.push(tg.end) |> Result.mapErr(noMemory))
+        self.nTiles += 1 + tg.end - tg.start
+      }
+
+      if let .Some(seq) = self.seq {
+        if let .Some(fh) = self.hdr {
+          if (fh.showExistingFrame != 0) {
+            const ri = @cast<usize>(fh.existingFrameIdx)
+            const rSlot = &self.refs[ri]
+            const rHdr = match &rSlot.hdr { .Some(h) => *h, .None => { return .Err(.InvalidData) }, }
+            const rSeq = match &rSlot.seq { .Some(s) => *s, .None => { return .Err(.InvalidData) }, }
+            const rPlanes = match &rSlot.planes { .Some(p) => p.cloneRef(), .None => { return .Err(.InvalidData) }, }
+            if (self.strict && !rSlot.showable) return .Err(.InvalidData)
+            try self.emitOrCache(a, &rSeq, &rHdr, &rPlanes, packet, out)
+            if (rHdr.frameType == FRAME_TYPE_KEY) {
+              self.refs[ri].showable = false
+              for (var i: usize = 0; i < 8; i++) {
+                if (i == ri) continue
+                self.refs[i] = self.refs[ri].cloneSlot()
+              }
+            }
+            self.hdr = .None
+          } else if (self.nTiles == @cast<i32>(fh.tileCols) * @cast<i32>(fh.tileRows)) {
+            if (self.pendingTiles.len() == 0) return .Err(.InvalidData)
+            var tgs = Vec<TileGroupData>.new(a.asAllocRef())
+            for (var i: usize = 0; i < self.pendingTiles.len(); i++) {
+              try (tgs.push({
+                .data = self.pendingTiles.asSlice()[i].asSlice(), .start = self.pendingStarts.asSlice()[i], .end = self.pendingEnds.asSlice()[i]
+              }) |> Result.mapErr(noMemory))
+            }
+            var mutFh = fh
+            const decRes = seq.hbd == 0
+              ? decodeFrameImpl<u8, Depth8>(a, &seq, &mut mutFh, &self.tables, &self.refs, tgs.asSlice(), self.strict)
+            : decodeFrameImpl<u16, Depth16>(a, &seq, &mut mutFh, &self.tables, &self.refs, tgs.asSlice(), self.strict)
+            const decoded = match decRes {
+              .Ok(v) => v,
+              .Err(e) => {
+                self.hdr = .None
+                self.clearPending()
+                return .Err(e)
+              },
+            }
+            const refresh = mutFh.refreshFrameFlags
+            for (var i: usize = 0; i < 8; i++) {
+              if ((refresh & (1u8 << @cast<u32>(i))) != 0) {
+                self.refs[i] = {
+                  .seq = .Some(seq),
+                  .hdr = .Some(mutFh),
+                  .planes = .Some(decoded.planes.cloneRef()),
+                  .cdf = .Some(decoded.cdf.clone()),
+                  .segmap = match &decoded.segmap { .Some(s) => .Some(s.clone()), .None => .None, },
+                  .refmvs = match &decoded.refmvs { .Some(r) => .Some(r.clone()), .None => .None, },
+                  .refpoc = decoded.refpoc,
+                  .showable = mutFh.showableFrame != 0,
+                  .contentLight = self.contentLight,
+                  .mastering = self.mastering,
+                }
+              }
+            }
+            if (mutFh.showFrame != 0) {
+              try self.emitOrCache(a, &seq, &mutFh, &decoded.planes, packet, out)
+            }
+            self.hdr = .None
+            self.clearPending()
+          }
+        }
+      }
+    }
+    return .Ok()
+  }
+}
+
+pub fn openDecoder(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  const tables = try DecTables.new(o.alloc)
+  var d: Decoder = {
+    .params = o.params.share(),
+    .settings = o.settings,
+    .tables = tables,
+    .pool = FramePool.new(),
+    .seq = .None,
+    .hdr = .None,
+    .refs = {
+      RefSlot.empty(), RefSlot.empty(), RefSlot.empty(), RefSlot.empty(),
+      RefSlot.empty(), RefSlot.empty(), RefSlot.empty(), RefSlot.empty(),
+    },
+    .operatingPoint = 0,
+    .operatingPointIdc = 0,
+    .maxSpatialId = 0,
+    .allLayers = false,
+    .cached = .None,
+    .applyGrain = true,
+    .strict = false,
+    .contentLight = .None,
+    .mastering = .None,
+    .pendingTiles = Vec<Vec<u8>>.new(o.alloc.asAllocRef()),
+    .pendingStarts = Vec<i32>.new(o.alloc.asAllocRef()),
+    .pendingEnds = Vec<i32>.new(o.alloc.asAllocRef()),
+    .nTiles = 0,
+  }
+  try d.parseExtradata()
+  return AnyDecoder.steps<Decoder>(o.alloc, d)
+}
+
+impl StepDecoder for Decoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn begin(self: &mut Self, env: &Env, packet: &Packet, out: &mut dyn StepSink) -> Result<void, Error> {
+    return self.decodePacket(env, packet, out)
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn StepSink) -> Result<void, Error> {
+    return self.flushCached(out)
+  }
+  fn flush(self: &mut Self) {
+    self.hdr = .None
+    self.cached = .None
+    self.clearRefs()
+    self.clearPending()
+  }
+}
+
+pub const AV1_DECODER: DecoderDesc = {
+  .name = "av1",
+  .codec = .Av1,
+  .license = 0,
+  .flags = DECODER_SETS_PROPERTIES,
+  .options = {},
+  .filters = "",
+  .open = openDecoder,
+}
