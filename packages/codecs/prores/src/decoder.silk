@@ -1,0 +1,510 @@
+/*
+ * Copyright (c) 2010-2011 Maxim Poliakovski
+ * Copyright (c) 2010-2011 Elvis Presley
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/proresdec.{h,c} (FFmpeg 9.1).
+import av_core {
+  AnyDecoder, CodecParams, Decoder, DecoderDesc, DecoderOpening, DecodeSettings, Env, Error, FrameSink, noMemory, Padded, Packet,
+  PixelFormat, PlaneLayout, PlaneMut, tag, VideoFrame
+}
+import data {
+  clz32, colorPrimariesOf, colorSpaceOf, colorTransferOf, DC_CODEBOOK, FIRST_DC_CB, FRAME_ID, INTERLACED_SCAN, LEVEL_TO_CB, log2u32,
+  popcount32, PROFILE_PRORES_4444, PROFILE_PRORES_HQ, PROFILE_PRORES_LT, PROFILE_PRORES_PROXY, PROFILE_PRORES_STANDARD,
+  PROFILE_PRORES_XQ, PROGRESSIVE_SCAN, RUN_TO_CB, SliceBits
+}
+import dsp { idctPut10, idctPut12 }
+import std.collections.vec { Vec }
+import std.encoding.endian { readU16Be, readU32Be, readU32Le }
+
+struct SliceInfo {
+  offset: usize,
+  dataSize: usize,
+  mbX: u32,
+  mbY: u32,
+  mbCount: u32,
+}
+
+owned struct ProresDecoder {
+  params: CodecParams,
+  settings: DecodeSettings,
+  bitsPerRawSample: u32,
+  frameType: u32,
+  alphaInfo: u32,
+  qmatLuma: [64]u8,
+  qmatChroma: [64]u8,
+  slices: Vec<SliceInfo>,
+  mbWidth: u32,
+  mbHeight: u32,
+  sliceMbWidth: u32,
+  sliceMbHeight: u32,
+  firstField: bool,
+  pixFmt: PixelFormat,
+  width: u32,
+  height: u32,
+}
+
+fn alphaShift16(v: u32, prec: u32) -> u16 {
+  return @cast<u16>(prec == 10 ? (v >> 6) : (v >> 4))
+}
+
+fn alphaShift8(v: u32, prec: u32) -> u16 {
+  return @cast<u16>(prec == 10 ? ((v << 2) | (v >> 6)) : ((v << 4) | (v >> 4)))
+}
+
+fn unpackAlpha(gb: &mut SliceBits, dst: &mut [u16], numCoeffs: usize, numBits: u32, prec: u32) {
+  const mask: u32 = (1u32 << numBits) - 1
+  var idx: usize = 0
+  var alphaVal: u32 = mask
+  while (idx < numCoeffs) {
+    while (true) {
+      var val: i32 = 0
+      if (gb.read1() != 0) {
+        val = @cast<i32>(gb.read(numBits))
+      } else {
+        const raw = gb.read(numBits == 16 ? 7 : 4)
+        const sign = raw & 1
+        val = @cast<i32>((raw + 2) >> 1)
+        if (sign != 0) val = -val
+      }
+      alphaVal = @cast<u32>(@cast<i32>(alphaVal) + val) & mask
+      dst[idx] = numBits == 16 ? alphaShift16(alphaVal, prec) : alphaShift8(alphaVal, prec)
+      idx++
+      if (idx >= numCoeffs) break
+      if (gb.left() <= 0 || gb.read1() == 0) break
+    }
+    var run = @cast<usize>(gb.read(4))
+    if (run == 0) run = @cast<usize>(gb.read(11))
+    if (idx + run > numCoeffs) run = numCoeffs - idx
+    const outVal = numBits == 16 ? alphaShift16(alphaVal, prec) : alphaShift8(alphaVal, prec)
+    for (var i: usize = 0; i < run; i++) {
+      dst[idx] = outVal
+      idx++
+    }
+  }
+}
+
+fn decodeCodeword(gb: &mut SliceBits, codebook: u32) -> Result<u32, Error> {
+  const buf = gb.show32()
+  const switchBits = codebook & 3
+  const riceOrder = codebook >> 5
+  const expOrder = (codebook >> 2) & 7
+  const q = buf == 0 ? 32u32 : clz32(buf)
+  if (q > switchBits) {
+    const bits = expOrder - switchBits + (q << 1)
+    if (bits > 31) return .Err(.InvalidData)
+    const val = (buf >> @cast<u32>(32 - bits)) - (1u32 << expOrder) + ((switchBits + 1) << riceOrder)
+    gb.skip(bits)
+    return .Ok(val)
+  } else if (riceOrder != 0) {
+    const bits = q + 1 + riceOrder
+    if (bits > 32) return .Err(.InvalidData)
+    const val = (q << riceOrder) + ((buf >> @cast<u32>(32 - bits)) & ((1u32 << riceOrder) - 1))
+    gb.skip(bits)
+    return .Ok(val)
+  } else {
+    gb.skip(q + 1)
+    return .Ok(q)
+  }
+}
+
+fn decodeDcCoeffs(gb: &mut SliceBits, out: &mut [2048]i16, blocksPerSlice: usize) -> Result<void, Error> {
+  var code = try decodeCodeword(gb, FIRST_DC_CB)
+  var prevDc: i32 = @cast<i16>((code >> 1) ^ (0u32 - (code & 1)))
+  out[0] = @cast<i16>(prevDc)
+  code = 5
+  var sign: i32 = 0
+  for (var i: usize = 1; i < blocksPerSlice; i++) {
+    const cb = DC_CODEBOOK[code < 6 ? code : 6]
+    code = try decodeCodeword(gb, cb)
+    if (code != 0) sign ^= -@cast<i32>(code & 1)
+    else sign = 0
+    prevDc = @cast<i16>(prevDc + ((@cast<i32>((code + 1) >> 1) ^ sign) - sign))
+    out[i * 64] = @cast<i16>(prevDc)
+  }
+  return .Ok()
+}
+
+fn decodeAcCoeffs(gb: &mut SliceBits, out: &mut [2048]i16, blocksPerSlice: usize, scan: &[64]u8) -> Result<void, Error> {
+  const log2Count = log2u32(@cast<u32>(blocksPerSlice))
+  const maxCoeffs = 64u32 << log2Count
+  const blockMask = @cast<u32>(blocksPerSlice - 1)
+  var run: u32 = 4
+  var level: u32 = 2
+  var pos: u32 = blockMask
+  while (true) {
+    const left = gb.left()
+    if (left <= 0 || (left < 32 && gb.show(@cast<u32>(left)) == 0)) break
+    run = try decodeCodeword(gb, RUN_TO_CB[run < 15 ? run : 15])
+    pos += run + 1
+    if (pos >= maxCoeffs) return .Err(.InvalidData)
+    level = try decodeCodeword(gb, LEVEL_TO_CB[level < 9 ? level : 9])
+    level += 1
+    const i = pos >> log2Count
+    const sign = -@cast<i32>(gb.read1())
+    const dstIdx = @cast<usize>(((pos & blockMask) << 6) + scan[i])
+    out[dstIdx] = @cast<i16>((@cast<i32>(level) ^ sign) - sign)
+  }
+  return .Ok()
+}
+
+fn runIdct(plane: &mut PlaneMut<u16>, x0: usize, y0: usize, yStep: usize, block: &mut [64]i16, qmat: &[64]i16, prec: u32) {
+  if (prec == 10) idctPut10(plane, x0, y0, yStep, block, qmat)
+  else idctPut12(plane, x0, y0, yStep, block, qmat)
+}
+
+fn copyBlock(blocks: &[2048]i16, idx: usize) -> [64]i16 {
+  var b: [64]i16 = {}
+  const base = idx * 64
+  for (var i: usize = 0; i < 64; i++) b[i] = blocks[base + i]
+  return b
+}
+
+fn decodeSliceLuma(
+  plane: &mut PlaneMut<u16>, x0: usize, y0: usize, yStep: usize, buf: &[u8], qmat: &[64]i16, mbCount: u32, scan: &[64]u8, prec: u32
+) -> Result<void, Error> {
+  var blocks: [2048]i16 = {}
+  const bps = @cast<usize>(mbCount) * 4
+  var gb = SliceBits.new(buf)
+  try decodeDcCoeffs(&mut gb, &mut blocks, bps)
+  try decodeAcCoeffs(&mut gb, &mut blocks, bps, scan)
+  var x = x0
+  for (var i: usize = 0; i < @cast<usize>(mbCount); i++) {
+    var b0 = copyBlock(&blocks, i * 4 + 0)
+    var b1 = copyBlock(&blocks, i * 4 + 1)
+    var b2 = copyBlock(&blocks, i * 4 + 2)
+    var b3 = copyBlock(&blocks, i * 4 + 3)
+    runIdct(plane, x, y0, yStep, &mut b0, qmat, prec)
+    runIdct(plane, x + 8, y0, yStep, &mut b1, qmat, prec)
+    runIdct(plane, x, y0 + 8 * yStep, yStep, &mut b2, qmat, prec)
+    runIdct(plane, x + 8, y0 + 8 * yStep, yStep, &mut b3, qmat, prec)
+    x += 16
+  }
+  return .Ok()
+}
+
+fn decodeSliceChroma(
+  plane: &mut PlaneMut<u16>, x0: usize, y0: usize, yStep: usize, buf: &[u8], qmat: &[64]i16, mbCount: u32, log2BlocksPerMb: u32, scan: &[64]u8, prec: u32
+) -> Result<void, Error> {
+  var blocks: [2048]i16 = {}
+  const bps = @cast<usize>(mbCount) << log2BlocksPerMb
+  if (buf.len != 0) {
+    var gb = SliceBits.new(buf)
+    try decodeDcCoeffs(&mut gb, &mut blocks, bps)
+    try decodeAcCoeffs(&mut gb, &mut blocks, bps, scan)
+  }
+  var x = x0
+  var bi: usize = 0
+  for (var i: usize = 0; i < @cast<usize>(mbCount); i++) {
+    for (var j: u32 = 0; j < log2BlocksPerMb; j++) {
+      var b0 = copyBlock(&blocks, bi)
+      var b1 = copyBlock(&blocks, bi + 1)
+      runIdct(plane, x, y0, yStep, &mut b0, qmat, prec)
+      runIdct(plane, x, y0 + 8 * yStep, yStep, &mut b1, qmat, prec)
+      bi += 2
+      x += 8
+    }
+  }
+  return .Ok()
+}
+
+fn decodeSliceAlpha(plane: &mut PlaneMut<u16>, x0: usize, y0: usize, yStep: usize, buf: &[u8], mbCount: u32, alphaInfo: u32, prec: u32) {
+  var blocks: [2048]u16 = {}
+  const bps = @cast<usize>(mbCount)
+  var gb = SliceBits.new(buf)
+  const numBits: u32 = alphaInfo == 2 ? 16 : 8
+  unpackAlpha(&mut gb, blocks[..], bps * 4 * 64, numBits, prec)
+  const rowW = 16 * bps
+  for (var y: usize = 0; y < 16; y++) {
+    const row = plane.row(y0 + y * yStep)
+    const srcRow = y * rowW
+    for (var x: usize = 0; x < rowW && x0 + x < row.len; x++) row[x0 + x] = blocks[srcRow + x]
+  }
+}
+
+impl ProresDecoder {
+  fn decodeFrameHeader(self: &mut Self, buf: &[u8], frame: &mut VideoFrame) -> Result<usize, Error> {
+    if (buf.len < 20) return .Err(.InvalidData)
+    const hdrSize = @cast<usize>(readU16Be(buf, 0))
+    if (hdrSize > buf.len) return .Err(.InvalidData)
+    const version = readU16Be(buf, 2)
+    if (version > 1) return .Err(.PatchWelcome)
+    const width = readU16Be(buf, 8)
+    const height = readU16Be(buf, 10)
+    if (width == 0 || height == 0) return .Err(.InvalidData)
+    self.width = width
+    self.height = height
+    self.params.width = width
+    self.params.height = height
+
+    self.frameType = (buf[12] >> 2) & 3
+    self.alphaInfo = buf[17] & 0xF
+    if (self.alphaInfo > 2) return .Err(.InvalidData)
+
+    if (self.frameType != 0) {
+      frame.isInterlaced = true
+      frame.isTopFieldFirst = self.frameType == 1
+    }
+
+    const is444 = (buf[12] & 0xC0) == 0xC0
+    if (self.alphaInfo != 0) {
+      self.pixFmt = self.bitsPerRawSample == 10
+        ? (is444 ? .Yuva444p10le : .Yuva422p10le)
+      : (is444 ? .Yuva444p12le : .Yuva422p12le)
+    } else {
+      self.pixFmt = self.bitsPerRawSample == 10
+        ? (is444 ? .Yuv444p10le : .Yuv422p10le)
+      : (is444 ? .Yuv444p12le : .Yuv422p12le)
+    }
+    self.params.pixelFormat = self.pixFmt
+    self.params.color.primaries = colorPrimariesOf(buf[14])
+    self.params.color.transfer = colorTransferOf(buf[15])
+    self.params.color.space = colorSpaceOf(buf[16])
+    self.params.color.range = .Mpeg
+    frame.color = self.params.color
+
+    const flags = buf[19]
+    var ptr: usize = 20
+    if ((flags & 2) != 0) {
+      if (buf.len - ptr < 64) return .Err(.InvalidData)
+      for (var i: usize = 0; i < 64; i++) self.qmatLuma[i] = buf[ptr + i]
+      ptr += 64
+    } else {
+      for (var i: usize = 0; i < 64; i++) self.qmatLuma[i] = 4
+    }
+    if ((flags & 1) != 0) {
+      if (buf.len - ptr < 64) return .Err(.InvalidData)
+      for (var i: usize = 0; i < 64; i++) self.qmatChroma[i] = buf[ptr + i]
+    } else {
+      self.qmatChroma = self.qmatLuma
+    }
+    return .Ok(hdrSize)
+  }
+
+  fn decodePictureHeader(self: &mut Self, buf: &[u8], baseOff: usize) -> Result<usize, Error> {
+    if (buf.len < 8) return .Err(.InvalidData)
+    const hdrSize = @cast<usize>(buf[0] >> 3)
+    if (hdrSize < 8 || hdrSize > buf.len) return .Err(.InvalidData)
+    const picDataSize = @cast<usize>(readU32Be(buf, 1))
+    if (picDataSize > buf.len) return .Err(.InvalidData)
+    const log2W = @cast<u32>(buf[7] >> 4)
+    const log2H = @cast<u32>(buf[7] & 0xF)
+    if (log2W > 3 || log2H != 0) return .Err(.InvalidData)
+
+    self.sliceMbWidth = 1u32 << log2W
+    self.sliceMbHeight = 1u32 << log2H
+    self.mbWidth = (self.width + 15) >> 4
+    self.mbHeight = self.frameType != 0 ? (self.height + 31) >> 5 : (self.height + 15) >> 4
+    const sliceCount = @cast<usize>(
+      self.mbHeight * ((self.mbWidth >> log2W) + popcount32(self.mbWidth & (self.sliceMbWidth - 1)))
+    )
+    if (sliceCount == 0) return .Err(.InvalidArgument)
+    if (hdrSize + sliceCount * 2 > buf.len) return .Err(.InvalidData)
+
+    self.slices.truncate(0)
+    const indexOff = hdrSize
+    var dataOff = indexOff + sliceCount * 2
+    var sliceMbCount = self.sliceMbWidth
+    var mbX: u32 = 0
+    var mbY: u32 = 0
+
+    for (var i: usize = 0; i < sliceCount; i++) {
+      const start = dataOff
+      const sz = @cast<usize>(readU16Be(buf, indexOff + i * 2))
+      if (sz < 6 || sz > buf.len - start) return .Err(.InvalidData)
+      dataOff = start + sz
+      while (self.mbWidth - mbX < sliceMbCount) sliceMbCount >>= 1
+      _ = try (self.slices.push({
+        .offset = baseOff + start, .dataSize = sz, .mbX = mbX, .mbY = mbY, .mbCount = sliceMbCount,
+      }) |> Result.mapErr(noMemory))
+      mbX += sliceMbCount
+      if (mbX == self.mbWidth) {
+        sliceMbCount = self.sliceMbWidth
+        mbX = 0
+        mbY++
+      }
+    }
+    if (mbX != 0 || mbY != self.mbHeight) return .Err(.InvalidData)
+    return .Ok(picDataSize)
+  }
+
+  fn decodePicture(self: &Self, all: &[u8], frame: &mut VideoFrame) -> Result<void, Error> {
+    const scan: &[64]u8 = self.frameType == 0 ? &PROGRESSIVE_SCAN : &INTERLACED_SCAN
+    const is444 = self.pixFmt == PixelFormat.Yuv444p10le || self.pixFmt == PixelFormat.Yuva444p10le
+      || self.pixFmt == PixelFormat.Yuv444p12le || self.pixFmt == PixelFormat.Yuva444p12le
+    const log2ChromaBlocks: u32 = is444 ? 2 : 1
+    const mbXShiftChroma: u32 = is444 ? 4 : 3
+    const addFieldLine: usize = self.frameType != 0 && (self.firstField != frame.isTopFieldFirst) ? 1 : 0
+    const yStep: usize = self.frameType != 0 ? 2 : 1
+
+    const sliceList = self.slices.asSlice()
+    var okCount: usize = 0
+    var firstErr: Option<Error> = .None
+    for (var i: usize = 0; i < sliceList.len; i++) {
+      const sl = &sliceList[i]
+      const buf = all[sl.offset..sl.offset + sl.dataSize]
+      const hdrSize = @cast<usize>(buf[0] >> 3)
+      if (hdrSize < 6 || hdrSize > buf.len) {
+        if let .None = firstErr { firstErr = .Some(.InvalidData) }
+        continue
+      }
+      var qscale = @cast<i32>(buf[1])
+      if (qscale < 1) qscale = 1
+      if (qscale > 224) qscale = 224
+      if (qscale > 128) qscale = (qscale - 96) << 2
+      const ySz = @cast<usize>(readU16Be(buf, 2))
+      const uSz = @cast<usize>(readU16Be(buf, 4))
+      var vSz: isize = @cast<isize>(sl.dataSize) - @cast<isize>(ySz) - @cast<isize>(uSz) - @cast<isize>(hdrSize)
+      if (hdrSize > 7) vSz = @cast<isize>(readU16Be(buf, 6))
+      if (vSz < 0 || hdrSize + ySz + uSz + @cast<usize>(vSz) > sl.dataSize) {
+        if let .None = firstErr { firstErr = .Some(.InvalidData) }
+        continue
+      }
+      const vSize = @cast<usize>(vSz)
+      const aSize = sl.dataSize - ySz - uSz - vSize - hdrSize
+      var qLuma: [64]i16 = {}
+      var qChroma: [64]i16 = {}
+      for (var k: usize = 0; k < 64; k++) {
+        qLuma[k] = @cast<i16>(@cast<i32>(self.qmatLuma[k]) * qscale)
+        qChroma[k] = @cast<i16>(@cast<i32>(self.qmatChroma[k]) * qscale)
+      }
+      const yX = @cast<usize>(sl.mbX) * 16
+      const yY = @cast<usize>(sl.mbY) * 16 * yStep + addFieldLine
+      const cX = @cast<usize>(sl.mbX) << mbXShiftChroma
+      const pdata = buf[hdrSize..]
+
+      if let .Some(v0) = frame.planeMut<u16>(0) {
+        var p0 = v0
+        if let .Err(e) = decodeSliceLuma(&mut p0, yX, yY, yStep, pdata[..ySz], &qLuma, sl.mbCount, scan, self.bitsPerRawSample) {
+          if let .None = firstErr { firstErr = .Some(e) }
+          continue
+        }
+      }
+      if (!self.settings.isGray) {
+        if let .Some(v1) = frame.planeMut<u16>(1) {
+          var p1 = v1
+          if let .Err(e) = decodeSliceChroma(&mut p1, cX, yY, yStep, pdata[ySz..ySz + uSz], &qChroma, sl.mbCount, log2ChromaBlocks, scan, self.bitsPerRawSample) {
+            if let .None = firstErr { firstErr = .Some(e) }
+            continue
+          }
+        }
+        if let .Some(v2) = frame.planeMut<u16>(2) {
+          var p2 = v2
+          if let .Err(e) = decodeSliceChroma(&mut p2, cX, yY, yStep, pdata[ySz + uSz..ySz + uSz + vSize], &qChroma, sl.mbCount, log2ChromaBlocks, scan, self.bitsPerRawSample) {
+            if let .None = firstErr { firstErr = .Some(e) }
+            continue
+          }
+        }
+      }
+      if (self.alphaInfo != 0 && aSize != 0) {
+        if let .Some(v3) = frame.planeMut<u16>(3) {
+          var p3 = v3
+          decodeSliceAlpha(&mut p3, yX, yY, yStep, pdata[ySz + uSz + vSize..], sl.mbCount, self.alphaInfo, self.bitsPerRawSample)
+        }
+      }
+      okCount++
+    }
+    if (okCount < sliceList.len) frame.isCorrupt = true
+    if (okCount == 0) {
+      if let .Some(e) = firstErr { return .Err(e) }
+      return .Err(.InvalidData)
+    }
+    return .Ok()
+  }
+}
+
+fn open(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  var p = o.params.share()
+  var prec: u32 = 10
+  match p.tag {
+    tag("apco") => { p.profile = .Some(PROFILE_PRORES_PROXY) },
+    tag("apcs") => { p.profile = .Some(PROFILE_PRORES_LT) },
+    tag("apcn") => { p.profile = .Some(PROFILE_PRORES_STANDARD) },
+    tag("apch") => { p.profile = .Some(PROFILE_PRORES_HQ) },
+    tag("ap4h") => {
+      p.profile = .Some(PROFILE_PRORES_4444)
+      prec = 12
+    },
+    tag("ap4x") => {
+      p.profile = .Some(PROFILE_PRORES_XQ)
+      prec = 12
+    },
+    _ => { p.profile = .None },
+  }
+  p.bitsPerRawSample = prec
+  return AnyDecoder.new<ProresDecoder>(o.alloc, {
+    .params = p, .settings = o.settings, .bitsPerRawSample = prec,
+    .frameType = 0, .alphaInfo = 0, .qmatLuma = {}, .qmatChroma = {},
+    .slices = Vec<SliceInfo>.new(o.alloc.asAllocRef()),
+    .mbWidth = 0, .mbHeight = 0, .sliceMbWidth = 0, .sliceMbHeight = 0,
+    .firstField = true, .pixFmt = .None, .width = 0, .height = 0,
+  })
+}
+
+impl Decoder for ProresDecoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const buf = data.bytes()
+    if (buf.len < 28 || readU32Le(buf, 4) != FRAME_ID) return .Err(.InvalidData)
+    self.firstField = true
+    const noPlanes: [4]PlaneLayout = {}
+    var tmpFrame = VideoFrame.over(packet.data.share(), .None, 0, 0, &noPlanes)
+    const hdrSize = try self.decodeFrameHeader(buf[8..], &mut tmpFrame)
+    if (self.settings.skipFrame >= 48) return .Ok(buf.len)
+    const codedW = (self.width + 15) & ~15u32
+    const alignH: u32 = self.frameType != 0 ? 31 : 15
+    const codedH = (self.height + alignH) & ~alignH
+    var frame = try VideoFrame.new(env.alloc, self.pixFmt, codedW, codedH)
+    frame.isInterlaced = tmpFrame.isInterlaced
+    frame.isTopFieldFirst = tmpFrame.isTopFieldFirst
+    frame.color = tmpFrame.color
+    frame.crop = { .left = 0, .top = 0, .right = codedW - self.width, .bottom = codedH - self.height }
+    frame.isKey = true
+    frame.kind = .I
+    frame.pts = packet.pts
+    frame.dts = packet.dts
+    frame.duration = packet.duration
+    frame.position = packet.position
+    frame.packetSize = .Some(@cast<u32>(buf.len))
+
+    var off: usize = 8 + hdrSize
+    var left = buf.len - off
+    while (true) {
+      const picSize = try self.decodePictureHeader(buf[off..], off)
+      try self.decodePicture(buf, &mut frame)
+      off += picSize
+      left = buf.len > off ? buf.len - off : 0
+      if (self.frameType != 0 && left > 0 && self.firstField) {
+        self.firstField = false
+        continue
+      }
+      break
+    }
+    try out.frame(.Video(frame))
+    return .Ok(buf.len)
+  }
+
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn flush(self: &mut Self) {}
+}
+
+pub const PRORES_DECODER: DecoderDesc = {
+  .name = "prores", .codec = .Prores, .license = 0, .flags = 0, .options = {}, .filters = "", .open = open,
+}

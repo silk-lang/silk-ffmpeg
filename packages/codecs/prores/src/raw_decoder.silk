@@ -1,0 +1,332 @@
+/*
+ * ProRes RAW decoder
+ * Copyright (c) 2023-2025 Paul B Mahol
+ * Copyright (c) 2025 Lynne
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/prores_raw.{h,c} (FFmpeg 9.1).
+import av_core {
+  AnyDecoder, Buffer, CodecParams, Decoder, DecoderDesc, DecoderOpening, DecodeSettings, Env, Error, FrameSink, noMemory, Padded, Packet,
+  PlaneMut, Rational, tag, VideoFrame
+}
+import data {
+  clz32, INTERLACED_SCAN, popcount32, PROFILE_PRORES_RAW, PROFILE_PRORES_RAW_HQ, RAW_AC_CB, RAW_DC_CB, RAW_FRAME_ID, RAW_LN_CB, RAW_RN_CB,
+  rationalFromDouble, SliceBits
+}
+import dsp { idctPutBayer12 }
+import std.collections.vec { Vec }
+import std.encoding.endian { readU16Be, readU32Be, writeU32Le }
+
+const DEFAULT_LIN_CURVE: [8]u16 = { 0, 512, 1024, 2048, 4096, 8192, 16384, 32768 }
+
+struct TileInfo {
+  offset: usize,
+  size: usize,
+  x: u32,
+  y: u32,
+  log2NbBlocks: u32,
+}
+
+owned struct ProresRawDecoder {
+  params: CodecParams,
+  settings: DecodeSettings,
+  tiles: Vec<TileInfo>,
+  version: u32,
+  qmat: [64]u8,
+  linCurve: [8]u16,
+}
+
+fn getValue(gb: &mut SliceBits, codebook: i32) -> i32 {
+  const switchBits = @cast<u32>(codebook >> 8)
+  const riceOrder = @cast<u32>(codebook & 0xF)
+  const expOrder = @cast<u32>((codebook >> 4) & 0xF)
+  const left = gb.left()
+  if (left <= 0) return -1
+  var b = gb.show32()
+  if (left < 32) b &= 0xFFFFFFFFu32 << @cast<u32>(32 - left)
+  if (b == 0) return -1
+  const q = clz32(b)
+  if ((b & 0x80000000u32) != 0) {
+    gb.skip(1 + riceOrder)
+    return @cast<i32>((b & 0x7FFFFFFFu32) >> @cast<u32>(31 - riceOrder))
+  }
+  if (q <= switchBits) {
+    gb.skip(1 + riceOrder + q)
+    return @cast<i32>((q << riceOrder) + (((b << (q + 1)) >> 1) >> @cast<u32>(31 - riceOrder)))
+  }
+  const bits = expOrder + (q << 1) - switchBits
+  if (bits > 32) return -1
+  gb.skip(bits)
+  return @cast<i32>((b >> @cast<u32>(32 - bits)) + ((switchBits + 1) << riceOrder) - (1u32 << expOrder))
+}
+
+fn decodeComp(
+  plane: &mut PlaneMut<u16>, tileX: u32, tileY: u32, log2NbBlocks: u32,
+  data: &[u8], component: u32, qmat: &[64]i16, linCurve: &[8]u16
+) {
+  const nbBlocks = 1usize << log2NbBlocks
+  const blockMask = nbBlocks - 1
+  const nbCodes = 64 * nbBlocks
+  var block: [1024]i32 = {}
+  var gb = SliceBits.new(data)
+  var sign: i32 = 0
+  var acCb: i32 = 49
+  var rnCb: i32 = 0
+  var lnCb: i32 = 66
+
+  var dc = getValue(&mut gb, 700)
+  if (dc >= 0) {
+    var prevDc: i32 = (dc >> 1) ^ -(dc & 1)
+    block[0] = prevDc
+    var ok = true
+    for (var n: usize = 1; n < nbBlocks; n++) {
+      const cb = (n & 15) == 1 ? 100 : @cast<i32>(RAW_DC_CB[(dc + 1) >> 1 < 12 ? @cast<usize>((dc + 1) >> 1) : 12])
+      dc = getValue(&mut gb, cb)
+      if (dc < 0) {
+        ok = false
+        break
+      }
+      sign ^= dc & 1
+      const dcAdd = (-sign ^ ((dc + 1) >> 1)) + sign
+      sign = dcAdd < 0 ? 1 : 0
+      prevDc += dcAdd
+      block[n * 64] = prevDc
+    }
+    if (ok) {
+      var n = nbBlocks
+      while (n < nbCodes) {
+        const ln = getValue(&mut gb, lnCb)
+        if (ln < 0) break
+        var done = false
+        for (var i: i32 = 0; i < ln; i++) {
+          const ac = getValue(&mut gb, acCb)
+          if (ac < 0) {
+            done = true
+            break
+          }
+          acCb = RAW_AC_CB[ac < 94 ? @cast<usize>(ac) : 94]
+          const s = -@cast<i32>(gb.read1())
+          const idx = @cast<usize>(INTERLACED_SCAN[n >> log2NbBlocks]) + ((n & blockMask) << 6)
+          block[idx] = ((ac + 1) ^ s) - s
+          n++
+          if (n == nbCodes) {
+            done = true
+            break
+          }
+        }
+        if (done) break
+        const rn = getValue(&mut gb, rnCb)
+        if (rn < 0) break
+        rnCb = RAW_RN_CB[rn < 27 ? @cast<usize>(rn) : 27]
+        n += @cast<usize>(rn) + 1
+        if (n >= nbCodes) break
+        const ac = getValue(&mut gb, acCb)
+        if (ac < 0) break
+        acCb = RAW_AC_CB[ac < 94 ? @cast<usize>(ac) : 94]
+        lnCb = RAW_LN_CB[ac < 14 ? @cast<usize>(ac) : 14]
+        const s = -@cast<i32>(gb.read1())
+        const idx = @cast<usize>(INTERLACED_SCAN[n >> log2NbBlocks]) + ((n & blockMask) << 6)
+        block[idx] = ((ac + 1) ^ s) - s
+        n++
+      }
+    }
+  }
+  const compX = @cast<usize>(tileX) + @cast<usize>(component & 1)
+  const compY = @cast<usize>(tileY) + (component > 1 ? 1usize : 0usize)
+  for (var n: usize = 0; n < nbBlocks; n++) {
+    var b: [64]i32 = {}
+    for (var k: usize = 0; k < 64; k++) b[k] = block[n * 64 + k]
+    idctPutBayer12(plane, compX + n * 16, compY, &mut b, qmat, linCurve)
+  }
+}
+
+fn writeRat(out: &mut [u8], at: usize, r: Rational) {
+  writeU32Le(out, at, @cast<u32>(r.num))
+  writeU32Le(out, at + 4, @cast<u32>(r.den))
+}
+
+fn hdrU16(b: &[u8], at: usize) -> u32 {
+  return at + 2 <= b.len ? readU16Be(b, at) : 0u32
+}
+
+fn hdrU32(b: &[u8], at: usize) -> u32 {
+  return at + 4 <= b.len ? readU32Be(b, at) : 0u32
+}
+
+fn open(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  var p = o.params.share()
+  p.bitsPerRawSample = 16
+  p.color.transfer = .Linear
+  p.color.primaries = .Unspecified
+  p.color.space = .Unspecified
+  return AnyDecoder.new<ProresRawDecoder>(o.alloc, {
+    .params = p, .settings = o.settings, .tiles = Vec<TileInfo>.new(o.alloc.asAllocRef()),
+    .version = 0, .qmat = {}, .linCurve = DEFAULT_LIN_CURVE,
+  })
+}
+
+impl Decoder for ProresRawDecoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const buf = data.bytes()
+    match self.params.tag {
+      0 => {},
+      tag("aprn") => { self.params.profile = .Some(PROFILE_PRORES_RAW) },
+      tag("aprh") => { self.params.profile = .Some(PROFILE_PRORES_RAW_HQ) },
+      _ => { return .Err(.PatchWelcome) },
+    }
+    if (buf.len < 10 || @cast<usize>(readU32Be(buf, 0)) != buf.len || readU32Be(buf, 4) != RAW_FRAME_ID) {
+      return .Err(.InvalidData)
+    }
+    const headerLen = @cast<usize>(readU16Be(buf, 8))
+    if (headerLen < 62 || buf.len - 10 < headerLen - 2) return .Err(.InvalidData)
+    const hdr = buf[10..10 + headerLen - 2]
+    self.version = hdr[1]
+    if (self.version > 1) return .Err(.PatchWelcome)
+    const w = hdrU16(hdr, 6)
+    const h = hdrU16(hdr, 8)
+    if (w == 0 || h == 0 || (w & 1) != 0 || (h & 1) != 0) return .Err(.InvalidData)
+    self.params.width = w
+    self.params.height = h
+    self.params.codedWidth = (w + 15) & ~15u32
+    self.params.codedHeight = (h + 15) & ~15u32
+    self.params.pixelFormat = .BayerRggb16le
+
+    const cropL = hdr[10]
+    const cropR = hdr[11]
+    const cropT = hdr[12]
+    const cropB = hdr[13]
+    const bayerPattern = hdrU16(hdr, 14) & 3
+    if (bayerPattern != 0) return .Err(.PatchWelcome)
+    const blackLevel: i32 = 0x100
+    const whiteLevel: i32 = @cast<i32>(hdrU16(hdr, 16)) + 0x100
+    const wbRed = @bitcast<f32>(hdrU32(hdr, 18))
+    const wbBlue = @bitcast<f32>(hdrU32(hdr, 22))
+    var colorMat: [9]f32 = {}
+    for (var i: usize = 0; i < 9; i++) colorMat[i] = @bitcast<f32>(hdrU32(hdr, 26 + i * 4))
+    const gain = @bitcast<f32>(hdrU32(hdr, 62))
+    const wbCct = hdrU16(hdr, 66)
+    const flags = hdrU16(hdr, 68)
+    const align = (flags >> 1) & 7
+    if (align > 4) return .Err(.InvalidData)
+    var pos: usize = 70
+    for (var i: usize = 0; i < 64; i++) self.qmat[i] = 1
+    if ((flags & 1) != 0 && pos + 64 <= hdr.len) {
+      for (var i: usize = 0; i < 64; i++) self.qmat[i] = hdr[pos + i]
+      pos += 64
+    }
+    if (((flags >> 4) & 1) != 0 && pos + 16 <= hdr.len) {
+      for (var i: usize = 0; i < 8; i++) self.linCurve[i] = @cast<u16>(readU16Be(hdr, pos + i * 2))
+    } else {
+      self.linCurve = DEFAULT_LIN_CURVE
+    }
+
+    const tw16 = (w + 15) >> 4
+    const nbTw = (tw16 >> align) + @cast<u32>(popcount32(((1u32 << align) - 1) & tw16))
+    const nbTh = (h + 15) >> 4
+    const nbTiles = @cast<usize>(nbTw * nbTh)
+    const tableOff = 8 + headerLen
+    if (buf.len - tableOff < nbTiles * 2) return .Err(.InvalidData)
+    self.tiles.truncate(0)
+    var tileOff = tableOff + nbTiles * 2
+    var tIdx: usize = 0
+    for (var ty: u32 = 0; ty < nbTh; ty++) {
+      var tx: u32 = 0
+      var rem: i32 = @cast<i32>(tw16)
+      var e: i32 = @cast<i32>(align)
+      while (rem > 0 && e >= 0) {
+        const unit = 1i32 << @cast<u32>(e)
+        while (unit <= rem) {
+          const sz = @cast<usize>(readU16Be(buf, tableOff + tIdx * 2))
+          tIdx++
+          if (tileOff >= buf.len || sz >= buf.len || tileOff > buf.len - sz) return .Err(.InvalidData)
+          _ = try (self.tiles.push({
+            .offset = tileOff, .size = sz, .x = tx * 16, .y = ty * 16, .log2NbBlocks = @cast<u32>(e)
+          }) |> Result.mapErr(noMemory))
+          tileOff += sz
+          tx += @cast<u32>(unit)
+          rem -= unit
+        }
+        e--
+      }
+    }
+    if (self.settings.skipFrame >= 48) return .Ok(buf.len)
+
+    var frame = try VideoFrame.new(env.alloc, .BayerRggb16le, self.params.codedWidth, self.params.codedHeight)
+    var p0 = match frame.planeMut<u16>(0) { .Some(v) => v, .None => { return .Err(.InvalidArgument) }, }
+    const tileList = self.tiles.asSlice()
+    for (var i: usize = 0; i < tileList.len; i++) {
+      const tile = &tileList[i]
+      if (tile.x >= w) continue
+      const tb = buf[tile.offset..tile.offset + tile.size]
+      if (tb.len < 8) return .Err(.InvalidData)
+      const tHdrLen = @cast<usize>(tb[0] >> 3)
+      const scale = @cast<i32>(tb[1])
+      const s0 = @cast<usize>(readU16Be(tb, 2))
+      const s1 = @cast<usize>(readU16Be(tb, 4))
+      const s2 = @cast<usize>(readU16Be(tb, 6))
+      const s3 = @cast<isize>(tb.len) - @cast<isize>(s0) - @cast<isize>(s1) - @cast<isize>(s2) - @cast<isize>(tHdrLen)
+      if (s3 < 0 || tHdrLen + s0 + s1 + s2 > tb.len) return .Err(.InvalidData)
+      var qmat: [64]i16 = {}
+      for (var k: usize = 0; k < 64; k++) qmat[k] = @cast<i16>(@cast<i32>(self.qmat[k]) * scale)
+      const cs = tb[tHdrLen..]
+      decodeComp(&mut p0, tile.x, tile.y, tile.log2NbBlocks, cs[..s0], 2, &qmat, &self.linCurve)
+      decodeComp(&mut p0, tile.x, tile.y, tile.log2NbBlocks, cs[s0..s0 + s1], 1, &qmat, &self.linCurve)
+      decodeComp(&mut p0, tile.x, tile.y, tile.log2NbBlocks, cs[s0 + s1..s0 + s1 + s2], 3, &qmat, &self.linCurve)
+      decodeComp(&mut p0, tile.x, tile.y, tile.log2NbBlocks, cs[s0 + s1 + s2..], 0, &qmat, &self.linCurve)
+    }
+
+    frame.isKey = true
+    frame.kind = .I
+    frame.crop = {
+      .left = cropL, .right = (self.params.codedWidth - w) + cropR, .top = cropT, .bottom = (self.params.codedHeight - h) + cropB
+    }
+    frame.color = self.params.color
+    frame.pts = packet.pts
+    frame.dts = packet.dts
+    frame.duration = packet.duration
+    frame.position = packet.position
+    frame.packetSize = .Some(@cast<u32>(buf.len))
+
+    // Serialized AVRawColorParams layout (type + black + white + wb_cct + wb_red + wb_blue + 3x3 matrix + gain = 120 bytes).
+    var rcp: [120]u8 = {}
+    writeU32Le(rcp[..], 0, 1)
+    writeRat(rcp[..], 4, { blackLevel, 65535 })
+    writeRat(rcp[..], 12, { whiteLevel, 65535 })
+    writeU32Le(rcp[..], 20, wbCct)
+    writeRat(rcp[..], 24, rationalFromDouble(@cast<f64>(wbRed), 0x7FFFFFFF))
+    writeRat(rcp[..], 32, rationalFromDouble(@cast<f64>(wbBlue), 0x7FFFFFFF))
+    for (var i: usize = 0; i < 9; i++) {
+      writeRat(rcp[..], 40 + i * 8, rationalFromDouble(@cast<f64>(colorMat[i]), 0x7FFFFFFF))
+    }
+    writeRat(rcp[..], 112, rationalFromDouble(@cast<f64>(gain), 0x7FFFFFFF))
+    try frame.side.set(env.alloc, .RawColorParams, try Buffer.from(env.alloc, rcp[..]))
+
+    try out.frame(.Video(frame))
+    return .Ok(buf.len)
+  }
+
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn flush(self: &mut Self) {}
+}
+
+pub const PRORES_RAW_DECODER: DecoderDesc = {
+  .name = "prores_raw", .codec = .ProresRaw, .license = 0, .flags = 0, .options = {}, .filters = "", .open = open,
+}
