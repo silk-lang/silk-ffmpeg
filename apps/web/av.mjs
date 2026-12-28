@@ -83,6 +83,7 @@ export class Module {
     const suspending = (f) => (async ? new WebAssembly.Suspending(f) : f)
     const env = {
       hostLog: (p, n) => { m.#log.push(text(p, n)); return 0 },
+      hostNow: () => Date.now(), hostSeed: () => crypto.getRandomValues(new BigInt64Array(1))[0],
       hostOpen: suspending((p, n, forWriting) => {
         const path = named(p, n)
         if (forWriting) return m.#files.push(m.#paths[path] = new Written()) - 1

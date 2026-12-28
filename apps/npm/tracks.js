@@ -38,6 +38,7 @@ export class Instance {
         : (id, at, to, n) => guard(() => place(to, n, m.#files[id].read(Number(at), n))),
       // A module with formats that open other files asks for them. A page has none.
       hostOpen: () => -2, hostClose: () => 0, hostList: () => 0, hostWrite: () => -5, hostRewrite: () => -5,
+      hostNow: () => Date.now(), hostSeed: () => crypto.getRandomValues(new BigInt64Array(1))[0],
     }
     try { m.#x = (await WebAssembly.instantiate(module, { env })).exports } catch (e) {
       throw new MediaError('module', `the module does not fit this version of the package: ${e.message}`)
