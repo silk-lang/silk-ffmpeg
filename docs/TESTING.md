@@ -16,6 +16,29 @@ The reference is FFmpeg 9.1, built in plain C. Where C gives exact output, the p
 
 ## Results of milestone 3
 
+### Completion (`integrate/milestone-3`, `261c542`)
+
+Silk `13266-8c185387645f`, x86-64 Linux, node 22, HeadlessChrome 158, `-j 1`, plain-C FFmpeg 9.1 reference. Merges `port/net` (`2a21802`), `port/npm-webm` (`0a91b3e`), `port/av1` (`31085ea`), and `port/vvc` (`e2f2538`).
+
+| Check | Result |
+| --- | --- |
+| `silk fmt --check .`, `scaffold.py --check`, `notice.py --check` | all exit 0 |
+| `silk build --all -j 1` / `silk build -j 1` / `apps/npm` `webm` | `161/161` (`2m 35s`) / `6/6` / `391` modules (`8.1s`) |
+| `silk test -j 1` / `packages/net/http` `silk test -j 1` | `av_all_gpl` 37/37, `av_native` 40/40, `conformance` 81/81 / `av_net_http` 43/43 |
+| `node apps/web/test.mjs apps/web/out/av.wasm` | 38 samples decoded, copied, written, played and sought; 3,008 KiB |
+| `node apps/npm/browser_test.mjs /usr/bin/google-chrome` | 3/3 MP4/M4A pass (`seek`, `WebCodecs`, `stopped`, `own`); WebM smoke `13` pictures |
+| FATE `cases.json`: native (`-O3 -fbounds-checks`) | **2,000 of 2,000** runnable (0 failures) |
+| FATE `cases.json`: wasm (`apps/web/out/av.wasm`, 9 disjoint batches) | **2,000 of 2,000** runnable (0 failures): `^[a-e]` 277, `^f` 227, `^g` 24, `^h264` 227, `^hevc` 197, `^[i-l]` 90, `^[m-r]` 235, `^s` 391, `^[^a-s]` 332 |
+| FATE `cases-av1.json`: native (`-O3 -fbounds-checks`) / wasm | **18 of 18** / **18 of 18** |
+| VVC spot-checks (`-O3 -fbounds-checks` vs plain-C FFmpeg 9.1) | `10b422_L_5.bit` (17f), `IBC_B_Tencent_2.bit` (17f), `WPP_A_3.bit` (49f) exact; `OPI_B_3.bit` rejected (`rc=69`); `port/vvc` (`e2f2538`) verified 31/31 single-layer conformance streams exact and 2 multilayer streams rejected (`PATCHWELCOME`) |
+| Loopback HTTP/HTTPS and `cache:` (`-O3 -fbounds-checks`) | HTTP `rc=0`, HTTPS (`-tls_verify 0` and `-tls_verify 1` with `ca_file` exact, untrusted rejected), `cache:` `-ss 1000000` (`rc=0`, 0 B) |
+
+**Sizes of completed milestone 3** (`raw` / `gzip` bytes): `apps/player/out/player.wasm` `216,171` / `94,584`; `apps/npm/mp4.wasm` `1,492,798` / `570,439`; `apps/npm/webm.wasm` `856,379` / `332,437`; `apps/web/out/av.wasm` `14,225,663` / `4,190,414`; `apps/ffmpeg` (`-O0`) `68,525,232` / `10,216,821`; `apps/ffmpeg` (`-O3 -fbounds-checks`) `26,531,816` / `8,562,708`.
+
+**The 11 cases of 2,011 that do not run** need components outside milestone 3: `AVDEVICE` 3 (`sub-cc`, `sub-cc-realtime`, `sub-cc-scte20`), `IFF_DEMUXER` 3 (`dsf-dst`, `dsf-dst-dsd`, `dsf-dst-dsd-pcm`), `VOBSUB_DEMUXER` 3 (`shortest-sub`, `sub2video`, `sub2video_basic`), `FIFO_MUXER` 1 (`fifo-muxer-h264`), and `DCA_DECODER` 1 (`filter-overlay-dvdsub-2397`).
+
+### First half of milestone 3
+
 HEVC, VP8, VP9, WebP, Opus, Vorbis, MP3, MPEG-TS, Ogg, subtitles and the filters together, by somebody who had not written them. Compiler 13080-67ce11dc902f, x86-64 Linux, node 22.24, Chromium 159. The reference for whole files is FFmpeg 9.1 in plain C
 with only the components of the port and with new memory set to 0, since both decide between all formats that they know.
 

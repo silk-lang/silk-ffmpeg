@@ -71,15 +71,12 @@ HEVC, VP8, VP9, VVC, Opus, Vorbis, MP3, MPEG-TS, Ogg, WebP, GIF, subtitles, scal
 
 Done when the 1,623 cases of tier 1, the 57 encoder cases and the 18 AV1 cases in `tests/fate` pass. The first full release.
 
-**State:** not reached. HEVC, VP8, VP9, Opus, Vorbis, MP3, MPEG-TS, Ogg, WebP, GIF, subtitles, scaling and the essential filters are here, and 1,952 of the 1,953 FATE cases whose components are here pass, natively and in wasm;
-[TESTING.md](TESTING.md#results-of-milestone-3) has the results. Missing for this milestone:
+**State:** reached on `integrate/milestone-3` (`261c542`). HEVC, VP8, VP9, AV1 (single-threaded from `dav1d` 1.5.3, BSD-2-Clause), VVC (single-layer), Opus, Vorbis, MP3, MPEG-TS, Ogg, WebP, GIF, subtitles, scaling, essential filters, HTTP/HTTPS/TCP/UDP/TLS and local protocols, raw PCM demuxers, `framehash`/`hash`/`streamhash`/`uncodedframecrc`, `-print_graphs`/`-print_graphs_file`, and the small `webm.wasm` module (`856,379` bytes, `332,437` gzip) for `apps/npm` are integrated.
+All **2,000 of 2,000** runnable cases in `tests/fate/cases.json` pass on both native (`-O3 -fbounds-checks`) and wasm (`apps/web/out/av.wasm`), and all **18 of 18** cases in `tests/fate/cases-av1.json` pass on both native and wasm.
+[TESTING.md](TESTING.md#results-of-milestone-3) has the results. Not in this milestone:
 
-- **AV1**: the decoder, the parser, the raw demuxers and muxer and four bitstream filters. 27 cases wait for them, and the 18 of `cases-av1.json`.
-- **VVC**: its decoder and its parser. It is copied.
-- **HTTP**, TLS, TCP and UDP, and the local protocols `concat`, `concatf`, `subfile`, `crypto`, `cache`, `async`, `data`, `md5` and `fd`. Pages read by HTTP through the browser.
-- The 14 demuxers for raw PCM, `framehash`, `hash`, `streamhash` and `uncodedframecrc`.
-- `-print_graphs` and its relatives, for which one case fails.
-- A small module for WebM in the package for pages, whose `mp4.wasm` has only MP4, H.264 and AAC.
+- Multilayer VVC (`nuh_layer_id > 0`) returns `PATCHWELCOME`; AV1 `OptionDesc` knobs (`alllayers`, `oppoint`, `filmgrain`) are not exposed yet (defaults match `libdav1d.c:594`).
+- The 11 remaining cases of 2,011 in `cases.json` need components outside Milestone 3 (`AVDEVICE` 3, `IFF_DEMUXER` 3, `VOBSUB_DEMUXER` 3, `FIFO_MUXER` 1, `DCA_DECODER` 1).
 
 ### 4. Speed
 
