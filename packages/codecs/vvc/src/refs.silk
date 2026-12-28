@@ -1,0 +1,512 @@
+/*
+ * VVC reference management
+ *
+ * Copyright (C) 2023 Nuo Mi
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/vvc/refs.c (FFmpeg 9.1).
+import av_cbs_h266 { H266PictureHeader }
+import av_core { Error, FramePool, noMemory, PictureType, VideoFrame }
+import av_headers { VVC_MAX_REF_ENTRIES, VVC_RASL_NUT }
+import context { Pixels, RefPic, RefPicEntry, RefPicListTab, SliceCtx }
+import ps { isB, isCvssNut, VvcPps, VvcSps }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.sync.arc { Arc }
+import types {
+  CHROMA, INV_POC, L0, L1, MvField, VVC_FRAME_FLAG_BUMPING, VVC_FRAME_FLAG_CORRUPT,
+  VVC_FRAME_FLAG_LONG_REF, VVC_FRAME_FLAG_OUTPUT, VVC_FRAME_FLAG_SHORT_REF, VvcWindow
+}
+
+pub const DPB_SIZE: usize = 32
+
+pub owned struct DpbFrame {
+  pub active: bool,
+  pub flags: u8,
+  pub poc: i32,
+  pub sequence: u16,
+  pub sps: Option<Arc<VvcSps>>,
+  pub pps: Option<Arc<VvcPps>>,
+  pub frame: Option<VideoFrame>,
+  pub pixels: Pixels,
+  pub mvTab: Option<Arc<Vec<MvField>>>,
+  pub rplTab: Option<Arc<Vec<RefPicListTab>>>,
+  pub rplMap: Option<Arc<Vec<u32>>>,
+  pub scalingWin: VvcWindow,
+  pub refWidth: i32,
+  pub refHeight: i32,
+  pub ctbCount: usize,
+}
+
+impl DpbFrame {
+  pub fn empty() -> Self {
+    return {
+      .active = false, .flags = 0, .poc = 0, .sequence = 0, .sps = .None, .pps = .None,
+      .frame = .None, .pixels = Pixels.none(), .mvTab = .None, .rplTab = .None, .rplMap = .None,
+      .scalingWin = {}, .refWidth = 0, .refHeight = 0, .ctbCount = 0,
+    }
+  }
+
+  pub fn toRefPic(self: &Self, refIdx: usize, isLt: bool, isScaled: bool, scale: &[2]i32) -> RefPic {
+    return {
+      .refIdx = refIdx, .poc = self.poc, .isLt = isLt, .isScaled = isScaled, .scale = *scale,
+      .sps = match &self.sps { .Some(x) => .Some(x.clone()), .None => .None, },
+      .pps = match &self.pps { .Some(x) => .Some(x.clone()), .None => .None, },
+      .pic = .None,
+      .pixels = self.pixels,
+      .mvTab = match &self.mvTab { .Some(x) => .Some(x.clone()), .None => .None, },
+      .rplTab = match &self.rplTab { .Some(x) => .Some(x.clone()), .None => .None, },
+      .rplBase = match &self.rplTab { .Some(x) => .Some(x.clone()), .None => .None, },
+      .rplMap = match &self.rplMap { .Some(x) => .Some(x.clone()), .None => .None, },
+      .scalingWin = self.scalingWin, .refWidth = self.refWidth, .refHeight = self.refHeight, .flags = self.flags,
+    }
+  }
+
+  pub fn clear(self: &mut Self) {
+    self.active = false
+    self.flags = 0
+    self.sps = .None
+    self.pps = .None
+    self.frame = .None
+    self.pixels = Pixels.none()
+    self.mvTab = .None
+    self.rplTab = .None
+    self.rplMap = .None
+    self.ctbCount = 0
+  }
+}
+
+pub owned struct Dpb {
+  pub frames: Vec<DpbFrame>,
+  pub curIdx: usize,
+  pub hasCur: bool,
+}
+
+impl Dpb {
+  pub fn new(a: SyncAllocRef) -> Result<Self, Error> {
+    var fs = Vec<DpbFrame>.new(a.asAllocRef())
+    for (var i: usize = 0; i < DPB_SIZE; i++) {
+      _ = try (fs.push(DpbFrame.empty()) |> Result.mapErr(noMemory))
+    }
+    return .Ok({ .frames = fs, .curIdx = 0, .hasCur = false })
+  }
+
+  pub fn unrefFrame(self: &mut Self, idx: usize, mask: u8) {
+    const f = &mut self.frames.asMutSlice()[idx]
+    if (!f.active) return
+    f.flags &= ~mask
+    if ((f.flags & ~VVC_FRAME_FLAG_CORRUPT) == 0) f.flags = 0
+    if (f.flags == 0) f.clear()
+  }
+
+  pub fn clearRefs(self: &mut Self) {
+    for (var i: usize = 0; i < DPB_SIZE; i++) {
+      self.unrefFrame(i, VVC_FRAME_FLAG_SHORT_REF | VVC_FRAME_FLAG_LONG_REF)
+    }
+  }
+
+  pub fn flush(self: &mut Self) {
+    for (var i: usize = 0; i < DPB_SIZE; i++) self.unrefFrame(i, 0xFF)
+    self.hasCur = false
+  }
+
+  fn allocSlot(self: &mut Self, a: SyncAllocRef, sps: &Arc<VvcSps>, pps: &Arc<VvcPps>, nbUnits: usize, pool: &mut FramePool) -> Result<usize, Error> {
+    const fs = self.frames.asMutSlice()
+    for (var i: usize = 0; i < DPB_SIZE; i++) {
+      if (fs[i].active) continue
+      const w: u32 = @cast<u32>(pps.get().width)
+      const h: u32 = @cast<u32>(pps.get().height)
+      const fmt = sps.get().pixFmt
+      const ps = sps.get().pixelShift
+      var vf = try pool.get(a, fmt, w, h)
+      var pixels = Pixels.none()
+      const baseBytes = match vf.data.bytesMut() { .Some(b) => b, .None => { return .Err(.OutOfMemory) }, }
+      for (var c: usize = 0; c < 3; c++) {
+        const pl = vf.planes[c]
+        if (pl.height == 0) continue
+        const rowStride = @cast<usize>(pl.stride)
+        pixels.start[c] = unsafe { baseBytes.ptr + pl.first }
+        pixels.stride[c] = rowStride >> ps
+        pixels.len[c] = (rowStride * pl.height) >> ps
+      }
+      const minPu = @cast<usize>(pps.get().minPuWidth) * @cast<usize>(pps.get().minPuHeight)
+      const mvTab = try (Arc.new(a, try (Vec<MvField>.zeroed(a.asAllocRef(), minPu) |> Result.mapErr(noMemory))) |> Result.mapErr(noMemory))
+      const rplSz = nbUnits > 0 ? nbUnits : 1
+      const rplTab = try (Arc.new(a, try (Vec<RefPicListTab>.zeroed(a.asAllocRef(), rplSz) |> Result.mapErr(noMemory))) |> Result.mapErr(noMemory))
+      const rplMap = try (Arc.new(a, try (Vec<u32>.zeroed(a.asAllocRef(), pps.get().ctbCount) |> Result.mapErr(noMemory))) |> Result.mapErr(noMemory))
+
+      const rp = pps.get().r()
+      const hs = sps.get().hshift[CHROMA]
+      const vs = sps.get().vshift[CHROMA]
+      const win: VvcWindow = {
+        .leftOffset = @cast<i16>(@cast<i32>(rp.ppsScalingWinLeftOffset) << hs),
+        .rightOffset = @cast<i16>(@cast<i32>(rp.ppsScalingWinRightOffset) << hs),
+        .topOffset = @cast<i16>(@cast<i32>(rp.ppsScalingWinTopOffset) << vs),
+        .bottomOffset = @cast<i16>(@cast<i32>(rp.ppsScalingWinBottomOffset) << vs),
+      }
+      vf.crop = {
+        .left = @cast<usize>(rp.ppsConfWinLeftOffset) << hs,
+        .right = @cast<usize>(rp.ppsConfWinRightOffset) << hs,
+        .top = @cast<usize>(rp.ppsConfWinTopOffset) << vs,
+        .bottom = @cast<usize>(rp.ppsConfWinBottomOffset) << vs,
+      }
+      vf.color = sps.get().params.color
+      vf.sampleAspect = sps.get().params.sar
+
+      fs[i].active = true
+      fs[i].flags = 0
+      fs[i].sps = .Some(sps.clone())
+      fs[i].pps = .Some(pps.clone())
+      fs[i].frame = .Some(vf)
+      fs[i].pixels = pixels
+      fs[i].mvTab = .Some(mvTab)
+      fs[i].rplTab = .Some(rplTab)
+      fs[i].rplMap = .Some(rplMap)
+      fs[i].scalingWin = win
+      fs[i].refWidth = rp.ppsPicWidthInLumaSamples - @cast<i32>(win.leftOffset) - @cast<i32>(win.rightOffset)
+      fs[i].refHeight = rp.ppsPicHeightInLumaSamples - @cast<i32>(win.bottomOffset) - @cast<i32>(win.topOffset)
+      fs[i].ctbCount = pps.get().ctbCount
+      return .Ok(i)
+    }
+    return .Err(.OutOfMemory)
+  }
+
+  /// `ff_vvc_set_new_ref`.
+  pub fn setNewRef(
+    self: &mut Self, a: SyncAllocRef, sps: &Arc<VvcSps>, pps: &Arc<VvcPps>, ph: &H266PictureHeader,
+    poc: i32, seqDecode: u16, vclUnitType: u32, noOutputBeforeRecovery: bool, gdrRecoveryPointPoc: i32,
+    nbUnits: usize, pool: &mut FramePool, isKey: bool, picType: PictureType
+  ) -> Result<usize, Error> {
+    const fs = self.frames.asSlice()
+    for (var i: usize = 0; i < DPB_SIZE; i++) {
+      if (fs[i].active && fs[i].sequence == seqDecode && fs[i].poc == poc) return .Err(.InvalidData)
+    }
+    const idx = try self.allocSlot(a, sps, pps, nbUnits, pool)
+    const f = &mut self.frames.asMutSlice()[idx]
+    f.poc = poc
+    f.sequence = seqDecode
+    if let .Some(vf) = &mut f.frame {
+      vf.kind = picType
+      vf.isKey = isKey
+    }
+    const gdrRecovered = gdrRecoveryPointPoc == INV_POC
+    if (noOutputBeforeRecovery && (vclUnitType == VVC_RASL_NUT || !gdrRecovered)) {
+      f.flags = VVC_FRAME_FLAG_SHORT_REF
+    } else if (ph.phPicOutputFlag != 0) {
+      f.flags = VVC_FRAME_FLAG_OUTPUT | VVC_FRAME_FLAG_SHORT_REF
+    }
+    if (ph.phNonRefPicFlag == 0) f.flags |= VVC_FRAME_FLAG_SHORT_REF
+    self.curIdx = idx
+    self.hasCur = true
+    return .Ok(idx)
+  }
+
+  /// `ff_vvc_bump_frame`.
+  pub fn bumpFrame(self: &mut Self, sps: &VvcSps, poc: i32, seqOutput: u16) {
+    var dpb: i32 = 0
+    var minPoc: i32 = 0x7FFFFFFF
+    const fs = self.frames.asSlice()
+    for (var i: usize = 0; i < DPB_SIZE; i++) {
+      if (fs[i].active && fs[i].flags != 0 && fs[i].sequence == seqOutput && fs[i].poc != poc) dpb++
+    }
+    const rs = sps.r()
+    const maxDec: i32 = @cast<i32>(rs.spsDpbParams.dpbMaxDecPicBufferingMinus1[@cast<usize>(rs.spsMaxSublayersMinus1)]) + 1
+    if (dpb >= maxDec) {
+      for (var i: usize = 0; i < DPB_SIZE; i++) {
+        if (fs[i].active && fs[i].flags == VVC_FRAME_FLAG_OUTPUT && fs[i].sequence == seqOutput && fs[i].poc != poc && fs[i].poc < minPoc) {
+          minPoc = fs[i].poc
+        }
+      }
+      const fsM = self.frames.asMutSlice()
+      for (var i: usize = 0; i < DPB_SIZE; i++) {
+        if (fsM[i].active && (fsM[i].flags & VVC_FRAME_FLAG_OUTPUT) != 0 && fsM[i].sequence == seqOutput && fsM[i].poc <= minPoc) {
+          fsM[i].flags |= VVC_FRAME_FLAG_BUMPING
+        }
+      }
+    }
+  }
+
+  /// `ff_vvc_output_frame`.
+  pub fn outputFrame(
+    self: &mut Self, sps: Option<&VvcSps>, curPoc: i32, seqDecode: u16, seqOutput: &mut u16,
+    noOutputPrior: bool, flush: bool
+  ) -> Option<VideoFrame> {
+    while (true) {
+      if (noOutputPrior) {
+        for (var i: usize = 0; i < DPB_SIZE; i++) {
+          const f = &self.frames.asSlice()[i]
+          if (f.active && (f.flags & VVC_FRAME_FLAG_BUMPING) == 0 && f.poc != curPoc && f.sequence == *seqOutput) {
+            self.unrefFrame(i, VVC_FRAME_FLAG_OUTPUT)
+          }
+        }
+      }
+      var nbOutput: i32 = 0
+      var minPoc: i32 = 0x7FFFFFFF
+      var minIdx: usize = 0
+      const fs = self.frames.asSlice()
+      for (var i: usize = 0; i < DPB_SIZE; i++) {
+        if (fs[i].active && (fs[i].flags & VVC_FRAME_FLAG_OUTPUT) != 0 && fs[i].sequence == *seqOutput) {
+          nbOutput++
+          if (fs[i].poc < minPoc || nbOutput == 1) {
+            minPoc = fs[i].poc
+            minIdx = i
+          }
+        }
+      }
+      if (!flush && *seqOutput == seqDecode) {
+        if let .Some(sp) = sps {
+          const rs = sp.r()
+          const maxReorder: i32 = @cast<i32>(rs.spsDpbParams.dpbMaxNumReorderPics[@cast<usize>(rs.spsMaxSublayersMinus1)])
+          if (nbOutput <= maxReorder) return .None
+        }
+      }
+      if (nbOutput > 0) {
+        const f = &self.frames.asSlice()[minIdx]
+        var outOpt: Option<VideoFrame> = match &f.frame { .Some(vf) => .Some(vf.share()), .None => .None, }
+        const mask: u8 = (f.flags & VVC_FRAME_FLAG_BUMPING) != 0 ? (VVC_FRAME_FLAG_OUTPUT | VVC_FRAME_FLAG_BUMPING) : VVC_FRAME_FLAG_OUTPUT
+        self.unrefFrame(minIdx, mask)
+        return outOpt
+      }
+      if (*seqOutput != seqDecode) {
+        *seqOutput = (*seqOutput + 1) & 0xFF
+      } else {
+        break
+      }
+    }
+    return .None
+  }
+
+  fn findRefIdx(self: &Self, sps: &VvcSps, poc: i32, seqDecode: u16, useMsb: bool) -> Option<usize> {
+    const mask: u32 = useMsb ? 0xFFFFFFFF : sps.maxPicOrderCntLsb - 1
+    const fs = self.frames.asSlice()
+    for (var i: usize = 0; i < DPB_SIZE; i++) {
+      if (self.hasCur && i == self.curIdx) continue
+      if (fs[i].active && fs[i].sequence == seqDecode && ((@cast<u32>(fs[i].poc) & mask) == @cast<u32>(poc))) {
+        return .Some(i)
+      }
+    }
+    return .None
+  }
+
+  fn generateMissingRef(self: &mut Self, a: SyncAllocRef, sps: &Arc<VvcSps>, pps: &Arc<VvcPps>, poc: i32, seqDecode: u16, pool: &mut FramePool) -> Result<usize, Error> {
+    const idx = try self.allocSlot(a, sps, pps, 1, pool)
+    const f = &mut self.frames.asMutSlice()[idx]
+    const bd = sps.get().bitDepth
+    const mid: u16 = @cast<u16>(1 << (bd - 1))
+    const cEnd: usize = sps.get().r().spsChromaFormatIdc != 0 ? 3 : 1
+    for (var c: usize = 0; c < cEnd; c++) {
+      const n = f.pixels.len[c]
+      if (sps.get().pixelShift == 0) {
+        const p = f.pixels.plane<u8>(c)
+        for (var k: usize = 0; k < n; k++) p[k] = @cast<u8>(mid)
+      } else {
+        const p = f.pixels.plane<u16>(c)
+        for (var k: usize = 0; k < n; k++) p[k] = mid
+      }
+    }
+    f.poc = poc
+    f.sequence = seqDecode
+    f.flags = VVC_FRAME_FLAG_CORRUPT
+    return .Ok(idx)
+  }
+
+  /// `ff_vvc_slice_rpl` + `ff_vvc_frame_rpl`.
+  pub fn buildSliceRpl(
+    self: &mut Self, a: SyncAllocRef, sc: &mut SliceCtx, sps: &Arc<VvcSps>, pps: &Arc<VvcPps>,
+    ph: &H266PictureHeader, curPoc: i32, seqDecode: u16, vclUnitType: u32,
+    noOutputBeforeRecovery: bool, gdrRecoveryPointPoc: i32, showsCorrupt: bool,
+    isFirstSlice: bool, pool: &mut FramePool, curRplTab: &mut Vec<RefPicListTab>, curRplMap: &mut Vec<u32>
+  ) -> Result<void, Error> {
+    if (isFirstSlice) {
+      for (var i: usize = 0; i < DPB_SIZE; i++) {
+        if (self.hasCur && i == self.curIdx) continue
+        if (self.frames.asSlice()[i].active) {
+          self.frames.asMutSlice()[i].flags &= ~(VVC_FRAME_FLAG_LONG_REF | VVC_FRAME_FLAG_SHORT_REF)
+        }
+      }
+    }
+    const curSlot = self.curIdx
+    const rsh = sc.sh.hdr()
+    const rp = pps.get().r()
+    const refLists = rp.ppsRplInfoInPhFlag != 0 ? &ph.phRefPicLists : &rsh.shRefPicLists
+    const maxPocLsb: i32 = @cast<i32>(sps.get().maxPicOrderCntLsb)
+    const isCvss = isCvssNut(vclUnitType) && noOutputBeforeRecovery
+    const gdrRec = gdrRecoveryPointPoc == INV_POC
+    const recovering = noOutputBeforeRecovery && (vclUnitType == VVC_RASL_NUT || !gdrRec)
+
+    if (sc.sliceIdx >= curRplTab.len()) return .Err(.InvalidData)
+    const addrs = pps.get().ctbAddrInSlice.asSlice()
+    for (var i: usize = 0; i < sc.sh.numCtusInCurrSlice; i++) {
+      curRplMap.asMutSlice()[@cast<usize>(addrs[sc.sh.ctbAddrStart + i])] = @cast<u32>(sc.sliceIdx)
+    }
+
+    for (var lx: usize = 0; lx < 2; lx++) {
+      const rpls = &refLists.rplRefList[lx]
+      var pocBase = curPoc
+      var prevDeltaMsb: u32 = 0
+      var j: usize = 0
+      sc.rpl[lx].nbRefs = 0
+      sc.refPics[lx].clear()
+      for (var i: usize = 0; i < @cast<usize>(rpls.numRefEntries); i++) {
+        if (rpls.interLayerRefPicFlag[i] != 0) return .Err(.PatchWelcome)
+        var poc: i32 = 0
+        var useMsb = true
+        var refFlag: u8 = VVC_FRAME_FLAG_SHORT_REF
+        if (rpls.stRefPicFlag[i] != 0) {
+          var ad: i32 = rpls.absDeltaPocSt[i]
+          if (!((sps.get().r().spsWeightedPredFlag != 0 || sps.get().r().spsWeightedBipredFlag != 0) && i != 0)) ad++
+          poc = pocBase + (1 - 2 * @cast<i32>(rpls.strpEntrySignFlag[i])) * ad
+          pocBase = poc
+        } else {
+          useMsb = refLists.deltaPocMsbCyclePresentFlag[lx][j] != 0
+          poc = rpls.ltrpInHeaderFlag != 0 ? @cast<i32>(refLists.pocLsbLt[lx][j]) : @cast<i32>(rpls.rplsPocLsbLt[j])
+          if (useMsb) {
+            const delta = refLists.deltaPocMsbCycleLt[lx][j] + prevDeltaMsb
+            poc += curPoc - @cast<i32>(delta) * maxPocLsb - (curPoc & (maxPocLsb - 1))
+            prevDeltaMsb = delta
+          }
+          refFlag = VVC_FRAME_FLAG_LONG_REF
+          j++
+        }
+        if ((useMsb && poc == curPoc) || sc.rpl[lx].nbRefs >= VVC_MAX_REF_ENTRIES) return .Err(.InvalidData)
+        const slotOpt = self.findRefIdx(sps.get(), poc, seqDecode, useMsb)
+        if (!isCvss) {
+          const isBad = match slotOpt {
+            .None => true, .Some(si) => (self.frames.asSlice()[si].flags & VVC_FRAME_FLAG_CORRUPT) != 0,
+          }
+          if (isBad && !recovering) {
+            if (!showsCorrupt) return .Err(.InvalidData)
+            self.frames.asMutSlice()[curSlot].flags |= VVC_FRAME_FLAG_CORRUPT
+          }
+        }
+        const refSlot = match slotOpt {
+          .Some(si) => si,
+          .None => try self.generateMissingRef(a, sps, pps, poc, seqDecode, pool),
+        }
+        const curF = &self.frames.asSlice()[curSlot]
+        const refF = &self.frames.asSlice()[refSlot]
+        const refSps = match &refF.sps { .Some(x) => x.get(), .None => { return .Err(.InvalidData) }, }
+        const refPps = match &refF.pps { .Some(x) => x.get(), .None => { return .Err(.InvalidData) }, }
+        const isScaled = refSps.r().spsNumSubpicsMinus1 != sps.get().r().spsNumSubpicsMinus1 ||
+          refF.scalingWin.leftOffset != curF.scalingWin.leftOffset ||
+          refF.scalingWin.rightOffset != curF.scalingWin.rightOffset ||
+          refF.scalingWin.topOffset != curF.scalingWin.topOffset ||
+          refF.scalingWin.bottomOffset != curF.scalingWin.bottomOffset ||
+          refPps.r().ppsPicWidthInLumaSamples != rp.ppsPicWidthInLumaSamples ||
+          refPps.r().ppsPicHeightInLumaSamples != rp.ppsPicHeightInLumaSamples
+        if (isScaled) {
+          const maxD = sps.get().minCbSizeY > 8 ? sps.get().minCbSizeY : 8
+          if (!(curF.refWidth * 2 >= refF.refWidth && curF.refHeight * 2 >= refF.refHeight &&
+            curF.refWidth <= refF.refWidth * 8 && curF.refHeight <= refF.refHeight * 8 &&
+            curF.refWidth * @cast<i32>(sps.get().r().spsPicWidthMaxInLumaSamples) >= refF.refWidth * (rp.ppsPicWidthInLumaSamples - maxD) &&
+            curF.refHeight * @cast<i32>(sps.get().r().spsPicHeightMaxInLumaSamples) >= refF.refHeight * (rp.ppsPicHeightInLumaSamples - maxD))) {
+            return .Err(.InvalidData)
+          }
+        } else if (refPps.r().ppsPicWidthInLumaSamples != rp.ppsPicWidthInLumaSamples ||
+          refPps.r().ppsPicHeightInLumaSamples != rp.ppsPicHeightInLumaSamples) {
+          return .Err(.InvalidData)
+        }
+        var scale: [2]i32 = {}
+        if (isScaled) {
+          scale[0] = ((refF.refWidth << 14) + (curF.refWidth >> 1)) / curF.refWidth
+          scale[1] = ((refF.refHeight << 14) + (curF.refHeight >> 1)) / curF.refHeight
+        }
+        const entry: RefPicEntry = {
+          .dpbSlot = @cast<i32>(refSlot), .poc = poc, .isLt = (refFlag & VVC_FRAME_FLAG_LONG_REF) != 0,
+          .isScaled = isScaled, .scale = scale,
+        }
+        const idx = sc.rpl[lx].nbRefs
+        sc.rpl[lx].refs[idx] = entry
+        sc.rpl[lx].nbRefs = idx + 1
+        _ = try (sc.refPics[lx].push(refF.toRefPic(idx, entry.isLt, isScaled, &scale)) |> Result.mapErr(noMemory))
+        const oldFlags = self.frames.asSlice()[refSlot].flags
+        self.frames.asMutSlice()[refSlot].flags = (oldFlags & ~(VVC_FRAME_FLAG_LONG_REF | VVC_FRAME_FLAG_SHORT_REF)) | refFlag
+      }
+      if (@cast<usize>(rsh.numRefIdxActive[lx]) > sc.rpl[lx].nbRefs) return .Err(.InvalidData)
+      if (ph.phTemporalMvpEnabledFlag != 0 && ((rsh.shCollocatedFromL0Flag == 0 ? 1usize : 0usize) == lx) && @cast<usize>(rsh.shCollocatedRefIdx) < sc.rpl[lx].nbRefs) {
+        const colIdx = @cast<usize>(rsh.shCollocatedRefIdx)
+        const colEntry = sc.rpl[lx].refs[colIdx]
+        const colF = &self.frames.asSlice()[@cast<usize>(colEntry.dpbSlot)]
+        const colSps = match &colF.sps { .Some(x) => x.get(), .None => { return .Err(.InvalidData) }, }
+        if (colEntry.isScaled || colSps.ctbLog2SizeY != sps.get().ctbLog2SizeY) return .Err(.InvalidData)
+        const zeroScale: [2]i32 = { 0, 0 }
+        sc.colRef = .Some(colF.toRefPic(colIdx, colEntry.isLt, false, &zeroScale))
+      }
+    }
+    curRplTab.asMutSlice()[sc.sliceIdx].list = sc.rpl
+
+    // `smvd_ref_idx`.
+    if (isB(rsh)) {
+      var idx0: i8 = -1
+      var d0: i32 = -1
+      var idx1: i8 = -1
+      var d1: i32 = -1
+      for (var i: usize = 0; i < @cast<usize>(rsh.numRefIdxActive[L0]); i++) {
+        if (!sc.rpl[L0].refs[i].isLt) {
+          const d = curPoc - sc.rpl[L0].refs[i].poc
+          if (d > 0 && (idx0 < 0 || d < d0)) {
+            idx0 = @cast<i8>(i)
+            d0 = d
+          }
+        }
+      }
+      for (var i: usize = 0; i < @cast<usize>(rsh.numRefIdxActive[L1]); i++) {
+        if (!sc.rpl[L1].refs[i].isLt) {
+          const d = curPoc - sc.rpl[L1].refs[i].poc
+          if (d < 0 && (idx1 < 0 || d > d1)) {
+            idx1 = @cast<i8>(i)
+            d1 = d
+          }
+        }
+      }
+      if (idx0 == -1 || idx1 == -1) {
+        idx0 = -1
+        d0 = -1
+        idx1 = -1
+        d1 = -1
+        for (var i: usize = 0; i < @cast<usize>(rsh.numRefIdxActive[L0]); i++) {
+          if (!sc.rpl[L0].refs[i].isLt) {
+            const d = curPoc - sc.rpl[L0].refs[i].poc
+            if (d < 0 && (idx0 < 0 || d > d0)) {
+              idx0 = @cast<i8>(i)
+              d0 = d
+            }
+          }
+        }
+        for (var i: usize = 0; i < @cast<usize>(rsh.numRefIdxActive[L1]); i++) {
+          if (!sc.rpl[L1].refs[i].isLt) {
+            const d = curPoc - sc.rpl[L1].refs[i].poc
+            if (d > 0 && (idx1 < 0 || d < d1)) {
+              idx1 = @cast<i8>(i)
+              d1 = d
+            }
+          }
+        }
+      }
+      sc.sh.refIdxSym = { idx0, idx1 }
+    }
+
+    if (isFirstSlice) {
+      for (var i: usize = 0; i < DPB_SIZE; i++) {
+        if (self.frames.asSlice()[i].active) self.unrefFrame(i, 0)
+      }
+    }
+    return .Ok()
+  }
+}

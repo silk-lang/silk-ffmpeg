@@ -1,0 +1,553 @@
+/*
+ * VVC video decoder
+ *
+ * Copyright (C) 2021 Nuo Mi
+ * Copyright (C) 2022 Xu Mu
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of frame, slice, entry-point and local contexts of libavcodec/vvc/{dec,ctu,refs}.h and libavcodec/vvc/dec.c (FFmpeg 9.1).
+import av_bits { CabacDecoder }
+import av_core { Error, log2, noMemory, Picture, Table }
+import av_headers { VVC_MAX_REF_ENTRIES, VVC_MAX_SAMPLE_ARRAYS }
+import cabac_tables { VVC_CONTEXTS }
+import ps { VvcFrameParamSets, VvcPps, VvcSh, VvcSps }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.sync.arc { Arc }
+import types {
+  ALF_BORDER_CHROMA, ALF_BORDER_LUMA, ALF_GRADIENT_SIZE, ALF_MAX_FILTER_SIZE, ALF_NUM_DIR, ALF_PADDING_SIZE, AlfParams,
+  CB, CHROMA, CodingUnit, CR, Ctu, DbParams, EDGE_EMU_BUFFER_STRIDE, LUMA, MAX_CONTROL_POINTS, MAX_CTU_SIZE, MAX_PARTS_IN_CTU,
+  MAX_PB_SIZE, Mv, MvField, NeighbourAvailable, NO_UNIT, Palette, ReconstructedArea, SAO_PADDING_SIZE, SaoParams, TransformUnit,
+  VvcCabacState, VvcWindow
+}
+
+/// Sample planes of a picture. Strides count samples (`u8` for 8-bit, `u16` for 10/12-bit).
+pub struct Pixels {
+  pub start: [3]*u8,
+  pub len: [3]usize,
+  pub stride: [3]usize,
+}
+
+impl Pixels {
+  pub fn none() -> Self { return { { nullptr, nullptr, nullptr }, {}, {} } }
+  // SAFETY: rows written by other frame tasks are read only after waiting on `Picture` progress.
+  [[gnu::always_inline]]
+  pub fn plane<P>(self: &Self, i: usize) -> &'static mut [P] {
+    return unsafe { { .ptr = @cast<*P>(self.start[i]), .len = self.len[i] } }
+  }
+}
+
+/// `VVCRefPic`.
+pub owned struct RefPic {
+  pub refIdx: usize,
+  pub poc: i32,
+  pub isLt: bool,
+  pub isScaled: bool,
+  pub scale: [2]i32,
+  pub sps: Option<Arc<VvcSps>>,
+  pub pps: Option<Arc<VvcPps>>,
+  pub pic: Option<Picture>,
+  pub pixels: Pixels,
+  pub mvTab: Option<Arc<Vec<MvField>>>,
+  pub rplTab: Option<Arc<Vec<RefPicListTab>>>,
+  pub rplBase: Option<Arc<Vec<RefPicListTab>>>,
+  pub rplMap: Option<Arc<Vec<u32>>>,
+  pub scalingWin: VvcWindow,
+  pub refWidth: i32,
+  pub refHeight: i32,
+  pub flags: u8,
+}
+
+impl RefPic {
+  pub fn empty() -> Self {
+    return {
+      .refIdx = 0, .poc = 0, .isLt = false, .isScaled = false, .scale = {}, .sps = .None, .pps = .None, .pic = .None,
+      .pixels = Pixels.none(), .mvTab = .None, .rplTab = .None, .rplBase = .None, .rplMap = .None, .scalingWin = {},
+      .refWidth = 0, .refHeight = 0, .flags = 0,
+    }
+  }
+  pub fn share(self: &Self) -> Self {
+    return {
+      .refIdx = self.refIdx, .poc = self.poc, .isLt = self.isLt, .isScaled = self.isScaled, .scale = self.scale,
+      .sps = match &self.sps { .Some(x) => .Some(x.clone()), .None => .None, },
+      .pps = match &self.pps { .Some(x) => .Some(x.clone()), .None => .None, },
+      .pic = match &self.pic { .Some(x) => .Some(x.share()), .None => .None, },
+      .pixels = self.pixels,
+      .mvTab = match &self.mvTab { .Some(x) => .Some(x.clone()), .None => .None, },
+      .rplTab = match &self.rplTab { .Some(x) => .Some(x.clone()), .None => .None, },
+      .rplBase = match &self.rplBase { .Some(x) => .Some(x.clone()), .None => .None, },
+      .rplMap = match &self.rplMap { .Some(x) => .Some(x.clone()), .None => .None, },
+      .scalingWin = self.scalingWin, .refWidth = self.refWidth, .refHeight = self.refHeight, .flags = self.flags,
+    }
+  }
+}
+
+/// `RefPicList` (entries stored as value snapshot without owning heavy refs).
+[[zeroable]]
+pub struct RefPicEntry {
+  pub dpbSlot: i32,
+  pub poc: i32,
+  pub isLt: bool,
+  pub isScaled: bool,
+  pub scale: [2]i32,
+}
+
+[[zeroable]]
+pub struct RefPicList {
+  pub refs: [VVC_MAX_REF_ENTRIES]RefPicEntry,
+  pub nbRefs: usize,
+}
+
+[[zeroable]]
+pub struct RefPicListTab {
+  pub list: [2]RefPicList,
+}
+
+/// One slice's runtime state (`SliceContext`).
+pub owned struct SliceCtx {
+  pub sliceIdx: usize,
+  pub sh: VvcSh,
+  pub rpl: [2]RefPicList,
+  /// Resolved per-list references for this slice (same indices as `rpl`).
+  pub refPics: [2]Vec<RefPic>,
+  /// Raw slice payload bytes (starting after slice header, at byte offset `headerSize`).
+  pub data: Vec<u8>,
+  pub headerSize: usize,
+  /// Positions of emulation prevention bytes removed from the NAL unit (`skipped_bytes_pos`).
+  pub skippedPos: Vec<u32>,
+  pub eps: Vec<EntryPoint>,
+  /// Active collocated reference if this slice set one.
+  pub colRef: Option<RefPic>,
+}
+
+/// `EntryPoint` state (without raw CABAC slice lifetime, recreated per EP when parsing).
+pub owned struct EntryPoint {
+  pub qpY: i8,
+  pub isFirstQg: bool,
+  pub ctuStart: usize,
+  pub ctuEnd: usize,
+  pub dataStart: usize,
+  pub dataLen: usize,
+  pub statCoeff: [VVC_MAX_SAMPLE_ARRAYS]i32,
+  pub cabacState: [VVC_CONTEXTS]VvcCabacState,
+  pub pp: [VVC_MAX_SAMPLE_ARRAYS]Palette,
+  pub hmvp: [5]MvField,
+  pub numHmvp: i32,
+  pub hmvpIbc: [5]MvField,
+  pub numHmvpIbc: i32,
+}
+
+impl EntryPoint {
+  pub fn new(ctuStart: usize, ctuEnd: usize, dataStart: usize, dataLen: usize) -> Self {
+    return {
+      .qpY = 0, .isFirstQg = false, .ctuStart = ctuStart, .ctuEnd = ctuEnd, .dataStart = dataStart, .dataLen = dataLen,
+      .statCoeff = {}, .cabacState = {}, .pp = {}, .hmvp = {}, .numHmvp = 0, .hmvpIbc = {}, .numHmvpIbc = 0,
+    }
+  }
+}
+
+/// All per-frame coding tables (`VVCFrameContext.tab`).
+pub owned struct FrameTables {
+  pub sliceIdx: Vec<i16>,
+  pub deblock: Vec<DbParams>,
+  pub sao: Vec<SaoParams>,
+  pub alf: Vec<AlfParams>,
+  pub cbPosX: [2]Vec<i32>,
+  pub cbPosY: [2]Vec<i32>,
+  pub cbWidth: [2]Vec<u8>,
+  pub cbHeight: [2]Vec<u8>,
+  pub cqtDepth: [2]Vec<u8>,
+  pub qp: [VVC_MAX_SAMPLE_ARRAYS]Vec<i8>,
+  pub skip: Vec<u8>,
+  pub ispmf: Vec<u8>,
+  pub msm: [2]Vec<u8>,
+  pub imf: Vec<u8>,
+  pub ipm: Vec<u8>,
+  pub cpm: [2]Vec<u8>,
+  pub msf: Vec<u8>,
+  pub iaf: Vec<u8>,
+  pub mmi: Vec<u8>,
+  pub cpMv: [2]Vec<Mv>,
+  pub mvf: Vec<MvField>,
+  pub tuCodedFlag: [VVC_MAX_SAMPLE_ARRAYS]Vec<u8>,
+  pub tuJointCbcrResidualFlag: Vec<u8>,
+  pub tbWidth: [2]Vec<u8>,
+  pub tbHeight: [2]Vec<u8>,
+  pub pcmf: [2]Vec<u8>,
+  pub bs: [2][VVC_MAX_SAMPLE_ARRAYS]Vec<u8>,
+  pub maxLenP: [2]Vec<u8>,
+  pub maxLenQ: [2]Vec<u8>,
+  pub saoPixelH: [VVC_MAX_SAMPLE_ARRAYS]Vec<u8>,
+  pub saoPixelV: [VVC_MAX_SAMPLE_ARRAYS]Vec<u8>,
+  pub alfPixelH: [VVC_MAX_SAMPLE_ARRAYS][2]Vec<u8>,
+  pub alfPixelV: [VVC_MAX_SAMPLE_ARRAYS][2]Vec<u8>,
+  pub coeffs: Vec<i32>,
+  pub ctus: Vec<Ctu>,
+  /// Head CU index per CTU (`NO_UNIT` when empty).
+  pub ctuCuHead: Vec<usize>,
+  pub cus: Vec<CodingUnit>,
+  pub tus: Vec<TransformUnit>,
+  pub ibcVirBuf: [VVC_MAX_SAMPLE_ARRAYS]Vec<u8>,
+  pub ibcBufferWidth: i32,
+  pub ctuSize: i32,
+  pub ctuCount: usize,
+  pub picSizeInMinCb: usize,
+  pub picSizeInMinPu: usize,
+  pub picSizeInMinTu: usize,
+  pub ctuWidth: i32,
+  pub ctuHeight: i32,
+  pub width: i32,
+  pub height: i32,
+  pub chromaFormatIdc: u32,
+  pub pixelShift: u32,
+}
+
+impl FrameTables {
+  pub fn new(a: SyncAllocRef, sps: &VvcSps, pps: &VvcPps) -> Result<Self, Error> {
+    const ar = a.asAllocRef()
+    const ctuCount = pps.ctbCount
+    const ctuSize = sps.ctbSizeY * sps.ctbSizeY
+    const minCb = @cast<usize>(pps.minCbWidth) * @cast<usize>(pps.minCbHeight)
+    const minPu = @cast<usize>(pps.minPuWidth) * @cast<usize>(pps.minPuHeight)
+    const minTu = @cast<usize>(pps.minTuWidth) * @cast<usize>(pps.minTuHeight)
+    const w32 = @cast<usize>(pps.width32) * @cast<usize>(pps.height32)
+    const w64 = @cast<usize>(pps.width64) * @cast<usize>(pps.height64)
+    const cf = sps.r().spsChromaFormatIdc
+    const ps = sps.pixelShift
+    const cEnd: usize = cf != 0 ? VVC_MAX_SAMPLE_ARRAYS : 1
+    const ctuW = @cast<usize>(pps.ctbWidth)
+    const ctuH = @cast<usize>(pps.ctbHeight)
+    const ibcW = sps.ctbSizeY != 0 ? (2 * @cast<i32>(MAX_CTU_SIZE * MAX_CTU_SIZE) / sps.ctbSizeY) : 0
+    const hasIbc = sps.r().spsIbcEnabledFlag != 0
+
+    var sliceIdx = try (Vec<i16>.zeroed(ar, ctuCount) |> Result.mapErr(noMemory))
+    for (var i: usize = 0; i < ctuCount; i++) sliceIdx.asMutSlice()[i] = -1
+    var ctuCuHead = try (Vec<usize>.zeroed(ar, ctuCount) |> Result.mapErr(noMemory))
+    for (var i: usize = 0; i < ctuCount; i++) ctuCuHead.asMutSlice()[i] = NO_UNIT
+
+    var saoH: [3]Vec<u8> = { Vec<u8>.new(ar), Vec<u8>.new(ar), Vec<u8>.new(ar) }
+    var saoV: [3]Vec<u8> = { Vec<u8>.new(ar), Vec<u8>.new(ar), Vec<u8>.new(ar) }
+    var alfH: [3][2]Vec<u8> = {
+      { Vec<u8>.new(ar), Vec<u8>.new(ar) },
+      { Vec<u8>.new(ar), Vec<u8>.new(ar) },
+      { Vec<u8>.new(ar), Vec<u8>.new(ar) },
+    }
+    var alfV: [3][2]Vec<u8> = {
+      { Vec<u8>.new(ar), Vec<u8>.new(ar) },
+      { Vec<u8>.new(ar), Vec<u8>.new(ar) },
+      { Vec<u8>.new(ar), Vec<u8>.new(ar) },
+    }
+    var ibcBuf: [3]Vec<u8> = { Vec<u8>.new(ar), Vec<u8>.new(ar), Vec<u8>.new(ar) }
+
+    for (var c: usize = 0; c < cEnd; c++) {
+      const cw = @cast<usize>(pps.width >> sps.hshift[c])
+      const ch = @cast<usize>(pps.height >> sps.vshift[c])
+      const border = c != 0 ? ALF_BORDER_CHROMA : ALF_BORDER_LUMA
+      saoH[c] = try (Vec<u8>.zeroed(ar, (cw * 2 * ctuH) << ps) |> Result.mapErr(noMemory))
+      saoV[c] = try (Vec<u8>.zeroed(ar, (ch * 2 * ctuW) << ps) |> Result.mapErr(noMemory))
+      for (var k: usize = 0; k < 2; k++) {
+        alfH[c][k] = try (Vec<u8>.zeroed(ar, (cw * border * ctuH) << ps) |> Result.mapErr(noMemory))
+        alfV[c][k] = try (Vec<u8>.zeroed(ar, ch * ALF_PADDING_SIZE * ctuW) |> Result.mapErr(noMemory))
+      }
+      if (hasIbc) {
+        const sz = (@cast<usize>(ibcW) * @cast<usize>(sps.ctbSizeY) * ctuH << ps) >> sps.hshift[c] >> sps.vshift[c]
+        ibcBuf[c] = try (Vec<u8>.zeroed(ar, sz) |> Result.mapErr(noMemory))
+      }
+    }
+
+    return .Ok({
+      .sliceIdx = sliceIdx,
+      .deblock = try (Vec<DbParams>.zeroed(ar, ctuCount) |> Result.mapErr(noMemory)),
+      .sao = try (Vec<SaoParams>.zeroed(ar, ctuCount) |> Result.mapErr(noMemory)),
+      .alf = try (Vec<AlfParams>.zeroed(ar, ctuCount) |> Result.mapErr(noMemory)),
+      .cbPosX = {
+        try (Vec<i32>.zeroed(ar, minCb) |> Result.mapErr(noMemory)), try (Vec<i32>.zeroed(ar, minCb) |> Result.mapErr(noMemory))
+      },
+      .cbPosY = {
+        try (Vec<i32>.zeroed(ar, minCb) |> Result.mapErr(noMemory)), try (Vec<i32>.zeroed(ar, minCb) |> Result.mapErr(noMemory))
+      },
+      .cbWidth = {
+        try (Vec<u8>.zeroed(ar, minCb) |> Result.mapErr(noMemory)), try (Vec<u8>.zeroed(ar, minCb) |> Result.mapErr(noMemory))
+      },
+      .cbHeight = {
+        try (Vec<u8>.zeroed(ar, minCb) |> Result.mapErr(noMemory)), try (Vec<u8>.zeroed(ar, minCb) |> Result.mapErr(noMemory))
+      },
+      .cqtDepth = {
+        try (Vec<u8>.zeroed(ar, minCb) |> Result.mapErr(noMemory)), try (Vec<u8>.zeroed(ar, minCb) |> Result.mapErr(noMemory))
+      },
+      .qp = {
+        try (Vec<i8>.zeroed(ar, minCb) |> Result.mapErr(noMemory)),
+        try (Vec<i8>.zeroed(ar, minTu) |> Result.mapErr(noMemory)),
+        try (Vec<i8>.zeroed(ar, minTu) |> Result.mapErr(noMemory)),
+      },
+      .skip = try (Vec<u8>.zeroed(ar, minCb) |> Result.mapErr(noMemory)),
+      .ispmf = try (Vec<u8>.zeroed(ar, w64) |> Result.mapErr(noMemory)),
+      .msm = {
+        try (Vec<u8>.zeroed(ar, w32) |> Result.mapErr(noMemory)), try (Vec<u8>.zeroed(ar, w32) |> Result.mapErr(noMemory))
+      },
+      .imf = try (Vec<u8>.zeroed(ar, minCb) |> Result.mapErr(noMemory)),
+      .ipm = try (Vec<u8>.zeroed(ar, minCb) |> Result.mapErr(noMemory)),
+      .cpm = {
+        try (Vec<u8>.zeroed(ar, minCb) |> Result.mapErr(noMemory)), try (Vec<u8>.zeroed(ar, minCb) |> Result.mapErr(noMemory))
+      },
+      .msf = try (Vec<u8>.zeroed(ar, minPu) |> Result.mapErr(noMemory)),
+      .iaf = try (Vec<u8>.zeroed(ar, minPu) |> Result.mapErr(noMemory)),
+      .mmi = try (Vec<u8>.zeroed(ar, minPu) |> Result.mapErr(noMemory)),
+      .cpMv = {
+        try (Vec<Mv>.zeroed(ar, minCb * MAX_CONTROL_POINTS) |> Result.mapErr(noMemory)),
+        try (Vec<Mv>.zeroed(ar, minCb * MAX_CONTROL_POINTS) |> Result.mapErr(noMemory)),
+      },
+      .mvf = try (Vec<MvField>.zeroed(ar, minPu) |> Result.mapErr(noMemory)),
+      .tuCodedFlag = {
+        try (Vec<u8>.zeroed(ar, minTu) |> Result.mapErr(noMemory)),
+        try (Vec<u8>.zeroed(ar, minTu) |> Result.mapErr(noMemory)),
+        try (Vec<u8>.zeroed(ar, minTu) |> Result.mapErr(noMemory)),
+      },
+      .tuJointCbcrResidualFlag = try (Vec<u8>.zeroed(ar, minTu) |> Result.mapErr(noMemory)),
+      .tbWidth = {
+        try (Vec<u8>.zeroed(ar, minTu) |> Result.mapErr(noMemory)), try (Vec<u8>.zeroed(ar, minTu) |> Result.mapErr(noMemory))
+      },
+      .tbHeight = {
+        try (Vec<u8>.zeroed(ar, minTu) |> Result.mapErr(noMemory)), try (Vec<u8>.zeroed(ar, minTu) |> Result.mapErr(noMemory))
+      },
+      .pcmf = {
+        try (Vec<u8>.zeroed(ar, minCb) |> Result.mapErr(noMemory)), try (Vec<u8>.zeroed(ar, minCb) |> Result.mapErr(noMemory))
+      },
+      .bs = {
+        {
+          try (Vec<u8>.zeroed(ar, minTu) |> Result.mapErr(noMemory)),
+          try (Vec<u8>.zeroed(ar, minTu) |> Result.mapErr(noMemory)),
+          try (Vec<u8>.zeroed(ar, minTu) |> Result.mapErr(noMemory)),
+        },
+        {
+          try (Vec<u8>.zeroed(ar, minTu) |> Result.mapErr(noMemory)),
+          try (Vec<u8>.zeroed(ar, minTu) |> Result.mapErr(noMemory)),
+          try (Vec<u8>.zeroed(ar, minTu) |> Result.mapErr(noMemory)),
+        },
+      },
+      .maxLenP = {
+        try (Vec<u8>.zeroed(ar, minTu) |> Result.mapErr(noMemory)), try (Vec<u8>.zeroed(ar, minTu) |> Result.mapErr(noMemory))
+      },
+      .maxLenQ = {
+        try (Vec<u8>.zeroed(ar, minTu) |> Result.mapErr(noMemory)), try (Vec<u8>.zeroed(ar, minTu) |> Result.mapErr(noMemory))
+      },
+      .saoPixelH = saoH, .saoPixelV = saoV, .alfPixelH = alfH, .alfPixelV = alfV,
+      .coeffs = try (Vec<i32>.zeroed(ar, @cast<usize>(pps.width) * @cast<usize>(pps.height) * VVC_MAX_SAMPLE_ARRAYS) |> Result.mapErr(noMemory)),
+      .ctus = try (Vec<Ctu>.zeroed(ar, ctuCount) |> Result.mapErr(noMemory)),
+      .ctuCuHead = ctuCuHead,
+      .cus = Vec<CodingUnit>.new(ar),
+      .tus = Vec<TransformUnit>.new(ar),
+      .ibcVirBuf = ibcBuf,
+      .ibcBufferWidth = ibcW,
+      .ctuSize = ctuSize,
+      .ctuCount = ctuCount,
+      .picSizeInMinCb = minCb,
+      .picSizeInMinPu = minPu,
+      .picSizeInMinTu = minTu,
+      .ctuWidth = pps.ctbWidth,
+      .ctuHeight = pps.ctbHeight,
+      .width = pps.width,
+      .height = pps.height,
+      .chromaFormatIdc = cf,
+      .pixelShift = ps,
+    })
+  }
+}
+
+/// Scratch workspace reused across CTUs inside one frame job (`VVCLocalContext` scratch union).
+pub owned struct Scratch {
+  pub edgeEmu: Vec<u8>,
+  pub tmp: Vec<i16>,
+  pub tmp1: Vec<i16>,
+  pub profTmp: Vec<i16>,
+  pub ciipTmp: Vec<u8>,
+  pub saoBuf: Vec<u8>,
+  pub alfBufLuma: Vec<u8>,
+  pub alfBufChroma: Vec<u8>,
+  pub alfGrad: Vec<i32>,
+  pub alfCoeff: Vec<i16>,
+  pub alfClip: Vec<i16>,
+  pub scaledTmp: Vec<i16>,
+  pub rcSbCoded: [256]u8,
+  pub rcSigCoeff: [4096]i32,
+  pub rcAbsPass1: [4096]i32,
+  pub rcAbsLevel: [4096]i32,
+  pub rcCoeffSignLevel: [4096]i32,
+  pub ras: [2][MAX_PARTS_IN_CTU]ReconstructedArea,
+  pub numRas: [2]usize,
+}
+
+impl Scratch {
+  pub fn new(a: SyncAllocRef) -> Result<Self, Error> {
+    const ar = a.asAllocRef()
+    return .Ok({
+      .edgeEmu = try (Vec<u8>.zeroed(ar, EDGE_EMU_BUFFER_STRIDE * EDGE_EMU_BUFFER_STRIDE * 2) |> Result.mapErr(noMemory)),
+      .tmp = try (Vec<i16>.zeroed(ar, MAX_PB_SIZE * MAX_PB_SIZE) |> Result.mapErr(noMemory)),
+      .tmp1 = try (Vec<i16>.zeroed(ar, MAX_PB_SIZE * MAX_PB_SIZE) |> Result.mapErr(noMemory)),
+      .profTmp = try (Vec<i16>.zeroed(ar, MAX_PB_SIZE * MAX_PB_SIZE) |> Result.mapErr(noMemory)),
+      .ciipTmp = try (Vec<u8>.zeroed(ar, MAX_PB_SIZE * MAX_PB_SIZE * 2) |> Result.mapErr(noMemory)),
+      .saoBuf = try (Vec<u8>.zeroed(ar, (MAX_CTU_SIZE + 2 * SAO_PADDING_SIZE) * (2 * MAX_PB_SIZE + 64)) |> Result.mapErr(noMemory)),
+      .alfBufLuma = try (Vec<u8>.zeroed(ar, (MAX_CTU_SIZE + 2 * ALF_PADDING_SIZE) * EDGE_EMU_BUFFER_STRIDE * 2) |> Result.mapErr(noMemory)),
+      .alfBufChroma = try (Vec<u8>.zeroed(ar, (MAX_CTU_SIZE + 2 * ALF_PADDING_SIZE) * EDGE_EMU_BUFFER_STRIDE * 2) |> Result.mapErr(noMemory)),
+      .alfGrad = try (Vec<i32>.zeroed(ar, ALF_GRADIENT_SIZE * ALF_GRADIENT_SIZE * ALF_NUM_DIR) |> Result.mapErr(noMemory)),
+      .alfCoeff = try (Vec<i16>.zeroed(ar, ALF_MAX_FILTER_SIZE) |> Result.mapErr(noMemory)),
+      .alfClip = try (Vec<i16>.zeroed(ar, ALF_MAX_FILTER_SIZE) |> Result.mapErr(noMemory)),
+      .scaledTmp = try (Vec<i16>.zeroed(ar, EDGE_EMU_BUFFER_STRIDE * MAX_PB_SIZE) |> Result.mapErr(noMemory)),
+      .rcSbCoded = {}, .rcSigCoeff = {}, .rcAbsPass1 = {}, .rcAbsLevel = {}, .rcCoeffSignLevel = {},
+      .ras = {}, .numRas = {},
+    })
+  }
+}
+
+/// Complete state of one frame while decoding (`VVCFrameContext`).
+pub owned struct FrameCtx {
+  pub ps: VvcFrameParamSets,
+  pub tab: FrameTables,
+  pub slices: Vec<SliceCtx>,
+  pub pixels: Pixels,
+  pub mvTabPtr: *MvField,
+  pub mvTabLen: usize,
+  pub curPoc: i32,
+  pub curScalingWin: VvcWindow,
+  pub curRefWidth: i32,
+  pub curRefHeight: i32,
+  pub curSubpicIdx: usize,
+  pub rplTab: Arc<Vec<RefPicListTab>>,
+  pub rplMap: Arc<Vec<u32>>,
+  pub colRef: Option<RefPic>,
+  pub ctbLeftFlag: bool,
+  pub ctbUpFlag: bool,
+  pub ctbUpRightFlag: bool,
+  pub ctbUpLeftFlag: bool,
+  pub endOfTilesX: i32,
+  pub endOfTilesY: i32,
+  pub boundaryFlags: i32,
+  pub na: NeighbourAvailable,
+  pub parseSbtNumFourthsTb0: i32,
+  pub parseIsCuQpDeltaCoded: bool,
+  pub parseCuQgTopLeftX: i32,
+  pub parseCuQgTopLeftY: i32,
+  pub parseIsCuChromaQpOffsetCoded: bool,
+  pub parseChromaQpOffset: [3]i32,
+  pub parseInferTuCbfLuma: i32,
+  pub parsePrevTuCbfY: i32,
+  pub parseLfnstDcOnly: i32,
+  pub parseLfnstZeroOutSigCoeffFlag: i32,
+  pub parseMtsDcOnly: i32,
+  pub parseMtsZeroOutSigCoeffFlag: i32,
+  pub lmcsChromaScale: i32,
+  pub lmcsXVpdu: i32,
+  pub lmcsYVpdu: i32,
+  pub curSlice: usize,
+  pub curEp: usize,
+  pub curCu: usize,
+  pub curCoeffsOff: usize,
+  pub scratch: Scratch,
+}
+
+impl FrameCtx {
+  // SAFETY: `mvTabPtr` points into the frame's `Table<MvField>`, which lives for the duration of the job.
+  [[gnu::always_inline]]
+  pub fn dmvrMvf(self: &Self) -> &'static mut [MvField] {
+    return unsafe { { .ptr = self.mvTabPtr, .len = self.mvTabLen } }
+  }
+}
+
+/// `ff_vvc_get_qPy`.
+pub fn getQpY(fc: &FrameCtx, xc: i32, yc: i32) -> i32 {
+  const sps = fc.ps.spsRef()
+  const pps = fc.ps.ppsRef()
+  const xCb = xc >> sps.minCbLog2SizeY
+  const yCb = yc >> sps.minCbLog2SizeY
+  return @cast<i32>(fc.tab.qp[LUMA].asSlice()[@cast<usize>(yCb * pps.minCbWidth + xCb)])
+}
+
+/// `ff_vvc_ep_init_stat_coeff`.
+pub fn epInitStatCoeff(ep: &mut EntryPoint, bitDepth: u32, persistentRice: bool) {
+  const v: i32 = persistentRice && bitDepth > 10 ? 2 * log2(bitDepth - 10) : 0
+  ep.statCoeff[LUMA] = v
+  ep.statCoeff[CB] = v
+  ep.statCoeff[CR] = v
+}
+
+pub struct ChannelRange { pub start: usize, pub end: usize }
+
+/// `ff_vvc_channel_range`.
+pub fn channelRange(treeType: u8, chromaFormatIdc: u32) -> ChannelRange {
+  if (treeType == 1) return { .start = LUMA, .end = CB }
+  if (treeType == 2) return { .start = CB, .end = VVC_MAX_SAMPLE_ARRAYS }
+  return { .start = LUMA, .end = chromaFormatIdc != 0 ? VVC_MAX_SAMPLE_ARRAYS : 1 }
+}
+
+/// `ff_vvc_set_neighbour_available`.
+pub fn setNeighbourAvailable(fc: &mut FrameCtx, x0: i32, y0: i32, w: i32, h: i32) {
+  const sps = fc.ps.spsRef()
+  const ctbMask = sps.ctbSizeY - 1
+  const x0b = x0 & ctbMask
+  const y0b = y0 & ctbMask
+  const candUp = fc.ctbUpFlag || y0b != 0
+  const candLeft = fc.ctbLeftFlag || x0b != 0
+  fc.na.candUp = candUp ? 1 : 0
+  fc.na.candLeft = candLeft ? 1 : 0
+  fc.na.candUpLeft = ((x0b != 0 || y0b != 0) ? (candLeft && candUp) : fc.ctbUpLeftFlag) ? 1 : 0
+  const sap = (x0b + w == sps.ctbSizeY) ? (fc.ctbUpRightFlag && y0b == 0) : candUp
+  fc.na.candUpRightSap = sap ? 1 : 0
+  fc.na.candUpRight = (sap && (x0 + w) < fc.endOfTilesX) ? 1 : 0
+}
+
+/// `ff_vvc_decode_neighbour`.
+pub fn decodeNeighbour(fc: &mut FrameCtx, xCtb: i32, yCtb: i32, rx: i32, ry: i32, rs: i32) {
+  const sps = fc.ps.spsRef()
+  const pps = fc.ps.ppsRef()
+  const rsps = sps.r()
+  const ctbSize = sps.ctbSizeY
+  const ctbWidth = pps.ctbWidth
+  const sliceIdx = fc.tab.sliceIdx.asSlice()
+  const colBd = pps.ctbToColBd.asSlice()
+  const rowBd = pps.ctbToRowBd.asSlice()
+  const rxU = @cast<usize>(rx)
+  const ryU = @cast<usize>(ry)
+  const rsU = @cast<usize>(rs)
+
+  fc.endOfTilesX = pps.width
+  fc.endOfTilesY = pps.height
+  if (colBd[rxU] != colBd[rxU + 1] && xCtb + ctbSize < fc.endOfTilesX) fc.endOfTilesX = xCtb + ctbSize
+  if (rowBd[ryU] != rowBd[ryU + 1] && yCtb + ctbSize < fc.endOfTilesY) fc.endOfTilesY = yCtb + ctbSize
+
+  fc.boundaryFlags = 0
+  if (rx > 0 && colBd[rxU] != colBd[rxU - 1]) fc.boundaryFlags |= 2
+  if (rx > 0 && sliceIdx[rsU] != sliceIdx[rsU - 1]) fc.boundaryFlags |= 1
+  if (ry > 0 && rowBd[ryU] != rowBd[ryU - 1]) fc.boundaryFlags |= 16
+  if (ry > 0 && sliceIdx[rsU] != sliceIdx[@cast<usize>(rs - ctbWidth)]) fc.boundaryFlags |= 8
+  if (@cast<i32>(rsps.spsSubpicCtuTopLeftX[fc.curSubpicIdx]) == rx) fc.boundaryFlags |= 4
+  if (@cast<i32>(rsps.spsSubpicCtuTopLeftY[fc.curSubpicIdx]) == ry) fc.boundaryFlags |= 32
+
+  fc.ctbLeftFlag = rx > 0 && (fc.boundaryFlags & 2) == 0
+  fc.ctbUpFlag = ry > 0 && (fc.boundaryFlags & 16) == 0 && (fc.boundaryFlags & 8) == 0
+  fc.ctbUpRightFlag = fc.ctbUpFlag && colBd[rxU] == colBd[rxU + 1] && rowBd[ryU] == rowBd[ryU - 1]
+  fc.ctbUpLeftFlag = fc.ctbLeftFlag && fc.ctbUpFlag
+}
+
+pub fn _bufMut<P>(raw: &mut [u8], shift: u32) -> &mut [P] {
+  return unsafe { { .ptr = @cast<*P>(raw.ptr), .len = raw.len >> shift } }
+}
+
+pub fn _bufRef<P>(raw: &[u8], shift: u32) -> &[P] {
+  return unsafe { { .ptr = @cast<*const P>(raw.ptr), .len = raw.len >> shift } }
+}

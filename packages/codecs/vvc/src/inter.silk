@@ -1,0 +1,883 @@
+/*
+ * VVC inter prediction
+ *
+ * Copyright (C) 2022 Nuo Mi
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/vvc/inter.c (FFmpeg 9.1).
+import av_core { clip, Error, log2, magnitude }
+import context { _bufMut, _bufRef, FrameCtx, RefPic, setNeighbourAvailable }
+import data_tables {
+  GPM_ANGLE_IDX, GPM_ANGLE_TO_MIRROR, GPM_ANGLE_TO_WEIGHTS_IDX, GPM_WEIGHTS_OFFSET_X, GPM_WEIGHTS_OFFSET_Y,
+  INTER_CHROMA_FILTERS, INTER_LUMA_FILTERS
+}
+import dsp_filter { _lmcsFilterLuma }
+import dsp_inter {
+  _applyBdof, _applyProfUni, _applyProfUniW, _avg, _bdofFetchSamples, _dmvr, _fetchSamples, _putCiip, _putGpm,
+  _putMc, _putScaled, _putUniMc, _putUniWMc, _wAvg, applyProf, vvcSad
+}
+import dsp_intra { _intraPred }
+import gpm_weights { GPM_WEIGHTS }
+import ps { isB, isP }
+import types {
+  AFFINE_MIN_BLOCK_SIZE, BILINEAR_EXTRA_AFTER, BILINEAR_EXTRA_BEFORE, CB, CHROMA_EXTRA_AFTER, CHROMA_EXTRA_BEFORE,
+  CodingUnit, CR, DUAL_TREE_CHROMA, EDGE_EMU_BUFFER_STRIDE, L0, L1, LUMA, LUMA_EXTRA_AFTER, LUMA_EXTRA_BEFORE,
+  MAX_PB_SIZE, MIN_PU_LOG2, MIN_PU_SIZE, MODE_INTER, MODE_SKIP, Mv, MvField, NO_UNIT, PF_BI, PF_INTRA, PF_L0,
+  scaledInt, VVC_GPM_WEIGHT_SIZE, VVC_INTER_CHROMA_TAPS, VVC_INTER_LUMA_FILTER_TYPE_AFFINE, VVC_INTER_LUMA_TAPS,
+  VvcRect
+}
+
+pub const PROF_TEMP_OFFSET: usize = MAX_PB_SIZE + 32
+pub const BCW_W_LUT: [5]i32 = { 4, 5, 3, 10, -2 }
+pub const SAD_ARRAY_SIZE: usize = 5
+
+[[gnu::always_inline]]
+pub fn clipMvLocal(mv: &mut Mv) {
+  mv.x = clip(mv.x, -(1 << 17), (1 << 17) - 1)
+  mv.y = clip(mv.y, -(1 << 17), (1 << 17) - 1)
+}
+
+[[gnu::always_inline]]
+pub fn roundMvShift(mv: &mut Mv, rshift: u32) {
+  if (rshift == 0) return
+  const offset: i32 = 1 << (rshift - 1)
+  mv.x = (mv.x + offset - (mv.x >= 0 ? 1 : 0)) >> rshift
+  mv.y = (mv.y + offset - (mv.y >= 0 ? 1 : 0)) >> rshift
+}
+
+pub fn _emulatedEdgeMc<P>(
+  dst: &mut [P], dstOff: usize, dstStride: usize,
+  src: &[P], srcStride: usize,
+  blockW: i32, blockH: i32, srcX: i32, srcY: i32, picW: i32, picH: i32
+) {
+  const wLim = picW - 1
+  const hLim = picH - 1
+  for (var y = 0; y < blockH; y++) {
+    const sy = clip(srcY + y, 0, hLim)
+    const sRow = @cast<usize>(sy) * srcStride
+    const dRow = dstOff + @cast<usize>(y) * dstStride
+    for (var x = 0; x < blockW; x++) {
+      const sx = clip(srcX + x, 0, wLim)
+      dst[dRow + @cast<usize>(x)] = src[sRow + @cast<usize>(sx)]
+    }
+  }
+}
+
+pub fn subpicGetRect(refPic: &RefPic, subpicIdx: usize, isChroma: usize) -> VvcRect {
+  const sps = match &refPic.sps { .Some(s) => s.get(), .None => { unsafe { @unreachable() } }, }
+  const pps = match &refPic.pps { .Some(p) => p.get(), .None => { unsafe { @unreachable() } }, }
+  const hs = sps.hshift[isChroma]
+  const vs = sps.vshift[isChroma]
+  const l = pps.subpicX[subpicIdx] >> hs
+  const t = pps.subpicY[subpicIdx] >> vs
+  return {
+    .l = l, .t = t, .r = l + (pps.subpicWidth[subpicIdx] >> hs), .b = t + (pps.subpicHeight[subpicIdx] >> vs)
+  }
+}
+
+pub fn clipToSubpic(xOff: &mut i32, yOff: &mut i32, picW: &mut i32, picH: &mut i32, subpic: &VvcRect, sb: &VvcRect, dmvrClip: bool) {
+  const l = dmvrClip ? clip(sb.l, subpic.l, subpic.r - 1) : subpic.l
+  const t = dmvrClip ? clip(sb.t, subpic.t, subpic.b - 1) : subpic.t
+  const r = dmvrClip ? clip(sb.r, subpic.l + 1, subpic.r) : subpic.r
+  const b = dmvrClip ? clip(sb.b, subpic.t + 1, subpic.b) : subpic.b
+  *xOff -= l
+  *yOff -= t
+  *picW = r - l
+  *picH = b - t
+}
+
+pub struct EdgeRes { useEmu: bool, off: usize, stride: usize }
+pub struct UniWeight { flag: bool, denom: u32, wx: i32, ox: i32 }
+pub struct ScaledStep { x: i32, y: i32, dx: i32, dy: i32 }
+
+pub fn _emulatedEdgeNoWrap<P>(
+  fc: &mut FrameCtx, refPic: &RefPic, cIdx: usize,
+  xOffIn: i32, yOffIn: i32, blockW: i32, blockH: i32,
+  extraBefore: i32, extraAfter: i32, subpic: &VvcRect, sb: &VvcRect, dmvrClip: bool
+) -> EdgeRes {
+  var xOff = xOffIn
+  var yOff = yOffIn
+  var picW: i32 = 0
+  var picH: i32 = 0
+  clipToSubpic(&mut xOff, &mut yOff, &mut picW, &mut picH, subpic, sb, dmvrClip)
+  const srcStride = refPic.pixels.stride[cIdx]
+  if (dmvrClip || xOff < extraBefore || yOff < extraBefore || xOff >= picW - blockW - extraAfter || yOff >= picH - blockH - extraAfter) {
+    const ps = fc.ps.spsRef().pixelShift
+    const dstRaw = fc.scratch.edgeEmu.asMutSlice()
+    const dst = _bufMut<P>(dstRaw, ps)
+    const dstStride = EDGE_EMU_BUFFER_STRIDE
+    const src = refPic.pixels.plane<P>(cIdx)
+    const subL = dmvrClip ? clip(sb.l, subpic.l, subpic.r - 1) : subpic.l
+    const subT = dmvrClip ? clip(sb.t, subpic.t, subpic.b - 1) : subpic.t
+    // Source coordinates clamped into [subL..subL+picW, subT..subT+picH].
+    const baseSX = subL
+    const baseSY = subT
+    const extra = extraBefore + extraAfter
+    for (var y = 0; y < blockH + extra; y++) {
+      const ry = clip(yOff - extraBefore + y, 0, picH - 1) + baseSY
+      const sRow = @cast<usize>(ry) * srcStride
+      const dRow = @cast<usize>(y) * dstStride
+      for (var x = 0; x < blockW + extra; x++) {
+        const rx = clip(xOff - extraBefore + x, 0, picW - 1) + baseSX
+        dst[dRow + @cast<usize>(x)] = src[sRow + @cast<usize>(rx)]
+      }
+    }
+    const off = @cast<usize>(extraBefore) * dstStride + @cast<usize>(extraBefore)
+    return { .useEmu = true, .off = off, .stride = dstStride }
+  }
+  const off = @cast<usize>(yOffIn) * srcStride + @cast<usize>(xOffIn)
+  return { .useEmu = false, .off = off, .stride = srcStride }
+}
+
+pub fn _emulatedHalf<P>(
+  dst: &mut [P], dstOff: usize, dstStride: usize, src: &[P], srcStride: usize,
+  xOffIn: i32, yOffIn: i32, blockW: i32, blockH: i32,
+  subpic: &VvcRect, halfSb: &VvcRect, dmvrClip: bool
+) {
+  const l = dmvrClip ? clip(halfSb.l, subpic.l, subpic.r - 1) : subpic.l
+  const t = dmvrClip ? clip(halfSb.t, subpic.t, subpic.b - 1) : subpic.t
+  const r = dmvrClip ? clip(halfSb.r, subpic.l + 1, subpic.r) : subpic.r
+  const b = dmvrClip ? clip(halfSb.b, subpic.t + 1, subpic.b) : subpic.b
+  const picW = r - l
+  const picH = b - t
+  const xOff = xOffIn - l
+  const yOff = yOffIn - t
+  for (var y = 0; y < blockH; y++) {
+    const ry = clip(yOff + y, 0, picH - 1) + t
+    const sRow = @cast<usize>(ry) * srcStride
+    const dRow = dstOff + @cast<usize>(y) * dstStride
+    for (var x = 0; x < blockW; x++) {
+      const rx = clip(xOff + x, 0, picW - 1) + l
+      dst[dRow + @cast<usize>(x)] = src[sRow + @cast<usize>(rx)]
+    }
+  }
+}
+
+pub fn _emulatedEdge<P>(
+  fc: &mut FrameCtx, refPic: &RefPic, cIdx: usize,
+  xSb: i32, ySb: i32, xOff: i32, yOff: i32, blockW: i32, blockH: i32,
+  wrapEnabled: bool, isChroma: usize, extraBefore: i32, extraAfter: i32
+) -> EdgeRes {
+  const sps = match &refPic.sps { .Some(s) => s.get(), .None => { unsafe { @unreachable() } }, }
+  const pps = match &refPic.pps { .Some(p) => p.get(), .None => { unsafe { @unreachable() } }, }
+  const subpicIdx = fc.curSubpicIdx
+  const extra = extraBefore + extraAfter
+  const dmvrClip = xSb != xOff || ySb != yOff
+  const dmvrLeft = (xOff > xSb ? xOff : xSb) - extraBefore
+  const dmvrRight = (xOff < xSb ? xOff : xSb) + blockW + extraAfter
+  const left = xOff - extraBefore
+  const top = yOff - extraBefore
+  const picW = pps.width >> sps.hshift[isChroma]
+  const wrap = pps.refWraparoundOffset << (sps.minCbLog2SizeY - sps.hshift[isChroma])
+  var sb: VvcRect = {
+    .l = xSb - extraBefore, .t = ySb - extraBefore, .r = xSb + blockW + extraAfter, .b = ySb + blockH + extraAfter
+  }
+  const subpic = subpicGetRect(refPic, subpicIdx, isChroma)
+
+  if (!wrapEnabled || (dmvrLeft >= 0 && dmvrRight <= picW)) {
+    return _emulatedEdgeNoWrap<P>(fc, refPic, cIdx, xOff, yOff, blockW, blockH, extraBefore, extraAfter, &subpic, &sb, dmvrClip)
+  }
+  if (dmvrRight <= 0) {
+    sb.l += wrap
+    sb.r += wrap
+    return _emulatedEdgeNoWrap<P>(fc, refPic, cIdx, xOff + wrap, yOff, blockW, blockH, extraBefore, extraAfter, &subpic, &sb, dmvrClip)
+  }
+  if (dmvrLeft >= picW) {
+    sb.l -= wrap
+    sb.r -= wrap
+    return _emulatedEdgeNoWrap<P>(fc, refPic, cIdx, xOff - wrap, yOff, blockW, blockH, extraBefore, extraAfter, &subpic, &sb, dmvrClip)
+  }
+
+  const ps = fc.ps.spsRef().pixelShift
+  const dstRaw = fc.scratch.edgeEmu.asMutSlice()
+  const dst = _bufMut<P>(dstRaw, ps)
+  const dstStride = EDGE_EMU_BUFFER_STRIDE
+  const src = refPic.pixels.plane<P>(cIdx)
+  const srcStride = refPic.pixels.stride[cIdx]
+  const bw = blockW + extra
+  const bh = blockH + extra
+  if (dmvrLeft < 0) {
+    const w = -left
+    const hSb0: VvcRect = { .l = sb.l + wrap, .t = sb.t, .r = wrap, .b = sb.b }
+    _emulatedHalf<P>(dst, 0, dstStride, src, srcStride, left + wrap, top, w, bh, &subpic, &hSb0, dmvrClip)
+    const hSb1: VvcRect = { .l = 0, .t = sb.t, .r = sb.r, .b = sb.b }
+    _emulatedHalf<P>(dst, @cast<usize>(w), dstStride, src, srcStride, 0, top, bw - w, bh, &subpic, &hSb1, dmvrClip)
+  } else {
+    const w = picW - left
+    const hSb0: VvcRect = { .l = sb.l, .t = sb.t, .r = picW, .b = sb.b }
+    _emulatedHalf<P>(dst, 0, dstStride, src, srcStride, left, top, w, bh, &subpic, &hSb0, dmvrClip)
+    const hSb1: VvcRect = { .l = picW - wrap, .t = sb.t, .r = sb.r - wrap, .b = sb.b }
+    _emulatedHalf<P>(dst, @cast<usize>(w), dstStride, src, srcStride, picW - wrap, top, bw - w, bh, &subpic, &hSb1, dmvrClip)
+  }
+  const off = @cast<usize>(extraBefore) * dstStride + @cast<usize>(extraBefore)
+  return { .useEmu = true, .off = off, .stride = dstStride }
+}
+
+pub fn _srcSlice<'a, P>(fc: &'a FrameCtx, refPic: &'a RefPic, cIdx: usize, useEmu: bool) -> &'a [P] {
+  if (useEmu) {
+    const ps = fc.ps.spsRef().pixelShift
+    const raw = fc.scratch.edgeEmu.asSlice()
+    return _bufRef<P>(raw, ps)
+  }
+  return refPic.pixels.plane<P>(cIdx)
+}
+
+pub fn deriveWeightUni(fc: &FrameCtx, mvf: &MvField, cIdx: usize) -> UniWeight {
+  const pps = fc.ps.ppsRef()
+  const sh = &fc.slices.asSlice()[fc.curSlice].sh
+  const rsh = sh.hdr()
+  const wf = (isP(rsh) && pps.r().ppsWeightedPredFlag != 0) || (isB(rsh) && pps.r().ppsWeightedBipredFlag != 0)
+  if (!wf) return { .flag = false, .denom = 0, .wx = 0, .ox = 0 }
+  const lx: usize = @cast<usize>(mvf.predFlag - PF_L0)
+  const w = pps.r().ppsWpInfoInPhFlag != 0 ? &fc.ps.ph.pwt : &sh.pwt
+  const rIdx: usize = @cast<usize>(mvf.refIdx[lx])
+  return {
+    .flag = true, .denom = w.log2Denom[cIdx > 0 ? 1 : 0], .wx = w.weight[lx][cIdx][rIdx], .ox = w.offset[lx][cIdx][rIdx]
+  }
+}
+
+pub fn _applyAveraging<P>(
+  fc: &FrameCtx, dst: &mut [P], dstOff: usize, dstStride: usize,
+  src0: &[i16], src1: &[i16], width: usize, height: usize,
+  mvf: &MvField, cIdx: usize, dmvrFlag: bool, bitDepth: u32
+) {
+  const pps = fc.ps.ppsRef()
+  const sh = &fc.slices.asSlice()[fc.curSlice].sh
+  const cu = &fc.tab.cus.asSlice()[fc.curCu]
+  const bcwIdx: usize = mvf.bcwIdx
+  const weightFlag = pps.r().ppsWeightedBipredFlag != 0 && !dmvrFlag
+  if ((!weightFlag && bcwIdx == 0) || (bcwIdx != 0 && cu.ciipFlag != 0)) {
+    _avg<P>(dst, dstOff, dstStride, src0, src1, width, height, bitDepth)
+    return
+  }
+  if (bcwIdx != 0) {
+    const w1 = BCW_W_LUT[bcwIdx]
+    const w0 = 8 - w1
+    _wAvg<P>(dst, dstOff, dstStride, src0, src1, width, height, 2, w0, w1, 0, bitDepth)
+  } else {
+    const w = pps.r().ppsWpInfoInPhFlag != 0 ? &fc.ps.ph.pwt : &sh.pwt
+    const denom: u32 = w.log2Denom[cIdx > 0 ? 1 : 0]
+    const r0: usize = @cast<usize>(mvf.refIdx[L0])
+    const r1: usize = @cast<usize>(mvf.refIdx[L1])
+    const w0: i32 = w.weight[L0][cIdx][r0]
+    const w1: i32 = w.weight[L1][cIdx][r1]
+    const o: i32 = @cast<i32>(w.offset[L0][cIdx][r0]) + @cast<i32>(w.offset[L1][cIdx][r1])
+    _wAvg<P>(dst, dstOff, dstStride, src0, src1, width, height, denom, w0, w1, o, bitDepth)
+  }
+}
+
+pub fn _mc<P>(fc: &mut FrameCtx, dstIsTmp1: bool, refPic: &RefPic, mv: &Mv, xOffIn: i32, yOffIn: i32, bw: i32, bh: i32, cIdx: usize, bitDepth: u32) {
+  const sps = fc.ps.spsRef()
+  const isChroma = cIdx != 0
+  const hs = sps.hshift[cIdx]
+  const vs = sps.vshift[cIdx]
+  const cu = &fc.tab.cus.asSlice()[fc.curCu]
+  const mx: usize = @cast<usize>((mv.x & ((1 << (4 + hs)) - 1)) << ((isChroma ? 1u32 : 0u32) - hs))
+  const my: usize = @cast<usize>((mv.y & ((1 << (4 + vs)) - 1)) << ((isChroma ? 1u32 : 0u32) - vs))
+  const hpel: usize = (isChroma || cu.pu.mergeGpmFlag != 0) ? 0 : cu.pu.mi.hpelIfIdx
+  const hf = isChroma ? INTER_CHROMA_FILTERS[hpel][mx][..] : INTER_LUMA_FILTERS[hpel][mx][..]
+  const vf = isChroma ? INTER_CHROMA_FILTERS[hpel][my][..] : INTER_LUMA_FILTERS[hpel][my][..]
+  const xOff = xOffIn + (mv.x >> (4 + hs))
+  const yOff = yOffIn + (mv.y >> (4 + vs))
+  const wrap = fc.ps.ppsRef().r().ppsRefWraparoundEnabledFlag != 0
+  const eb = isChroma ? CHROMA_EXTRA_BEFORE : LUMA_EXTRA_BEFORE
+  const ea = isChroma ? CHROMA_EXTRA_AFTER : LUMA_EXTRA_AFTER
+  const er = _emulatedEdge<P>(fc, refPic, cIdx, xOff, yOff, xOff, yOff, bw, bh, wrap, isChroma ? 1 : 0, eb, ea)
+  const srcRaw = _srcSlice<P>(fc, refPic, cIdx, er.useEmu)
+  const src: &[P] = unsafe { { .ptr = srcRaw.ptr, .len = srcRaw.len } }
+  var localTmp: [MAX_PB_SIZE * 8 + MAX_PB_SIZE * MAX_PB_SIZE]i16 = {}
+  const dst = dstIsTmp1 ? fc.scratch.tmp1.asMutSlice() : fc.scratch.tmp.asMutSlice()
+  _putMc<P>(dst, src, er.off, er.stride, @cast<usize>(bw), @cast<usize>(bh), hf, vf, mx != 0, my != 0, isChroma, bitDepth, localTmp[..])
+}
+
+pub fn interFilterScaled(scale: i32, isChroma: bool, isAffine: bool) -> &'static [i8] {
+  const i: usize = (scale > 28672 ? 1usize : 0usize) + (scale > 20480 ? 1usize : 0usize)
+  if (!isChroma) {
+    const t = !isAffine ? (i + (i != 0 ? 1usize : 0usize)) : (VVC_INTER_LUMA_FILTER_TYPE_AFFINE + i)
+    return unsafe {
+      {
+        .ptr = @cast<*const i8>(&INTER_LUMA_FILTERS[t][0][0]), .len = 16 * VVC_INTER_LUMA_TAPS
+      }
+    }
+  }
+  return unsafe {
+    {
+      .ptr = @cast<*const i8>(&INTER_CHROMA_FILTERS[i][0][0]), .len = 32 * VVC_INTER_CHROMA_TAPS
+    }
+  }
+}
+
+pub fn scaledRefPosAndStep(fc: &FrameCtx, refPic: &RefPic, mv: &Mv, xOff: i32, yOff: i32, cIdx: usize) -> ScaledStep {
+  const sps = fc.ps.spsRef()
+  const isChroma = cIdx != 0
+  const hs = sps.hshift[cIdx]
+  const vs = sps.vshift[cIdx]
+  const leftOff: i32 = fc.curScalingWin.leftOffset
+  const topOff: i32 = fc.curScalingWin.topOffset
+  const addX: i32 = (isChroma && sps.r().spsChromaHorizontalCollocatedFlag == 0) ? 8 * (refPic.scale[0] - 16384) : 0
+  const addY: i32 = (isChroma && sps.r().spsChromaVerticalCollocatedFlag == 0) ? 8 * (refPic.scale[1] - 16384) : 0
+  const refxSb = (((xOff - (leftOff << hs)) << (4 + hs)) + mv.x) * refPic.scale[0] + addX
+  const refySb = (((yOff - (topOff << vs)) << (4 + vs)) + mv.y) * refPic.scale[1] + addY
+  const shC: u32 = isChroma ? 1 : 0
+  const x = (refxSb < 0 ? -1 : refxSb > 0 ? 1 : 0) * ((magnitude(refxSb) + (128 << shC)) >> (8 + shC)) + (leftOff << (10 - hs)) + (32 >> shC)
+  const y = (refySb < 0 ? -1 : refySb > 0 ? 1 : 0) * ((magnitude(refySb) + (128 << shC)) >> (8 + shC)) + (topOff << (10 - vs)) + (32 >> shC)
+  return {
+    .x = x, .y = y, .dx = (refPic.scale[0] + 8) >> 4, .dy = (refPic.scale[1] + 8) >> 4
+  }
+}
+
+pub fn _mcScaled<P>(fc: &mut FrameCtx, dstIsTmp1: bool, refPic: &RefPic, mv: &Mv, xOff: i32, yOff: i32, bw: i32, bh: i32, cIdx: usize, bitDepth: u32) {
+  const isChroma = cIdx != 0
+  const isAffine = fc.tab.cus.asSlice()[fc.curCu].pu.interAffineFlag != 0
+  const hf = interFilterScaled(refPic.scale[0], isChroma, isAffine)
+  const vf = interFilterScaled(refPic.scale[1], isChroma, isAffine)
+  const sc = scaledRefPosAndStep(fc, refPic, mv, xOff, yOff, cIdx)
+  const x = sc.x
+  const y = sc.y
+  const dx = sc.dx
+  const dy = sc.dy
+  const xi = scaledInt(x)
+  const yi = scaledInt(y)
+  const xEnd = scaledInt(x + bw * dx)
+  const yEnd = scaledInt(y + bh * dy)
+  const xLast = scaledInt(x + (bw - 1) * dx)
+  const yLast = scaledInt(y + (bh - 1) * dy)
+  const blockW = xEnd - xi + (xEnd == xLast ? 1 : 0)
+  const srcH = yEnd - yi + (yEnd == yLast ? 1 : 0)
+  const eb = isChroma ? CHROMA_EXTRA_BEFORE : LUMA_EXTRA_BEFORE
+  const ea = isChroma ? CHROMA_EXTRA_AFTER : LUMA_EXTRA_AFTER
+  const er = _emulatedEdge<P>(fc, refPic, cIdx, xi, yi, xi, yi, blockW, srcH, false, isChroma ? 1 : 0, eb, ea)
+  const srcRaw = _srcSlice<P>(fc, refPic, cIdx, er.useEmu)
+  const src: &[P] = unsafe { { .ptr = srcRaw.ptr, .len = srcRaw.len } }
+  var dummyPix: [1]P = {}
+  const dst16 = dstIsTmp1 ? fc.scratch.tmp1.asMutSlice() : fc.scratch.tmp.asMutSlice()
+  _putScaled<P>(dst16, dummyPix[..], 0, 1, src, er.off, er.stride, srcH, x, y, dx, dy, @cast<usize>(bw), @cast<usize>(bh), hf, vf, false, false, 0, 0, isChroma, bitDepth, fc.scratch.scaledTmp.asMutSlice())
+}
+
+pub fn _mcUni<P>(fc: &mut FrameCtx, dstIsCiip: bool, dstOff: usize, dstStride: usize, refPic: &RefPic, mvf: &MvField, xOffIn: i32, yOffIn: i32, bw: i32, bh: i32, cIdx: usize, bitDepth: u32) {
+  const sps = fc.ps.spsRef()
+  const isChroma = cIdx != 0
+  const hs = sps.hshift[cIdx]
+  const vs = sps.vshift[cIdx]
+  const lx: usize = @cast<usize>(mvf.predFlag - PF_L0)
+  const mv = mvf.mv[lx]
+  const mx: usize = @cast<usize>((mv.x & ((1 << (4 + hs)) - 1)) << ((isChroma ? 1u32 : 0u32) - hs))
+  const my: usize = @cast<usize>((mv.y & ((1 << (4 + vs)) - 1)) << ((isChroma ? 1u32 : 0u32) - vs))
+  const hpel: usize = isChroma ? 0 : fc.tab.cus.asSlice()[fc.curCu].pu.mi.hpelIfIdx
+  const hf = isChroma ? INTER_CHROMA_FILTERS[hpel][mx][..] : INTER_LUMA_FILTERS[hpel][mx][..]
+  const vf = isChroma ? INTER_CHROMA_FILTERS[hpel][my][..] : INTER_LUMA_FILTERS[hpel][my][..]
+  const xOff = xOffIn + (mv.x >> (4 + hs))
+  const yOff = yOffIn + (mv.y >> (4 + vs))
+  const wrap = fc.ps.ppsRef().r().ppsRefWraparoundEnabledFlag != 0
+  const eb = isChroma ? CHROMA_EXTRA_BEFORE : LUMA_EXTRA_BEFORE
+  const ea = isChroma ? CHROMA_EXTRA_AFTER : LUMA_EXTRA_AFTER
+  const er = _emulatedEdge<P>(fc, refPic, cIdx, xOff, yOff, xOff, yOff, bw, bh, wrap, isChroma ? 1 : 0, eb, ea)
+  const srcRaw = _srcSlice<P>(fc, refPic, cIdx, er.useEmu)
+  const src: &[P] = unsafe { { .ptr = srcRaw.ptr, .len = srcRaw.len } }
+  const uw = deriveWeightUni(fc, mvf, cIdx)
+  const wf = uw.flag
+  const denom = uw.denom
+  const wx = uw.wx
+  const ox = uw.ox
+  var localTmp: [MAX_PB_SIZE * 8 + MAX_PB_SIZE * MAX_PB_SIZE]i16 = {}
+  const ps = fc.ps.spsRef().pixelShift
+  const dstRaw = fc.scratch.ciipTmp.asMutSlice()
+  const dst = dstIsCiip ? _bufMut<P>(unsafe { { .ptr = dstRaw.ptr, .len = dstRaw.len } }, ps) : fc.pixels.plane<P>(cIdx)
+  if (wf) _putUniWMc<P>(dst, dstOff, dstStride, src, er.off, er.stride, @cast<usize>(bw), @cast<usize>(bh), denom, wx, ox, hf, vf, mx != 0, my != 0, isChroma, bitDepth, localTmp[..])
+  else _putUniMc<P>(dst, dstOff, dstStride, src, er.off, er.stride, @cast<usize>(bw), @cast<usize>(bh), hf, vf, mx != 0, my != 0, isChroma, bitDepth, localTmp[..])
+}
+
+pub fn _mcUniScaled<P>(fc: &mut FrameCtx, dstIsCiip: bool, dstOff: usize, dstStride: usize, refPic: &RefPic, mvf: &MvField, xOff: i32, yOff: i32, bw: i32, bh: i32, cIdx: usize, bitDepth: u32) {
+  const sps = fc.ps.spsRef()
+  const isChroma = cIdx != 0
+  const isAffine = fc.tab.cus.asSlice()[fc.curCu].pu.interAffineFlag != 0
+  const lx: usize = @cast<usize>(mvf.predFlag - PF_L0)
+  const hf = interFilterScaled(refPic.scale[0], isChroma, isAffine)
+  const vf = interFilterScaled(refPic.scale[1], isChroma, isAffine)
+  const sc = scaledRefPosAndStep(fc, refPic, &mvf.mv[lx], xOff, yOff, cIdx)
+  const x = sc.x
+  const y = sc.y
+  const dx = sc.dx
+  const dy = sc.dy
+  const xi = scaledInt(x)
+  const yi = scaledInt(y)
+  const xEnd = scaledInt(x + bw * dx)
+  const yEnd = scaledInt(y + bh * dy)
+  const xLast = scaledInt(x + (bw - 1) * dx)
+  const yLast = scaledInt(y + (bh - 1) * dy)
+  const blockW = xEnd - xi + (xEnd == xLast ? 1 : 0)
+  const srcH = yEnd - yi + (yEnd == yLast ? 1 : 0)
+  const eb = isChroma ? CHROMA_EXTRA_BEFORE : LUMA_EXTRA_BEFORE
+  const ea = isChroma ? CHROMA_EXTRA_AFTER : LUMA_EXTRA_AFTER
+  const er = _emulatedEdge<P>(fc, refPic, cIdx, xi, yi, xi, yi, blockW, srcH, false, isChroma ? 1 : 0, eb, ea)
+  const srcRaw = _srcSlice<P>(fc, refPic, cIdx, er.useEmu)
+  const src: &[P] = unsafe { { .ptr = srcRaw.ptr, .len = srcRaw.len } }
+  const uw = deriveWeightUni(fc, mvf, cIdx)
+  const wf = uw.flag
+  const wx = uw.wx
+  const ox = uw.ox
+  var dummy16: [1]i16 = {}
+  const ps = fc.ps.spsRef().pixelShift
+  const dstRaw = fc.scratch.ciipTmp.asMutSlice()
+  const dst = dstIsCiip ? _bufMut<P>(unsafe { { .ptr = dstRaw.ptr, .len = dstRaw.len } }, ps) : fc.pixels.plane<P>(cIdx)
+  _putScaled<P>(dummy16[..], dst, dstOff, dstStride, src, er.off, er.stride, srcH, x, y, dx, dy, @cast<usize>(bw), @cast<usize>(bh), hf, vf, true, wf, wx, ox, isChroma, bitDepth, fc.scratch.scaledTmp.asMutSlice())
+}
+
+pub fn _mcBi<P>(
+  fc: &mut FrameCtx, dstIsCiip: bool, dstOff: usize, dstStride: usize,
+  ref0: &RefPic, ref1: &RefPic, mvf: &MvField, origMv: &MvField,
+  xOff: i32, yOff: i32, bw: i32, bh: i32, cIdx: usize, sbBdofFlag: bool, bitDepth: u32
+) {
+  const sps = fc.ps.spsRef()
+  const cu = fc.tab.cus.asSlice()[fc.curCu]
+  const isChroma = cIdx != 0
+  const hs = sps.hshift[cIdx]
+  const vs = sps.vshift[cIdx]
+  const hpel: usize = isChroma ? 0 : cu.pu.mi.hpelIfIdx
+  const wrap = fc.ps.ppsRef().r().ppsRefWraparoundEnabledFlag != 0
+  const eb = isChroma ? CHROMA_EXTRA_BEFORE : LUMA_EXTRA_BEFORE
+  const ea = isChroma ? CHROMA_EXTRA_AFTER : LUMA_EXTRA_AFTER
+  const tOff: usize = sbBdofFlag ? PROF_TEMP_OFFSET : 0
+  var localTmp: [MAX_PB_SIZE * 8 + MAX_PB_SIZE * MAX_PB_SIZE]i16 = {}
+
+  for (var i: usize = 0; i < 2; i++) {
+    const refPic = i == 0 ? ref0 : ref1
+    const mv = mvf.mv[i]
+    const mx: usize = @cast<usize>((mv.x & ((1 << (4 + hs)) - 1)) << ((isChroma ? 1u32 : 0u32) - hs))
+    const my: usize = @cast<usize>((mv.y & ((1 << (4 + vs)) - 1)) << ((isChroma ? 1u32 : 0u32) - vs))
+    const ox = xOff + (mv.x >> (4 + hs))
+    const oy = yOff + (mv.y >> (4 + vs))
+    const xSb = cu.pu.dmvrFlag != 0 ? (xOff + (origMv.mv[i].x >> (4 + hs))) : ox
+    const ySb = cu.pu.dmvrFlag != 0 ? (yOff + (origMv.mv[i].y >> (4 + vs))) : oy
+    const hf = isChroma ? INTER_CHROMA_FILTERS[hpel][mx][..] : INTER_LUMA_FILTERS[hpel][mx][..]
+    const vf = isChroma ? INTER_CHROMA_FILTERS[hpel][my][..] : INTER_LUMA_FILTERS[hpel][my][..]
+    const er = _emulatedEdge<P>(fc, refPic, cIdx, xSb, ySb, ox, oy, bw, bh, wrap, isChroma ? 1 : 0, eb, ea)
+    const srcRaw = _srcSlice<P>(fc, refPic, cIdx, er.useEmu)
+    const src: &[P] = unsafe { { .ptr = srcRaw.ptr, .len = srcRaw.len } }
+    const dst16 = i == 0 ? fc.scratch.tmp.asMutSlice() : fc.scratch.tmp1.asMutSlice()
+    _putMc<P>(dst16[tOff..], src, er.off, er.stride, @cast<usize>(bw), @cast<usize>(bh), hf, vf, mx != 0, my != 0, isChroma, bitDepth, localTmp[..])
+    if (sbBdofFlag) _bdofFetchSamples<P>(dst16, tOff, src, er.off, er.stride, @cast<i32>(mx), @cast<i32>(my), @cast<usize>(bw), @cast<usize>(bh), bitDepth)
+  }
+  const ps = fc.ps.spsRef().pixelShift
+  const isDmvr = cu.pu.dmvrFlag != 0
+  const tmp0: &[i16] = unsafe { { .ptr = fc.scratch.tmp.asSlice().ptr, .len = fc.scratch.tmp.len() } }
+  const tmp1: &[i16] = unsafe { { .ptr = fc.scratch.tmp1.asSlice().ptr, .len = fc.scratch.tmp1.len() } }
+  const dstRaw = fc.scratch.ciipTmp.asMutSlice()
+  const dst = dstIsCiip ? _bufMut<P>(unsafe { { .ptr = dstRaw.ptr, .len = dstRaw.len } }, ps) : fc.pixels.plane<P>(cIdx)
+  if (sbBdofFlag) _applyBdof<P>(dst, dstOff, dstStride, tmp0, tmp1, tOff, @cast<usize>(bw), @cast<usize>(bh), bitDepth)
+  else _applyAveraging<P>(fc, dst, dstOff, dstStride, tmp0, tmp1, @cast<usize>(bw), @cast<usize>(bh), mvf, cIdx, isDmvr, bitDepth)
+}
+
+pub fn _mcBiScaled<P>(
+  fc: &mut FrameCtx, dstIsCiip: bool, dstOff: usize, dstStride: usize,
+  ref0: &RefPic, ref1: &RefPic, mvf: &MvField,
+  xOff: i32, yOff: i32, bw: i32, bh: i32, cIdx: usize, bitDepth: u32
+) {
+  if (ref0.isScaled) _mcScaled<P>(fc, false, ref0, &mvf.mv[0], xOff, yOff, bw, bh, cIdx, bitDepth)
+  else _mc<P>(fc, false, ref0, &mvf.mv[0], xOff, yOff, bw, bh, cIdx, bitDepth)
+  if (ref1.isScaled) _mcScaled<P>(fc, true, ref1, &mvf.mv[1], xOff, yOff, bw, bh, cIdx, bitDepth)
+  else _mc<P>(fc, true, ref1, &mvf.mv[1], xOff, yOff, bw, bh, cIdx, bitDepth)
+  const dmvr = fc.tab.cus.asSlice()[fc.curCu].pu.dmvrFlag != 0
+  const ps = fc.ps.spsRef().pixelShift
+  const tmp0: &[i16] = unsafe { { .ptr = fc.scratch.tmp.asSlice().ptr, .len = fc.scratch.tmp.len() } }
+  const tmp1: &[i16] = unsafe { { .ptr = fc.scratch.tmp1.asSlice().ptr, .len = fc.scratch.tmp1.len() } }
+  const dstRaw = fc.scratch.ciipTmp.asMutSlice()
+  const dst = dstIsCiip ? _bufMut<P>(unsafe { { .ptr = dstRaw.ptr, .len = dstRaw.len } }, ps) : fc.pixels.plane<P>(cIdx)
+  _applyAveraging<P>(fc, dst, dstOff, dstStride, tmp0, tmp1, @cast<usize>(bw), @cast<usize>(bh), mvf, cIdx, dmvr, bitDepth)
+}
+
+pub fn _lumaProfUni<P>(fc: &mut FrameCtx, dstOff: usize, dstStride: usize, refPic: &RefPic, mvf: &MvField, xOffIn: i32, yOffIn: i32, bw: i32, bh: i32, cbProfFlag: bool, lx: usize, bitDepth: u32) {
+  const mv = mvf.mv[lx]
+  const mx: usize = @cast<usize>(mv.x & 0xF)
+  const my: usize = @cast<usize>(mv.y & 0xF)
+  const hf = INTER_LUMA_FILTERS[VVC_INTER_LUMA_FILTER_TYPE_AFFINE][mx][..]
+  const vf = INTER_LUMA_FILTERS[VVC_INTER_LUMA_FILTER_TYPE_AFFINE][my][..]
+  const uw = deriveWeightUni(fc, mvf, LUMA)
+  const wf = uw.flag
+  const denom = uw.denom
+  const wx = uw.wx
+  const ox = uw.ox
+  const wrap = fc.ps.ppsRef().r().ppsRefWraparoundEnabledFlag != 0
+  const xOff = xOffIn + (mv.x >> 4)
+  const yOff = yOffIn + (mv.y >> 4)
+  const er = _emulatedEdge<P>(fc, refPic, LUMA, xOff, yOff, xOff, yOff, bw, bh, wrap, 0, LUMA_EXTRA_BEFORE, LUMA_EXTRA_AFTER)
+  const srcRaw = _srcSlice<P>(fc, refPic, LUMA, er.useEmu)
+  const src: &[P] = unsafe { { .ptr = srcRaw.ptr, .len = srcRaw.len } }
+  var localTmp: [MAX_PB_SIZE * 8 + MAX_PB_SIZE * MAX_PB_SIZE]i16 = {}
+  const dst = fc.pixels.plane<P>(LUMA)
+  if (cbProfFlag) {
+    const cu = fc.tab.cus.asSlice()[fc.curCu]
+    _putMc<P>(fc.scratch.tmp.asMutSlice()[PROF_TEMP_OFFSET..], src, er.off, er.stride, AFFINE_MIN_BLOCK_SIZE, AFFINE_MIN_BLOCK_SIZE, hf, vf, mx != 0, my != 0, false, bitDepth, localTmp[..])
+    _fetchSamples<P>(fc.scratch.tmp.asMutSlice(), PROF_TEMP_OFFSET, src, er.off, er.stride, @cast<i32>(mx), @cast<i32>(my), bitDepth)
+    if (!wf) _applyProfUni<P>(dst, dstOff, dstStride, fc.scratch.tmp.asSlice(), PROF_TEMP_OFFSET, cu.pu.diffMvX[lx][..], cu.pu.diffMvY[lx][..], bitDepth)
+    else _applyProfUniW<P>(dst, dstOff, dstStride, fc.scratch.tmp.asSlice(), PROF_TEMP_OFFSET, cu.pu.diffMvX[lx][..], cu.pu.diffMvY[lx][..], denom, wx, ox, bitDepth)
+  } else {
+    if (!wf) _putUniMc<P>(dst, dstOff, dstStride, src, er.off, er.stride, @cast<usize>(bw), @cast<usize>(bh), hf, vf, mx != 0, my != 0, false, bitDepth, localTmp[..])
+    else _putUniWMc<P>(dst, dstOff, dstStride, src, er.off, er.stride, @cast<usize>(bw), @cast<usize>(bh), denom, wx, ox, hf, vf, mx != 0, my != 0, false, bitDepth, localTmp[..])
+  }
+}
+
+pub fn _lumaProf<P>(fc: &mut FrameCtx, dstIsTmp1: bool, refPic: &RefPic, mv: &Mv, xOffIn: i32, yOffIn: i32, bw: i32, bh: i32, lx: usize, bitDepth: u32) {
+  const mx: usize = @cast<usize>(mv.x & 0xF)
+  const my: usize = @cast<usize>(mv.y & 0xF)
+  const hf = INTER_LUMA_FILTERS[VVC_INTER_LUMA_FILTER_TYPE_AFFINE][mx][..]
+  const vf = INTER_LUMA_FILTERS[VVC_INTER_LUMA_FILTER_TYPE_AFFINE][my][..]
+  const wrap = fc.ps.ppsRef().r().ppsRefWraparoundEnabledFlag != 0
+  const ox = xOffIn + (mv.x >> 4)
+  const oy = yOffIn + (mv.y >> 4)
+  const er = _emulatedEdge<P>(fc, refPic, LUMA, ox, oy, ox, oy, bw, bh, wrap, 0, LUMA_EXTRA_BEFORE, LUMA_EXTRA_AFTER)
+  const srcRaw = _srcSlice<P>(fc, refPic, LUMA, er.useEmu)
+  const src: &[P] = unsafe { { .ptr = srcRaw.ptr, .len = srcRaw.len } }
+  var localTmp: [MAX_PB_SIZE * 8 + MAX_PB_SIZE * MAX_PB_SIZE]i16 = {}
+  const cu = fc.tab.cus.asSlice()[fc.curCu]
+  const dst = dstIsTmp1 ? fc.scratch.tmp1.asMutSlice() : fc.scratch.tmp.asMutSlice()
+  if (cu.pu.cbProfFlag[lx] == 0) {
+    _putMc<P>(dst, src, er.off, er.stride, @cast<usize>(bw), @cast<usize>(bh), hf, vf, mx != 0, my != 0, false, bitDepth, localTmp[..])
+  } else {
+    _putMc<P>(fc.scratch.profTmp.asMutSlice()[PROF_TEMP_OFFSET..], src, er.off, er.stride, AFFINE_MIN_BLOCK_SIZE, AFFINE_MIN_BLOCK_SIZE, hf, vf, mx != 0, my != 0, false, bitDepth, localTmp[..])
+    _fetchSamples<P>(fc.scratch.profTmp.asMutSlice(), PROF_TEMP_OFFSET, src, er.off, er.stride, @cast<i32>(mx), @cast<i32>(my), bitDepth)
+    applyProf(dst, fc.scratch.profTmp.asSlice(), PROF_TEMP_OFFSET, cu.pu.diffMvX[lx][..], cu.pu.diffMvY[lx][..], bitDepth)
+  }
+}
+
+pub fn predGetRef(fc: &FrameCtx, lx: usize, refIdx: i8) -> Option<RefPic> {
+  if (refIdx < 0) return .None
+  const r = fc.slices.asSlice()[fc.curSlice].refPics[lx].asSlice()
+  const idx = @cast<usize>(refIdx)
+  if (idx >= r.len) return .None
+  return .Some(r[idx].share())
+}
+
+pub fn _predGpmBlk<P>(fc: &mut FrameCtx, bitDepth: u32) {
+  const cu = fc.tab.cus.asSlice()[fc.curCu]
+  const partIdx: usize = cu.pu.gpmPartitionIdx
+  const angleIdx: usize = GPM_ANGLE_IDX[partIdx]
+  const wIdx: usize = GPM_ANGLE_TO_WEIGHTS_IDX[angleIdx]
+  const wi: usize = @cast<usize>(log2(@cast<u32>(cu.cbWidth)) - 3)
+  const hi: usize = @cast<usize>(log2(@cast<u32>(cu.cbHeight)) - 3)
+  const offX: usize = GPM_WEIGHTS_OFFSET_X[partIdx][hi][wi]
+  const offY: usize = GPM_WEIGHTS_OFFSET_Y[partIdx][hi][wi]
+  const mirror = GPM_ANGLE_TO_MIRROR[angleIdx]
+  const cEnd: usize = fc.ps.spsRef().r().spsChromaFormatIdc != 0 ? 3 : 1
+  for (var cIdx: usize = 0; cIdx < cEnd; cIdx++) {
+    const hs = fc.ps.spsRef().hshift[cIdx]
+    const vs = fc.ps.spsRef().vshift[cIdx]
+    const x = cu.x0 >> hs
+    const y = cu.y0 >> vs
+    const w = cu.cbWidth >> hs
+    const h = cu.cbHeight >> vs
+    var stepX: isize = @cast<isize>(1 << hs)
+    var stepY: isize = @cast<isize>(VVC_GPM_WEIGHT_SIZE << vs)
+    var wOff: usize = 0
+    if (mirror == 0) {
+      wOff = offY * VVC_GPM_WEIGHT_SIZE + offX
+    } else if (mirror == 1) {
+      stepX = -stepX
+      wOff = offY * VVC_GPM_WEIGHT_SIZE + VVC_GPM_WEIGHT_SIZE - 1 - offX
+    } else {
+      stepY = -stepY
+      wOff = (VVC_GPM_WEIGHT_SIZE - 1 - offY) * VVC_GPM_WEIGHT_SIZE + offX
+    }
+    var ok = true
+    for (var i: usize = 0; i < 2; i++) {
+      const mvf = cu.pu.gpmMv[i]
+      const lx: usize = @cast<usize>(mvf.predFlag - PF_L0)
+      match predGetRef(fc, lx, mvf.refIdx[lx]) {
+        .Some(refPic) => {
+          if (refPic.isScaled) _mcScaled<P>(fc, i != 0, &refPic, &mvf.mv[lx], x, y, w, h, cIdx, bitDepth)
+          else _mc<P>(fc, i != 0, &refPic, &mvf.mv[lx], x, y, w, h, cIdx, bitDepth)
+        },
+        .None => { ok = false },
+      }
+    }
+    if (!ok) return
+    const dstStride = fc.pixels.stride[cIdx]
+    const dstOff = @cast<usize>(y) * dstStride + @cast<usize>(x)
+    _putGpm<P>(fc.pixels.plane<P>(cIdx), dstOff, dstStride, @cast<usize>(w), @cast<usize>(h), fc.scratch.tmp.asSlice(), fc.scratch.tmp1.asSlice(), GPM_WEIGHTS[wIdx][..], wOff, stepX, stepY, bitDepth)
+  }
+}
+
+pub fn ciipDeriveIntraWeight(fc: &FrameCtx, x0: i32, y0: i32, width: i32, height: i32) -> i32 {
+  const sps = fc.ps.spsRef()
+  const mask = sps.ctbSizeY - 1
+  const availL = fc.ctbLeftFlag || (x0 & mask) != 0
+  const availU = fc.ctbUpFlag || (y0 & mask) != 0
+  const minPuW = fc.ps.ppsRef().minPuWidth
+  const mvf = fc.tab.mvf.asSlice()
+  var w: i32 = 1
+  if (availU && y0 > 0 && mvf[@cast<usize>(((y0 - 1) >> MIN_PU_LOG2) * minPuW + ((x0 - 1 + width) >> MIN_PU_LOG2))].predFlag == PF_INTRA) w++
+  if (availL && x0 > 0 && mvf[@cast<usize>(((y0 - 1 + height) >> MIN_PU_LOG2) * minPuW + ((x0 - 1) >> MIN_PU_LOG2))].predFlag == PF_INTRA) w++
+  return w
+}
+
+pub fn _predRegular<P>(fc: &mut FrameCtx, mvf: &MvField, origMvf: &MvField, x0: i32, y0: i32, sbw: i32, sbh: i32, sbBdofFlag: bool, cStart: usize, bitDepth: u32) {
+  const cEnd: usize = fc.ps.spsRef().r().spsChromaFormatIdc != 0 ? CR : LUMA
+  const ref0: Option<RefPic> = (mvf.predFlag & 1) != 0 ? predGetRef(fc, 0, mvf.refIdx[0]) : .None
+  const ref1: Option<RefPic> = (mvf.predFlag & 2) != 0 ? predGetRef(fc, 1, mvf.refIdx[1]) : .None
+  if ((mvf.predFlag & 1) != 0 && match &ref0 { .None => true, .Some(_) => false, }) return
+  if ((mvf.predFlag & 2) != 0 && match &ref1 { .None => true, .Some(_) => false, }) return
+  const cuCiip = fc.tab.cus.asSlice()[fc.curCu].ciipFlag != 0
+  const shLmcs = fc.slices.asSlice()[fc.curSlice].sh.hdr().shLmcsUsedFlag != 0
+  const ps = fc.ps.spsRef().pixelShift
+
+  for (var cIdx = cStart; cIdx <= cEnd; cIdx++) {
+    const hs = fc.ps.spsRef().hshift[cIdx]
+    const vs = fc.ps.spsRef().vshift[cIdx]
+    const x = x0 >> hs
+    const y = y0 >> vs
+    const w = sbw >> hs
+    const h = sbh >> vs
+    const isLuma = cIdx == 0
+    const doCiip = cuCiip && (isLuma || w > 2)
+    const dstStride = fc.pixels.stride[cIdx]
+    const dstOff = @cast<usize>(y) * dstStride + @cast<usize>(x)
+    const interStride: usize = doCiip ? MAX_PB_SIZE : dstStride
+    const interOff: usize = doCiip ? 0 : dstOff
+    const doBdof = isLuma && sbBdofFlag
+    if (mvf.predFlag != PF_BI) {
+      const lx: usize = @cast<usize>(mvf.predFlag - PF_L0)
+      const rp = lx == 0 ? (match &ref0 { .Some(r) => r, .None => { return }, }) : (match &ref1 { .Some(r) => r, .None => { return }, })
+      if (rp.isScaled) _mcUniScaled<P>(fc, doCiip, interOff, interStride, rp, mvf, x, y, w, h, cIdx, bitDepth)
+      else _mcUni<P>(fc, doCiip, interOff, interStride, rp, mvf, x, y, w, h, cIdx, bitDepth)
+    } else {
+      const r0 = match &ref0 { .Some(r) => r, .None => { return }, }
+      const r1 = match &ref1 { .Some(r) => r, .None => { return }, }
+      if (r0.isScaled || r1.isScaled) _mcBiScaled<P>(fc, doCiip, interOff, interStride, r0, r1, mvf, x, y, w, h, cIdx, bitDepth)
+      else _mcBi<P>(fc, doCiip, interOff, interStride, r0, r1, mvf, origMvf, x, y, w, h, cIdx, doBdof, bitDepth)
+    }
+    if (doCiip) {
+      const intraWeight = ciipDeriveIntraWeight(fc, x0, y0, sbw, sbh)
+      _intraPred<P>(fc, x0, y0, sbw, sbh, cIdx, bitDepth)
+      const interRaw = fc.scratch.ciipTmp.asMutSlice()
+      const inter = _bufMut<P>(interRaw, ps)
+      if (isLuma && shLmcs) {
+        _lmcsFilterLuma<P>(inter, 0, interStride, @cast<usize>(w), @cast<usize>(h), fc.ps.lmcsRef().fwdLut[..])
+      }
+      _putCiip<P>(fc.pixels.plane<P>(cIdx), dstOff, dstStride, @cast<usize>(w), @cast<usize>(h), inter, interStride, intraWeight)
+    }
+  }
+}
+
+pub fn parametricMvRefine(sad: &[i32], center: usize, stride: usize) -> i32 {
+  const sMinus = sad[center - stride]
+  const sCenter = sad[center]
+  const sPlus = sad[center + stride]
+  var denom = ((sMinus + sPlus) - (sCenter << 1)) << 3
+  if (denom == 0) return 0
+  if (sMinus == sCenter) return -8
+  if (sPlus == sCenter) return 8
+  var num = (sMinus - sPlus) << 4
+  var neg = false
+  if (num < 0) {
+    num = -num
+    neg = true
+  }
+  var q: i32 = 0
+  for (var c = 0; c < 3; c++) {
+    q <<= 1
+    if (num >= denom) {
+      num -= denom
+      q += 1
+    }
+    denom >>= 1
+  }
+  return neg ? -q : q
+}
+
+pub fn _dmvrMvRefine<P>(fc: &mut FrameCtx, mvf: &mut MvField, origMv: &mut MvField, sbBdofFlag: &mut bool, ref0: &RefPic, ref1: &RefPic, xOff: i32, yOff: i32, bw: i32, bh: i32, bitDepth: u32) {
+  *origMv = *mvf
+  const srRange: i32 = 2
+  var minDx: i32 = 2
+  var minDy: i32 = 2
+  const wrap = fc.ps.ppsRef().r().ppsRefWraparoundEnabledFlag != 0
+  for (var i: usize = 0; i < 2; i++) {
+    const refPic = i == 0 ? ref0 : ref1
+    const predW = bw + 2 * srRange
+    const predH = bh + 2 * srRange
+    const mv = mvf.mv[i]
+    const mx: usize = @cast<usize>(mv.x & 0xF)
+    const my: usize = @cast<usize>(mv.y & 0xF)
+    const ox = xOff + (mv.x >> 4) - srRange
+    const oy = yOff + (mv.y >> 4) - srRange
+    const er = _emulatedEdge<P>(fc, refPic, LUMA, ox, oy, ox, oy, predW, predH, wrap, 0, BILINEAR_EXTRA_BEFORE, BILINEAR_EXTRA_AFTER)
+    const srcRaw = _srcSlice<P>(fc, refPic, LUMA, er.useEmu)
+    const src: &[P] = unsafe { { .ptr = srcRaw.ptr, .len = srcRaw.len } }
+    const dst16 = i == 0 ? fc.scratch.tmp.asMutSlice() : fc.scratch.tmp1.asMutSlice()
+    _dmvr<P>(dst16, src, er.off, er.stride, @cast<usize>(predW), @cast<usize>(predH), mx, my, bitDepth)
+  }
+  var sad: [SAD_ARRAY_SIZE * SAD_ARRAY_SIZE]i32 = {}
+  var minSad = vvcSad(fc.scratch.tmp.asSlice(), fc.scratch.tmp1.asSlice(), 2, 2, @cast<usize>(bw), @cast<usize>(bh))
+  minSad -= minSad >> 2
+  sad[2 * SAD_ARRAY_SIZE + 2] = minSad
+  if (minSad >= bw * bh) {
+    for (var dy: i32 = 0; dy < 5; dy++) {
+      for (var dx: i32 = 0; dx < 5; dx++) {
+        if (dx != srRange || dy != srRange) {
+          const s = vvcSad(fc.scratch.tmp.asSlice(), fc.scratch.tmp1.asSlice(), dx, dy, @cast<usize>(bw), @cast<usize>(bh))
+          sad[@cast<usize>(dy) * SAD_ARRAY_SIZE + @cast<usize>(dx)] = s
+          if (s < minSad) {
+            minSad = s
+            minDx = dx
+            minDy = dy
+          }
+        }
+      }
+    }
+    var dmvX = (minDx - srRange) << 4
+    var dmvY = (minDy - srRange) << 4
+    if (minDx != 0 && minDx != 4 && minDy != 0 && minDy != 4) {
+      const center = @cast<usize>(minDy) * SAD_ARRAY_SIZE + @cast<usize>(minDx)
+      dmvX += parametricMvRefine(sad[..], center, 1)
+      dmvY += parametricMvRefine(sad[..], center, SAD_ARRAY_SIZE)
+    }
+    for (var i: usize = 0; i < 2; i++) {
+      const sign: i32 = 1 - 2 * @cast<i32>(i)
+      mvf.mv[i].x += sign * dmvX
+      mvf.mv[i].y += sign * dmvY
+      clipMvLocal(&mut mvf.mv[i])
+    }
+  }
+  if (minSad < 2 * bw * bh) *sbBdofFlag = false
+}
+
+pub fn _predRegularBlk<P>(fc: &mut FrameCtx, skipCiip: bool, bitDepth: u32) {
+  const cu = fc.tab.cus.asSlice()[fc.curCu]
+  if (cu.ciipFlag != 0 && skipCiip) return
+  const sbw = cu.cbWidth / cu.pu.mi.numSbX
+  const sbh = cu.cbHeight / cu.pu.mi.numSbY
+  const minPuW = fc.ps.ppsRef().minPuWidth
+  for (var sby = 0; sby < cu.pu.mi.numSbY; sby++) {
+    for (var sbx = 0; sbx < cu.pu.mi.numSbX; sbx++) {
+      const x0 = cu.x0 + sbx * sbw
+      const y0 = cu.y0 + sby * sbh
+      if (cu.ciipFlag != 0) setNeighbourAvailable(fc, x0, y0, sbw, sbh)
+      const puIdx = @cast<usize>((y0 >> MIN_PU_LOG2) * minPuW + (x0 >> MIN_PU_LOG2))
+      var mv = fc.tab.mvf.asSlice()[puIdx]
+      var origMv = mv
+      var sbBdofFlag: bool = cu.pu.bdofFlag != 0
+      if (cu.pu.dmvrFlag != 0) {
+        const r0 = predGetRef(fc, 0, mv.refIdx[0])
+        const r1 = predGetRef(fc, 1, mv.refIdx[1])
+        if let .Some(ref0) = r0 {
+          if let .Some(ref1) = r1 {
+            _dmvrMvRefine<P>(fc, &mut mv, &mut origMv, &mut sbBdofFlag, &ref0, &ref1, x0, y0, sbw, sbh, bitDepth)
+            const dmvr = fc.dmvrMvf()
+            for (var y = y0; y < y0 + sbh; y += @cast<i32>(MIN_PU_SIZE)) {
+              for (var x = x0; x < x0 + sbw; x += @cast<i32>(MIN_PU_SIZE)) {
+                dmvr[@cast<usize>((y >> MIN_PU_LOG2) * minPuW + (x >> MIN_PU_LOG2))] = mv
+              }
+            }
+          } else {
+            return
+          }
+        } else {
+          return
+        }
+      }
+      _predRegular<P>(fc, &mv, &origMv, x0, y0, sbw, sbh, sbBdofFlag, LUMA, bitDepth)
+    }
+  }
+}
+
+pub fn _predAffineBlk<P>(fc: &mut FrameCtx, bitDepth: u32) {
+  const cu = fc.tab.cus.asSlice()[fc.curCu]
+  const sbw = cu.cbWidth / cu.pu.mi.numSbX
+  const sbh = cu.cbHeight / cu.pu.mi.numSbY
+  const hs = fc.ps.spsRef().hshift[1]
+  const vs = fc.ps.spsRef().vshift[1]
+  const hasChroma = fc.ps.spsRef().r().spsChromaFormatIdc != 0
+  const minPuW = fc.ps.ppsRef().minPuWidth
+  const dstStride = fc.pixels.stride[LUMA]
+
+  for (var sby = 0; sby < cu.pu.mi.numSbY; sby++) {
+    for (var sbx = 0; sbx < cu.pu.mi.numSbX; sbx++) {
+      const x = cu.x0 + sbx * sbw
+      const y = cu.y0 + sby * sbh
+      const dstOff = @cast<usize>(y) * dstStride + @cast<usize>(x)
+      const mv = fc.tab.mvf.asSlice()[@cast<usize>((y >> MIN_PU_LOG2) * minPuW + (x >> MIN_PU_LOG2))]
+      if (cu.pu.mi.predFlag != PF_BI) {
+        const lx: usize = @cast<usize>(cu.pu.mi.predFlag - PF_L0)
+        match predGetRef(fc, lx, mv.refIdx[lx]) {
+          .Some(rp) => {
+            if (rp.isScaled) _mcUniScaled<P>(fc, false, dstOff, dstStride, &rp, &mv, x, y, sbw, sbh, LUMA, bitDepth)
+            else _lumaProfUni<P>(fc, dstOff, dstStride, &rp, &mv, x, y, sbw, sbh, cu.pu.cbProfFlag[lx] != 0, lx, bitDepth)
+          },
+          .None => { return },
+        }
+      } else {
+        if let .Some(r0) = predGetRef(fc, 0, mv.refIdx[0]) {
+          if let .Some(r1) = predGetRef(fc, 1, mv.refIdx[1]) {
+            if (r0.isScaled) _mcScaled<P>(fc, false, &r0, &mv.mv[0], x, y, sbw, sbh, LUMA, bitDepth)
+            else _lumaProf<P>(fc, false, &r0, &mv.mv[0], x, y, sbw, sbh, 0, bitDepth)
+            if (r1.isScaled) _mcScaled<P>(fc, true, &r1, &mv.mv[1], x, y, sbw, sbh, LUMA, bitDepth)
+            else _lumaProf<P>(fc, true, &r1, &mv.mv[1], x, y, sbw, sbh, 1, bitDepth)
+            const tmp0: &[i16] = unsafe { { .ptr = fc.scratch.tmp.asSlice().ptr, .len = fc.scratch.tmp.len() } }
+            const tmp1: &[i16] = unsafe { { .ptr = fc.scratch.tmp1.asSlice().ptr, .len = fc.scratch.tmp1.len() } }
+            _applyAveraging<P>(fc, fc.pixels.plane<P>(LUMA), dstOff, dstStride, tmp0, tmp1, @cast<usize>(sbw), @cast<usize>(sbh), &mv, LUMA, false, bitDepth)
+          } else {
+            return
+          }
+        } else {
+          return
+        }
+      }
+      if (hasChroma && (sby & ((1 << vs) - 1)) == 0 && (sbx & ((1 << hs) - 1)) == 0) {
+        const x2 = x + (@cast<i32>(hs) * sbw)
+        const y2 = y + (@cast<i32>(vs) * sbh)
+        const mv2 = fc.tab.mvf.asSlice()[@cast<usize>((y2 >> MIN_PU_LOG2) * minPuW + (x2 >> MIN_PU_LOG2))]
+        var mvc = mv
+        mvc.mv[0].x += mv2.mv[0].x
+        mvc.mv[0].y += mv2.mv[0].y
+        mvc.mv[1].x += mv2.mv[1].x
+        mvc.mv[1].y += mv2.mv[1].y
+        roundMvShift(&mut mvc.mv[0], 1)
+        roundMvShift(&mut mvc.mv[1], 1)
+        _predRegular<P>(fc, &mvc, &mvc, x, y, sbw << hs, sbh << vs, false, CB, bitDepth)
+      }
+    }
+  }
+}
+
+/// `ff_vvc_predict_inter`.
+pub fn _predictInter<P>(fc: &mut FrameCtx, rs: usize, bitDepth: u32) -> Result<void, Error> {
+  const shLmcs = fc.slices.asSlice()[fc.curSlice].sh.hdr().shLmcsUsedFlag != 0
+  var cuIdx = fc.tab.ctuCuHead.asSlice()[rs]
+  while (cuIdx != NO_UNIT) {
+    fc.curCu = cuIdx
+    const cu = fc.tab.cus.asSlice()[cuIdx]
+    if ((cu.predMode == MODE_INTER || cu.predMode == MODE_SKIP) && cu.treeType != DUAL_TREE_CHROMA) {
+      if (cu.pu.mergeGpmFlag != 0) _predGpmBlk<P>(fc, bitDepth)
+      else if (cu.pu.interAffineFlag != 0) _predAffineBlk<P>(fc, bitDepth)
+      else _predRegularBlk<P>(fc, true, bitDepth)
+      if (shLmcs && cu.ciipFlag == 0) {
+        const st = fc.pixels.stride[LUMA]
+        const off = @cast<usize>(cu.y0) * st + @cast<usize>(cu.x0)
+        _lmcsFilterLuma<P>(fc.pixels.plane<P>(LUMA), off, st, @cast<usize>(cu.cbWidth), @cast<usize>(cu.cbHeight), fc.ps.lmcsRef().fwdLut[..])
+      }
+    }
+    cuIdx = cu.next
+  }
+  return .Ok()
+}
+
+/// `ff_vvc_predict_ciip`.
+pub fn _predictCiip<P>(fc: &mut FrameCtx, cuIdx: usize, bitDepth: u32) {
+  fc.curCu = cuIdx
+  _predRegularBlk<P>(fc, false, bitDepth)
+}

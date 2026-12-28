@@ -1,0 +1,1391 @@
+/*
+ * VVC motion vector decoder
+ *
+ * Copyright (C) 2023 Nuo Mi
+ * Copyright (C) 2022 Xu Mu
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/vvc/mvs.c (FFmpeg 9.1).
+import av_core { clip, clipSigned, Error, log2, magnitude }
+import context { FrameCtx, RefPic, RefPicList, setNeighbourAvailable }
+import data_tables { GPM_ANGLE_IDX, GPM_DISTANCE_IDX, GPM_DISTANCE_LUT }
+import ps { isB, isP }
+import types {
+  AFFINE_MIN_BLOCK_SIZE, CodingUnit, isSameMv, L0, L1, MAX_CONTROL_POINTS, MAX_CU_DEPTH, MAX_NUM_HMVP_CANDS,
+  MIN_CU_LOG2, MIN_PU_LOG2, MIN_PU_SIZE, MODE_IBC, MODE_INTER, MODE_INTRA, MODE_PLT, MOTION_4_PARAMS_AFFINE,
+  MOTION_6_PARAMS_AFFINE, MotionInfo, MRG_MAX_NUM_CANDS, Mv, MvField, PF_BI, PF_IBC, PF_INTRA, PF_L0, PF_L1,
+  PF_PLT, PredictionUnit
+}
+
+const MV_BITS: u32 = 18
+const MV_MIN: i32 = -(1 << (MV_BITS - 1))
+const MV_MAX: i32 = (1 << (MV_BITS - 1)) - 1
+
+const NB_A0: usize = 0
+const NB_A1: usize = 1
+const NB_A2: usize = 2
+const NB_B0: usize = 3
+const NB_B1: usize = 4
+const NB_B2: usize = 5
+const NB_B3: usize = 6
+const NUM_NBS: usize = 7
+const NB_NONE: usize = 7
+
+/// `ff_vvc_round_mv`.
+pub fn roundMv(mv: &mut Mv, lshift: u32, rshift: u32) {
+  if (rshift != 0) {
+    const offset: i32 = 1 << (rshift - 1)
+    mv.x = ((mv.x + offset - (mv.x >= 0 ? 1 : 0)) >> rshift) << lshift
+    mv.y = ((mv.y + offset - (mv.y >= 0 ? 1 : 0)) >> rshift) << lshift
+  } else {
+    mv.x <<= lshift
+    mv.y <<= lshift
+  }
+}
+
+/// `ff_vvc_clip_mv`.
+pub fn clipMv(mv: &mut Mv) {
+  mv.x = clip(mv.x, MV_MIN, MV_MAX)
+  mv.y = clip(mv.y, MV_MIN, MV_MAX)
+}
+
+/// `ff_vvc_wrap_mv`.
+pub fn wrapMv(mv: &mut Mv) {
+  const mask: i32 = (1 << MV_BITS) - 1
+  const half: i32 = 1 << (MV_BITS - 1)
+  mv.x = ((mv.x & mask) ^ half) + MV_MIN
+  mv.y = ((mv.y & mask) ^ half) + MV_MIN
+}
+
+/// `ff_vvc_mv_scale`.
+pub fn mvScale(dst: &mut Mv, src: &Mv, tdIn: i32, tbIn: i32) {
+  const td: i32 = clip(tdIn, -128, 127)
+  const tb: i32 = clip(tbIn, -128, 127)
+  if (td == 0) {
+    dst.x = 0
+    dst.y = 0
+    return
+  }
+  const tx = (0x4000 + (magnitude(td) >> 1)) / td
+  const scale = clipSigned((tb * tx + 32) >> 6, 13)
+  const sx = scale * src.x
+  const sy = scale * src.y
+  dst.x = clipSigned((sx + 127 + (sx < 0 ? 1 : 0)) >> 8, 18)
+  dst.y = clipSigned((sy + 127 + (sy < 0 ? 1 : 0)) >> 8, 18)
+}
+
+fn isSameMer(fc: &FrameCtx, xN: i32, yN: i32, xP: i32, yP: i32) -> bool {
+  const pl = fc.ps.spsRef().log2ParallelMergeLevel
+  return (xN >> pl) == (xP >> pl) && (yN >> pl) == (yP >> pl)
+}
+
+fn compareMvRefIdx(n: &MvField, o: &MvField) -> bool {
+  if (n.predFlag != o.predFlag) return false
+  for (var i: usize = 0; i < 2; i++) {
+    const mask: u8 = @cast<u8>(i + 1)
+    if ((n.predFlag & mask) != 0) {
+      if (n.refIdx[i] != o.refIdx[i] || !isSameMv(&n.mv[i], &o.mv[i])) return false
+    }
+  }
+  return true
+}
+
+fn compareL0Mv(n: &MvField, o: &MvField) -> bool { return isSameMv(&n.mv[L0], &o.mv[L0]) }
+
+fn mvCompression(m: &mut Mv) {
+  var v: [2]i32 = { m.x, m.y }
+  for (var i: usize = 0; i < 2; i++) {
+    const s = v[i] >> 17
+    const f: u32 = @cast<u32>(log2(@cast<u32>((v[i] ^ s) | 31)) - 4)
+    const mask = (-1 << f) >> 1
+    const round = (1 << f) >> 2
+    v[i] = (v[i] + round) & mask
+  }
+  m.x = v[0]
+  m.y = v[1]
+}
+
+/// `ff_vvc_no_backward_pred_flag`.
+pub fn noBackwardPredFlag(fc: &FrameCtx) -> bool {
+  const sc = &fc.slices.asSlice()[fc.curSlice]
+  const rsh = sc.sh.hdr()
+  const poc = fc.curPoc
+  for (var j: usize = 0; j < 2; j++) {
+    for (var i: usize = 0; i < @cast<usize>(rsh.numRefIdxActive[j]); i++) {
+      if (sc.rpl[j].refs[i].poc > poc) return false
+    }
+  }
+  return true
+}
+
+fn getColRefList(col: &RefPic, x: i32, y: i32) -> Option<[2]RefPicList> {
+  if (x < 0 || y < 0) return .None
+  const sps = match &col.sps { .Some(s) => s.get(), .None => { return .None }, }
+  const pps = match &col.pps { .Some(p) => p.get(), .None => { return .None }, }
+  const rx = x >> sps.ctbLog2SizeY
+  const ry = y >> sps.ctbLog2SizeY
+  if (rx >= pps.ctbWidth || ry >= pps.ctbHeight) return .None
+  const ctbAddr = @cast<usize>(ry * pps.ctbWidth + rx)
+  const rplMap = match &col.rplMap { .Some(m) => m.get().asSlice(), .None => { return .None }, }
+  const rplTab = match &col.rplTab { .Some(t) => t.get().asSlice(), .None => { return .None }, }
+  if (ctbAddr >= rplMap.len) return .None
+  const tabIdx = @cast<usize>(rplMap[ctbAddr])
+  if (tabIdx >= rplTab.len) return .None
+  return .Some(rplTab[tabIdx].list)
+}
+
+fn checkMvset(
+  mvLXCol: &mut Mv, mvColIn: Mv, colPic: i32, poc: i32,
+  rpl: &[2]RefPicList, lx: usize, refIdxLx: i8, rplCol: &[2]RefPicList, listCol: usize, refIdxCol: i8
+) -> bool {
+  if (refIdxLx < 0 || refIdxCol < 0) {
+    mvLXCol.x = 0
+    mvLXCol.y = 0
+    return false
+  }
+  const curLt = rpl[lx].refs[@cast<usize>(refIdxLx)].isLt
+  const colLt = rplCol[listCol].refs[@cast<usize>(refIdxCol)].isLt
+  if (curLt != colLt) {
+    mvLXCol.x = 0
+    mvLXCol.y = 0
+    return false
+  }
+  const colDiff = colPic - rplCol[listCol].refs[@cast<usize>(refIdxCol)].poc
+  const curDiff = poc - rpl[lx].refs[@cast<usize>(refIdxLx)].poc
+  var mvCol = mvColIn
+  mvCompression(&mut mvCol)
+  if (curLt || colDiff == curDiff) {
+    mvLXCol.x = clipSigned(mvCol.x, 18)
+    mvLXCol.y = clipSigned(mvCol.y, 18)
+  } else {
+    mvScale(mvLXCol, &mvCol, colDiff, curDiff)
+  }
+  return true
+}
+
+fn deriveTemporalColocatedMvs(fc: &FrameCtx, tempCol: MvField, refIdxLx: i8, mvLXCol: &mut Mv, lx: usize, colPic: i32, rplCol: &[2]RefPicList, sbFlag: bool) -> bool {
+  if (tempCol.predFlag == PF_INTRA || tempCol.predFlag == PF_IBC || tempCol.predFlag == PF_PLT) return false
+  const sc = &fc.slices.asSlice()[fc.curSlice]
+  const rpl = &sc.rpl
+  const poc = fc.curPoc
+  if (sbFlag) {
+    if (lx == 0) {
+      if ((tempCol.predFlag & PF_L0) != 0) return checkMvset(mvLXCol, tempCol.mv[0], colPic, poc, rpl, lx, refIdxLx, rplCol, 0, tempCol.refIdx[0])
+      if (noBackwardPredFlag(fc) && (tempCol.predFlag & PF_L1) != 0) return checkMvset(mvLXCol, tempCol.mv[1], colPic, poc, rpl, lx, refIdxLx, rplCol, 1, tempCol.refIdx[1])
+    } else {
+      if ((tempCol.predFlag & PF_L1) != 0) return checkMvset(mvLXCol, tempCol.mv[1], colPic, poc, rpl, lx, refIdxLx, rplCol, 1, tempCol.refIdx[1])
+      if (noBackwardPredFlag(fc) && (tempCol.predFlag & PF_L0) != 0) return checkMvset(mvLXCol, tempCol.mv[0], colPic, poc, rpl, lx, refIdxLx, rplCol, 0, tempCol.refIdx[0])
+    }
+  } else {
+    if ((tempCol.predFlag & PF_L0) == 0) return checkMvset(mvLXCol, tempCol.mv[1], colPic, poc, rpl, lx, refIdxLx, rplCol, 1, tempCol.refIdx[1])
+    if (tempCol.predFlag == PF_L0) return checkMvset(mvLXCol, tempCol.mv[0], colPic, poc, rpl, lx, refIdxLx, rplCol, 0, tempCol.refIdx[0])
+    if (tempCol.predFlag == PF_BI) {
+      if (noBackwardPredFlag(fc)) {
+        return checkMvset(mvLXCol, tempCol.mv[lx], colPic, poc, rpl, lx, refIdxLx, rplCol, lx, tempCol.refIdx[lx])
+      }
+      const listCol: usize = sc.sh.hdr().shCollocatedFromL0Flag == 0 ? 0 : 1
+      return checkMvset(mvLXCol, tempCol.mv[listCol], colPic, poc, rpl, lx, refIdxLx, rplCol, listCol, tempCol.refIdx[listCol])
+    }
+  }
+  return false
+}
+
+fn colMvfSlice(col: &RefPic) -> Option<&[MvField]> {
+  return match &col.mvTab {
+    .Some(t) => .Some(t.get().asSlice()),
+    .None => .None,
+  }
+}
+
+fn temporalLumaMotionVector(fc: &FrameCtx, cu: &CodingUnit, refIdxLx: i8, mvLXCol: &mut Mv, lx: usize, checkCenter: bool, sbFlag: bool) -> bool {
+  const col = match &fc.colRef {
+    .Some(c) => c, .None => {
+      *mvLXCol = {}
+      return false
+    },
+  }
+  if (fc.ps.ph.hdr().phTemporalMvpEnabledFlag == 0 || cu.cbWidth * cu.cbHeight <= 32) return false
+  const tab = match colMvfSlice(col) { .Some(t) => t, .None => { return false }, }
+  const sps = fc.ps.spsRef()
+  const pps = fc.ps.ppsRef()
+  const sub = fc.curSubpicIdx
+  const xEnd = pps.subpicX[sub] + pps.subpicWidth[sub]
+  const yEnd = pps.subpicY[sub] + pps.subpicHeight[sub]
+  const colPic = col.poc
+  var avail = false
+  const xBr = cu.x0 + cu.cbWidth
+  const yBr = cu.y0 + cu.cbHeight
+  if ((cu.y0 >> sps.ctbLog2SizeY) == (yBr >> sps.ctbLog2SizeY) && xBr < xEnd && yBr < yEnd) {
+    const x = xBr & ~7
+    const y = yBr & ~7
+    const tabIdx = @cast<usize>((y >> MIN_PU_LOG2) * pps.minPuWidth + (x >> MIN_PU_LOG2))
+    if (tabIdx < tab.len) {
+      if let .Some(rplCol) = getColRefList(col, x, y) {
+        const tempCol = tab[tabIdx]
+        avail = deriveTemporalColocatedMvs(fc, tempCol, refIdxLx, mvLXCol, lx, colPic, &rplCol, sbFlag)
+      }
+    }
+  }
+  if (checkCenter && !avail) {
+    const x = (cu.x0 + (cu.cbWidth >> 1)) & ~7
+    const y = (cu.y0 + (cu.cbHeight >> 1)) & ~7
+    const tabIdx = @cast<usize>((y >> MIN_PU_LOG2) * pps.minPuWidth + (x >> MIN_PU_LOG2))
+    if (tabIdx < tab.len) {
+      if let .Some(rplCol) = getColRefList(col, x, y) {
+        const tempCol = tab[tabIdx]
+        avail = deriveTemporalColocatedMvs(fc, tempCol, refIdxLx, mvLXCol, lx, colPic, &rplCol, sbFlag)
+      }
+    }
+  }
+  return avail
+}
+
+/// `ff_vvc_set_mvf`.
+pub fn setMvf(fc: &mut FrameCtx, x0: i32, y0: i32, w: i32, h: i32, mvf: &MvField) {
+  const minPuW = fc.ps.ppsRef().minPuWidth
+  const tab = fc.tab.mvf.asMutSlice()
+  var dy: i32 = 0
+  while (dy < h) {
+    var dx: i32 = 0
+    while (dx < w) {
+      tab[@cast<usize>(((y0 + dy) >> MIN_PU_LOG2) * minPuW + ((x0 + dx) >> MIN_PU_LOG2))] = *mvf
+      dx += @cast<i32>(MIN_PU_SIZE)
+    }
+    dy += @cast<i32>(MIN_PU_SIZE)
+  }
+}
+
+/// `ff_vvc_set_intra_mvf`.
+pub fn setIntraMvf(fc: &mut FrameCtx, cu: &CodingUnit, dmvr: bool, pf: u8, ciipFlag: bool) {
+  const minPuW = fc.ps.ppsRef().minPuWidth
+  const tab = dmvr ? fc.dmvrMvf() : fc.tab.mvf.asMutSlice()
+  const ciip: u8 = ciipFlag ? 1 : 0
+  var dy: i32 = 0
+  while (dy < cu.cbHeight) {
+    var dx: i32 = 0
+    while (dx < cu.cbWidth) {
+      const idx = @cast<usize>(((cu.y0 + dy) >> MIN_PU_LOG2) * minPuW + ((cu.x0 + dx) >> MIN_PU_LOG2))
+      tab[idx].predFlag = pf
+      tab[idx].ciipFlag = ciip
+      dx += @cast<i32>(MIN_PU_SIZE)
+    }
+    dy += @cast<i32>(MIN_PU_SIZE)
+  }
+}
+
+struct SubblockParams {
+  dHorX: i32,
+  dVerX: i32,
+  dHorY: i32,
+  dVerY: i32,
+  mvScaleHor: i32,
+  mvScaleVer: i32,
+  isFallback: bool,
+}
+
+fn max4(a: i32, b: i32, c: i32, d: i32) -> i32 {
+  var m = a
+  if (b > m) m = b
+  if (c > m) m = c
+  if (d > m) m = d
+  return m
+}
+
+fn min4(a: i32, b: i32, c: i32, d: i32) -> i32 {
+  var m = a
+  if (b < m) m = b
+  if (c < m) m = c
+  if (d < m) m = d
+  return m
+}
+
+fn isFallbackMode(sp: &SubblockParams, predFlag: u8) -> bool {
+  const a = 4 * (2048 + sp.dHorX)
+  const b = 4 * sp.dHorY
+  const c = 4 * (2048 + sp.dVerY)
+  const d = 4 * sp.dVerX
+  if (predFlag == PF_BI) {
+    const maxW = max4(0, a, b, a + b)
+    const minW = min4(0, a, b, a + b)
+    const maxH = max4(0, c, d, c + d)
+    const minH = min4(0, c, d, c + d)
+    const bxW = ((maxW - minW) >> 11) + 9
+    const bxH = ((maxH - minH) >> 11) + 9
+    return bxW * bxH > 225
+  }
+  const bxWxh = (magnitude(a) >> 11) + 9
+  const bxHxh = (magnitude(d) >> 11) + 9
+  const bxWxv = (magnitude(b) >> 11) + 9
+  const bxHxv = (magnitude(c) >> 11) + 9
+  return !(bxWxh * bxHxh <= 165 && bxWxv * bxHxv <= 165)
+}
+
+fn initSubblockParams(mi: &MotionInfo, cbW: i32, cbH: i32, lx: usize) -> SubblockParams {
+  const logW: u32 = @cast<u32>(log2(@cast<u32>(cbW)))
+  const logH: u32 = @cast<u32>(log2(@cast<u32>(cbH)))
+  const cp = &mi.mv[lx]
+  const shW: u32 = @cast<u32>(MAX_CU_DEPTH) - logW
+  const shH: u32 = @cast<u32>(MAX_CU_DEPTH) - logH
+  const dHorX = (cp[1].x - cp[0].x) << shW
+  const dVerX = (cp[1].y - cp[0].y) << shW
+  const dHorY = mi.motionModelIdc == MOTION_6_PARAMS_AFFINE ? ((cp[2].x - cp[0].x) << shH) : -dVerX
+  const dVerY = mi.motionModelIdc == MOTION_6_PARAMS_AFFINE ? ((cp[2].y - cp[0].y) << shH) : dHorX
+  var sp: SubblockParams = {
+    .dHorX = dHorX, .dVerX = dVerX, .dHorY = dHorY, .dVerY = dVerY,
+    .mvScaleHor = cp[0].x << @cast<u32>(MAX_CU_DEPTH),
+    .mvScaleVer = cp[0].y << @cast<u32>(MAX_CU_DEPTH),
+    .isFallback = false,
+  }
+  sp.isFallback = isFallbackMode(&sp, mi.predFlag)
+  return sp
+}
+
+/// `ff_vvc_store_sb_mvs`.
+pub fn storeSbMvs(fc: &mut FrameCtx, cu: &CodingUnit, pu: &mut PredictionUnit) {
+  const sps = fc.ps.spsRef()
+  const pps = fc.ps.ppsRef()
+  const mi = &pu.mi
+  const sbw = cu.cbWidth / mi.numSbX
+  const sbh = cu.cbHeight / mi.numSbY
+  var params: [2]SubblockParams = {}
+  var mvf: MvField = {}
+  mvf.predFlag = mi.predFlag
+  mvf.bcwIdx = mi.bcwIdx
+  mvf.hpelIfIdx = mi.hpelIfIdx
+  const numCp: usize = @cast<usize>(mi.motionModelIdc) + 1
+  const rpl = fc.slices.asSlice()[fc.curSlice].rpl
+  const profDis = fc.ps.ph.hdr().phProfDisabledFlag != 0
+
+  for (var i: usize = 0; i < 2; i++) {
+    const mask: u8 = @cast<u8>(i + 1)
+    if ((mi.predFlag & mask) != 0) {
+      // `store_cp_mv`.
+      var dy: i32 = 0
+      while (dy < cu.cbHeight) {
+        var dx: i32 = 0
+        while (dx < cu.cbWidth) {
+          const xCb = (cu.x0 + dx) >> sps.minCbLog2SizeY
+          const yCb = (cu.y0 + dy) >> sps.minCbLog2SizeY
+          const off = @cast<usize>(yCb * pps.minCbWidth + xCb) * MAX_CONTROL_POINTS
+          for (var k: usize = 0; k < numCp; k++) fc.tab.cpMv[i].asMutSlice()[off + k] = mi.mv[i][k]
+          dx += sps.minCbSizeY
+        }
+        dy += sps.minCbSizeY
+      }
+      params[i] = initSubblockParams(mi, cu.cbWidth, cu.cbHeight, i)
+      // `derive_subblock_diff_mvs`.
+      const isScaled = rpl[i].refs[@cast<usize>(mi.refIdx[i])].isScaled
+      var profFlag = !profDis && !params[i].isFallback && !isScaled
+      if (mi.motionModelIdc == MOTION_4_PARAMS_AFFINE && isSameMv(&mi.mv[i][0], &mi.mv[i][1])) profFlag = false
+      if (mi.motionModelIdc == MOTION_6_PARAMS_AFFINE && isSameMv(&mi.mv[i][0], &mi.mv[i][1]) && isSameMv(&mi.mv[i][0], &mi.mv[i][2])) profFlag = false
+      pu.cbProfFlag[i] = profFlag ? 1 : 0
+      if (profFlag) {
+        const sp = &params[i]
+        const posOffX = 6 * (sp.dHorX + sp.dHorY)
+        const posOffY = 6 * (sp.dVerX + sp.dVerY)
+        for (var x: i32 = 0; x < @cast<i32>(AFFINE_MIN_BLOCK_SIZE); x++) {
+          for (var y: i32 = 0; y < @cast<i32>(AFFINE_MIN_BLOCK_SIZE); y++) {
+            var diff: Mv = {
+              .x = x * (sp.dHorX << 2) + y * (sp.dHorY << 2) - posOffX,
+              .y = x * (sp.dVerX << 2) + y * (sp.dVerY << 2) - posOffY,
+            }
+            roundMv(&mut diff, 0, 8)
+            const idx = @cast<usize>(y) * AFFINE_MIN_BLOCK_SIZE + @cast<usize>(x)
+            pu.diffMvX[i][idx] = @cast<i16>(clip(diff.x, -31, 31))
+            pu.diffMvY[i][idx] = @cast<i16>(clip(diff.y, -31, 31))
+          }
+        }
+      }
+      mvf.refIdx[i] = mi.refIdx[i]
+    }
+  }
+  for (var sby = 0; sby < mi.numSbY; sby++) {
+    for (var sbx = 0; sbx < mi.numSbX; sbx++) {
+      const x0 = cu.x0 + sbx * sbw
+      const y0 = cu.y0 + sby * sbh
+      for (var i: usize = 0; i < 2; i++) {
+        const mask: u8 = @cast<u8>(i + 1)
+        if ((mi.predFlag & mask) != 0) {
+          const sp = &params[i]
+          const xPos = sp.isFallback ? (cu.cbWidth >> 1) : (2 + (sbx << MIN_CU_LOG2))
+          const yPos = sp.isFallback ? (cu.cbHeight >> 1) : (2 + (sby << MIN_CU_LOG2))
+          mvf.mv[i].x = sp.mvScaleHor + sp.dHorX * xPos + sp.dHorY * yPos
+          mvf.mv[i].y = sp.mvScaleVer + sp.dVerX * xPos + sp.dVerY * yPos
+          roundMv(&mut mvf.mv[i], 0, @cast<u32>(MAX_CU_DEPTH))
+          clipMv(&mut mvf.mv[i])
+        }
+      }
+      setMvf(fc, x0, y0, sbw, sbh, &mvf)
+    }
+  }
+}
+
+/// `ff_vvc_store_gpm_mvf`.
+pub fn storeGpmMvf(fc: &mut FrameCtx, cu: &CodingUnit, pu: &PredictionUnit) {
+  const partIdx: usize = pu.gpmPartitionIdx
+  const angleIdx: i32 = GPM_ANGLE_IDX[partIdx]
+  const distIdx: i32 = GPM_DISTANCE_IDX[partIdx]
+  const dispX: i32 = GPM_DISTANCE_LUT[@cast<usize>(angleIdx)]
+  const dispY: i32 = GPM_DISTANCE_LUT[@cast<usize>((angleIdx + 8) % 32)]
+  const isFlip: i32 = (angleIdx >= 13 && angleIdx <= 27) ? 1 : 0
+  const shiftHor = (angleIdx % 16 == 8 || ((angleIdx % 16) != 0 && cu.cbHeight >= cu.cbWidth)) ? 0 : 1
+  const sign: i32 = angleIdx < 16 ? 1 : -1
+  var offX = (-cu.cbWidth) >> 1
+  var offY = (-cu.cbHeight) >> 1
+  if (shiftHor == 0) offY += sign * ((distIdx * cu.cbHeight) >> 3)
+  else offX += sign * ((distIdx * cu.cbWidth) >> 3)
+  const pfBoth = pu.gpmMv[0].predFlag | pu.gpmMv[1].predFlag
+  var y: i32 = 0
+  while (y < cu.cbHeight) {
+    var x: i32 = 0
+    while (x < cu.cbWidth) {
+      const motionIdx = (((x + offX) << 1) + 5) * dispX + (((y + offY) << 1) + 5) * dispY
+      const sType = magnitude(motionIdx) < 32 ? 2 : (motionIdx <= 0 ? (1 - isFlip) : isFlip)
+      if (sType == 0) {
+        setMvf(fc, cu.x0 + x, cu.y0 + y, 4, 4, &pu.gpmMv[0])
+      } else if (sType == 1 || pfBoth != PF_BI) {
+        setMvf(fc, cu.x0 + x, cu.y0 + y, 4, 4, &pu.gpmMv[1])
+      } else {
+        var mvf = pu.gpmMv[0]
+        const lx: usize = @cast<usize>(pu.gpmMv[1].predFlag - PF_L0)
+        mvf.predFlag = PF_BI
+        mvf.refIdx[lx] = pu.gpmMv[1].refIdx[lx]
+        mvf.mv[lx] = pu.gpmMv[1].mv[lx]
+        setMvf(fc, cu.x0 + x, cu.y0 + y, 4, 4, &mvf)
+      }
+      x += 4
+    }
+    y += 4
+  }
+}
+
+/// `ff_vvc_store_mvf`.
+pub fn storeMvf(fc: &mut FrameCtx, cu: &CodingUnit, mvf: &MvField) {
+  setMvf(fc, cu.x0, cu.y0, cu.cbWidth, cu.cbHeight, mvf)
+}
+
+/// `ff_vvc_store_mv`.
+pub fn storeMv(fc: &mut FrameCtx, cu: &CodingUnit, mi: &MotionInfo) {
+  var mvf: MvField = {}
+  mvf.hpelIfIdx = mi.hpelIfIdx
+  mvf.bcwIdx = mi.bcwIdx
+  mvf.predFlag = mi.predFlag
+  for (var i: usize = 0; i < 2; i++) {
+    if ((mvf.predFlag & @cast<u8>(i + 1)) != 0) {
+      mvf.mv[i] = mi.mv[i][0]
+      mvf.refIdx[i] = mi.refIdx[i]
+    }
+  }
+  setMvf(fc, cu.x0, cu.y0, cu.cbWidth, cu.cbHeight, &mvf)
+}
+
+struct Nb {
+  x: i32,
+  y: i32,
+  checked: bool,
+  avail: bool,
+}
+
+fn isCbAvail(fc: &FrameCtx, x0: i32, y0: i32) -> bool {
+  if (x0 < 0 || y0 < 0 || x0 >= fc.ps.ppsRef().width || y0 >= fc.ps.ppsRef().height) return false
+  const sps = fc.ps.spsRef()
+  const pps = fc.ps.ppsRef()
+  return fc.tab.cbWidth[0].asSlice()[@cast<usize>((y0 >> sps.minCbLog2SizeY) * pps.minCbWidth + (x0 >> sps.minCbLog2SizeY))] != 0
+}
+
+fn predFlagToMode(pred: u8) -> u8 {
+  const lut: [9]u8 = { MODE_INTRA, MODE_INTER, MODE_INTER, MODE_INTER, 0, MODE_IBC, 0, 0, MODE_PLT }
+  return pred < 9 ? lut[@cast<usize>(pred)] : 0
+}
+
+fn initNbs(fc: &FrameCtx, cu: &CodingUnit) -> [NUM_NBS]Nb {
+  const sps = fc.ps.spsRef()
+  const pps = fc.ps.ppsRef()
+  const x0 = cu.x0
+  const y0 = cu.y0
+  const w = cu.cbWidth
+  const h = cu.cbHeight
+  const x0b = x0 & (sps.ctbSizeY - 1)
+  var a0Avail = false
+  if (x0b != 0 || fc.ctbLeftFlag) {
+    const ctbBot = ((y0 >> sps.ctbLog2SizeY) + 1) << sps.ctbLog2SizeY
+    const maxY = pps.height < ctbBot ? pps.height : ctbBot
+    if (y0 + h < maxY) a0Avail = isCbAvail(fc, x0 - 1, y0 + h)
+  }
+  return {
+    { x0 - 1, y0 + h, !a0Avail, false },
+    { x0 - 1, y0 + h - 1, fc.na.candLeft == 0, false },
+    { x0 - 1, y0, fc.na.candLeft == 0, false },
+    { x0 + w, y0 - 1, fc.na.candUpRight == 0, false },
+    { x0 + w - 1, y0 - 1, fc.na.candUp == 0, false },
+    { x0 - 1, y0 - 1, fc.na.candUpLeft == 0, false },
+    { x0, y0 - 1, fc.na.candUp == 0, false },
+  }
+}
+
+fn checkNb(nbs: &mut [NUM_NBS]Nb, idx: usize, fc: &FrameCtx, cu: &CodingUnit, checkMer: bool) -> bool {
+  if (!nbs[idx].checked) {
+    nbs[idx].checked = true
+    const nx = nbs[idx].x
+    const ny = nbs[idx].y
+    const sps = fc.ps.spsRef()
+    var ok = sps.r().spsEntropyCodingSyncEnabledFlag == 0 || ((nx >> sps.ctbLog2SizeY) <= (cu.x0 >> sps.ctbLog2SizeY))
+    if (ok && isCbAvail(fc, nx, ny)) {
+      const mvf = fc.tab.mvf.asSlice()[@cast<usize>((ny >> MIN_PU_LOG2) * fc.ps.ppsRef().minPuWidth + (nx >> MIN_PU_LOG2))]
+      ok = cu.predMode == predFlagToMode(mvf.predFlag)
+    } else {
+      ok = false
+    }
+    if (ok && checkMer) ok = !isSameMer(fc, nx, ny, cu.x0, cu.y0)
+    nbs[idx].avail = ok
+  }
+  return nbs[idx].avail
+}
+
+fn mvfAt(fc: &FrameCtx, x: i32, y: i32) -> MvField {
+  return fc.tab.mvf.asSlice()[@cast<usize>((y >> MIN_PU_LOG2) * fc.ps.ppsRef().minPuWidth + (x >> MIN_PU_LOG2))]
+}
+
+fn mvMergeMode(fc: &FrameCtx, cu: &CodingUnit, mergeIdx: usize, candList: &mut [MRG_MAX_NUM_CANDS]MvField) {
+  var numCands: usize = 0
+  var nbs = initNbs(fc, cu)
+  var nbHas: [NUM_NBS + 1]bool = {}
+  var nbVal: [NUM_NBS + 1]MvField = {}
+  const pairs: [4][2]usize = { { NB_B1, NB_NONE }, { NB_A1, NB_B1 }, { NB_B0, NB_B1 }, { NB_A0, NB_A1 } }
+  for (var i: usize = 0; i < 4; i++) {
+    const nb = pairs[i][0]
+    const old = pairs[i][1]
+    if (checkNb(&mut nbs, nb, fc, cu, true)) {
+      const c = mvfAt(fc, nbs[nb].x, nbs[nb].y)
+      nbHas[nb] = true
+      nbVal[nb] = c
+      if (!nbHas[old] || !compareMvRefIdx(&c, &nbVal[old])) {
+        candList[numCands] = c
+        if (mergeIdx == numCands) return
+        numCands++
+      }
+    }
+  }
+  if (numCands != 4 && checkNb(&mut nbs, NB_B2, fc, cu, true)) {
+    const c = mvfAt(fc, nbs[NB_B2].x, nbs[NB_B2].y)
+    if ((!nbHas[NB_A1] || !compareMvRefIdx(&c, &nbVal[NB_A1])) && (!nbHas[NB_B1] || !compareMvRefIdx(&c, &nbVal[NB_B1]))) {
+      candList[numCands] = c
+      if (mergeIdx == numCands) return
+      numCands++
+    }
+  }
+  // Temporal candidate.
+  const rsh = fc.slices.asSlice()[fc.curSlice].sh.hdr()
+  var tCand: MvField = {}
+  if (fc.ps.ph.hdr().phTemporalMvpEnabledFlag != 0 && cu.cbWidth * cu.cbHeight > 32) {
+    const a0 = temporalLumaMotionVector(fc, cu, 0, &mut tCand.mv[0], 0, true, false)
+    const a1 = isB(rsh) && temporalLumaMotionVector(fc, cu, 0, &mut tCand.mv[1], 1, true, false)
+    tCand.predFlag = (a0 ? 1u8 : 0u8) | (a1 ? 2u8 : 0u8)
+    if (tCand.predFlag != 0) {
+      candList[numCands] = tCand
+      if (mergeIdx == numCands) return
+      numCands++
+    }
+  }
+  // HMVP candidates.
+  const sps = fc.ps.spsRef()
+  const ep = &fc.slices.asSlice()[fc.curSlice].eps.asSlice()[fc.curEp]
+  var hi: i32 = 1
+  while (hi <= ep.numHmvp && @cast<i32>(numCands) < sps.maxNumMergeCand - 1) {
+    const h = ep.hmvp[@cast<usize>(ep.numHmvp - hi)]
+    const same = hi <= 2 && ((nbHas[NB_A1] && compareMvRefIdx(&h, &nbVal[NB_A1])) || (nbHas[NB_B1] && compareMvRefIdx(&h, &nbVal[NB_B1])))
+    if (!same) {
+      candList[numCands] = h
+      if (mergeIdx == numCands) return
+      numCands++
+    }
+    hi++
+  }
+  // Pairwise average candidate.
+  if (numCands > 1) {
+    const p0 = candList[0]
+    const p1 = candList[1]
+    var pc: MvField = {}
+    const nLists: usize = isB(rsh) ? 2 : 1
+    for (var i: usize = 0; i < nLists; i++) {
+      const mask: u8 = @cast<u8>(i + 1)
+      if ((p0.predFlag & mask) != 0) {
+        pc.predFlag |= mask
+        pc.refIdx[i] = p0.refIdx[i]
+        if ((p1.predFlag & mask) != 0) {
+          pc.mv[i].x = p0.mv[i].x + p1.mv[i].x
+          pc.mv[i].y = p0.mv[i].y + p1.mv[i].y
+          roundMv(&mut pc.mv[i], 0, 1)
+        } else {
+          pc.mv[i] = p0.mv[i]
+        }
+      } else if ((p1.predFlag & mask) != 0) {
+        pc.predFlag |= mask
+        pc.mv[i] = p1.mv[i]
+        pc.refIdx[i] = p1.refIdx[i]
+      }
+    }
+    if (pc.predFlag != 0) {
+      pc.hpelIfIdx = p0.hpelIfIdx == p1.hpelIfIdx ? p0.hpelIfIdx : 0
+      candList[numCands] = pc
+      if (mergeIdx == numCands) return
+      numCands++
+    }
+  }
+  // Zero motion candidates.
+  const numRef = isP(rsh) ? @cast<i32>(rsh.numRefIdxActive[L0]) :
+    (rsh.numRefIdxActive[L0] < rsh.numRefIdxActive[L1] ? @cast<i32>(rsh.numRefIdxActive[L0]) : @cast<i32>(rsh.numRefIdxActive[L1]))
+  var zeroIdx: i32 = 0
+  while (@cast<i32>(numCands) < sps.maxNumMergeCand && numCands < MRG_MAX_NUM_CANDS) {
+    var zc: MvField = {}
+    zc.predFlag = PF_L0 + (isB(rsh) ? 2u8 : 0u8)
+    zc.refIdx[0] = @cast<i8>(zeroIdx < numRef ? zeroIdx : 0)
+    zc.refIdx[1] = @cast<i8>(zeroIdx < numRef ? zeroIdx : 0)
+    candList[numCands] = zc
+    if (mergeIdx == numCands) return
+    numCands++
+    zeroIdx++
+  }
+}
+
+/// `ff_vvc_luma_mv_merge_mode`.
+pub fn lumaMvMergeMode(fc: &mut FrameCtx, cu: &CodingUnit, mergeIdx: usize, ciipFlag: u8, out: &mut MvField) {
+  var cands: [MRG_MAX_NUM_CANDS]MvField = {}
+  setNeighbourAvailable(fc, cu.x0, cu.y0, cu.cbWidth, cu.cbHeight)
+  mvMergeMode(fc, cu, mergeIdx, &mut cands)
+  *out = cands[mergeIdx]
+  out.ciipFlag = ciipFlag
+}
+
+/// `ff_vvc_luma_mv_merge_gpm`.
+pub fn lumaMvMergeGpm(fc: &mut FrameCtx, cu: &CodingUnit, idx0: usize, idx1Raw: usize, out: &mut [2]MvField) {
+  var cands: [MRG_MAX_NUM_CANDS]MvField = {}
+  const idx: [2]usize = { idx0, idx1Raw + (idx1Raw >= idx0 ? 1usize : 0usize) }
+  setNeighbourAvailable(fc, cu.x0, cu.y0, cu.cbWidth, cu.cbHeight)
+  mvMergeMode(fc, cu, idx[0] > idx[1] ? idx[0] : idx[1], &mut cands)
+  out[0] = {}
+  out[1] = {}
+  for (var i: usize = 0; i < 2; i++) {
+    var lx: usize = idx[i] & 1
+    var mask: u8 = @cast<u8>(lx) + PF_L0
+    const cand = cands[idx[i]]
+    if ((cand.predFlag & mask) == 0) {
+      lx = lx ^ 1
+      mask = @cast<u8>(lx) + PF_L0
+    }
+    out[i].predFlag = mask
+    out[i].refIdx[lx] = cand.refIdx[lx]
+    out[i].mv[lx] = cand.mv[lx]
+  }
+}
+
+struct AffineNb { mmi: u8, x: i32, y: i32, w: i32, h: i32 }
+
+fn affineNeighbourCb(fc: &FrameCtx, xNb: i32, yNb: i32) -> AffineNb {
+  const sps = fc.ps.spsRef()
+  const pps = fc.ps.ppsRef()
+  const idx = @cast<usize>((yNb >> sps.minCbLog2SizeY) * pps.minCbWidth + (xNb >> sps.minCbLog2SizeY))
+  const mmi = fc.tab.mmi.asSlice()[idx]
+  if (mmi != 0) {
+    return {
+      .mmi = mmi, .x = fc.tab.cbPosX[0].asSlice()[idx], .y = fc.tab.cbPosY[0].asSlice()[idx], .w = @cast<i32>(fc.tab.cbWidth[0].asSlice()[idx]), .h = @cast<i32>(fc.tab.cbHeight[0].asSlice()[idx])
+    }
+  }
+  return { .mmi = 0, .x = 0, .y = 0, .w = 0, .h = 0 }
+}
+
+fn affineCpsFromNb(fc: &FrameCtx, cu: &CodingUnit, xNb: i32, yNbIn: i32, nbw: i32, nbh: i32, lx: usize, cps: &mut [MAX_CONTROL_POINTS]Mv, numCps: usize) {
+  const sps = fc.ps.spsRef()
+  const pps = fc.ps.ppsRef()
+  const logNbW: u32 = @cast<u32>(log2(@cast<u32>(nbw)))
+  const logNbH: u32 = @cast<u32>(log2(@cast<u32>(nbh)))
+  const isCtbBoundary = ((yNbIn + nbh) % sps.ctbSizeY) == 0 && (yNbIn + nbh == cu.y0)
+  var l: Mv = {}
+  var r: Mv = {}
+  var mmiNb: u8 = 0
+  if (isCtbBoundary) {
+    l = mvfAt(fc, xNb, yNbIn + nbh - 1).mv[lx]
+    r = mvfAt(fc, xNb + nbw - 1, yNbIn + nbh - 1).mv[lx]
+  } else {
+    const idxL = @cast<usize>((yNbIn >> sps.minCbLog2SizeY) * pps.minCbWidth + (xNb >> sps.minCbLog2SizeY))
+    const idxR = @cast<usize>((yNbIn >> sps.minCbLog2SizeY) * pps.minCbWidth + ((xNb + nbw - 1) >> sps.minCbLog2SizeY))
+    mmiNb = fc.tab.mmi.asSlice()[idxL]
+    l = fc.tab.cpMv[lx].asSlice()[idxL * MAX_CONTROL_POINTS]
+    r = fc.tab.cpMv[lx].asSlice()[idxR * MAX_CONTROL_POINTS + 1]
+  }
+  const mvScaleHor = l.x << 7
+  const mvScaleVer = l.y << 7
+  const dHorX = (r.x - l.x) << (7 - logNbW)
+  const dVerX = (r.y - l.y) << (7 - logNbW)
+  var dHorY = -dVerX
+  var dVerY = dHorX
+  if (!isCtbBoundary && mmiNb == MOTION_6_PARAMS_AFFINE) {
+    const idxLb = @cast<usize>(((yNbIn + nbh - 1) >> sps.minCbLog2SizeY) * pps.minCbWidth + (xNb >> sps.minCbLog2SizeY))
+    const lb = fc.tab.cpMv[lx].asSlice()[idxLb * MAX_CONTROL_POINTS + 2]
+    dHorY = (lb.x - l.x) << (7 - logNbH)
+    dVerY = (lb.y - l.y) << (7 - logNbH)
+  }
+  const yNb = isCtbBoundary ? cu.y0 : yNbIn
+  cps[0].x = mvScaleHor + dHorX * (cu.x0 - xNb) + dHorY * (cu.y0 - yNb)
+  cps[0].y = mvScaleVer + dVerX * (cu.x0 - xNb) + dVerY * (cu.y0 - yNb)
+  cps[1].x = mvScaleHor + dHorX * (cu.x0 + cu.cbWidth - xNb) + dHorY * (cu.y0 - yNb)
+  cps[1].y = mvScaleVer + dVerX * (cu.x0 + cu.cbWidth - xNb) + dVerY * (cu.y0 - yNb)
+  if (numCps == 3) {
+    cps[2].x = mvScaleHor + dHorX * (cu.x0 - xNb) + dHorY * (cu.y0 + cu.cbHeight - yNb)
+    cps[2].y = mvScaleVer + dVerX * (cu.x0 - xNb) + dVerY * (cu.y0 + cu.cbHeight - yNb)
+  }
+  for (var i: usize = 0; i < numCps; i++) {
+    roundMv(&mut cps[i], 0, 7)
+    clipMv(&mut cps[i])
+  }
+}
+
+fn affineMergeCandidate(fc: &FrameCtx, cu: &CodingUnit, xCand: i32, yCand: i32, mi: &mut MotionInfo) -> bool {
+  const nb = affineNeighbourCb(fc, xCand, yCand)
+  if (nb.mmi == 0) return false
+  const mvf = mvfAt(fc, nb.x, nb.y)
+  mi.bcwIdx = mvf.bcwIdx
+  mi.predFlag = mvf.predFlag
+  for (var i: usize = 0; i < 2; i++) {
+    if ((mi.predFlag & @cast<u8>(i + 1)) != 0) affineCpsFromNb(fc, cu, nb.x, nb.y, nb.w, nb.h, i, &mut mi.mv[i], @cast<usize>(nb.mmi) + 1)
+    mi.refIdx[i] = mvf.refIdx[i]
+  }
+  mi.motionModelIdc = nb.mmi
+  return true
+}
+
+struct ClipLoc { x: i32, y: i32 }
+struct SbTempMotion { pf: u8, mvs: [2]Mv }
+struct CornerCand { ok: bool, mvf: MvField }
+
+fn sbClipLocation(fc: &FrameCtx, xCtb: i32, yCtb: i32, tempMv: &Mv, x: i32, y: i32) -> ClipLoc {
+  const sps = fc.ps.spsRef()
+  const pps = fc.ps.ppsRef()
+  const sub = fc.curSubpicIdx
+  const xEnd = pps.subpicX[sub] + pps.subpicWidth[sub]
+  const yEnd = pps.subpicY[sub] + pps.subpicHeight[sub]
+  const xMax = xEnd - 1 < xCtb + sps.ctbSizeY + 3 ? xEnd - 1 : xCtb + sps.ctbSizeY + 3
+  const yMax = yEnd - 1 < yCtb + sps.ctbSizeY - 1 ? yEnd - 1 : yCtb + sps.ctbSizeY - 1
+  return {
+    .x = clip(x + tempMv.x, xCtb, xMax) & ~7, .y = clip(y + tempMv.y, yCtb, yMax) & ~7
+  }
+}
+
+fn sbTemporalLumaMotion(fc: &FrameCtx, xCtb: i32, yCtb: i32, tempMv: &Mv, xIn: i32, yIn: i32) -> SbTempMotion {
+  const col = match &fc.colRef { .Some(c) => c, .None => { return { .pf = 0, .mvs = {} } }, }
+  const tab = match colMvfSlice(col) { .Some(t) => t, .None => { return { .pf = 0, .mvs = {} } }, }
+  const loc = sbClipLocation(fc, xCtb, yCtb, tempMv, xIn, yIn)
+  const tabIdx = @cast<usize>((loc.y >> MIN_PU_LOG2) * fc.ps.ppsRef().minPuWidth + (loc.x >> MIN_PU_LOG2))
+  if (tabIdx >= tab.len) return { .pf = 0, .mvs = {} }
+  const rplCol = match getColRefList(col, loc.x, loc.y) { .Some(r) => r, .None => { return { .pf = 0, .mvs = {} } }, }
+  const tempCol = tab[tabIdx]
+  var mvs: [2]Mv = {}
+  const a0 = deriveTemporalColocatedMvs(fc, tempCol, 0, &mut mvs[0], 0, col.poc, &rplCol, true)
+  var pf: u8 = a0 ? 1 : 0
+  if (isB(fc.slices.asSlice()[fc.curSlice].sh.hdr())) {
+    const a1 = deriveTemporalColocatedMvs(fc, tempCol, 0, &mut mvs[1], 1, col.poc, &rplCol, true)
+    if (a1) pf |= 2
+  }
+  return { .pf = pf, .mvs = mvs }
+}
+
+fn comparePfRefIdx(a: &MvField, b: &MvField, hasC: bool, c: &MvField, lx: usize) -> bool {
+  const mask: u8 = @cast<u8>(lx + 1) & a.predFlag
+  if ((b.predFlag & mask) == 0 || a.refIdx[lx] != b.refIdx[lx]) return false
+  if (hasC && ((c.predFlag & mask) == 0 || a.refIdx[lx] != c.refIdx[lx])) return false
+  return true
+}
+
+fn deriveCorner(nbs: &mut [NUM_NBS]Nb, fc: &FrameCtx, cu: &CodingUnit, list: &[usize]) -> CornerCand {
+  for (var i: usize = 0; i < list.len; i++) {
+    if (checkNb(nbs, list[i], fc, cu, true)) return { .ok = true, .mvf = mvfAt(fc, nbs[list[i]].x, nbs[list[i]].y) }
+  }
+  return { .ok = false, .mvf = {} }
+}
+
+/// `ff_vvc_sb_mv_merge_mode`.
+pub fn sbMvMergeMode(fc: &mut FrameCtx, cu: &CodingUnit, mergeSbIdx: i32, pu: &mut PredictionUnit) {
+  setNeighbourAvailable(fc, cu.x0, cu.y0, cu.cbWidth, cu.cbHeight)
+  const sps = fc.ps.spsRef()
+  const rsh = fc.slices.asSlice()[fc.curSlice].sh.hdr()
+  var nbs = initNbs(fc, cu)
+  var numCands: i32 = 0
+
+  // SbCol.
+  if (fc.ps.ph.hdr().phTemporalMvpEnabledFlag != 0 && sps.r().spsSbtmvpEnabledFlag != 0 && (cu.cbWidth >= 8 || cu.cbHeight >= 8)) {
+    pu.mi.numSbX = cu.cbWidth >> 3
+    pu.mi.numSbY = cu.cbHeight >> 3
+    const xCtb = (cu.x0 >> sps.ctbLog2SizeY) << sps.ctbLog2SizeY
+    const yCtb = (cu.y0 >> sps.ctbLog2SizeY) << sps.ctbLog2SizeY
+    var tempMv: Mv = {}
+    if (checkNb(&mut nbs, NB_A1, fc, cu, true)) {
+      const a1 = mvfAt(fc, nbs[NB_A1].x, nbs[NB_A1].y)
+      if let .Some(col) = &fc.colRef {
+        const rpl = fc.slices.asSlice()[fc.curSlice].rpl
+        if ((a1.predFlag & PF_L0) != 0 && col.poc == rpl[L0].refs[@cast<usize>(a1.refIdx[L0])].poc) tempMv = a1.mv[0]
+        else if ((a1.predFlag & PF_L1) != 0 && col.poc == rpl[L1].refs[@cast<usize>(a1.refIdx[L1])].poc) tempMv = a1.mv[1]
+        roundMv(&mut tempMv, 0, 4)
+      }
+    }
+    const ctr = sbTemporalLumaMotion(fc, xCtb, yCtb, &tempMv, cu.x0 + cu.cbWidth / 2, cu.y0 + cu.cbHeight / 2)
+    if (ctr.pf != 0) {
+      if (mergeSbIdx == numCands) {
+        const sbw = cu.cbWidth / pu.mi.numSbX
+        const sbh = cu.cbHeight / pu.mi.numSbY
+        for (var sby = 0; sby < pu.mi.numSbY; sby++) {
+          for (var sbx = 0; sbx < pu.mi.numSbX; sbx++) {
+            const x = cu.x0 + sbx * sbw
+            const y = cu.y0 + sby * sbh
+            var sb = sbTemporalLumaMotion(fc, xCtb, yCtb, &tempMv, x + sbw / 2, y + sbh / 2)
+            if (sb.pf == 0) sb = ctr
+            var mvf: MvField = {}
+            mvf.predFlag = sb.pf
+            mvf.mv = sb.mvs
+            setMvf(fc, x, y, sbw, sbh, &mvf)
+          }
+        }
+        return
+      }
+      numCands++
+    }
+  }
+
+  pu.interAffineFlag = 1
+  pu.mi.numSbX = cu.cbWidth >> MIN_PU_LOG2
+  pu.mi.numSbY = cu.cbHeight >> MIN_PU_LOG2
+  var matched = false
+  if (sps.r().spsAffineEnabledFlag != 0) {
+    const ak: [2]usize = { NB_A0, NB_A1 }
+    const bk: [3]usize = { NB_B0, NB_B1, NB_B2 }
+    for (var i: usize = 0; i < 2; i++) {
+      if (checkNb(&mut nbs, ak[i], fc, cu, true) && affineMergeCandidate(fc, cu, nbs[ak[i]].x, nbs[ak[i]].y, &mut pu.mi)) {
+        if (mergeSbIdx == numCands) {
+          matched = true
+          break
+        }
+        numCands++
+        break
+      }
+    }
+    if (!matched) {
+      for (var i: usize = 0; i < 3; i++) {
+        if (checkNb(&mut nbs, bk[i], fc, cu, true) && affineMergeCandidate(fc, cu, nbs[bk[i]].x, nbs[bk[i]].y, &mut pu.mi)) {
+          if (mergeSbIdx == numCands) {
+            matched = true
+            break
+          }
+          numCands++
+          break
+        }
+      }
+    }
+    if (!matched) {
+      const tl: [3]usize = { NB_B2, NB_B3, NB_A2 }
+      const tr: [2]usize = { NB_B1, NB_B0 }
+      const bl: [2]usize = { NB_A1, NB_A0 }
+      const d0 = deriveCorner(&mut nbs, fc, cu, tl[..])
+      const d1 = deriveCorner(&mut nbs, fc, cu, tr[..])
+      const d2 = deriveCorner(&mut nbs, fc, cu, bl[..])
+      const has0 = d0.ok
+      const c0 = d0.mvf
+      const has1 = d1.ok
+      const c1 = d1.mvf
+      const has2 = d2.ok
+      const c2 = d2.mvf
+      if (sps.r().sps6paramAffineEnabledFlag != 0) {
+        if (has0 && has1 && has2) {
+          var pf: u8 = 0
+          var tmp = pu.mi
+          for (var i: usize = 0; i < 2; i++) {
+            if (comparePfRefIdx(&c0, &c1, true, &c2, i)) {
+              pf |= @cast<u8>(i + 1)
+              tmp.refIdx[i] = c0.refIdx[i]
+              tmp.mv[i][0] = c0.mv[i]
+              tmp.mv[i][1] = c1.mv[i]
+              tmp.mv[i][2] = c2.mv[i]
+            }
+          }
+          if (pf != 0) {
+            tmp.predFlag = pf
+            tmp.bcwIdx = pf == PF_BI ? c0.bcwIdx : tmp.bcwIdx
+            tmp.motionModelIdc = MOTION_6_PARAMS_AFFINE
+            pu.mi = tmp
+            if (mergeSbIdx == numCands) matched = true
+            else numCands++
+          }
+        }
+        var c3: MvField = {}
+        var has3 = false
+        if (!matched && fc.ps.ph.hdr().phTemporalMvpEnabledFlag != 0) {
+          const a0 = temporalLumaMotionVector(fc, cu, 0, &mut c3.mv[0], 0, false, false)
+          const a1 = isB(rsh) && temporalLumaMotionVector(fc, cu, 0, &mut c3.mv[1], 1, false, false)
+          c3.predFlag = (a0 ? 1u8 : 0u8) | (a1 ? 2u8 : 0u8)
+          has3 = c3.predFlag != 0
+        }
+        // Const2
+        if (!matched && has0 && has1 && has3) {
+          var pf: u8 = 0
+          var tmp = pu.mi
+          for (var i: usize = 0; i < 2; i++) {
+            if (comparePfRefIdx(&c0, &c1, true, &c3, i)) {
+              pf |= @cast<u8>(i + 1)
+              tmp.refIdx[i] = c0.refIdx[i]
+              tmp.mv[i][0] = c0.mv[i]
+              tmp.mv[i][1] = c1.mv[i]
+              tmp.mv[i][2] = {
+                .x = c3.mv[i].x + c0.mv[i].x - c1.mv[i].x, .y = c3.mv[i].y + c0.mv[i].y - c1.mv[i].y
+              }
+              clipMv(&mut tmp.mv[i][2])
+            }
+          }
+          if (pf != 0) {
+            tmp.predFlag = pf
+            tmp.bcwIdx = pf == PF_BI ? c0.bcwIdx : 0
+            tmp.motionModelIdc = MOTION_6_PARAMS_AFFINE
+            pu.mi = tmp
+            if (mergeSbIdx == numCands) matched = true
+            else numCands++
+          }
+        }
+        // Const3
+        if (!matched && has0 && has2 && has3) {
+          var pf: u8 = 0
+          var tmp = pu.mi
+          for (var i: usize = 0; i < 2; i++) {
+            if (comparePfRefIdx(&c0, &c2, true, &c3, i)) {
+              pf |= @cast<u8>(i + 1)
+              tmp.refIdx[i] = c0.refIdx[i]
+              tmp.mv[i][0] = c0.mv[i]
+              tmp.mv[i][2] = c2.mv[i]
+              tmp.mv[i][1] = {
+                .x = c3.mv[i].x + c0.mv[i].x - c2.mv[i].x, .y = c3.mv[i].y + c0.mv[i].y - c2.mv[i].y
+              }
+              clipMv(&mut tmp.mv[i][1])
+            }
+          }
+          if (pf != 0) {
+            tmp.predFlag = pf
+            tmp.bcwIdx = pf == PF_BI ? c0.bcwIdx : 0
+            tmp.motionModelIdc = MOTION_6_PARAMS_AFFINE
+            pu.mi = tmp
+            if (mergeSbIdx == numCands) matched = true
+            else numCands++
+          }
+        }
+        // Const4
+        if (!matched && has1 && has2 && has3) {
+          var pf: u8 = 0
+          var tmp = pu.mi
+          for (var i: usize = 0; i < 2; i++) {
+            if (comparePfRefIdx(&c1, &c2, true, &c3, i)) {
+              pf |= @cast<u8>(i + 1)
+              tmp.refIdx[i] = c1.refIdx[i]
+              tmp.mv[i][1] = c1.mv[i]
+              tmp.mv[i][2] = c2.mv[i]
+              tmp.mv[i][0] = {
+                .x = c1.mv[i].x + c2.mv[i].x - c3.mv[i].x, .y = c1.mv[i].y + c2.mv[i].y - c3.mv[i].y
+              }
+              clipMv(&mut tmp.mv[i][0])
+            }
+          }
+          if (pf != 0) {
+            tmp.predFlag = pf
+            tmp.bcwIdx = pf == PF_BI ? c1.bcwIdx : 0
+            tmp.motionModelIdc = MOTION_6_PARAMS_AFFINE
+            pu.mi = tmp
+            if (mergeSbIdx == numCands) matched = true
+            else numCands++
+          }
+        }
+      }
+      // Const5
+      if (!matched && has0 && has1) {
+        var pf: u8 = 0
+        var tmp = pu.mi
+        for (var i: usize = 0; i < 2; i++) {
+          if (comparePfRefIdx(&c0, &c1, false, &c1, i)) {
+            pf |= @cast<u8>(i + 1)
+            tmp.refIdx[i] = c0.refIdx[i]
+            tmp.mv[i][0] = c0.mv[i]
+            tmp.mv[i][1] = c1.mv[i]
+          }
+        }
+        if (pf != 0) {
+          tmp.predFlag = pf
+          tmp.bcwIdx = pf == PF_BI ? c0.bcwIdx : tmp.bcwIdx
+          tmp.motionModelIdc = MOTION_4_PARAMS_AFFINE
+          pu.mi = tmp
+          if (mergeSbIdx == numCands) matched = true
+          else numCands++
+        }
+      }
+      // Const6
+      if (!matched && has0 && has2) {
+        const shift: u32 = @cast<u32>(7 + log2(@cast<u32>(cu.cbWidth)) - log2(@cast<u32>(cu.cbHeight)))
+        var pf: u8 = 0
+        var tmp = pu.mi
+        for (var i: usize = 0; i < 2; i++) {
+          if (comparePfRefIdx(&c0, &c2, false, &c2, i)) {
+            pf |= @cast<u8>(i + 1)
+            tmp.refIdx[i] = c0.refIdx[i]
+            tmp.mv[i][0] = c0.mv[i]
+            tmp.mv[i][1].x = (c0.mv[i].x << 7) + ((c2.mv[i].y - c0.mv[i].y) << shift)
+            tmp.mv[i][1].y = (c0.mv[i].y << 7) - ((c2.mv[i].x - c0.mv[i].x) << shift)
+            roundMv(&mut tmp.mv[i][1], 0, 7)
+            clipMv(&mut tmp.mv[i][1])
+          }
+        }
+        if (pf != 0) {
+          tmp.predFlag = pf
+          tmp.bcwIdx = pf == PF_BI ? c0.bcwIdx : tmp.bcwIdx
+          tmp.motionModelIdc = MOTION_4_PARAMS_AFFINE
+          pu.mi = tmp
+          if (mergeSbIdx == numCands) matched = true
+        }
+      }
+    }
+  }
+  if (!matched) {
+    pu.mi = {}
+    pu.mi.predFlag = PF_L0 + (isB(rsh) ? 2u8 : 0u8)
+    pu.mi.motionModelIdc = MOTION_4_PARAMS_AFFINE
+    pu.mi.numSbX = cu.cbWidth >> MIN_PU_LOG2
+    pu.mi.numSbY = cu.cbHeight >> MIN_PU_LOG2
+  }
+  storeSbMvs(fc, cu, pu)
+}
+
+fn mvpOne(fc: &FrameCtx, cu: &CodingUnit, mvpLxFlag: i32, lx: usize, refIdx: &[2]i8, amvrShift: u32, out: &mut Mv) {
+  const rpl = fc.slices.asSlice()[fc.curSlice].rpl
+  const poc = rpl[lx].refs[@cast<usize>(refIdx[lx])].poc
+  var nbs = initNbs(fc, cu)
+  const ak: [2]usize = { NB_A0, NB_A1 }
+  const bk: [3]usize = { NB_B0, NB_B1, NB_B2 }
+  var numCands: i32 = 0
+  var availA = false
+  var mvA: Mv = {}
+  for (var i: usize = 0; i < 2; i++) {
+    if (checkNb(&mut nbs, ak[i], fc, cu, false)) {
+      const mvf = mvfAt(fc, nbs[ak[i]].x, nbs[ak[i]].y)
+      const ly = lx ^ 1
+      var cand: Mv = {}
+      var ok = false
+      if ((mvf.predFlag & @cast<u8>(lx + 1)) != 0 && rpl[lx].refs[@cast<usize>(mvf.refIdx[lx])].poc == poc) {
+        cand = mvf.mv[lx]
+        ok = true
+      }
+      else if ((mvf.predFlag & @cast<u8>(ly + 1)) != 0 && rpl[ly].refs[@cast<usize>(mvf.refIdx[ly])].poc == poc) {
+        cand = mvf.mv[ly]
+        ok = true
+      }
+      if (ok) {
+        roundMv(&mut cand, amvrShift, amvrShift)
+        *out = cand
+        if (mvpLxFlag == numCands) return
+        numCands++
+        availA = true
+        mvA = cand
+        break
+      }
+    }
+  }
+  for (var i: usize = 0; i < 3; i++) {
+    if (checkNb(&mut nbs, bk[i], fc, cu, false)) {
+      const mvf = mvfAt(fc, nbs[bk[i]].x, nbs[bk[i]].y)
+      const ly = lx ^ 1
+      var cand: Mv = {}
+      var ok = false
+      if ((mvf.predFlag & @cast<u8>(lx + 1)) != 0 && rpl[lx].refs[@cast<usize>(mvf.refIdx[lx])].poc == poc) {
+        cand = mvf.mv[lx]
+        ok = true
+      }
+      else if ((mvf.predFlag & @cast<u8>(ly + 1)) != 0 && rpl[ly].refs[@cast<usize>(mvf.refIdx[ly])].poc == poc) {
+        cand = mvf.mv[ly]
+        ok = true
+      }
+      if (ok) {
+        roundMv(&mut cand, amvrShift, amvrShift)
+        *out = cand
+        if (!availA || !isSameMv(&mvA, &cand)) {
+          if (mvpLxFlag == numCands) return
+          numCands++
+        }
+        break
+      }
+    }
+  }
+  var tMv: Mv = {}
+  if (temporalLumaMotionVector(fc, cu, refIdx[lx], &mut tMv, lx, true, false)) {
+    if (mvpLxFlag == numCands) {
+      roundMv(&mut tMv, amvrShift, amvrShift)
+      *out = tMv
+      return
+    }
+    numCands++
+  }
+  const ep = &fc.slices.asSlice()[fc.curSlice].eps.asSlice()[fc.curEp]
+  const hLim = ep.numHmvp < 4 ? ep.numHmvp : 4
+  for (var i: i32 = 1; i <= hLim; i++) {
+    const h = ep.hmvp[@cast<usize>(i - 1)]
+    for (var j: usize = 0; j < 2; j++) {
+      const ly = j != 0 ? (lx ^ 1) : lx
+      if ((h.predFlag & @cast<u8>(ly + 1)) != 0 && poc == rpl[ly].refs[@cast<usize>(h.refIdx[ly])].poc) {
+        if (mvpLxFlag == numCands) {
+          var mv = h.mv[ly]
+          roundMv(&mut mv, amvrShift, amvrShift)
+          *out = mv
+          return
+        }
+        numCands++
+      }
+    }
+  }
+  *out = {}
+}
+
+/// `ff_vvc_mvp`.
+pub fn vvcMvp(fc: &mut FrameCtx, cu: &CodingUnit, mvpLxFlag: &[2]i32, amvrShift: u32, mi: &mut MotionInfo) {
+  mi.numSbX = 1
+  mi.numSbY = 1
+  setNeighbourAvailable(fc, cu.x0, cu.y0, cu.cbWidth, cu.cbHeight)
+  if (mi.predFlag != PF_L1) mvpOne(fc, cu, mvpLxFlag[L0], L0, &mi.refIdx, amvrShift, &mut mi.mv[L0][0])
+  if (mi.predFlag != PF_L0) mvpOne(fc, cu, mvpLxFlag[L1], L1, &mi.refIdx, amvrShift, &mut mi.mv[L1][0])
+}
+
+fn affineMvpOne(fc: &FrameCtx, cu: &CodingUnit, mvpLxFlag: i32, lx: usize, refIdx: &[2]i8, amvrShift: u32, mmi: u8, cps: &mut [MAX_CONTROL_POINTS]Mv) {
+  const numCp: usize = @cast<usize>(mmi) + 1
+  const rpl = fc.slices.asSlice()[fc.curSlice].rpl
+  const poc = rpl[lx].refs[@cast<usize>(refIdx[lx])].poc
+  var nbs = initNbs(fc, cu)
+  var numCands: i32 = 0
+  const ak: [2]usize = { NB_A0, NB_A1 }
+  const bk: [3]usize = { NB_B0, NB_B1, NB_B2 }
+  for (var i: usize = 0; i < 2; i++) {
+    if (checkNb(&mut nbs, ak[i], fc, cu, false)) {
+      const nb = affineNeighbourCb(fc, nbs[ak[i]].x, nbs[ak[i]].y)
+      if (nb.mmi != 0) {
+        const mvf = mvfAt(fc, nb.x, nb.y)
+        const ly = lx ^ 1
+        var ok = false
+        if ((mvf.predFlag & @cast<u8>(lx + 1)) != 0 && rpl[lx].refs[@cast<usize>(mvf.refIdx[lx])].poc == poc) {
+          affineCpsFromNb(fc, cu, nb.x, nb.y, nb.w, nb.h, lx, cps, numCp)
+          ok = true
+        }
+        else if ((mvf.predFlag & @cast<u8>(ly + 1)) != 0 && rpl[ly].refs[@cast<usize>(mvf.refIdx[ly])].poc == poc) {
+          affineCpsFromNb(fc, cu, nb.x, nb.y, nb.w, nb.h, ly, cps, numCp)
+          ok = true
+        }
+        if (ok) {
+          for (var c: usize = 0; c < numCp; c++) roundMv(&mut cps[c], amvrShift, amvrShift)
+          if (mvpLxFlag == numCands) return
+          numCands++
+          break
+        }
+      }
+    }
+  }
+  for (var i: usize = 0; i < 3; i++) {
+    if (checkNb(&mut nbs, bk[i], fc, cu, false)) {
+      const nb = affineNeighbourCb(fc, nbs[bk[i]].x, nbs[bk[i]].y)
+      if (nb.mmi != 0) {
+        const mvf = mvfAt(fc, nb.x, nb.y)
+        const ly = lx ^ 1
+        var ok = false
+        if ((mvf.predFlag & @cast<u8>(lx + 1)) != 0 && rpl[lx].refs[@cast<usize>(mvf.refIdx[lx])].poc == poc) {
+          affineCpsFromNb(fc, cu, nb.x, nb.y, nb.w, nb.h, lx, cps, numCp)
+          ok = true
+        }
+        else if ((mvf.predFlag & @cast<u8>(ly + 1)) != 0 && rpl[ly].refs[@cast<usize>(mvf.refIdx[ly])].poc == poc) {
+          affineCpsFromNb(fc, cu, nb.x, nb.y, nb.w, nb.h, ly, cps, numCp)
+          ok = true
+        }
+        if (ok) {
+          for (var c: usize = 0; c < numCp; c++) roundMv(&mut cps[c], amvrShift, amvrShift)
+          if (mvpLxFlag == numCands) return
+          numCands++
+          break
+        }
+      }
+    }
+  }
+  // Const1
+  const groups: [3][3]usize = { { NB_B2, NB_B3, NB_A2 }, { NB_B1, NB_B0, NB_NONE }, { NB_A1, NB_A0, NB_NONE } }
+  const glens: [3]usize = { 3, 2, 2 }
+  var avail: [3]bool = {}
+  for (var g: usize = 0; g < 3; g++) {
+    for (var i: usize = 0; i < glens[g]; i++) {
+      if (checkNb(&mut nbs, groups[g][i], fc, cu, false)) {
+        const mvf = mvfAt(fc, nbs[groups[g][i]].x, nbs[groups[g][i]].y)
+        const ly = lx ^ 1
+        if ((mvf.predFlag & @cast<u8>(lx + 1)) != 0 && rpl[lx].refs[@cast<usize>(mvf.refIdx[lx])].poc == poc) {
+          cps[g] = mvf.mv[lx]
+          avail[g] = true
+        }
+        else if ((mvf.predFlag & @cast<u8>(ly + 1)) != 0 && rpl[ly].refs[@cast<usize>(mvf.refIdx[ly])].poc == poc) {
+          cps[g] = mvf.mv[ly]
+          avail[g] = true
+        }
+        if (avail[g]) {
+          roundMv(&mut cps[g], amvrShift, amvrShift)
+          break
+        }
+      }
+    }
+  }
+  if (avail[0] && avail[1] && (avail[2] || mmi == MOTION_4_PARAMS_AFFINE)) {
+    if (mvpLxFlag == numCands) return
+    numCands++
+  }
+  var ii: i32 = 2
+  while (ii >= 0) {
+    if (avail[@cast<usize>(ii)]) {
+      if (mvpLxFlag == numCands) {
+        const mv = cps[@cast<usize>(ii)]
+        for (var j: usize = 0; j < numCp; j++) cps[j] = mv
+        return
+      }
+      numCands++
+    }
+    ii--
+  }
+  var tMv: Mv = {}
+  if (temporalLumaMotionVector(fc, cu, refIdx[lx], &mut tMv, lx, true, false)) {
+    if (mvpLxFlag == numCands) {
+      roundMv(&mut tMv, amvrShift, amvrShift)
+      for (var i: usize = 0; i < numCp; i++) cps[i] = tMv
+      return
+    }
+  }
+  for (var i: usize = 0; i < numCp; i++) cps[i] = {}
+}
+
+/// `ff_vvc_affine_mvp`.
+pub fn affineMvp(fc: &mut FrameCtx, cu: &CodingUnit, mvpLxFlag: &[2]i32, amvrShift: u32, mi: &mut MotionInfo) {
+  mi.numSbX = cu.cbWidth >> MIN_PU_LOG2
+  mi.numSbY = cu.cbHeight >> MIN_PU_LOG2
+  setNeighbourAvailable(fc, cu.x0, cu.y0, cu.cbWidth, cu.cbHeight)
+  if (mi.predFlag != PF_L1) affineMvpOne(fc, cu, mvpLxFlag[L0], L0, &mi.refIdx, amvrShift, mi.motionModelIdc, &mut mi.mv[L0])
+  if (mi.predFlag != PF_L0) affineMvpOne(fc, cu, mvpLxFlag[L1], L1, &mi.refIdx, amvrShift, mi.motionModelIdc, &mut mi.mv[L1])
+}
+
+fn ibcMergeCandidates(fc: &mut FrameCtx, cu: &CodingUnit, mergeIdx: usize) -> Mv {
+  var cands: [MRG_MAX_NUM_CANDS]Mv = {}
+  var numCands: usize = 0
+  setNeighbourAvailable(fc, cu.x0, cu.y0, cu.cbWidth, cu.cbHeight)
+  const isGt4x4 = cu.cbWidth * cu.cbHeight > 16
+  var nbs = initNbs(fc, cu)
+  if (isGt4x4) {
+    if (checkNb(&mut nbs, NB_A1, fc, cu, false)) {
+      cands[numCands] = mvfAt(fc, nbs[NB_A1].x, nbs[NB_A1].y).mv[L0]
+      numCands++
+      if (numCands > mergeIdx) return cands[mergeIdx]
+    }
+    if (checkNb(&mut nbs, NB_B1, fc, cu, false)) {
+      const m = mvfAt(fc, nbs[NB_B1].x, nbs[NB_B1].y).mv[L0]
+      if (numCands == 0 || !isSameMv(&cands[0], &m)) {
+        cands[numCands] = m
+        numCands++
+        if (numCands > mergeIdx) return cands[mergeIdx]
+      }
+    }
+  }
+  const spatialCount = numCands
+  const ep = &fc.slices.asSlice()[fc.curSlice].eps.asSlice()[fc.curEp]
+  for (var i: i32 = 1; i <= ep.numHmvpIbc; i++) {
+    const m = ep.hmvpIbc[@cast<usize>(ep.numHmvpIbc - i)].mv[L0]
+    var same = false
+    for (var j: usize = 0; j < spatialCount; j++) {
+      if (isGt4x4 && i == 1 && isSameMv(&m, &cands[j])) {
+        same = true
+        break
+      }
+    }
+    if (!same && numCands < MRG_MAX_NUM_CANDS) {
+      cands[numCands] = m
+      numCands++
+      if (numCands > mergeIdx) return cands[mergeIdx]
+    }
+  }
+  return {}
+}
+
+fn ibcCheckMv(fc: &FrameCtx, cu: &CodingUnit, bv: &Mv) -> Result<void, Error> {
+  const sps = fc.ps.spsRef()
+  if (sps.ctbSizeY < ((cu.y0 + (bv.y >> 4)) & (sps.ctbSizeY - 1)) + cu.cbHeight) return .Err(.InvalidData)
+  return .Ok()
+}
+
+/// `ff_vvc_mvp_ibc`.
+pub fn mvpIbc(fc: &mut FrameCtx, cu: &CodingUnit, mvpL0Flag: usize, amvrShift: u32, mv: &mut Mv) -> Result<void, Error> {
+  var mvp = ibcMergeCandidates(fc, cu, mvpL0Flag)
+  roundMv(mv, amvrShift, 0)
+  roundMv(&mut mvp, amvrShift, amvrShift)
+  mv.x += mvp.x
+  mv.y += mvp.y
+  wrapMv(mv)
+  return ibcCheckMv(fc, cu, mv)
+}
+
+/// `ff_vvc_luma_mv_merge_ibc`.
+pub fn lumaMvMergeIbc(fc: &mut FrameCtx, cu: &CodingUnit, mergeIdx: usize, mv: &mut Mv) -> Result<void, Error> {
+  *mv = ibcMergeCandidates(fc, cu, mergeIdx)
+  return ibcCheckMv(fc, cu, mv)
+}
+
+/// `ff_vvc_update_hmvp`.
+pub fn updateHmvp(fc: &mut FrameCtx, cu: &CodingUnit) {
+  const sps = fc.ps.spsRef()
+  const mvf = mvfAt(fc, cu.x0, cu.y0)
+  const ep = &mut fc.slices.asMutSlice()[fc.curSlice].eps.asMutSlice()[fc.curEp]
+  if (cu.predMode == MODE_IBC) {
+    if (cu.cbWidth * cu.cbHeight <= 16) return
+    var i: i32 = 0
+    while (i < ep.numHmvpIbc) {
+      if (compareL0Mv(&mvf, &ep.hmvpIbc[@cast<usize>(i)])) {
+        ep.numHmvpIbc--
+        break
+      }
+      i++
+    }
+    if (i == @cast<i32>(MAX_NUM_HMVP_CANDS)) {
+      ep.numHmvpIbc--
+      i = 0
+    }
+    for (var k = i; k < ep.numHmvpIbc; k++) ep.hmvpIbc[@cast<usize>(k)] = ep.hmvpIbc[@cast<usize>(k + 1)]
+    ep.hmvpIbc[@cast<usize>(ep.numHmvpIbc)] = mvf
+    ep.numHmvpIbc++
+  } else {
+    const pl = sps.log2ParallelMergeLevel
+    if (!(((cu.x0 + cu.cbWidth) >> pl) > (cu.x0 >> pl) && ((cu.y0 + cu.cbHeight) >> pl) > (cu.y0 >> pl))) return
+    var i: i32 = 0
+    while (i < ep.numHmvp) {
+      if (compareMvRefIdx(&mvf, &ep.hmvp[@cast<usize>(i)])) {
+        ep.numHmvp--
+        break
+      }
+      i++
+    }
+    if (i == @cast<i32>(MAX_NUM_HMVP_CANDS)) {
+      ep.numHmvp--
+      i = 0
+    }
+    for (var k = i; k < ep.numHmvp; k++) ep.hmvp[@cast<usize>(k)] = ep.hmvp[@cast<usize>(k + 1)]
+    ep.hmvp[@cast<usize>(ep.numHmvp)] = mvf
+    ep.numHmvp++
+  }
+}

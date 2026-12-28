@@ -1,0 +1,813 @@
+/*
+ * VVC intra prediction DSP
+ *
+ * Copyright (C) 2021-2023 Nuomi
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/vvc/intra_template.c (FFmpeg 9.1).
+import av_core { clip, clipSigned, log2, magnitude }
+import context { FrameCtx }
+import data_tables { INTRA_LUMA_FILTER, MIP_MATRIX_16X16, MIP_MATRIX_4X4, MIP_MATRIX_8X8 }
+import dsp_inter { _clipPix }
+import intra_utils {
+  getLeftAvailable, getMipSizeId, getTopAvailable, intraInvAngleDerive, intraPredAngleDerive, needPdpc, nscaleDerive,
+  refFilterFlagDerive, wideAngleModeMapping
+}
+import types {
+  INTRA_DC, INTRA_DIAG, INTRA_HORZ, INTRA_L_CCLM, INTRA_LT_CCLM, INTRA_PLANAR, INTRA_T_CCLM, INTRA_VERT, ISP_NO_SPLIT,
+  LMCS_MAX_BIN_SIZE, LUMA, MAX_TB_SIZE, unpackMipInfo
+}
+
+pub const EDGE_BASE: usize = MAX_TB_SIZE + 3
+pub const EDGE_LEN: usize = 6 * MAX_TB_SIZE + 5
+pub const MAX_PICK_POS: usize = 4
+
+pub fn lmcsSumSamples<P>(src: &[P], startOff: usize, stride: usize, avail: i32, targetSize: i32) -> i32 {
+  const size = avail < targetSize ? avail : targetSize
+  var sum: i32 = 0
+  var off = startOff
+  for (var i = 0; i < size; i++) {
+    sum += @cast<i32>(src[off])
+    off += stride
+  }
+  sum += @cast<i32>(src[off - stride]) * (targetSize - size)
+  return sum
+}
+
+pub fn _lmcsDeriveChromaScale<P>(fc: &mut FrameCtx, x0: i32, y0: i32, bitDepth: u32) -> i32 {
+  const sps = fc.ps.spsRef()
+  const pps = fc.ps.ppsRef()
+  const sizeY = sps.ctbSizeY < 64 ? sps.ctbSizeY : 64
+  const x = x0 & ~(sizeY - 1)
+  const y = y0 & ~(sizeY - 1)
+  if (fc.lmcsXVpdu != x || fc.lmcsYVpdu != y) {
+    var cnt: i32 = 0
+    var luma: i32 = 0
+    const stride = fc.pixels.stride[LUMA]
+    const plane = fc.pixels.plane<P>(LUMA)
+    const srcOff = @cast<usize>(y) * stride + @cast<usize>(x)
+    const availT = getTopAvailable(fc, x, y, 1, 0)
+    const availL = getLeftAvailable(fc, x, y, 1, 0)
+    if (availL != 0) {
+      luma += lmcsSumSamples<P>(plane, srcOff - 1, stride, pps.height - y, sizeY)
+      cnt = sizeY
+    }
+    if (availT != 0) {
+      luma += lmcsSumSamples<P>(plane, srcOff - stride, 1, pps.width - x, sizeY)
+      cnt += sizeY
+    }
+    if (cnt != 0) luma = (luma + (cnt >> 1)) >> @cast<u32>(log2(@cast<u32>(cnt)))
+    else luma = 1 << (bitDepth - 1)
+
+    const lmcs = fc.ps.lmcsRef()
+    var i: usize = lmcs.minBinIdx
+    while (i <= @cast<usize>(lmcs.maxBinIdx)) {
+      if (luma < @cast<i32>(lmcs.pivot[i + 1])) break
+      i++
+    }
+    if (i >= LMCS_MAX_BIN_SIZE) i = LMCS_MAX_BIN_SIZE - 1
+    fc.lmcsChromaScale = lmcs.chromaScaleCoeff[i]
+    fc.lmcsXVpdu = x
+    fc.lmcsYVpdu = y
+  }
+  return fc.lmcsChromaScale
+}
+
+/// `lmcs_scale_chroma`.
+pub fn _lmcsScaleChroma<P>(fc: &mut FrameCtx, coeffOff: usize, width: usize, height: usize, x0Cu: i32, y0Cu: i32, bitDepth: u32) {
+  const chromaScale = _lmcsDeriveChromaScale<P>(fc, x0Cu, y0Cu, bitDepth)
+  const coeffs = fc.tab.coeffs.asMutSlice()
+  const count = width * height
+  for (var i: usize = 0; i < count; i++) {
+    const c = clipSigned(coeffs[coeffOff + i], bitDepth + 1)
+    coeffs[coeffOff + i] = c > 0 ? ((c * chromaScale + 1024) >> 11) : -((-c * chromaScale + 1024) >> 11)
+  }
+}
+
+pub fn cclmGetSelectPos(fc: &FrameCtx, x: i32, y: i32, w: i32, h: i32, availT: i32, availL: i32, cnt: &mut [2]i32, pos: &mut [2][MAX_PICK_POS]i32) -> bool {
+  const mode = fc.tab.cus.asSlice()[fc.curCu].intraPredModeC
+  const numIs4 = availT == 0 || availL == 0 || mode != INTRA_LT_CCLM
+  var numSamp: [2]i32 = {}
+  if (mode == INTRA_LT_CCLM) {
+    numSamp[0] = availT != 0 ? w : 0
+    numSamp[1] = availL != 0 ? h : 0
+  } else {
+    const mn = w < h ? w : h
+    numSamp[0] = (availT != 0 && mode == INTRA_T_CCLM) ? getTopAvailable(fc, x, y, w + mn, 1) : 0
+    numSamp[1] = (availL != 0 && mode == INTRA_L_CCLM) ? getLeftAvailable(fc, x, y, h + mn, 1) : 0
+  }
+  if (numSamp[0] == 0 && numSamp[1] == 0) return false
+  const add: i32 = numIs4 ? 1 : 0
+  for (var i: usize = 0; i < 2; i++) {
+    const start = numSamp[i] >> @cast<u32>(2 + add)
+    const rawStep = numSamp[i] >> @cast<u32>(1 + add)
+    const step = rawStep > 1 ? rawStep : 1
+    const lim = (1 + add) << 1
+    cnt[i] = numSamp[i] < lim ? numSamp[i] : lim
+    for (var c = 0; c < cnt[i]; c++) pos[i][@cast<usize>(c)] = start + c * step
+  }
+  return true
+}
+
+/// `intra_cclm_pred`.
+pub fn _intraCclmPred<P>(fc: &FrameCtx, x0: i32, y0: i32, width: i32, height: i32, bitDepth: u32) {
+  const sps = fc.ps.spsRef()
+  const availT = getTopAvailable(fc, x0, y0, 1, 0)
+  const availL = getLeftAvailable(fc, x0, y0, 1, 0)
+  const hs = sps.hshift[1]
+  const vs = sps.vshift[1]
+  const x = x0 >> hs
+  const y = y0 >> vs
+  const w = width >> hs
+  const h = height >> vs
+  if (availT == 0 && availL == 0) {
+    const mid: P = @cast<P>(1 << (bitDepth - 1))
+    for (var cIdx: usize = 1; cIdx < 3; cIdx++) {
+      const st = fc.pixels.stride[cIdx]
+      const dst = fc.pixels.plane<P>(cIdx)
+      for (var yy = 0; yy < h; yy++) {
+        const row = @cast<usize>(y + yy) * st + @cast<usize>(x)
+        for (var xx = 0; xx < w; xx++) dst[row + @cast<usize>(xx)] = mid
+      }
+    }
+    return
+  }
+
+  // Downsample reconstructed luma.
+  var dsy: [MAX_TB_SIZE * MAX_TB_SIZE]i32 = {}
+  const yStride = fc.pixels.stride[0]
+  const yPlane = fc.pixels.plane<P>(0)
+  const stY: isize = @cast<isize>(yStride)
+  const vertColloc = sps.r().spsChromaVerticalCollocatedFlag != 0
+  if (hs == 0 && vs == 0) {
+    for (var yy = 0; yy < h; yy++) {
+      const sRow = @cast<usize>(y0 + yy) * yStride + @cast<usize>(x0)
+      for (var xx = 0; xx < w; xx++) dsy[@cast<usize>(yy * w + xx)] = @cast<i32>(yPlane[sRow + @cast<usize>(xx)])
+    }
+  } else {
+    for (var i = 0; i < h; i++) {
+      var srcOff: isize = @cast<isize>(y0 + (i << vs)) * stY + @cast<isize>(x0)
+      var lOff: isize = srcOff - @cast<isize>(availL)
+      var tOff: isize = srcOff - @cast<isize>(availT) * stY
+      for (var j = 0; j < w; j++) {
+        const p00: i32 = yPlane[@cast<usize>(srcOff)]
+        const p10: i32 = yPlane[@cast<usize>(srcOff + 1)]
+        const l0: i32 = yPlane[@cast<usize>(lOff)]
+        var pred: i32 = 0
+        if (vs == 0) {
+          pred = (l0 + 2 * p00 + p10 + 2) >> 2
+        } else if (vertColloc) {
+          const t0: i32 = yPlane[@cast<usize>(tOff)]
+          const p01: i32 = yPlane[@cast<usize>(srcOff + stY)]
+          pred = (l0 + t0 + 4 * p00 + p10 + p01 + 4) >> 3
+          tOff += 2
+        } else {
+          const l1: i32 = yPlane[@cast<usize>(lOff + stY)]
+          const p01: i32 = yPlane[@cast<usize>(srcOff + stY)]
+          const p11: i32 = yPlane[@cast<usize>(srcOff + stY + 1)]
+          pred = (l0 + l1 + 2 * p00 + 2 * p01 + p10 + p11 + 4) >> 3
+        }
+        dsy[@cast<usize>(i * w + j)] = pred
+        srcOff += 2
+        lOff = srcOff - 1
+      }
+    }
+  }
+
+  // Select reference samples and derive linear model params (a, b, k).
+  var cnt: [2]i32 = {}
+  var pos: [2][MAX_PICK_POS]i32 = {}
+  var a: [2]i32 = {}
+  var b: [2]i32 = { @cast<i32>(1 << (bitDepth - 1)), @cast<i32>(1 << (bitDepth - 1)) }
+  var k: [2]i32 = {}
+  if (cclmGetSelectPos(fc, x, y, w, h, availT, availL, &mut cnt, &mut pos)) {
+    var sel: [3][MAX_PICK_POS * 2]i32 = {}
+    if (hs == 0 && vs == 0) {
+      const sOff: isize = @cast<isize>(y0) * stY + @cast<isize>(x0)
+      for (var i = 0; i < cnt[0]; i++) sel[0][@cast<usize>(i)] = @cast<i32>(yPlane[@cast<usize>(sOff - @cast<isize>(availT) * stY + @cast<isize>(pos[0][@cast<usize>(i)]))])
+      for (var i = 0; i < cnt[1]; i++) sel[0][@cast<usize>(cnt[0] + i)] = @cast<i32>(yPlane[@cast<usize>(sOff - @cast<isize>(availL) + @cast<isize>(pos[1][@cast<usize>(i)]) * stY)])
+    } else {
+      const bCtuBoundary = (y0 & (sps.ctbSizeY - 1)) == 0
+      if (vs != 0 && !bCtuBoundary) {
+        const srcBase: isize = @cast<isize>(y0 - 2) * stY + @cast<isize>(x0)
+        for (var i = 0; i < cnt[0]; i++) {
+          const px = pos[0][@cast<usize>(i)] << hs
+          const s = srcBase + @cast<isize>(px)
+          const hasLeft = px != 0 || availL != 0
+          const l: i32 = hasLeft ? yPlane[@cast<usize>(s - 1)] : yPlane[@cast<usize>(s)]
+          if (vertColloc) {
+            sel[0][@cast<usize>(i)] = (@cast<i32>(yPlane[@cast<usize>(s - stY)]) + l + 4 * @cast<i32>(yPlane[@cast<usize>(s)]) +
+              @cast<i32>(yPlane[@cast<usize>(s + 1)]) + @cast<i32>(yPlane[@cast<usize>(s + stY)]) + 4) >> 3
+          } else {
+            const l1: i32 = hasLeft ? yPlane[@cast<usize>(s + stY - 1)] : yPlane[@cast<usize>(s + stY)]
+            sel[0][@cast<usize>(i)] = (l + l1 + 2 * (@cast<i32>(yPlane[@cast<usize>(s)]) + @cast<i32>(yPlane[@cast<usize>(s + stY)])) +
+              @cast<i32>(yPlane[@cast<usize>(s + 1)]) + @cast<i32>(yPlane[@cast<usize>(s + stY + 1)]) + 4) >> 3
+          }
+        }
+      } else {
+        const srcBase: isize = @cast<isize>(y0 - 1) * stY + @cast<isize>(x0)
+        for (var i = 0; i < cnt[0]; i++) {
+          const px = pos[0][@cast<usize>(i)] << hs
+          const s = srcBase + @cast<isize>(px)
+          const hasLeft = px != 0 || availL != 0
+          const l: i32 = hasLeft ? yPlane[@cast<usize>(s - 1)] : yPlane[@cast<usize>(s)]
+          sel[0][@cast<usize>(i)] = (l + 2 * @cast<i32>(yPlane[@cast<usize>(s)]) + @cast<i32>(yPlane[@cast<usize>(s + 1)]) + 2) >> 2
+        }
+      }
+      const srcBaseL: isize = @cast<isize>(y0) * stY + @cast<isize>(x0) - @cast<isize>((1 + @cast<i32>(hs)) * availL)
+      const leftBaseL: isize = srcBaseL - @cast<isize>(availL)
+      for (var i = 0; i < cnt[1]; i++) {
+        const py = pos[1][@cast<usize>(i)] << vs
+        const off = @cast<isize>(py) * stY
+        const l = leftBaseL + off
+        const s = srcBaseL + off
+        const p00: i32 = yPlane[@cast<usize>(s)]
+        const p10: i32 = yPlane[@cast<usize>(s + 1)]
+        const l0: i32 = yPlane[@cast<usize>(l)]
+        var pred: i32 = 0
+        if (vs == 0) {
+          pred = (l0 + 2 * p00 + p10 + 2) >> 2
+        } else if (vertColloc) {
+          const t0: i32 = (py != 0 || availT != 0) ? yPlane[@cast<usize>(s - stY)] : p00
+          pred = (l0 + t0 + 4 * p00 + p10 + @cast<i32>(yPlane[@cast<usize>(s + stY)]) + 4) >> 3
+        } else {
+          pred = (l0 + @cast<i32>(yPlane[@cast<usize>(l + stY)]) + 2 * p00 + 2 * @cast<i32>(yPlane[@cast<usize>(s + stY)]) +
+            p10 + @cast<i32>(yPlane[@cast<usize>(s + stY + 1)]) + 4) >> 3
+        }
+        sel[0][@cast<usize>(cnt[0] + i)] = pred
+      }
+    }
+    for (var cIdx: usize = 1; cIdx < 3; cIdx++) {
+      const st = fc.pixels.stride[cIdx]
+      const pl = fc.pixels.plane<P>(cIdx)
+      const tOff = @cast<usize>(y - 1) * st + @cast<usize>(x)
+      for (var i = 0; i < cnt[0]; i++) sel[cIdx][@cast<usize>(i)] = @cast<i32>(pl[tOff + @cast<usize>(pos[0][@cast<usize>(i)])])
+      const lOff = @cast<usize>(y) * st + @cast<usize>(x - 1)
+      for (var i = 0; i < cnt[1]; i++) sel[cIdx][@cast<usize>(cnt[0] + i)] = @cast<i32>(pl[lOff + @cast<usize>(pos[1][@cast<usize>(i)]) * st])
+    }
+    if (cnt[0] + cnt[1] == 2) {
+      for (var cIdx: usize = 0; cIdx < 3; cIdx++) {
+        sel[cIdx][3] = sel[cIdx][0]
+        sel[cIdx][2] = sel[cIdx][1]
+        sel[cIdx][0] = sel[cIdx][1]
+        sel[cIdx][1] = sel[cIdx][3]
+      }
+    }
+    var minG: [2]usize = { 0, 2 }
+    var maxG: [2]usize = { 1, 3 }
+    if (sel[0][minG[0]] > sel[0][minG[1]]) {
+      const t = minG[0]
+      minG[0] = minG[1]
+      minG[1] = t
+    }
+    if (sel[0][maxG[0]] > sel[0][maxG[1]]) {
+      const t = maxG[0]
+      maxG[0] = maxG[1]
+      maxG[1] = t
+    }
+    if (sel[0][minG[0]] > sel[0][maxG[1]]) {
+      const t0 = minG[0]
+      minG[0] = maxG[0]
+      maxG[0] = t0
+      const t1 = minG[1]
+      minG[1] = maxG[1]
+      maxG[1] = t1
+    }
+    if (sel[0][minG[1]] > sel[0][maxG[0]]) {
+      const t = minG[1]
+      minG[1] = maxG[0]
+      maxG[0] = t
+    }
+    var minV: [3]i32 = {}
+    var maxV: [3]i32 = {}
+    for (var cIdx: usize = 0; cIdx < 3; cIdx++) {
+      maxV[cIdx] = (sel[cIdx][maxG[0]] + sel[cIdx][maxG[1]] + 1) >> 1
+      minV[cIdx] = (sel[cIdx][minG[0]] + sel[cIdx][minG[1]] + 1) >> 1
+    }
+    const diff = maxV[0] - minV[0]
+    if (diff == 0) {
+      for (var i: usize = 0; i < 2; i++) {
+        a[i] = 0
+        k[i] = 0
+        b[i] = minV[i + 1]
+      }
+    } else {
+      const divSig: [16]i32 = { 0, 7, 6, 5, 5, 4, 4, 3, 3, 2, 2, 1, 1, 1, 1, 0 }
+      for (var i: usize = 0; i < 2; i++) {
+        const diffc = maxV[i + 1] - minV[i + 1]
+        var xv = log2(@cast<u32>(diff))
+        const normDiff = ((diff << 4) >> @cast<u32>(xv)) & 15
+        if (normDiff != 0) xv += 1
+        const yv = magnitude(diffc) > 0 ? log2(@cast<u32>(magnitude(diffc))) + 1 : 0
+        const v = divSig[@cast<usize>(normDiff)] | 8
+        const add: i32 = (1 << @cast<u32>(yv)) >> 1
+        var ai = (diffc * v + add) >> @cast<u32>(yv)
+        const rawK: i32 = 3 + @cast<i32>(xv) - @cast<i32>(yv)
+        k[i] = rawK > 1 ? rawK : 1
+        const sign: i32 = ai < 0 ? -1 : ai > 0 ? 1 : 0
+        if (rawK < 1) ai = sign * 15
+        a[i] = ai
+        b[i] = minV[i + 1] - ((ai * minV[0]) >> @cast<u32>(k[i]))
+      }
+    }
+  }
+
+  // Linear prediction.
+  for (var i: usize = 0; i < 2; i++) {
+    const cIdx = i + 1
+    const st = fc.pixels.stride[cIdx]
+    const dst = fc.pixels.plane<P>(cIdx)
+    for (var yy = 0; yy < h; yy++) {
+      const dRow = @cast<usize>(y + yy) * st + @cast<usize>(x)
+      for (var xx = 0; xx < w; xx++) {
+        const pred = ((dsy[@cast<usize>(yy * w + xx)] * a[i]) >> @cast<u32>(k[i])) + b[i]
+        dst[dRow + @cast<usize>(xx)] = _clipPix<P>(pred, bitDepth)
+      }
+    }
+  }
+}
+
+pub fn refFilter<P>(left: &[P], top: &[P], filtLeft: &mut [P], filtTop: &mut [P], leftSize: usize, topSize: usize, unfilterLast: usize) {
+  filtLeft[EDGE_BASE - 1] = @cast<P>((@cast<i32>(left[EDGE_BASE]) + 2 * @cast<i32>(left[EDGE_BASE - 1]) + @cast<i32>(top[EDGE_BASE]) + 2) >> 2)
+  filtTop[EDGE_BASE - 1] = filtLeft[EDGE_BASE - 1]
+  for (var i: usize = 0; i + unfilterLast < leftSize; i++) {
+    filtLeft[EDGE_BASE + i] = @cast<P>((@cast<i32>(left[EDGE_BASE + i - 1]) + 2 * @cast<i32>(left[EDGE_BASE + i]) + @cast<i32>(left[EDGE_BASE + i + 1]) + 2) >> 2)
+  }
+  for (var i: usize = 0; i + unfilterLast < topSize; i++) {
+    filtTop[EDGE_BASE + i] = @cast<P>((@cast<i32>(top[EDGE_BASE + i - 1]) + 2 * @cast<i32>(top[EDGE_BASE + i]) + @cast<i32>(top[EDGE_BASE + i + 1]) + 2) >> 2)
+  }
+  if (unfilterLast != 0) {
+    filtTop[EDGE_BASE + topSize - 1] = top[EDGE_BASE + topSize - 1]
+    filtLeft[EDGE_BASE + leftSize - 1] = left[EDGE_BASE + leftSize - 1]
+  }
+}
+
+pub fn predPlanar<P>(dst: &mut [P], dstOff: usize, stride: usize, top: &[P], left: &[P], w: usize, h: usize) {
+  const logw: u32 = @cast<u32>(log2(@cast<u32>(w)))
+  const logh: u32 = @cast<u32>(log2(@cast<u32>(h)))
+  const size: i32 = @cast<i32>(w * h)
+  const shift = logw + logh + 1
+  const wi: i32 = @cast<i32>(w)
+  const hi: i32 = @cast<i32>(h)
+  for (var y: usize = 0; y < h; y++) {
+    const yi: i32 = @cast<i32>(y)
+    const dRow = dstOff + y * stride
+    for (var x: usize = 0; x < w; x++) {
+      const xi: i32 = @cast<i32>(x)
+      const predV = ((hi - 1 - yi) * @cast<i32>(top[EDGE_BASE + x]) + (yi + 1) * @cast<i32>(left[EDGE_BASE + h])) << logw
+      const predH = ((wi - 1 - xi) * @cast<i32>(left[EDGE_BASE + y]) + (xi + 1) * @cast<i32>(top[EDGE_BASE + w])) << logh
+      dst[dRow + x] = @cast<P>((predV + predH + size) >> shift)
+    }
+  }
+}
+
+pub fn mipDownsample<P>(reduced: &mut [i32], outOff: usize, boundarySize: usize, refBuf: &[P], nTbS: usize) {
+  if (boundarySize == nTbS) {
+    for (var i: usize = 0; i < nTbS; i++) reduced[outOff + i] = @cast<i32>(refBuf[EDGE_BASE + i])
+    return
+  }
+  const bDwn = nTbS / boundarySize
+  const lg: u32 = @cast<u32>(log2(@cast<u32>(bDwn)))
+  var off: usize = EDGE_BASE
+  for (var i: usize = 0; i < boundarySize; i++) {
+    var r: i32 = refBuf[off]
+    off++
+    for (var j: usize = 1; j < bDwn; j++) {
+      r += @cast<i32>(refBuf[off])
+      off++
+    }
+    reduced[outOff + i] = (r + (1 << (lg - 1))) >> lg
+  }
+}
+
+pub fn mipUpsample1d<P>(
+  dst: &mut [P], dstOff: usize, dstStep: usize, dstStride: usize, dstHeight: usize, factor: usize,
+  boundary: &[P], bOff: usize, bStep: usize, predSize: usize
+) {
+  for (var i: usize = 0; i < dstHeight; i++) {
+    var before: i32 = boundary[bOff + i * bStep]
+    var afterOff = dstOff + i * dstStride - dstStep
+    var d = dstOff + i * dstStride
+    for (var j: usize = 0; j < predSize; j++) {
+      afterOff += dstStep * factor
+      const after: i32 = dst[afterOff]
+      for (var k: usize = 1; k < factor; k++) {
+        const mid = @cast<i32>(factor - k) * before + @cast<i32>(k) * after
+        dst[d] = @cast<P>((mid + @cast<i32>(factor / 2)) / @cast<i32>(factor))
+        d += dstStep
+      }
+      before = after
+      d += dstStep
+    }
+  }
+}
+
+pub fn predMip<P>(dst: &mut [P], dstOff: usize, stride: usize, top: &[P], left: &[P], w: usize, h: usize, modeId: usize, isTransposed: bool, bitDepth: u32) {
+  const sizeId = getMipSizeId(@cast<i32>(w), @cast<i32>(h))
+  const boundarySizes: [3]usize = { 2, 4, 4 }
+  const predSizes: [3]usize = { 4, 4, 8 }
+  const boundarySize = boundarySizes[sizeId]
+  const predSize = predSizes[sizeId]
+  const inSize = 2 * boundarySize - (sizeId == 2 ? 1usize : 0usize)
+  const upHor = w / predSize
+  const upVer = h / predSize
+  var reduced: [16]i32 = {}
+  const redTOff: usize = isTransposed ? boundarySize : 0
+  const redLOff: usize = isTransposed ? 0 : boundarySize
+  mipDownsample<P>(reduced[..], redTOff, boundarySize, top, w)
+  mipDownsample<P>(reduced[..], redLOff, boundarySize, left, h)
+  const temp0 = reduced[0]
+  var off: usize = 1
+  var ow: i32 = 0
+  if (sizeId != 2) {
+    off = 0
+    ow = @cast<i32>(1 << (bitDepth - 1)) - temp0
+  } else {
+    ow = reduced[1] - temp0
+  }
+  reduced[0] = ow
+  for (var i: usize = 1; i < inSize; i++) {
+    reduced[i] = reduced[i + off] - temp0
+    ow += reduced[i]
+  }
+  ow = 32 - 32 * ow
+  const baseOff = dstOff + (upVer - 1) * stride + (upHor - 1)
+  var mOff: usize = 0
+  for (var y: usize = 0; y < predSize; y++) {
+    for (var x: usize = 0; x < predSize; x++) {
+      var pred: i32 = 0
+      for (var i: usize = 0; i < inSize; i++) {
+        var wgt: i32 = 0
+        if (sizeId == 0) wgt = @cast<i32>(MIP_MATRIX_4X4[modeId][y * predSize + x][i])
+        else if (sizeId == 1) wgt = @cast<i32>(MIP_MATRIX_8X8[modeId][y * predSize + x][i])
+        else wgt = @cast<i32>(MIP_MATRIX_16X16[modeId][y * predSize + x][i])
+        pred += reduced[i] * wgt
+      }
+      pred = ((pred + ow) >> 6) + temp0
+      const p = _clipPix<P>(pred, bitDepth)
+      if (isTransposed) dst[baseOff + (x * upVer)*stride + y * upHor] = p
+      else dst[baseOff + (y * upVer)*stride + x * upHor] = p
+      mOff += inSize
+    }
+  }
+  if (upHor > 1) mipUpsample1d<P>(dst, dstOff + (upVer - 1) * stride, 1, upVer * stride, predSize, upHor, left, EDGE_BASE + upVer - 1, upVer, predSize)
+  if (upVer > 1) mipUpsample1d<P>(dst, dstOff, stride, 1, w, upVer, top, EDGE_BASE, 1, predSize)
+}
+
+pub fn predDc<P>(dst: &mut [P], dstOff: usize, stride: usize, top: &[P], left: &[P], w: usize, h: usize) {
+  var sum: i32 = 0
+  var offset: u32 = w == h ? @cast<u32>(w << 1) : @cast<u32>(w > h ? w : h)
+  const shift: u32 = @cast<u32>(log2(offset))
+  offset >>= 1
+  if (w >= h) {
+    for (var i: usize = 0; i < w; i++) sum += @cast<i32>(top[EDGE_BASE + i])
+  }
+  if (w <= h) {
+    for (var i: usize = 0; i < h; i++) sum += @cast<i32>(left[EDGE_BASE + i])
+  }
+  const dc: P = @cast<P>((sum + @cast<i32>(offset)) >> shift)
+  for (var y: usize = 0; y < h; y++) {
+    const row = dstOff + y * stride
+    for (var x: usize = 0; x < w; x++) dst[row + x] = dc
+  }
+}
+
+pub fn predAngularV<P>(
+  dst: &mut [P], dstOff: usize, stride: usize, top: &[P], left: &[P],
+  w: usize, h: usize, cIdx: usize, mode: i32, refIdx: i32, filterFlag: usize, needPdpcFlag: bool, bitDepth: u32
+) {
+  const topBase: isize = @cast<isize>(EDGE_BASE) - @cast<isize>(1 + refIdx)
+  const angle = intraPredAngleDerive(mode)
+  var pos = (1 + refIdx) * angle
+  var invAngle: i32 = 0
+  var nscale: i32 = 0
+  if (needPdpcFlag) {
+    invAngle = intraInvAngleDerive(angle)
+    nscale = nscaleDerive(@cast<i32>(w), @cast<i32>(h), mode)
+  }
+  for (var y: usize = 0; y < h; y++) {
+    const idx: isize = @cast<isize>((pos >> 5) + refIdx)
+    const fact: usize = @cast<usize>(pos & 31)
+    const row = dstOff + y * stride
+    if (fact == 0 && (cIdx != 0 || filterFlag == 0)) {
+      for (var x: usize = 0; x < w; x++) dst[row + x] = top[@cast<usize>(topBase + @cast<isize>(x) + idx + 1)]
+    } else if (cIdx == 0) {
+      const f = INTRA_LUMA_FILTER[filterFlag][fact][..]
+      for (var x: usize = 0; x < w; x++) {
+        const p = topBase + @cast<isize>(x) + idx
+        const v = (@cast<i32>(top[@cast<usize>(p)]) * @cast<i32>(f[0]) +
+          @cast<i32>(top[@cast<usize>(p + 1)]) * @cast<i32>(f[1]) +
+          @cast<i32>(top[@cast<usize>(p + 2)]) * @cast<i32>(f[2]) +
+          @cast<i32>(top[@cast<usize>(p + 3)]) * @cast<i32>(f[3]) + 32) >> 6
+        dst[row + x] = _clipPix<P>(v, bitDepth)
+      }
+    } else {
+      const fi: i32 = @cast<i32>(fact)
+      for (var x: usize = 0; x < w; x++) {
+        const p = topBase + @cast<isize>(x) + idx
+        dst[row + x] = @cast<P>(((32 - fi) * @cast<i32>(top[@cast<usize>(p + 1)]) + fi * @cast<i32>(top[@cast<usize>(p + 2)]) + 16) >> 5)
+      }
+    }
+    if (needPdpcFlag) {
+      var invSum = 256 + invAngle
+      const lim = 3usize << @cast<u32>(nscale)
+      const cnt = w < lim ? w : lim
+      for (var x: usize = 0; x < cnt; x++) {
+        const l: i32 = left[@cast<usize>(@cast<isize>(EDGE_BASE + y) + @cast<isize>(invSum >> 9))]
+        const val: i32 = dst[row + x]
+        const wl = 32 >> @cast<u32>((@cast<i32>(x) << 1) >> @cast<u32>(nscale))
+        dst[row + x] = _clipPix<P>(val + (((l - val) * wl + 32) >> 6), bitDepth)
+        invSum += invAngle
+      }
+    }
+    pos += angle
+  }
+}
+
+pub fn predAngularH<P>(
+  dst: &mut [P], dstOff: usize, stride: usize, top: &[P], left: &[P],
+  w: usize, h: usize, cIdx: usize, mode: i32, refIdx: i32, filterFlag: usize, needPdpcFlag: bool, bitDepth: u32
+) {
+  const leftBase: isize = @cast<isize>(EDGE_BASE) - @cast<isize>(1 + refIdx)
+  const angle = intraPredAngleDerive(mode)
+  var invAngle: i32 = 0
+  var invSum: i32 = 0
+  var nscale: i32 = 0
+  if (needPdpcFlag) {
+    invAngle = intraInvAngleDerive(angle)
+    invSum = 256 + invAngle
+    nscale = nscaleDerive(@cast<i32>(w), @cast<i32>(h), mode)
+  }
+  for (var y: usize = 0; y < h; y++) {
+    var pos = (1 + refIdx) * angle
+    var wt: i32 = 0
+    if (needPdpcFlag) {
+      const sh = (@cast<i32>(y) * 2) >> @cast<u32>(nscale)
+      wt = 32 >> @cast<u32>(sh < 31 ? sh : 31)
+    }
+    const row = dstOff + y * stride
+    const yLim = needPdpcFlag ? (3 << @cast<u32>(nscale)) : 0
+    for (var x: usize = 0; x < w; x++) {
+      const idx: isize = @cast<isize>((pos >> 5) + refIdx)
+      const fact: usize = @cast<usize>(pos & 31)
+      const p = leftBase + @cast<isize>(y) + idx
+      var pred: i32 = 0
+      if (fact == 0 && (cIdx != 0 || filterFlag == 0)) {
+        pred = @cast<i32>(left[@cast<usize>(p + 1)])
+      } else if (cIdx == 0) {
+        const f = INTRA_LUMA_FILTER[filterFlag][fact][..]
+        pred = @cast<i32>(_clipPix<P>((@cast<i32>(left[@cast<usize>(p)]) * @cast<i32>(f[0]) +
+          @cast<i32>(left[@cast<usize>(p + 1)]) * @cast<i32>(f[1]) +
+          @cast<i32>(left[@cast<usize>(p + 2)]) * @cast<i32>(f[2]) +
+          @cast<i32>(left[@cast<usize>(p + 3)]) * @cast<i32>(f[3]) + 32) >> 6, bitDepth))
+      } else {
+        const fi: i32 = @cast<i32>(fact)
+        pred = ((32 - fi) * @cast<i32>(left[@cast<usize>(p + 1)]) + fi * @cast<i32>(left[@cast<usize>(p + 2)]) + 16) >> 5
+      }
+      if (needPdpcFlag && @cast<i32>(y) < yLim) {
+        const t: i32 = top[@cast<usize>(@cast<isize>(EDGE_BASE + x) + @cast<isize>(invSum >> 9))]
+        pred = @cast<i32>(_clipPix<P>(pred + (((t - pred) * wt + 32) >> 6), bitDepth))
+      }
+      dst[row + x] = @cast<P>(pred)
+      pos += angle
+    }
+    if (needPdpcFlag) invSum += invAngle
+  }
+}
+
+/// `intra_pred`.
+pub fn _intraPred<P>(fc: &FrameCtx, x0: i32, y0: i32, width: i32, height: i32, cIdx: usize, bitDepth: u32) {
+  const sps = fc.ps.spsRef()
+  const pps = fc.ps.ppsRef()
+  const cu = &fc.tab.cus.asSlice()[fc.curCu]
+  const xCb = x0 >> sps.minCbLog2SizeY
+  const yCb = y0 >> sps.minCbLog2SizeY
+  const hs = sps.hshift[cIdx]
+  const vs = sps.vshift[cIdx]
+  const x = x0 >> hs
+  const y = y0 >> vs
+  const w = width >> hs
+  const h = height >> vs
+  const stride = fc.pixels.stride[cIdx]
+  const plane = fc.pixels.plane<P>(cIdx)
+  const srcOff = @cast<usize>(y) * stride + @cast<usize>(x)
+  const predMode = cIdx != 0 ? cu.intraPredModeC : cu.intraPredModeY
+  const mode = wideAngleModeMapping(cu, w, h, cIdx, predMode)
+  const mipInfo = fc.tab.imf.asSlice()[@cast<usize>(yCb * pps.minCbWidth + xCb)]
+  const isIntraMip = mipInfo != 0 && (cIdx == 0 || cu.mipChromaDirectFlag != 0)
+  const refIdx: i32 = cIdx != 0 ? 0 : @cast<i32>(cu.intraLumaRefIdx)
+  const needPdpcFlag = needPdpc(w, h, cu.bdpcmFlag[cIdx], mode, refIdx)
+
+  var leftArr: [EDGE_LEN]P = {}
+  var topArr: [EDGE_LEN]P = {}
+  var filtLeftArr: [EDGE_LEN]P = {}
+  var filtTopArr: [EDGE_LEN]P = {}
+
+  const refFilterFlag = !isIntraMip && refFilterFlagDerive(mode)
+  const filterFlag = refIdx == 0 && w * h > 32 && cIdx == 0 && cu.ispSplitType == ISP_NO_SPLIT && refFilterFlag
+  const ffAdd = filterFlag ? 1 : 0
+  const refLine: i32 = refIdx == 3 ? -4 : (-1 - refIdx)
+  var leftSize: i32 = h
+  var topSize: i32 = w
+  var unfLeftSize: i32 = h
+  var unfTopSize: i32 = w
+  var refw: i32 = 0
+  var refh: i32 = 0
+  var angle: i32 = 0
+  var invAngle: i32 = 0
+  if (isIntraMip || mode == INTRA_PLANAR) {
+    leftSize = h + 1
+    topSize = w + 1
+    unfLeftSize = leftSize + ffAdd
+    unfTopSize = topSize + ffAdd
+  } else if (mode == INTRA_DC) {
+    unfLeftSize = h
+    unfTopSize = w
+  } else if (mode == INTRA_VERT) {
+    unfLeftSize = needPdpcFlag ? h : 1
+    leftSize = unfLeftSize
+    unfTopSize = w
+  } else if (mode == INTRA_HORZ) {
+    unfLeftSize = h
+    unfTopSize = needPdpcFlag ? w : 1
+    topSize = unfTopSize
+  } else {
+    if (cu.ispSplitType == ISP_NO_SPLIT || cIdx != 0) {
+      refw = w * 2
+      refh = h * 2
+    } else {
+      refw = cu.cbWidth + w
+      refh = cu.cbHeight + h
+    }
+    angle = intraPredAngleDerive(mode)
+    invAngle = intraInvAngleDerive(angle)
+    unfTopSize = refw
+    topSize = refw
+    unfLeftSize = refh
+    leftSize = refh
+  }
+
+  const st: isize = @cast<isize>(stride)
+  const leftAvail = getLeftAvailable(fc, x, y, unfLeftSize, cIdx)
+  for (var i = 0; i < leftAvail; i++) {
+    leftArr[EDGE_BASE + @cast<usize>(i)] = plane[@cast<usize>(@cast<isize>(srcOff) + @cast<isize>(i) * st + @cast<isize>(refLine))]
+  }
+  const topAvail = getTopAvailable(fc, x, y, unfTopSize, cIdx)
+  for (var i = 0; i < topAvail; i++) {
+    topArr[EDGE_BASE + @cast<usize>(i)] = plane[@cast<usize>(@cast<isize>(srcOff) + @cast<isize>(refLine) * st + @cast<isize>(i))]
+  }
+  var ri: i32 = -1
+  while (ri >= refLine) {
+    const idx = @cast<usize>(@cast<isize>(EDGE_BASE) + @cast<isize>(ri))
+    if (fc.na.candUpLeft != 0) {
+      leftArr[idx] = plane[@cast<usize>(@cast<isize>(srcOff) + @cast<isize>(ri) * st + @cast<isize>(refLine))]
+      topArr[idx] = plane[@cast<usize>(@cast<isize>(srcOff) + @cast<isize>(refLine) * st + @cast<isize>(ri))]
+    } else if (leftAvail != 0) {
+      leftArr[idx] = leftArr[EDGE_BASE]
+      topArr[idx] = leftArr[EDGE_BASE]
+    } else if (topAvail != 0) {
+      leftArr[idx] = topArr[EDGE_BASE]
+      topArr[idx] = topArr[EDGE_BASE]
+    } else {
+      const mid: P = @cast<P>(1 << (bitDepth - 1))
+      leftArr[idx] = mid
+      topArr[idx] = mid
+    }
+    ri--
+  }
+  const topExt = topArr[@cast<usize>(@cast<isize>(EDGE_BASE) + @cast<isize>(topAvail - 1))]
+  for (var i = topAvail; i < unfTopSize; i++) topArr[EDGE_BASE + @cast<usize>(i)] = topExt
+  const leftExt = leftArr[@cast<usize>(@cast<isize>(EDGE_BASE) + @cast<isize>(leftAvail - 1))]
+  for (var i = leftAvail; i < unfLeftSize; i++) leftArr[EDGE_BASE + @cast<usize>(i)] = leftExt
+
+  var useFiltered = false
+  if (filterFlag) {
+    const unfilterLast: usize = leftSize == unfLeftSize ? 1 : 0
+    refFilter<P>(leftArr[..], topArr[..], filtLeftArr[..], filtTopArr[..], @cast<usize>(unfLeftSize), @cast<usize>(unfTopSize), unfilterLast)
+    useFiltered = true
+  }
+  var edgeFilterFlag: usize = 0
+  if (!isIntraMip && mode != INTRA_PLANAR && mode != INTRA_DC) {
+    if (!refFilterFlag && refIdx == 0 && cu.ispSplitType == ISP_NO_SPLIT) {
+      const distV = magnitude(mode - 50)
+      const distH = magnitude(mode - 18)
+      const minDist = distV < distH ? distV : distH
+      const thres: [5]i32 = { 24, 14, 2, 0, 0 }
+      const ntbs = (log2(@cast<u32>(w)) + log2(@cast<u32>(h))) >> 1
+      edgeFilterFlag = minDist > thres[@cast<usize>(ntbs - 2)] ? 1 : 0
+    }
+    if (mode != INTRA_VERT && mode != INTRA_HORZ) {
+      if (mode >= INTRA_DIAG) {
+        if (angle < 0) {
+          for (var xx = -h; xx < 0; xx++) {
+            const raw = (xx * invAngle + 256) >> 9
+            const idx = (-1 - refIdx) + (raw < h ? raw : h)
+            const dstIdx = @cast<usize>(@cast<isize>(EDGE_BASE) - @cast<isize>(refIdx + 1) + @cast<isize>(xx))
+            const srcIdx = @cast<usize>(@cast<isize>(EDGE_BASE) + @cast<isize>(idx))
+            if (useFiltered) filtTopArr[dstIdx] = filtLeftArr[srcIdx]
+            else topArr[dstIdx] = leftArr[srcIdx]
+          }
+        } else {
+          const wh = w / h
+          const end = refw + (wh > 1 ? wh : 1) * refIdx + 1
+          const v = useFiltered ? filtTopArr[EDGE_BASE + @cast<usize>(refw - 1)] : topArr[EDGE_BASE + @cast<usize>(refw - 1)]
+          for (var i = refw; i <= end; i++) {
+            if (useFiltered) filtTopArr[EDGE_BASE + @cast<usize>(i)] = v
+            else topArr[EDGE_BASE + @cast<usize>(i)] = v
+          }
+        }
+      } else {
+        if (angle < 0) {
+          for (var xx = -w; xx < 0; xx++) {
+            const raw = (xx * invAngle + 256) >> 9
+            const idx = (-1 - refIdx) + (raw < w ? raw : w)
+            const dstIdx = @cast<usize>(@cast<isize>(EDGE_BASE) - @cast<isize>(refIdx + 1) + @cast<isize>(xx))
+            const srcIdx = @cast<usize>(@cast<isize>(EDGE_BASE) + @cast<isize>(idx))
+            if (useFiltered) filtLeftArr[dstIdx] = filtTopArr[srcIdx]
+            else leftArr[dstIdx] = topArr[srcIdx]
+          }
+        } else {
+          const hw = h / w
+          const end = refh + (hw > 1 ? hw : 1) * refIdx + 1
+          const v = useFiltered ? filtLeftArr[EDGE_BASE + @cast<usize>(refh - 1)] : leftArr[EDGE_BASE + @cast<usize>(refh - 1)]
+          for (var i = refh; i <= end; i++) {
+            if (useFiltered) filtLeftArr[EDGE_BASE + @cast<usize>(i)] = v
+            else leftArr[EDGE_BASE + @cast<usize>(i)] = v
+          }
+        }
+      }
+    }
+  }
+
+  const top = useFiltered ? filtTopArr[..] : topArr[..]
+  const left = useFiltered ? filtLeftArr[..] : leftArr[..]
+  const wu = @cast<usize>(w)
+  const hu = @cast<usize>(h)
+  if (isIntraMip) {
+    const mi = unpackMipInfo(mipInfo)
+    predMip<P>(plane, srcOff, stride, top, left, wu, hu, @cast<usize>(mi.modeId), mi.transposed != 0, bitDepth)
+  } else if (mode == INTRA_PLANAR) {
+    predPlanar<P>(plane, srcOff, stride, top, left, wu, hu)
+  } else if (mode == INTRA_DC) {
+    predDc<P>(plane, srcOff, stride, top, left, wu, hu)
+  } else if (mode == INTRA_VERT) {
+    for (var yy: usize = 0; yy < hu; yy++) {
+      const row = srcOff + yy * stride
+      for (var xx: usize = 0; xx < wu; xx++) plane[row + xx] = top[EDGE_BASE + xx]
+    }
+  } else if (mode == INTRA_HORZ) {
+    for (var yy: usize = 0; yy < hu; yy++) {
+      const row = srcOff + yy * stride
+      const lv = left[EDGE_BASE + yy]
+      for (var xx: usize = 0; xx < wu; xx++) plane[row + xx] = lv
+    }
+  } else if (mode >= INTRA_DIAG) {
+    predAngularV<P>(plane, srcOff, stride, top, left, wu, hu, cIdx, mode, refIdx, edgeFilterFlag, needPdpcFlag, bitDepth)
+  } else {
+    predAngularH<P>(plane, srcOff, stride, top, left, wu, hu, cIdx, mode, refIdx, edgeFilterFlag, needPdpcFlag, bitDepth)
+  }
+
+  if (needPdpcFlag && !isIntraMip && (mode == INTRA_PLANAR || mode == INTRA_DC || mode == INTRA_VERT || mode == INTRA_HORZ)) {
+    const scale: u32 = @cast<u32>((log2(@cast<u32>(w)) + log2(@cast<u32>(h)) - 2) >> 2)
+    for (var yy: usize = 0; yy < hu; yy++) {
+      const row = srcOff + yy * stride
+      for (var xx: usize = 0; xx < wu; xx++) {
+        const val: i32 = plane[row + xx]
+        var l: i32 = 0
+        var t: i32 = 0
+        var wl: i32 = 0
+        var wt: i32 = 0
+        const sx = (@cast<i32>(xx) << 1) >> scale
+        const sy = (@cast<i32>(yy) << 1) >> scale
+        if (mode == INTRA_PLANAR || mode == INTRA_DC) {
+          l = @cast<i32>(left[EDGE_BASE + yy])
+          t = @cast<i32>(top[EDGE_BASE + xx])
+          wl = 32 >> @cast<u32>(sx < 31 ? sx : 31)
+          wt = 32 >> @cast<u32>(sy < 31 ? sy : 31)
+        } else {
+          l = @cast<i32>(left[EDGE_BASE + yy]) - @cast<i32>(left[EDGE_BASE - 1]) + val
+          t = @cast<i32>(top[EDGE_BASE + xx]) - @cast<i32>(top[EDGE_BASE - 1]) + val
+          wl = mode == INTRA_VERT ? (32 >> @cast<u32>(sx < 31 ? sx : 31)) : 0
+          wt = mode == INTRA_HORZ ? (32 >> @cast<u32>(sy < 31 ? sy : 31)) : 0
+        }
+        plane[row + xx] = _clipPix<P>(val + ((wl * (l - val) + wt * (t - val) + 32) >> 6), bitDepth)
+      }
+    }
+  }
+}
