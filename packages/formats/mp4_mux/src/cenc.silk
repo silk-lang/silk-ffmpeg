@@ -19,14 +19,19 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
-// Port of libavformat/movenccenc.c (FFmpeg 9.1), without AV1, whose tiles have to be found first.
+// Port of libavformat/movenccenc.c (FFmpeg 9.1).
 //! The encryption of samples with AES in counter mode, and the boxes that a player needs to undo it.
-import av_core { copyBytes, Error, Writer }
+import av_core { Buffer, copyBytes, Error, Writer }
+import av_cbs_av1_vpx { Av1Bitstream, Av1FrameHeader, av1Kinds, Av1TileGroup }
 import av_hash { AesCtr }
+import av_headers {
+  AV1_OBU_FRAME, AV1_OBU_FRAME_HEADER, AV1_OBU_METADATA, AV1_OBU_SEQUENCE_HEADER, AV1_OBU_TEMPORAL_DELIMITER, AV1_OBU_TILE_GROUP
+}
 import av_mux_headers { startCode }
 import boxes { endBox, pushed, startBox, startFullBox }
 import std.collections.vec { Vec }
-import std.mem.allocator { AllocRef }
+import std.mem.allocator { AllocRef, SyncAllocRef }
+import std.mem.ops { replace }
 
 const IV_SIZE: usize = 8
 
@@ -40,6 +45,15 @@ pub owned struct Cenc {
   _samples: u32,
   _parts: u32,
   _partsAt: usize,
+  /// `cbc`: only AV1 has it.
+  _units: Option<Av1Bitstream>,
+  /// `clear_bytes`: what was written plainly since the last part.
+  _clear: u32,
+}
+
+/// `decompose_unit_types`.
+const KINDS: [5]u32 = {
+  AV1_OBU_TEMPORAL_DELIMITER, AV1_OBU_SEQUENCE_HEADER, AV1_OBU_FRAME_HEADER, AV1_OBU_TILE_GROUP, AV1_OBU_FRAME
 }
 
 impl Cenc {
@@ -47,7 +61,15 @@ impl Cenc {
   pub fn new(a: AllocRef, key: &[16]u8, iv: &[8]u8, hasParts: bool) -> Self {
     var cipher = AesCtr.new(key)
     cipher.setIv(iv)
-    return { cipher, hasParts, Vec<u8>.new(a), Vec<u8>.new(a), 0, 0, 0 }
+    return { cipher, hasParts, Vec<u8>.new(a), Vec<u8>.new(a), 0, 0, 0, .None, 0 }
+  }
+  /// The same for AV1.
+  pub fn ofAv1(a: SyncAllocRef, key: &[16]u8, iv: &[8]u8) -> Result<Self, Error> {
+    var c = Self.new(a.asAllocRef(), key, iv, true)
+    var units = try Av1Bitstream.new(a)
+    units.decomposes = av1Kinds(KINDS[..])
+    c._units = .Some(units)
+    return .Ok(c)
   }
   /// `ff_mov_cenc_flush`.
   pub fn flush(self: &mut Self) {
@@ -145,6 +167,110 @@ impl Cenc {
     return self.end()
   }
 
+  /// `ff_mov_cenc_av1_write_obus`: only the tiles are encrypted. Returns how much was written, or 0 for the whole packet.
+  pub fn putAv1(self: &mut Self, a: SyncAllocRef, out: &mut Writer, data: &Buffer) -> Result<usize, Error> {
+    try self.start()
+    var units = match replace(&mut self._units, .None) { .Some(u) => u, .None => { return .Err(.InvalidArgument) }, }
+    const r = self.putUnits(a, &mut units, out, data)
+    units.clear()
+    self._units = .Some(units)
+    return r
+  }
+  fn putUnits(self: &mut Self, a: SyncAllocRef, k: &mut Av1Bitstream, out: &mut Writer, data: &Buffer) -> Result<usize, Error> {
+    k.clear()
+    try k.split(a, data, false)
+    const n = k.fragment.units.len()
+    for (var i: usize = 0; i < n; i++) try k.readUnit(a, i)
+    if let .None = &k.sequence { return .Err(.InvalidData) }
+    var size: usize = 0
+    var header: Option<usize> = .None
+    for (var i: usize = 0; i < n; i++) {
+      const kind = k.fragment.units.at(i).kind
+      const part = match &k.fragment.units.at(i).data { .Some(p) => p.share(), .None => { continue }, }
+      const b = part.bytes()
+      if (kind == AV1_OBU_FRAME_HEADER) {
+        const isRepeat = match k.frame(i) { .Some(h) => h.showExistingFrame != 0, .None => false, }
+        if (!isRepeat) {
+          header = .Some(i)
+          continue
+        }
+      }
+      if (kind == AV1_OBU_FRAME_HEADER || kind == AV1_OBU_SEQUENCE_HEADER || kind == AV1_OBU_METADATA) {
+        out.write(b)
+        self._clear += @cast<u32>(b.len)
+        size += b.len
+      } else if (kind == AV1_OBU_FRAME) {
+        const o = match k.obu(i) { .Some(o) => o, .None => { return .Err(.InvalidData) }, }
+        match &o.content {
+          .Frame(f) => { try self.putTiles(out, tilesOf(&f.header), &f.tileGroup, b, true) }, _ => {},
+        }
+        size += b.len
+        header = .None
+      } else if (kind == AV1_OBU_TILE_GROUP) {
+        const at = match header { .Some(h) => h, .None => { return .Err(.InvalidData) }, }
+        const tiles = match k.frame(at) { .Some(h) => tilesOf(h), .None => { return .Err(.InvalidData) }, }
+        const before = match &k.fragment.units.at(at).data { .Some(p) => p.share(), .None => { return .Err(.InvalidData) }, }
+        const o = match k.obu(i) { .Some(o) => o, .None => { return .Err(.InvalidData) }, }
+        match &o.content {
+          .TileGroup(g) => { try self.putTiles(out, tiles, g, before.bytes(), false) }, _ => {},
+        }
+        size += b.len
+        header = .None
+      }
+    }
+    if (self._clear != 0) try self.addPart(self._clear, 0)
+    self._clear = 0
+    try self.end()
+    return .Ok(size)
+  }
+
+  /// `write_tiles`. `head` is the unit with the header of the frame, in which the tiles can be, too.
+  fn putTiles(self: &mut Self, out: &mut Writer, sizeBytes: usize, g: &Av1TileGroup, head: &[u8], isInside: bool) -> Result<void, Error> {
+    const all = match &g.data { .Some(p) => p.bytes(), .None => { return .Err(.InvalidData) }, }
+    const tiles = match &g.tileData { .Some(p) => p.bytes(), .None => { return .Err(.InvalidData) }, }
+    const first = isInside ? head.len - all.len : head.len
+    // Every size is looked at before anything is written.
+    for (var isWriting = false; true; isWriting = true) {
+      if (isWriting) {
+        out.write(head[..first])
+        out.write(all[..all.len - tiles.len])
+        self._clear += @cast<u32>(first + all.len - tiles.len)
+      }
+      var rest = tiles
+      for (var i: u32 = g.tgStart; i <= g.tgEnd; i++) {
+        var size = rest.len
+        var lead: usize = 0
+        if (i != g.tgEnd) {
+          lead = sizeBytes
+          if (rest.len < lead) return .Err(.InvalidData)
+          var n: u32 = 0
+          for (var j: usize = 0; j < lead; j++) n |= @cast<u32>(rest[j]) << @cast<u32>(8 * j)
+          if (rest.len - lead <= n) return .Err(.InvalidData)
+          size = @cast<usize>(n) + 1
+        }
+        const plain = lead + (size & 15)
+        const end = lead + size
+        if (isWriting) {
+          out.write(rest[..plain])
+          self._clear += @cast<u32>(plain)
+          // Only whole blocks of 16 bytes are encrypted.
+          if (end > plain) {
+            self.put(out, rest[plain..end])
+            var clear = self._clear
+            if (clear > 0xFFFF) {
+              try self.addPart(0xFFFF, 0)
+              clear -= 0xFFFF
+            }
+            try self.addPart(clear, end - plain)
+            self._clear = 0
+          }
+        }
+        rest = rest[end..]
+      }
+      if (isWriting) return .Ok()
+    }
+  }
+
   /// `ff_mov_cenc_write_stbl_atoms`: `senc`, `saio` and `saiz`. Places in the file count from `base`.
   pub fn putInfo(self: &Self, out: &mut Writer, base: u64) {
     const senc = startFullBox(out, "senc", self._hasParts ? 2 : 0)
@@ -187,3 +313,6 @@ pub fn putSinf(out: &mut Writer, tag: u32, keyId: &[u8]) {
   endBox(out, schi)
   endBox(out, sinf)
 }
+
+/// The bytes of the size of a tile.
+fn tilesOf(h: &Av1FrameHeader) -> usize { return @cast<usize>(h.tileSizeBytesMinus1) + 1 }
