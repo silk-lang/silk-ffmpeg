@@ -1,0 +1,2281 @@
+/*
+ * Generic DCT based hybrid video encoder
+ * Copyright (c) 2000,2001 Fabrice Bellard
+ * Copyright (c) 2002-2004 Michael Niedermayer <michaelni@gmx.at>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/mpegvideo_enc.c (FFmpeg 9.1).
+//! Shared MPEG-video encoder driver: B-frame reordering, slice threads, rate control, motion estimation, DCT/quantize/trellis, and reconstruction.
+import av_bits { BigEndian, BitWriter, BitWriterState }
+import av_core {
+  Buffer, CodecParams, copyBytes, Dictionary, Env, Error, FIRST_PASS, forEachOf, FrameSide, gcd, noMemory, Packet, PACKET_KEY, PacketSink, PictureType,
+  SECOND_PASS, SideData, VideoFrame
+}
+import av_dsp {
+  compareDsp, CompareFn, hpelDsp, HpelFn, INVERSE_AAN_SCALES, pixBlockDsp8, videoDsp8, ZIGZAG
+}
+import data_tables { NON_LINEAR_QUANT, VERTICAL_SCAN }
+import enc_context {
+  CAND_BACKWARD, CAND_BACKWARD_I, CAND_BIDIR, CAND_BIDIR_I, CAND_FORWARD, CAND_FORWARD_I, CAND_INTER, CAND_INTER_I, CAND_INTRA,
+  CAND_SKIPPED, clipI32, cmpFn, CMP_NSSE, CMP_VSSE, convertMatrix, DIR_BACKWARD, DIR_FORWARD, EncConfig, EncHooks, EncPic,
+  MAX_B_FRAMES, MAX_MB_BYTES, MB_DECISION_BITS, MB_DECISION_RD, MB_DECISION_SIMPLE, MPV_FLAG_CBP_RD, MPV_FLAG_QP_RD, MPV_FLAG_SKIP_RD,
+  MPV_FLAG_STRICT_GOP, MV_FIELD, MV_WHOLE, PicMeta, PicView, pickFdct, pickIdct, QMAT_SHIFT, QUANT_BIAS_SHIFT, SharedTables, SliceCtx,
+  uniAcIndex
+}
+import enc_dsp {
+  blockPermute, denoiseDct, drawEdges, EDGE_BOTTOM, EDGE_WIDTH, initScanTable, pixNorm1, pixSum,
+  unquantizeH263Inter, unquantizeH263Intra, unquantizeMpeg1Inter, unquantizeMpeg1Intra, unquantizeMpeg2Inter, unquantizeMpeg2Intra
+}
+import motion_est { estimateBFrameMotion, estimatePFrameMotion, fixLongMvs, getBestFcode, preEstimatePFrameMotion }
+import rate_control { LAMBDA_SCALE, LAMBDA_SHIFT, QP2LAMBDA, RateControl, RcConfig, RcFrameInfo }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { replace }
+
+const I32_MAX: i32 = 0x7FFFFFFF
+
+fn mvSlice<'a>(p: *[2]i16, n: usize) -> &'a mut [[2]i16] { return unsafe { { .ptr = p, .len = n } } }
+fn u16Slice<'a>(p: *u16, n: usize) -> &'a mut [u16] { return unsafe { { .ptr = p, .len = n } } }
+fn u8Slice<'a>(p: *u8, n: usize) -> &'a mut [u8] { return unsafe { { .ptr = p, .len = n } } }
+fn i8Slice<'a>(p: *i8, n: usize) -> &'a mut [i8] { return unsafe { { .ptr = p, .len = n } } }
+fn scSlice<'a>(p: *SliceCtx, n: usize) -> &'a mut [SliceCtx] { return unsafe { { .ptr = p, .len = n } } }
+fn pushSlice<T>(v: &mut Vec<T>, src: &[T]) -> Result<void, Error> {
+  for (var i: usize = 0; i < src.len; i++) _ = try (v.push(src[i]) |> Result.mapErr(noMemory))
+  return .Ok()
+}
+
+fn pictIdx(t: PictureType) -> usize {
+  return match t { .I => 1usize, .P => 2usize, .B => 3usize, _ => 0usize, }
+}
+
+fn bitOf(t: PictureType) -> u32 { return 1u32 << @cast<u32>(pictIdx(t)) }
+
+/// `clip_coeffs`.
+fn clipCoeffs(cfg: &EncConfig, block: &mut [64]i16, scan: &[64]u8, last: i32) {
+  if (last < 0) return
+  const lo = cfg.minQcoeff
+  const hi = cfg.maxQcoeff
+  const n = @cast<usize>(last)
+  for (var i: usize = 0; i <= n; i++) {
+    const j = @cast<usize>(scan[i])
+    const v: i32 = block[j]
+    if (v < lo) block[j] = @cast<i16>(lo)
+    else if (v > hi) block[j] = @cast<i16>(hi)
+  }
+}
+
+/// `dct_single_coeff_elimination` (mpegvideo_enc.c:2147).
+fn singleCoeffElim(block: &mut [64]i16, permScan: &[64]u8, last: &mut i32, thresholdIn: i32) {
+  const tab: [64]i8 = {
+    3, 2, 2, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+  }
+  const lastIndex = *last
+  var threshold = thresholdIn
+  var skipDc: i32 = 1
+  if (threshold < 0) {
+    skipDc = 0
+    threshold = -threshold
+  }
+  if (lastIndex <= skipDc - 1) return
+  var score: i32 = 0
+  var run: usize = 0
+  for (var i: i32 = 0; i <= lastIndex; i++) {
+    const j = @cast<usize>(permScan[@cast<usize>(i)])
+    const v: i32 = block[j]
+    const level = v < 0 ? -v : v
+    if (level == 1) {
+      if (skipDc != 0 && i == 0) continue
+      score += @cast<i32>(tab[run])
+      run = 0
+    } else if (level > 1) {
+      return
+    } else {
+      run++
+    }
+  }
+  if (score >= threshold) return
+  for (var i = skipDc; i <= lastIndex; i++) {
+    const j = @cast<usize>(permScan[@cast<usize>(i)])
+    block[j] = 0
+  }
+  if (block[0] != 0) *last = 0
+  else *last = -1
+}
+
+/// `dct_quantize_c`.
+fn dctQuantizeC(s: &mut SliceCtx, bi: usize, n: usize, qscale: i32, overflow: &mut bool) -> i32 {
+  const block = &mut s.blocks[bi][n]
+  const t = unsafe { &*s.tables }
+  const fdct = t.fdct
+  fdct(block)
+  if (s.cfg.noiseReduction != 0) {
+    const intra: usize = s.mbIntra ? 1 : 0
+    s.dctCount[intra]++
+    denoiseDct(block, &mut s.dctErrorSum[intra], &s.dctOffset[intra])
+  }
+  var startI: usize = 0
+  var last: i32 = -1
+  var bias: i32 = 0
+  var scan: &[64]u8 = &t.interScan.scan
+  var qmat: &[64]i32 = unsafe { &(*t.qInter)[@cast<usize>(qscale)] }
+  if (s.mbIntra) {
+    scan = &t.intraScan.scan
+    const q = (n < 4 ? s.yDcScale : s.cDcScale) << 3
+    block[0] = @cast<i16>((@cast<i32>(block[0]) + (q >> 1)) / q)
+    startI = 1
+    last = 0
+    qmat = unsafe { &(*t.qIntra)[@cast<usize>(qscale)] }
+    bias = s.intraQuantBias * (1i32 << (QMAT_SHIFT - QUANT_BIAS_SHIFT))
+  } else {
+    bias = s.interQuantBias * (1i32 << (QMAT_SHIFT - QUANT_BIAS_SHIFT))
+  }
+  const threshold1 = @cast<u32>((1i32 << QMAT_SHIFT) - bias - 1)
+  const threshold2 = @cast<u64>(threshold1) << 1
+  var i: usize = 64
+  while (i > startI) {
+    i--
+    const j = @cast<usize>(scan[i])
+    const level = @cast<i64>(block[j]) * @cast<i64>(qmat[j])
+    if (@cast<u64>(level + @cast<i64>(threshold1)) > threshold2) {
+      last = @cast<i32>(i)
+      break
+    }
+    block[j] = 0
+  }
+  var maxAbs: i32 = 0
+  if (last >= @cast<i32>(startI)) {
+    const end = @cast<usize>(last)
+    for (var k = startI; k <= end; k++) {
+      const j = @cast<usize>(scan[k])
+      const level = @cast<i64>(block[j]) * @cast<i64>(qmat[j])
+      if (@cast<u64>(level + @cast<i64>(threshold1)) > threshold2) {
+        if (level > 0) {
+          const v = @cast<i32>((@cast<i64>(bias) + level) >> QMAT_SHIFT)
+          block[j] = @cast<i16>(v)
+          maxAbs |= v
+        } else {
+          const v = @cast<i32>((@cast<i64>(bias) - level) >> QMAT_SHIFT)
+          block[j] = @cast<i16>(-v)
+          maxAbs |= v
+        }
+      } else {
+        block[j] = 0
+      }
+    }
+  }
+  *overflow = s.cfg.maxQcoeff < maxAbs
+  if (t.idsp.permutationKind != .None) blockPermute(block, &t.idsp.permutation, scan, last)
+  return last
+}
+
+/// `dct_quantize_trellis_c` for MPEG-1/2 (and H.263/MPEG-4 in B2).
+fn dctQuantizeTrellis(s: &mut SliceCtx, bi: usize, n: usize, qscale: i32, overflow: &mut bool) -> i32 {
+  const block = &mut s.blocks[bi][n]
+  const t = unsafe { &*s.tables }
+  const fdct = t.fdct
+  fdct(block)
+  if (s.cfg.noiseReduction != 0) {
+    const intra: usize = s.mbIntra ? 1 : 0
+    s.dctCount[intra]++
+    denoiseDct(block, &mut s.dctErrorSum[intra], &s.dctOffset[intra])
+  }
+  const mpeg2Qscale = s.cfg.qScaleType ? @cast<i32>(NON_LINEAR_QUANT[@cast<usize>(qscale)]) : qscale << 1
+  const qmul = qscale * 16
+  const qadd = ((qscale - 1) | 1) * 8
+  const lam = @cast<i32>(s.lambda2) >> (LAMBDA_SHIFT - 6)
+  const escLen = s.cfg.acEscLength
+  var startI: usize = 0
+  var last: i32 = -1
+  var bias: i32 = 0
+  var scan: &[64]u8 = &t.interScan.scan
+  var permScan: &[64]u8 = &t.interScan.permuted
+  var qmat: &[64]i32 = unsafe { &(*t.qInter)[@cast<usize>(qscale)] }
+  var matrix: &[64]u16 = &t.interMatrix
+  var lengths: &[8192]u8 = unsafe { &*t.hooks.interAcLen }
+  if (s.mbIntra) {
+    scan = &t.intraScan.scan
+    permScan = &t.intraScan.permuted
+    const q = (n < 4 ? s.yDcScale : s.cDcScale) << 3
+    block[0] = @cast<i16>((@cast<i32>(block[0]) + (q >> 1)) / q)
+    startI = 1
+    last = 0
+    qmat = unsafe { &(*t.qIntra)[@cast<usize>(qscale)] }
+    matrix = &t.intraMatrix
+    if (s.cfg.mpegQuant || s.cfg.format == .Mpeg1) bias = 1i32 << (QMAT_SHIFT - 1)
+    lengths = unsafe { &*t.hooks.intraAcLen }
+  }
+  const threshold1 = @cast<u32>((1i32 << QMAT_SHIFT) - bias - 1)
+  const threshold2 = @cast<u64>(threshold1) << 1
+  var i: usize = 64
+  while (i > startI) {
+    i--
+    const j = @cast<usize>(scan[i])
+    const level = @cast<i64>(block[j]) * @cast<i64>(qmat[j])
+    if (@cast<u64>(level + @cast<i64>(threshold1)) > threshold2) {
+      last = @cast<i32>(i)
+      break
+    }
+  }
+  var coeff: [2][64]i32 = {}
+  var coeffCount: [64]i32 = {}
+  var maxAbs: i32 = 0
+  if (last >= @cast<i32>(startI)) {
+    const end = @cast<usize>(last)
+    for (var k = startI; k <= end; k++) {
+      const j = @cast<usize>(scan[k])
+      const level = @cast<i64>(block[j]) * @cast<i64>(qmat[j])
+      if (@cast<u64>(level + @cast<i64>(threshold1)) > threshold2) {
+        if (level > 0) {
+          const v = @cast<i32>((@cast<i64>(bias) + level) >> QMAT_SHIFT)
+          coeff[0][k] = v
+          coeff[1][k] = v - 1
+          coeffCount[k] = v < 2 ? v : 2
+          maxAbs |= v
+        } else {
+          const v = @cast<i32>((@cast<i64>(bias) - level) >> QMAT_SHIFT)
+          coeff[0][k] = -v
+          coeff[1][k] = -v + 1
+          coeffCount[k] = v < 2 ? v : 2
+          maxAbs |= v
+        }
+      } else {
+        coeff[0][k] = level < 0 ? -1 : 1
+        coeffCount[k] = 1
+      }
+    }
+  }
+  *overflow = s.cfg.maxQcoeff < maxAbs
+  if (last < @cast<i32>(startI)) {
+    for (var k = startI; k < 64; k++) block[k] = 0
+    return last
+  }
+  var runTab: [65]i32 = {}
+  var levelTab: [65]i32 = {}
+  var scoreTab: [65]i32 = {}
+  var survivor: [65]i32 = {}
+  scoreTab[startI] = 0
+  survivor[0] = @cast<i32>(startI)
+  var survivorCount: usize = 1
+  const end = @cast<usize>(last)
+  const FAR: i32 = 256 * 256 * 256 * 120
+  for (var k = startI; k <= end; k++) {
+    const sj = @cast<usize>(scan[k])
+    var dctCoeff: i32 = block[sj]
+    if (dctCoeff < 0) dctCoeff = -dctCoeff
+    if (t.isFastFdct) dctCoeff = dctCoeff * @cast<i32>(INVERSE_AAN_SCALES[sj]) >> 12
+    const zeroDist = dctCoeff * dctCoeff
+    var bestScore = FAR
+    const permJ = @cast<usize>(t.idsp.permutation[sj])
+    for (var li: usize = 0; li < @cast<usize>(coeffCount[k]); li++) {
+      const lev = coeff[li][k]
+      const alev = lev < 0 ? -lev : lev
+      var unq: i32 = 0
+      if (s.cfg.format == .Mpeg1) {
+        if (s.mbIntra) {
+          unq = (alev * mpeg2Qscale * @cast<i32>(matrix[permJ])) >> 4
+          unq = (unq - 1) | 1
+        } else {
+          unq = (((alev << 1) + 1) * mpeg2Qscale * @cast<i32>(matrix[permJ])) >> 5
+          unq = (unq - 1) | 1
+        }
+        unq <<= 3
+      } else {
+        unq = alev * qmul + qadd
+      }
+      var dist = (unq - dctCoeff) * (unq - dctCoeff) - zeroDist
+      const lp = lev + 64
+      if ((lp & ~127) == 0) {
+        for (var j = @cast<isize>(survivorCount) - 1; j >= 0; j--) {
+          const run = @cast<i32>(k) - survivor[@cast<usize>(j)]
+          const sc = dist + @cast<i32>(lengths[uniAcIndex(@cast<usize>(run), @cast<usize>(lp))]) * lam + scoreTab[@cast<usize>(@cast<i32>(k) - run)]
+          if (sc < bestScore) {
+            bestScore = sc
+            runTab[k + 1] = run
+            levelTab[k + 1] = lev
+          }
+        }
+      } else {
+        dist += escLen * lam
+        for (var j = @cast<isize>(survivorCount) - 1; j >= 0; j--) {
+          const run = @cast<i32>(k) - survivor[@cast<usize>(j)]
+          const sc = dist + scoreTab[@cast<usize>(@cast<i32>(k) - run)]
+          if (sc < bestScore) {
+            bestScore = sc
+            runTab[k + 1] = run
+            levelTab[k + 1] = lev
+          }
+        }
+      }
+    }
+    scoreTab[k + 1] = bestScore
+    const thresh = last <= 27 ? bestScore : bestScore + lam
+    while (survivorCount > 0 && scoreTab[@cast<usize>(survivor[survivorCount - 1])] > thresh) survivorCount--
+    survivor[survivorCount] = @cast<i32>(k) + 1
+    survivorCount++
+  }
+  var lastScore = FAR
+  var lastI: usize = startI
+  var lastLevel: i32 = 0
+  var lastRun: i32 = 0
+  for (var k = @cast<usize>(survivor[0]); k <= end + 1; k++) {
+    var sc = scoreTab[k]
+    if (k != 0) sc += lam * 2
+    if (sc < lastScore) {
+      lastScore = sc
+      lastI = k
+      lastLevel = levelTab[k]
+      lastRun = runTab[k]
+    }
+  }
+  s.codedScore[n] = lastScore
+  var dcAbs: i32 = block[0]
+  if (dcAbs < 0) dcAbs = -dcAbs
+  last = @cast<i32>(lastI) - 1
+  for (var k = startI; k < 64; k++) block[k] = 0
+  if (last < @cast<i32>(startI)) return last
+  if (last == 0 && startI == 0) {
+    var bestLevel: i32 = 0
+    var bestScore = dcAbs * dcAbs
+    for (var li: usize = 0; li < @cast<usize>(coeffCount[0]); li++) {
+      const lev = coeff[li][0]
+      const alev = lev < 0 ? -lev : lev
+      var unq: i32 = 0
+      if (s.cfg.format == .Mpeg1) {
+        unq = (((alev << 1) + 1) * mpeg2Qscale * @cast<i32>(matrix[0])) >> 5
+        unq = (unq - 1) | 1
+      } else {
+        unq = (alev * qmul + qadd) >> 3
+      }
+      unq = ((unq + 4) >> 3) << 6
+      const dist = (unq - dcAbs) * (unq - dcAbs)
+      const lp = lev + 64
+      const sc = (lp & ~127) == 0 ? dist + @cast<i32>(lengths[uniAcIndex(0, @cast<usize>(lp))]) * lam : dist + escLen * lam
+      if (sc < bestScore) {
+        bestScore = sc
+        bestLevel = lev
+      }
+    }
+    block[0] = @cast<i16>(bestLevel)
+    s.codedScore[n] = bestScore - dcAbs * dcAbs
+    return bestLevel == 0 ? -1 : 0
+  }
+  block[@cast<usize>(permScan[@cast<usize>(last)])] = @cast<i16>(lastLevel)
+  var pos = @cast<i32>(lastI) - lastRun - 1
+  while (pos > @cast<i32>(startI)) {
+    block[@cast<usize>(permScan[@cast<usize>(pos - 1)])] = @cast<i16>(levelTab[@cast<usize>(pos)])
+    pos -= runTab[@cast<usize>(pos)] + 1
+  }
+  return last
+}
+
+fn unquantIntraCfg(cfg: &EncConfig, t: &SharedTables, block: &mut [64]i16, last: i32, dcScale: i32, qscale: i32) {
+  if (cfg.mpegQuant || cfg.codec == .Mpeg2video) {
+    unquantizeMpeg2Intra(block, last, dcScale, &t.intraMatrix, &t.intraScan.permuted, qscale, cfg.qScaleType, cfg.isBitexact)
+  } else if (cfg.format == .Mpeg1) {
+    unquantizeMpeg1Intra(block, last, dcScale, &t.intraMatrix, &t.intraScan.permuted, qscale)
+  } else {
+    unquantizeH263Intra(block, last, dcScale, &t.intraScan, qscale, false, false)
+  }
+}
+
+fn unquantInterCfg(cfg: &EncConfig, t: &SharedTables, block: &mut [64]i16, last: i32, qscale: i32) {
+  if (cfg.mpegQuant || cfg.codec == .Mpeg2video) {
+    unquantizeMpeg2Inter(block, last, &t.interMatrix, &t.intraScan.permuted, qscale, cfg.qScaleType)
+  } else if (cfg.format == .Mpeg1) {
+    unquantizeMpeg1Inter(block, last, &t.interMatrix, &t.intraScan.permuted, qscale)
+  } else {
+    unquantizeH263Inter(block, last, &t.interScan, qscale)
+  }
+}
+
+fn putDct(cfg: &EncConfig, t: &SharedTables, dst: &mut [u8], at: usize, stride: isize, block: &mut [64]i16, last: i32, dcScale: i32, qscale: i32) {
+  unquantIntraCfg(cfg, t, block, last, dcScale, qscale)
+  const f = t.idsp.put
+  f(dst, at, stride, block)
+}
+
+fn addDequantDct(cfg: &EncConfig, t: &SharedTables, dst: &mut [u8], at: usize, stride: isize, block: &mut [64]i16, last: i32, qscale: i32) {
+  if (last < 0) return
+  unquantInterCfg(cfg, t, block, last, qscale)
+  const f = t.idsp.add
+  f(dst, at, stride, block)
+}
+
+/// `mpv_reconstruct_mb`.
+fn reconstructMb(s: &mut SliceCtx, blockIdx: usize) {
+  if ((bitOf(s.pictType) & s.frameReconMask) == 0) return
+  const t = unsafe { &*s.tables }
+  const cfg = &s.cfg
+  const sy = t.curPic.stride[0]
+  const sc = t.curPic.stride[1]
+  const shift: u32 = s.interlacedDct ? 1 : 0
+  const dctLine = sy << shift
+  const dctOff = s.interlacedDct ? sy : sy * 8
+  const dy = s.destAt[0]
+  const du = s.destAt[1]
+  const dv = s.destAt[2]
+  const q = s.qscale
+  const cq = s.chromaQscale
+  const yDc = s.yDcScale
+  const cDc = s.cDcScale
+  const is422 = cfg.chromaY == 0
+  const li = &s.blockLastIndex
+  if (!s.mbIntra) {
+    addDequantDct(cfg, t, t.curPic.planeMut(0), dy, dctLine, &mut s.blocks[blockIdx][0], li[0], q)
+    addDequantDct(cfg, t, t.curPic.planeMut(0), dy + 8, dctLine, &mut s.blocks[blockIdx][1], li[1], q)
+    addDequantDct(cfg, t, t.curPic.planeMut(0), @cast<usize>(@cast<isize>(dy) + dctOff), dctLine, &mut s.blocks[blockIdx][2], li[2], q)
+    addDequantDct(cfg, t, t.curPic.planeMut(0), @cast<usize>(@cast<isize>(dy) + dctOff + 8), dctLine, &mut s.blocks[blockIdx][3], li[3], q)
+    if (!cfg.isGray) {
+      if (!is422) {
+        addDequantDct(cfg, t, t.curPic.planeMut(1), du, sc, &mut s.blocks[blockIdx][4], li[4], cq)
+        addDequantDct(cfg, t, t.curPic.planeMut(2), dv, sc, &mut s.blocks[blockIdx][5], li[5], cq)
+      } else {
+        const cLine = s.interlacedDct ? sc << 1 : sc
+        const cOff = s.interlacedDct ? sc : sc * 8
+        addDequantDct(cfg, t, t.curPic.planeMut(1), du, cLine, &mut s.blocks[blockIdx][4], li[4], cq)
+        addDequantDct(cfg, t, t.curPic.planeMut(2), dv, cLine, &mut s.blocks[blockIdx][5], li[5], cq)
+        addDequantDct(cfg, t, t.curPic.planeMut(1), @cast<usize>(@cast<isize>(du) + cOff), cLine, &mut s.blocks[blockIdx][6], li[6], cq)
+        addDequantDct(cfg, t, t.curPic.planeMut(2), @cast<usize>(@cast<isize>(dv) + cOff), cLine, &mut s.blocks[blockIdx][7], li[7], cq)
+      }
+    }
+  } else {
+    putDct(cfg, t, t.curPic.planeMut(0), dy, dctLine, &mut s.blocks[blockIdx][0], li[0], yDc, q)
+    putDct(cfg, t, t.curPic.planeMut(0), dy + 8, dctLine, &mut s.blocks[blockIdx][1], li[1], yDc, q)
+    putDct(cfg, t, t.curPic.planeMut(0), @cast<usize>(@cast<isize>(dy) + dctOff), dctLine, &mut s.blocks[blockIdx][2], li[2], yDc, q)
+    putDct(cfg, t, t.curPic.planeMut(0), @cast<usize>(@cast<isize>(dy) + dctOff + 8), dctLine, &mut s.blocks[blockIdx][3], li[3], yDc, q)
+    if (!cfg.isGray) {
+      if (!is422) {
+        putDct(cfg, t, t.curPic.planeMut(1), du, sc, &mut s.blocks[blockIdx][4], li[4], cDc, cq)
+        putDct(cfg, t, t.curPic.planeMut(2), dv, sc, &mut s.blocks[blockIdx][5], li[5], cDc, cq)
+      } else {
+        const cLine = s.interlacedDct ? sc << 1 : sc
+        const cOff = s.interlacedDct ? sc : sc * 8
+        putDct(cfg, t, t.curPic.planeMut(1), du, cLine, &mut s.blocks[blockIdx][4], li[4], cDc, cq)
+        putDct(cfg, t, t.curPic.planeMut(2), dv, cLine, &mut s.blocks[blockIdx][5], li[5], cDc, cq)
+        putDct(cfg, t, t.curPic.planeMut(1), @cast<usize>(@cast<isize>(du) + cOff), cLine, &mut s.blocks[blockIdx][6], li[6], cDc, cq)
+        putDct(cfg, t, t.curPic.planeMut(2), @cast<usize>(@cast<isize>(dv) + cOff), cLine, &mut s.blocks[blockIdx][7], li[7], cDc, cq)
+      }
+    }
+  }
+}
+
+fn hpelFn(t: &SharedTables, isAvg: bool, noRnd: bool, sz: usize, dxy: usize) -> HpelFn {
+  if (isAvg) return t.hdsp.avg[sz][dxy]
+  return noRnd ? t.hdsp.putNoRound[sz][dxy] : t.hdsp.put[sz][dxy]
+}
+
+fn motionComp(s: &SliceCtx, refView: &PicView, dir: usize, isAvg: bool, noRnd: bool) {
+  const t = unsafe { &*s.tables }
+  const sy = t.curPic.stride[0]
+  const sc = t.curPic.stride[1]
+  const ch = 16usize >> s.cfg.chromaY
+  if (s.mvType == MV_WHOLE) {
+    const mx = s.mv[dir][0][0]
+    const my = s.mv[dir][0][1]
+    const dxy = @cast<usize>((my & 1) << 1 | mx & 1)
+    const rx = s.mbX * 16 + (mx >> 1)
+    const ry = s.mbY * 16 + (my >> 1)
+    const rAtY = @cast<usize>(@cast<isize>(refView.origin[0]) + @cast<isize>(ry) * sy + @cast<isize>(rx))
+    hpelFn(t, isAvg, noRnd, 0, dxy)(t.curPic.planeMut(0), s.destAt[0], refView.plane(0), rAtY, sy, 16)
+    if (s.cfg.chromaX == 1 && s.cfg.chromaY == 1) {
+      const umx = mx / 2
+      const umy = my / 2
+      const udxy = @cast<usize>((umy & 1) << 1 | umx & 1)
+      const crx = s.mbX * 8 + (umx >> 1)
+      const cry = s.mbY * 8 + (umy >> 1)
+      const rAtU = @cast<usize>(@cast<isize>(refView.origin[1]) + @cast<isize>(cry) * sc + @cast<isize>(crx))
+      const rAtV = @cast<usize>(@cast<isize>(refView.origin[2]) + @cast<isize>(cry) * sc + @cast<isize>(crx))
+      hpelFn(t, isAvg, noRnd, 1, udxy)(t.curPic.planeMut(1), s.destAt[1], refView.plane(1), rAtU, sc, 8)
+      hpelFn(t, isAvg, noRnd, 1, udxy)(t.curPic.planeMut(2), s.destAt[2], refView.plane(2), rAtV, sc, 8)
+    } else {
+      const umx = mx / 2
+      const udxy = @cast<usize>((my & 1) << 1 | umx & 1)
+      const crx = s.mbX * 8 + (umx >> 1)
+      const cry = s.mbY * 16 + (my >> 1)
+      const rAtU = @cast<usize>(@cast<isize>(refView.origin[1]) + @cast<isize>(cry) * sc + @cast<isize>(crx))
+      const rAtV = @cast<usize>(@cast<isize>(refView.origin[2]) + @cast<isize>(cry) * sc + @cast<isize>(crx))
+      hpelFn(t, isAvg, noRnd, 1, udxy)(t.curPic.planeMut(1), s.destAt[1], refView.plane(1), rAtU, sc, 16)
+      hpelFn(t, isAvg, noRnd, 1, udxy)(t.curPic.planeMut(2), s.destAt[2], refView.plane(2), rAtV, sc, 16)
+    }
+    return
+  }
+  // MV_FIELD: two 16x8 field predictions for interlaced frames.
+  const fsy = sy * 2
+  const fsc = sc * 2
+  for (var i: usize = 0; i < 2; i++) {
+    const sel = @cast<isize>(s.fieldSelect[dir][i])
+    const mx = s.mv[dir][i][0]
+    const my = s.mv[dir][i][1]
+    const dxy = @cast<usize>((my & 1) << 1 | mx & 1)
+    const rx = s.mbX * 16 + (mx >> 1)
+    const ry = s.mbY * 8 + (my >> 1)
+    const rAtY = @cast<usize>(@cast<isize>(refView.origin[0]) + @cast<isize>(ry) * fsy + sel * sy + @cast<isize>(rx))
+    const dAtY = @cast<usize>(@cast<isize>(s.destAt[0]) + @cast<isize>(i) * sy)
+    hpelFn(t, isAvg, noRnd, 0, dxy)(t.curPic.planeMut(0), dAtY, refView.plane(0), rAtY, fsy, 8)
+    const fch = ch >> 1
+    if (s.cfg.chromaX == 1 && s.cfg.chromaY == 1) {
+      const umx = mx / 2
+      const umy = my / 2
+      const udxy = @cast<usize>((umy & 1) << 1 | umx & 1)
+      const crx = s.mbX * 8 + (umx >> 1)
+      const cry = s.mbY * 4 + (umy >> 1)
+      const rAtU = @cast<usize>(@cast<isize>(refView.origin[1]) + @cast<isize>(cry) * fsc + sel * sc + @cast<isize>(crx))
+      const rAtV = @cast<usize>(@cast<isize>(refView.origin[2]) + @cast<isize>(cry) * fsc + sel * sc + @cast<isize>(crx))
+      const dAtU = @cast<usize>(@cast<isize>(s.destAt[1]) + @cast<isize>(i) * sc)
+      const dAtV = @cast<usize>(@cast<isize>(s.destAt[2]) + @cast<isize>(i) * sc)
+      hpelFn(t, isAvg, noRnd, 1, udxy)(t.curPic.planeMut(1), dAtU, refView.plane(1), rAtU, fsc, fch)
+      hpelFn(t, isAvg, noRnd, 1, udxy)(t.curPic.planeMut(2), dAtV, refView.plane(2), rAtV, fsc, fch)
+    } else {
+      const umx = mx / 2
+      const udxy = @cast<usize>((my & 1) << 1 | umx & 1)
+      const crx = s.mbX * 8 + (umx >> 1)
+      const cry = s.mbY * 8 + (my >> 1)
+      const rAtU = @cast<usize>(@cast<isize>(refView.origin[1]) + @cast<isize>(cry) * fsc + sel * sc + @cast<isize>(crx))
+      const rAtV = @cast<usize>(@cast<isize>(refView.origin[2]) + @cast<isize>(cry) * fsc + sel * sc + @cast<isize>(crx))
+      const dAtU = @cast<usize>(@cast<isize>(s.destAt[1]) + @cast<isize>(i) * sc)
+      const dAtV = @cast<usize>(@cast<isize>(s.destAt[2]) + @cast<isize>(i) * sc)
+      hpelFn(t, isAvg, noRnd, 1, udxy)(t.curPic.planeMut(1), dAtU, refView.plane(1), rAtU, fsc, fch)
+      hpelFn(t, isAvg, noRnd, 1, udxy)(t.curPic.planeMut(2), dAtV, refView.plane(2), rAtV, fsc, fch)
+    }
+  }
+}
+
+fn encodeMb(s: &mut SliceCtx, pb: &mut BitWriter<BigEndian>, motionX: i32, motionY: i32) {
+  const t = unsafe { &*s.tables }
+  const mbBlockCount: usize = s.cfg.chromaY == 0 ? 8 : 6
+  const mbBlockH: usize = s.cfg.chromaY == 0 ? 16 : 8
+  var skipDct: [12]bool = {}
+  if (s.skipDct) {
+    for (var i: usize = 0; i < mbBlockCount; i++) skipDct[i] = true
+  }
+  const isAq = (s.cfg.lumiMasking != 0.0f || s.cfg.darkMasking != 0.0f || s.cfg.tempCplxMasking != 0.0f ||
+    s.cfg.spatialCplxMasking != 0.0f || s.cfg.pMasking != 0.0f || s.cfg.borderMasking != 0.0f ||
+    (s.cfg.mpvFlags & MPV_FLAG_QP_RD) != 0) && !s.cfg.fixedQscale
+  if (isAq) {
+    const lastQp = s.qscale
+    const xy = @cast<usize>(s.mbY) * t.mbStride + @cast<usize>(s.mbX)
+    const lt: &[i32] = unsafe { { .ptr = t.lambdaTable, .len = t.mbStride * @cast<usize>(t.mbHeight) } }
+    s.lambda = @cast<u32>(lt[xy])
+    s.lambda2 = (s.lambda * s.lambda + @cast<u32>(LAMBDA_SCALE) / 2) >> LAMBDA_SHIFT
+    if ((s.cfg.mpvFlags & MPV_FLAG_QP_RD) == 0) {
+      const qt = i8Slice(t.curQscale, t.curMbLen)
+      s.dquant = @cast<i32>(qt[xy]) - lastQp
+    }
+    s.setQscale(lastQp + s.dquant)
+  } else if ((s.cfg.mpvFlags & MPV_FLAG_QP_RD) != 0) {
+    s.setQscale(s.qscale + s.dquant)
+  }
+  var wrapY = t.curPic.stride[0]
+  var wrapC = t.curPic.stride[1]
+  var srcPlaneY = t.newPic.plane(0)
+  var srcPlaneU = t.newPic.plane(1)
+  var srcPlaneV = t.newPic.plane(2)
+  var ptrY = @cast<usize>(@cast<isize>(t.newPic.origin[0]) + @cast<isize>(s.mbY * 16) * wrapY + @cast<isize>(s.mbX * 16))
+  var ptrU = @cast<usize>(@cast<isize>(t.newPic.origin[1]) + @cast<isize>(s.mbY) * @cast<isize>(mbBlockH) * wrapC + @cast<isize>(s.mbX * 8))
+  var ptrV = @cast<usize>(@cast<isize>(t.newPic.origin[2]) + @cast<isize>(s.mbY) * @cast<isize>(mbBlockH) * wrapC + @cast<isize>(s.mbX * 8))
+  if (s.mbX * 16 + 16 > s.cfg.width || s.mbY * 16 + 16 > s.cfg.height) {
+    const ebuf = s.edgeBuf.asMutSlice()
+    const edge = t.vdsp.emulatedEdge
+    const cw = @cast<usize>((s.cfg.width + 1) >> 1)
+    const ch = @cast<usize>((s.cfg.height + @cast<i32>(s.cfg.chromaY)) >> s.cfg.chromaY)
+    edge(ebuf, 0, wrapY, srcPlaneY, ptrY, wrapY, 16, 16, s.mbX * 16, s.mbY * 16, s.cfg.width, s.cfg.height)
+    const uOff = 16 * @cast<usize>(wrapY)
+    edge(ebuf, uOff, wrapC, srcPlaneU, ptrU, wrapC, 8, @cast<i32>(mbBlockH), s.mbX * 8, s.mbY * @cast<i32>(mbBlockH), @cast<i32>(cw), @cast<i32>(ch))
+    edge(ebuf, uOff + 16, wrapC, srcPlaneV, ptrV, wrapC, 8, @cast<i32>(mbBlockH), s.mbX * 8, s.mbY * @cast<i32>(mbBlockH), @cast<i32>(cw), @cast<i32>(ch))
+    srcPlaneY = s.edgeBuf.asSlice()
+    srcPlaneU = s.edgeBuf.asSlice()
+    srcPlaneV = s.edgeBuf.asSlice()
+    ptrY = 0
+    ptrU = uOff
+    ptrV = uOff + 16
+  }
+  var dctOff = wrapY * 8
+  var uvDctOff = wrapC * 8
+  const bi = s.activeBlock
+  if (s.mbIntra) {
+    if (s.cfg.isInterlacedDct) {
+      s.interlacedDct = false
+      const f = t.ildctCmp[1]
+      const prog = f(srcPlaneY, ptrY, srcPlaneY, ptrY, wrapY, 8) +
+        f(srcPlaneY, @cast<usize>(@cast<isize>(ptrY) + wrapY * 8), srcPlaneY, ptrY, wrapY, 8) - 400
+      if (prog > 0) {
+        const ilace = f(srcPlaneY, ptrY, srcPlaneY, ptrY, wrapY * 2, 8) +
+          f(srcPlaneY, @cast<usize>(@cast<isize>(ptrY) + wrapY), srcPlaneY, ptrY, wrapY * 2, 8)
+        if (prog > ilace) {
+          s.interlacedDct = true
+          dctOff = wrapY
+          uvDctOff = wrapC
+          wrapY <<= 1
+          if (s.cfg.chromaY == 0) wrapC <<= 1
+        }
+      }
+    }
+    const gp = t.pdsp.getPixels
+    gp(&mut s.blocks[bi][0], srcPlaneY, ptrY, wrapY)
+    gp(&mut s.blocks[bi][1], srcPlaneY, ptrY + 8, wrapY)
+    gp(&mut s.blocks[bi][2], srcPlaneY, @cast<usize>(@cast<isize>(ptrY) + dctOff), wrapY)
+    gp(&mut s.blocks[bi][3], srcPlaneY, @cast<usize>(@cast<isize>(ptrY) + dctOff + 8), wrapY)
+    if (s.cfg.isGray) {
+      skipDct[4] = true
+      skipDct[5] = true
+    } else {
+      gp(&mut s.blocks[bi][4], srcPlaneU, ptrU, wrapC)
+      gp(&mut s.blocks[bi][5], srcPlaneV, ptrV, wrapC)
+      if (s.cfg.chromaY == 0) {
+        gp(&mut s.blocks[bi][6], srcPlaneU, @cast<usize>(@cast<isize>(ptrU) + uvDctOff), wrapC)
+        gp(&mut s.blocks[bi][7], srcPlaneV, @cast<usize>(@cast<isize>(ptrV) + uvDctOff), wrapC)
+      }
+    }
+  } else {
+    var isAvg = false
+    const noRnd = s.noRounding && s.pictType != .B
+    if ((s.mvDir & DIR_FORWARD) != 0) {
+      motionComp(s, &t.lastPic, 0, false, noRnd)
+      isAvg = true
+    }
+    if ((s.mvDir & DIR_BACKWARD) != 0) {
+      motionComp(s, &t.nextPic, 1, isAvg, noRnd)
+    }
+    const dy = s.destAt[0]
+    const du = s.destAt[1]
+    const dv = s.destAt[2]
+    if (s.cfg.isInterlacedDct) {
+      s.interlacedDct = false
+      const f = t.ildctCmp[0]
+      var prog = f(t.curPic.plane(0), dy, srcPlaneY, ptrY, wrapY, 8) +
+        f(t.curPic.plane(0), @cast<usize>(@cast<isize>(dy) + wrapY * 8), srcPlaneY, @cast<usize>(@cast<isize>(ptrY) + wrapY * 8), wrapY, 8) - 400
+      if ((s.cfg.ildctCmp & 0xFF) == CMP_VSSE) prog -= 400
+      if (prog > 0) {
+        const ilace = f(t.curPic.plane(0), dy, srcPlaneY, ptrY, wrapY * 2, 8) +
+          f(t.curPic.plane(0), @cast<usize>(@cast<isize>(dy) + wrapY), srcPlaneY, @cast<usize>(@cast<isize>(ptrY) + wrapY), wrapY * 2, 8)
+        if (prog > ilace) {
+          s.interlacedDct = true
+          dctOff = wrapY
+          uvDctOff = wrapC
+          wrapY <<= 1
+          if (s.cfg.chromaY == 0) wrapC <<= 1
+        }
+      }
+    }
+    const dp = t.pdsp.diffPixels
+    dp(&mut s.blocks[bi][0], srcPlaneY, ptrY, t.curPic.plane(0), dy, wrapY)
+    dp(&mut s.blocks[bi][1], srcPlaneY, ptrY + 8, t.curPic.plane(0), dy + 8, wrapY)
+    dp(&mut s.blocks[bi][2], srcPlaneY, @cast<usize>(@cast<isize>(ptrY) + dctOff), t.curPic.plane(0), @cast<usize>(@cast<isize>(dy) + dctOff), wrapY)
+    dp(&mut s.blocks[bi][3], srcPlaneY, @cast<usize>(@cast<isize>(ptrY) + dctOff + 8), t.curPic.plane(0), @cast<usize>(@cast<isize>(dy) + dctOff + 8), wrapY)
+    if (s.cfg.isGray) {
+      skipDct[4] = true
+      skipDct[5] = true
+    } else {
+      dp(&mut s.blocks[bi][4], srcPlaneU, ptrU, t.curPic.plane(1), du, wrapC)
+      dp(&mut s.blocks[bi][5], srcPlaneV, ptrV, t.curPic.plane(2), dv, wrapC)
+      if (s.cfg.chromaY == 0) {
+        dp(&mut s.blocks[bi][6], srcPlaneU, @cast<usize>(@cast<isize>(ptrU) + uvDctOff), t.curPic.plane(1), @cast<usize>(@cast<isize>(du) + uvDctOff), wrapC)
+        dp(&mut s.blocks[bi][7], srcPlaneV, @cast<usize>(@cast<isize>(ptrV) + uvDctOff), t.curPic.plane(2), @cast<usize>(@cast<isize>(dv) + uvDctOff), wrapC)
+      }
+    }
+    const xy = @cast<usize>(s.mbY) * t.mbStride + @cast<usize>(s.mbX)
+    const mcVar = @cast<i32>(u16Slice(t.mcMbVar, t.mbStride * @cast<usize>(t.mbHeight))[xy])
+    if (mcVar < 2 * s.qscale * s.qscale) {
+      const sad8 = t.cmp.sad[1]
+      const lim = 20 * s.qscale
+      if (sad8(srcPlaneY, ptrY, t.curPic.plane(0), dy, wrapY, 8) < lim) skipDct[0] = true
+      if (sad8(srcPlaneY, ptrY + 8, t.curPic.plane(0), dy + 8, wrapY, 8) < lim) skipDct[1] = true
+      if (sad8(srcPlaneY, @cast<usize>(@cast<isize>(ptrY) + dctOff), t.curPic.plane(0), @cast<usize>(@cast<isize>(dy) + dctOff), wrapY, 8) < lim) skipDct[2] = true
+      if (sad8(srcPlaneY, @cast<usize>(@cast<isize>(ptrY) + dctOff + 8), t.curPic.plane(0), @cast<usize>(@cast<isize>(dy) + dctOff + 8), wrapY, 8) < lim) skipDct[3] = true
+      if (sad8(srcPlaneU, ptrU, t.curPic.plane(1), du, wrapC, 8) < lim) skipDct[4] = true
+      if (sad8(srcPlaneV, ptrV, t.curPic.plane(2), dv, wrapC, 8) < lim) skipDct[5] = true
+      if (s.cfg.chromaY == 0) {
+        if (sad8(srcPlaneU, @cast<usize>(@cast<isize>(ptrU) + uvDctOff), t.curPic.plane(1), @cast<usize>(@cast<isize>(du) + uvDctOff), wrapC, 8) < lim) skipDct[6] = true
+        if (sad8(srcPlaneV, @cast<usize>(@cast<isize>(ptrV) + uvDctOff), t.curPic.plane(2), @cast<usize>(@cast<isize>(dv) + uvDctOff), wrapC, 8) < lim) skipDct[7] = true
+      }
+    }
+  }
+  const useTrellis = s.cfg.trellis != 0
+  const scanForClip: &[64]u8 = s.mbIntra ? &t.intraScan.permuted : &t.interScan.permuted
+  for (var i: usize = 0; i < mbBlockCount; i++) {
+    if (!skipDct[i]) {
+      var overflow = false
+      const q = s.qscale
+      const last = useTrellis ? dctQuantizeTrellis(s, bi, i, q, &mut overflow) : dctQuantizeC(s, bi, i, q, &mut overflow)
+      s.blockLastIndex[i] = last
+      if (overflow) clipCoeffs(&s.cfg, &mut s.blocks[bi][i], scanForClip, last)
+    } else {
+      s.blockLastIndex[i] = -1
+    }
+  }
+  if (s.cfg.lumaElim != 0 && !s.mbIntra) {
+    for (var i: usize = 0; i < 4; i++) singleCoeffElim(&mut s.blocks[bi][i], scanForClip, &mut s.blockLastIndex[i], s.cfg.lumaElim)
+  }
+  if (s.cfg.chromaElim != 0 && !s.mbIntra) {
+    for (var i: usize = 4; i < mbBlockCount; i++) singleCoeffElim(&mut s.blocks[bi][i], scanForClip, &mut s.blockLastIndex[i], s.cfg.chromaElim)
+  }
+  if ((s.cfg.mpvFlags & MPV_FLAG_CBP_RD) != 0) {
+    for (var i: usize = 0; i < mbBlockCount; i++) if (s.blockLastIndex[i] == -1) s.codedScore[i] = I32_MAX / 256
+  }
+  const encMb = t.hooks.encodeMb
+  encMb(t.hooks.state, s, pb, motionX, motionY)
+}
+
+struct MbBackup {
+  mv: [2][4][2]i32,
+  lastMv: [2][2][2]i32,
+  mvType: u32,
+  mvDir: u32,
+  mbIntra: bool,
+  mbSkipped: bool,
+  qscale: i32,
+  blockLastIndex: [12]i32,
+  interlacedDct: bool,
+  mbSkipRun: i32,
+  lastDc: [3]i32,
+  mvBits: i32,
+  iTexBits: i32,
+  pTexBits: i32,
+  iCount: i32,
+  miscBits: i32,
+  lastBits: i32,
+  dquant: i32,
+  activeBlock: usize,
+  pbState: BitWriterState,
+}
+
+fn saveBefore(s: &SliceCtx, pbState: BitWriterState) -> MbBackup {
+  return {
+    .mv = s.mv, .lastMv = s.lastMv, .mvType = s.mvType, .mvDir = s.mvDir, .mbIntra = s.mbIntra, .mbSkipped = false, .qscale = s.qscale,
+    .blockLastIndex = s.blockLastIndex, .interlacedDct = s.interlacedDct, .mbSkipRun = s.mbSkipRun, .lastDc = s.lastDc, .mvBits = s.mvBits,
+    .iTexBits = s.iTexBits, .pTexBits = s.pTexBits, .iCount = s.iCount, .miscBits = s.miscBits, .lastBits = 0, .dquant = s.dquant,
+    .activeBlock = s.activeBlock, .pbState = pbState,
+  }
+}
+
+fn restoreBefore(s: &mut SliceCtx, b: &MbBackup) {
+  s.lastMv = b.lastMv
+  s.mbSkipRun = b.mbSkipRun
+  s.lastDc = b.lastDc
+  s.mvBits = b.mvBits
+  s.iTexBits = b.iTexBits
+  s.pTexBits = b.pTexBits
+  s.iCount = b.iCount
+  s.miscBits = b.miscBits
+  s.lastBits = 0
+  s.mbSkipped = false
+  s.qscale = b.qscale
+  s.dquant = b.dquant
+}
+
+fn saveAfter(s: &SliceCtx, pbState: BitWriterState) -> MbBackup {
+  return {
+    .mv = s.mv, .lastMv = s.lastMv, .mvType = s.mvType, .mvDir = s.mvDir, .mbIntra = s.mbIntra, .mbSkipped = s.mbSkipped, .qscale = s.qscale,
+    .blockLastIndex = s.blockLastIndex, .interlacedDct = s.interlacedDct, .mbSkipRun = s.mbSkipRun, .lastDc = s.lastDc, .mvBits = s.mvBits,
+    .iTexBits = s.iTexBits, .pTexBits = s.pTexBits, .iCount = s.iCount, .miscBits = s.miscBits, .lastBits = s.lastBits, .dquant = s.dquant,
+    .activeBlock = s.activeBlock, .pbState = pbState,
+  }
+}
+
+fn restoreAfter(s: &mut SliceCtx, b: &MbBackup) {
+  s.mv = b.mv
+  s.lastMv = b.lastMv
+  s.mbSkipRun = b.mbSkipRun
+  s.lastDc = b.lastDc
+  s.mvBits = b.mvBits
+  s.iTexBits = b.iTexBits
+  s.pTexBits = b.pTexBits
+  s.iCount = b.iCount
+  s.miscBits = b.miscBits
+  s.mbIntra = b.mbIntra
+  s.mbSkipped = b.mbSkipped
+  s.mvType = b.mvType
+  s.mvDir = b.mvDir
+  s.activeBlock = b.activeBlock
+  s.blockLastIndex = b.blockLastIndex
+  s.interlacedDct = b.interlacedDct
+  s.qscale = b.qscale
+}
+
+fn sseRect(a: &[u8], aAt: usize, b: &[u8], bAt: usize, w: usize, h: usize, stride: isize) -> i32 {
+  var acc: i32 = 0
+  for (var y: usize = 0; y < h; y++) {
+    const pa = @cast<usize>(@cast<isize>(aAt) + @cast<isize>(y) * stride)
+    const pb = @cast<usize>(@cast<isize>(bAt) + @cast<isize>(y) * stride)
+    for (var x: usize = 0; x < w; x++) {
+      const d = @cast<i32>(a[pa + x]) - @cast<i32>(b[pb + x])
+      acc += d * d
+    }
+  }
+  return acc
+}
+
+fn sseMb(s: &SliceCtx) -> i32 {
+  const t = unsafe { &*s.tables }
+  const sy = t.curPic.stride[0]
+  const sc = t.curPic.stride[1]
+  const cw: usize = 8
+  const ch: usize = 16usize >> s.cfg.chromaY
+  const wi = s.mbX * 16 + 16 > s.cfg.width ? s.cfg.width - s.mbX * 16 : 16
+  const hi = s.mbY * 16 + 16 > s.cfg.height ? s.cfg.height - s.mbY * 16 : 16
+  if (wi <= 0 || hi <= 0) return 0
+  const w = @cast<usize>(wi)
+  const h = @cast<usize>(hi)
+  const ny = @cast<usize>(@cast<isize>(t.newPic.origin[0]) + @cast<isize>(s.mbY * 16) * sy + @cast<isize>(s.mbX * 16))
+  const nu = @cast<usize>(@cast<isize>(t.newPic.origin[1]) + @cast<isize>(s.mbY) * @cast<isize>(ch) * sc + @cast<isize>(s.mbX) * @cast<isize>(cw))
+  const nv = @cast<usize>(@cast<isize>(t.newPic.origin[2]) + @cast<isize>(s.mbY) * @cast<isize>(ch) * sc + @cast<isize>(s.mbX) * @cast<isize>(cw))
+  if (w == 16 && h == 16) {
+    return t.nSseCmp[0](t.newPic.plane(0), ny, t.curPic.plane(0), s.destAt[0], sy, 16) +
+      t.nSseCmp[1](t.newPic.plane(1), nu, t.curPic.plane(1), s.destAt[1], sc, ch) +
+      t.nSseCmp[1](t.newPic.plane(2), nv, t.curPic.plane(2), s.destAt[2], sc, ch)
+  }
+  return sseRect(t.newPic.plane(0), ny, t.curPic.plane(0), s.destAt[0], w, h, sy) +
+    sseRect(t.newPic.plane(1), nu, t.curPic.plane(1), s.destAt[1], w >> 1, h >> s.cfg.chromaY, sc) +
+    sseRect(t.newPic.plane(2), nv, t.curPic.plane(2), s.destAt[2], w >> 1, h >> s.cfg.chromaY, sc)
+}
+
+fn copyMb(dst: &mut [u8], dAt: usize, dStride: isize, src: &[u8], sAt: usize, sStride: isize, w: usize, h: usize) {
+  for (var y: usize = 0; y < h; y++) {
+    const dp = @cast<usize>(@cast<isize>(dAt) + @cast<isize>(y) * dStride)
+    const sp = @cast<usize>(@cast<isize>(sAt) + @cast<isize>(y) * sStride)
+    copyBytes(dst[dp..][..w], src[sp..][..w])
+  }
+}
+
+fn encodeMbHq(
+  s: &mut SliceCtx, backup: &MbBackup, best: &mut MbBackup, tmpBufs: &mut [2][MAX_MB_BYTES]u8, dmin: &mut i32, nextBlock: &mut usize,
+  motionX: i32, motionY: i32
+) {
+  restoreBefore(s, backup)
+  const nb = *nextBlock
+  s.activeBlock = nb
+  var pb = BitWriter<BigEndian>.new(tmpBufs[nb][..])
+  encodeMb(s, &mut pb, motionX, motionY)
+  var score = @cast<i32>(pb.count())
+  if (s.cfg.mbDecision == MB_DECISION_RD) {
+    reconstructMb(s, nb)
+    score = score * @cast<i32>(s.lambda2) + (sseMb(s) << LAMBDA_SHIFT)
+  }
+  const t = unsafe { &*s.tables }
+  const sy = t.curPic.stride[0]
+  const sc = t.curPic.stride[1]
+  const ch = 16usize >> s.cfg.chromaY
+  if (nb == 1 && ch > 8) {
+    // Match FFmpeg 9.1 mpegvideo_enc.c:3415-3419: for 4:2:2 when candidate 1 wins (`nextBlock == 0`),
+    // only rows 0..7 of U/V are copied from rd_scratchpad onto candidate 0's curPic rows 8..15.
+    if (score < *dmin) {
+      const rd = s.rdScratch.asMutSlice()
+      copyMb(rd, 0, sy, t.curPic.plane(0), s.destAt[0], sy, 16, 16)
+      copyMb(rd, 16 * @cast<usize>(sy), sc, t.curPic.plane(1), s.destAt[1], sc, 8, 8)
+      copyMb(rd, 16 * @cast<usize>(sy) + 8, sc, t.curPic.plane(2), s.destAt[2], sc, 8, 8)
+      *dmin = score
+      *nextBlock = nb ^ 1
+      *best = saveAfter(s, pb.state())
+    }
+    return
+  }
+  if (score < *dmin) {
+    *dmin = score
+    *nextBlock = nb ^ 1
+    *best = saveAfter(s, pb.state())
+    const rd = s.rdScratch.asMutSlice()
+    copyMb(rd, 0, sy, t.curPic.plane(0), s.destAt[0], sy, 16, 16)
+    copyMb(rd, 16 * @cast<usize>(sy), sc, t.curPic.plane(1), s.destAt[1], sc, 8, ch)
+    copyMb(rd, 16 * @cast<usize>(sy) + 8, sc, t.curPic.plane(2), s.destAt[2], sc, 8, ch)
+  }
+}
+
+fn copyBits(dst: &mut BitWriter<BigEndian>, src: &[u8], bitCount: usize) {
+  const whole = bitCount >> 3
+  for (var i: usize = 0; i < whole; i++) dst.put(8, src[i])
+  const rem = @cast<u32>(bitCount & 7)
+  if (rem != 0) dst.put(rem, src[whole] >> (8 - rem))
+}
+
+fn mbVarSlice(s: &mut SliceCtx) {
+  const t = unsafe { &*s.tables }
+  const sy = t.newPic.stride[0]
+  const vArr = u16Slice(t.mbVar, t.mbStride * @cast<usize>(t.mbHeight))
+  const mArr = u8Slice(t.mbMean, t.mbStride * @cast<usize>(t.mbHeight))
+  for (var mbY = s.startMbY; mbY < s.endMbY; mbY++) {
+    for (var mbX: i32 = 0; mbX < t.mbWidth; mbX++) {
+      const at = @cast<usize>(@cast<isize>(t.newPic.origin[0]) + @cast<isize>(mbY * 16) * sy + @cast<isize>(mbX * 16))
+      const sum = pixSum(t.newPic.plane(0), at, sy)
+      const varc = (pixNorm1(t.newPic.plane(0), at, sy) - @cast<i32>((@cast<u32>(sum) * @cast<u32>(sum)) >> 8) + 500 + 128) >> 8
+      const xy = @cast<usize>(mbY) * t.mbStride + @cast<usize>(mbX)
+      vArr[xy] = @cast<u16>(varc)
+      mArr[xy] = @cast<u8>((sum + 128) >> 8)
+      s.meMbVarSumTemp += @cast<i64>(varc)
+    }
+  }
+}
+
+fn preEstMotionSlice(s: &mut SliceCtx) {
+  const t = unsafe { &*s.tables }
+  s.mePrePass = true
+  s.meDiaSize = s.cfg.preDiaSize
+  s.firstSliceLine = true
+  var y = s.endMbY
+  while (y > s.startMbY) {
+    y--
+    var x = t.mbWidth
+    while (x > 0) {
+      x--
+      preEstimatePFrameMotion(s, x, y)
+    }
+    s.firstSliceLine = false
+  }
+  s.mePrePass = false
+}
+
+fn estMotionSlice(s: &mut SliceCtx) {
+  const t = unsafe { &*s.tables }
+  s.meDiaSize = s.cfg.diaSize
+  s.firstSliceLine = true
+  for (var mbY = s.startMbY; mbY < s.endMbY; mbY++) {
+    s.mbX = 0
+    s.mbY = mbY
+    s.initBlockIndex()
+    s.blockIndex[0] -= 2
+    for (var mbX: i32 = 0; mbX < t.mbWidth; mbX++) {
+      s.mbX = mbX
+      s.blockIndex[0] += 2
+      s.blockIndex[1] += 2
+      s.blockIndex[2] += 2
+      s.blockIndex[3] += 2
+      if (s.pictType == .B) estimateBFrameMotion(s, mbX, mbY)
+      else estimatePFrameMotion(s, mbX, mbY)
+    }
+    s.firstSliceLine = false
+  }
+}
+
+fn encodeSlice(s: &mut SliceCtx, initialPb: &mut BitWriter<BigEndian>) {
+  const t = unsafe { &*s.tables }
+  var pb = initialPb
+  var tmpBufs: [2][MAX_MB_BYTES]u8 = {}
+  s.ptrLastGob = 0
+  s.lastBits = @cast<i32>(pb.count())
+  s.mvBits = 0
+  s.miscBits = 0
+  s.iTexBits = 0
+  s.pTexBits = 0
+  s.iCount = 0
+  s.encodingError = {}
+  for (var i: usize = 0; i < 3; i++) s.lastDc[i] = 128i32 << s.cfg.intraDcPrecision
+  s.mbSkipRun = 0
+  s.lastMv = {}
+  s.lastMvDir = 0
+  s.resyncMbX = 0
+  s.resyncMbY = 0
+  s.firstSliceLine = true
+  const mt = u16Slice(t.mbType, t.mbStride * @cast<usize>(t.mbHeight))
+  const cmt = u16Slice(t.curMbType, t.curMbLen)
+  const qt = i8Slice(t.curQscale, t.curMbLen)
+  const pmv = mvSlice(t.pMvTable, t.mvTableSize)
+  const bfm = mvSlice(t.bForwMv, t.mvTableSize)
+  const bbm = mvSlice(t.bBackMv, t.mvTableSize)
+  const bdf = mvSlice(t.bBidirForwMv, t.mvTableSize)
+  const bdb = mvSlice(t.bBidirBackMv, t.mvTableSize)
+  for (var mbY = s.startMbY; mbY < s.endMbY; mbY++) {
+    s.mbX = 0
+    s.mbY = mbY
+    s.setQscale(s.qscale)
+    s.initBlockIndex()
+    for (var mbX: i32 = 0; mbX < t.mbWidth; mbX++) {
+      s.mbX = mbX
+      s.mbY = mbY
+      if (mbX > 0) s.updateBlockIndex()
+      const xy = @cast<usize>(mbY) * t.mbStride + @cast<usize>(mbX)
+      const mxy = t.mvTableOrigin + xy
+      const mbType = mt[xy]
+      if (s.cfg.rtpMode) {
+        var isGobStart = s.cfg.rtpPayloadSize != 0 && @cast<i32>(pb.bytesUp() - s.ptrLastGob) >= s.cfg.rtpPayloadSize && mbY + mbX > 0
+        if (s.startMbY == mbY && mbX == 0 && (mbY > 0 || pb.count() == 0)) isGobStart = true
+        if (s.cfg.codec == .Mpeg2video && mbX == 0 && mbY != 0) isGobStart = true
+        if (s.cfg.codec == .Mpeg1video && mbY >= 175 || s.mbSkipRun != 0) isGobStart = false
+        if (isGobStart) {
+          if ((s.startMbY != mbY || mbX != 0) && pb.count() > 0) {
+            pb.flush()
+            if ((s.cfg.passes & FIRST_PASS) != 0) {
+              const bits = @cast<i32>(pb.count())
+              s.miscBits += bits - s.lastBits
+              s.lastBits = bits
+            }
+          }
+          s.ptrLastGob = pb.bytes()
+          const sh = t.hooks.writeSliceHeader
+          sh(t.hooks.state, &s.cfg, pb, mbY, s.qscale)
+          for (var i: usize = 0; i < 3; i++) s.lastDc[i] = 128i32 << s.cfg.intraDcPrecision
+          s.mbSkipRun = 0
+          s.lastMv = {}
+          s.lastMvDir = 0
+          if ((s.cfg.passes & FIRST_PASS) != 0) {
+            const bits = @cast<i32>(pb.count())
+            s.miscBits += bits - s.lastBits
+            s.lastBits = bits
+          }
+          s.firstSliceLine = true
+          s.resyncMbX = mbX
+          s.resyncMbY = mbY
+        }
+      }
+      if (s.resyncMbX == mbX && s.resyncMbY + 1 == mbY) s.firstSliceLine = false
+      s.mbSkipped = false
+      s.dquant = 0
+      if ((mbType & (mbType - 1)) != 0 || (s.cfg.mpvFlags & MPV_FLAG_QP_RD) != 0) {
+        var nextBlock: usize = 0
+        var dmin = I32_MAX
+        var backup = saveBefore(s, pb.state())
+        var best = backup
+        if ((mbType & CAND_INTER) != 0) {
+          s.mvDir = DIR_FORWARD
+          s.mvType = MV_WHOLE
+          s.mbIntra = false
+          s.mv[0][0] = { pmv[mxy][0], pmv[mxy][1] }
+          encodeMbHq(s, &backup, &mut best, &mut tmpBufs, &mut dmin, &mut nextBlock, s.mv[0][0][0], s.mv[0][0][1])
+        }
+        if ((mbType & CAND_INTER_I) != 0) {
+          s.mvDir = DIR_FORWARD
+          s.mvType = MV_FIELD
+          s.mbIntra = false
+          for (var i: usize = 0; i < 2; i++) {
+            const j = u8Slice(t.pFieldSel[i], t.mvTableSize)[mxy]
+            s.fieldSelect[0][i] = @cast<u32>(j)
+            const ft = mvSlice(t.pFieldMv[i][j], t.mvTableSize)
+            s.mv[0][i] = { ft[mxy][0], ft[mxy][1] }
+          }
+          encodeMbHq(s, &backup, &mut best, &mut tmpBufs, &mut dmin, &mut nextBlock, 0, 0)
+        }
+        if ((mbType & CAND_SKIPPED) != 0) {
+          s.mvDir = DIR_FORWARD
+          s.mvType = MV_WHOLE
+          s.mbIntra = false
+          s.mv[0][0] = { 0, 0 }
+          encodeMbHq(s, &backup, &mut best, &mut tmpBufs, &mut dmin, &mut nextBlock, 0, 0)
+        }
+        if ((mbType & CAND_FORWARD) != 0) {
+          s.mvDir = DIR_FORWARD
+          s.mvType = MV_WHOLE
+          s.mbIntra = false
+          s.mv[0][0] = { bfm[mxy][0], bfm[mxy][1] }
+          encodeMbHq(s, &backup, &mut best, &mut tmpBufs, &mut dmin, &mut nextBlock, s.mv[0][0][0], s.mv[0][0][1])
+        }
+        if ((mbType & CAND_BACKWARD) != 0) {
+          s.mvDir = DIR_BACKWARD
+          s.mvType = MV_WHOLE
+          s.mbIntra = false
+          s.mv[1][0] = { bbm[mxy][0], bbm[mxy][1] }
+          encodeMbHq(s, &backup, &mut best, &mut tmpBufs, &mut dmin, &mut nextBlock, s.mv[1][0][0], s.mv[1][0][1])
+        }
+        if ((mbType & CAND_BIDIR) != 0) {
+          s.mvDir = DIR_FORWARD | DIR_BACKWARD
+          s.mvType = MV_WHOLE
+          s.mbIntra = false
+          s.mv[0][0] = { bdf[mxy][0], bdf[mxy][1] }
+          s.mv[1][0] = { bdb[mxy][0], bdb[mxy][1] }
+          encodeMbHq(s, &backup, &mut best, &mut tmpBufs, &mut dmin, &mut nextBlock, 0, 0)
+        }
+        if ((mbType & CAND_FORWARD_I) != 0) {
+          s.mvDir = DIR_FORWARD
+          s.mvType = MV_FIELD
+          s.mbIntra = false
+          for (var i: usize = 0; i < 2; i++) {
+            const j = u8Slice(t.bFieldSel[0][i], t.mvTableSize)[mxy]
+            s.fieldSelect[0][i] = @cast<u32>(j)
+            const ft = mvSlice(t.bFieldMv[0][i][j], t.mvTableSize)
+            s.mv[0][i] = { ft[mxy][0], ft[mxy][1] }
+          }
+          encodeMbHq(s, &backup, &mut best, &mut tmpBufs, &mut dmin, &mut nextBlock, 0, 0)
+        }
+        if ((mbType & CAND_BACKWARD_I) != 0) {
+          s.mvDir = DIR_BACKWARD
+          s.mvType = MV_FIELD
+          s.mbIntra = false
+          for (var i: usize = 0; i < 2; i++) {
+            const j = u8Slice(t.bFieldSel[1][i], t.mvTableSize)[mxy]
+            s.fieldSelect[1][i] = @cast<u32>(j)
+            const ft = mvSlice(t.bFieldMv[1][i][j], t.mvTableSize)
+            s.mv[1][i] = { ft[mxy][0], ft[mxy][1] }
+          }
+          encodeMbHq(s, &backup, &mut best, &mut tmpBufs, &mut dmin, &mut nextBlock, 0, 0)
+        }
+        if ((mbType & CAND_BIDIR_I) != 0) {
+          s.mvDir = DIR_FORWARD | DIR_BACKWARD
+          s.mvType = MV_FIELD
+          s.mbIntra = false
+          for (var dir: usize = 0; dir < 2; dir++) {
+            for (var i: usize = 0; i < 2; i++) {
+              const j = u8Slice(t.bFieldSel[dir][i], t.mvTableSize)[mxy]
+              s.fieldSelect[dir][i] = @cast<u32>(j)
+              const ft = mvSlice(t.bFieldMv[dir][i][j], t.mvTableSize)
+              s.mv[dir][i] = { ft[mxy][0], ft[mxy][1] }
+            }
+          }
+          encodeMbHq(s, &backup, &mut best, &mut tmpBufs, &mut dmin, &mut nextBlock, 0, 0)
+        }
+        if ((mbType & CAND_INTRA) != 0) {
+          s.mvDir = 0
+          s.mvType = MV_WHOLE
+          s.mbIntra = true
+          s.mv[0][0] = { 0, 0 }
+          encodeMbHq(s, &backup, &mut best, &mut tmpBufs, &mut dmin, &mut nextBlock, 0, 0)
+          cmt[xy] = CAND_INTRA
+        }
+        if ((s.cfg.mpvFlags & MPV_FLAG_QP_RD) != 0 && dmin < I32_MAX && best.mvType == MV_WHOLE) {
+          const lastQp = backup.qscale
+          const dquantTab: [4]i32 = { -1, 1, -2, 2 }
+          const mvdir: usize = (best.mvDir & DIR_BACKWARD) != 0 ? 1 : 0
+          s.mvDir = best.mvDir
+          s.mvType = MV_WHOLE
+          s.mbIntra = best.mbIntra
+          s.mv[0][0] = best.mv[0][0]
+          s.mv[1][0] = best.mv[1][0]
+          var qpi: usize = s.pictType == .B ? 2 : 0
+          while (qpi < 4) {
+            const dq = dquantTab[qpi]
+            const qp = lastQp + dq
+            qpi++
+            if (qp < s.cfg.qMin || qp > s.cfg.qMax) continue
+            backup.dquant = dq
+            encodeMbHq(s, &backup, &mut best, &mut tmpBufs, &mut dmin, &mut nextBlock, s.mv[mvdir][0][0], s.mv[mvdir][0][1])
+          }
+        }
+        if (!best.mbIntra && (s.cfg.mpvFlags & MPV_FLAG_SKIP_RD) != 0) {
+          var coded: i32 = 0
+          for (var i: usize = 0; i < 6; i++) coded |= best.blockLastIndex[i]
+          if (coded != 0) {
+            s.mv = best.mv
+            const mvdir: usize = (best.mvDir & DIR_BACKWARD) != 0 ? 1 : 0
+            s.mvDir = best.mvDir
+            s.mvType = best.mvType
+            s.mbIntra = false
+            backup.dquant = 0
+            s.skipDct = true
+            encodeMbHq(s, &backup, &mut best, &mut tmpBufs, &mut dmin, &mut nextBlock, s.mv[mvdir][0][0], s.mv[mvdir][0][1])
+            s.skipDct = false
+          }
+        }
+        restoreAfter(s, &best)
+        const bestSlot = nextBlock ^ 1
+        var bestPb = BitWriter<BigEndian>.resume(best.pbState, tmpBufs[bestSlot][..])
+        const bitsCount = bestPb.count()
+        bestPb.flush()
+        copyBits(pb, tmpBufs[bestSlot][..], bitsCount)
+        s.lastBits = @cast<i32>(pb.count())
+        {
+          const sy = t.curPic.stride[0]
+          const sc = t.curPic.stride[1]
+          const ch = 16usize >> s.cfg.chromaY
+          const rd = s.rdScratch.asSlice()
+          copyMb(t.curPic.planeMut(0), s.destAt[0], sy, rd, 0, sy, 16, 16)
+          copyMb(t.curPic.planeMut(1), s.destAt[1], sc, rd, 16 * @cast<usize>(sy), sc, 8, ch)
+          copyMb(t.curPic.planeMut(2), s.destAt[2], sc, rd, 16 * @cast<usize>(sy) + 8, sc, 8, ch)
+        }
+        if (s.cfg.mbDecision == MB_DECISION_BITS) reconstructMb(s, s.activeBlock)
+      } else {
+        var mx: i32 = 0
+        var my: i32 = 0
+        s.mvType = MV_WHOLE
+        match mbType {
+          CAND_INTRA => {
+            s.mvDir = 0
+            s.mbIntra = true
+            s.mv[0][0] = { 0, 0 }
+            cmt[xy] = CAND_INTRA
+          },
+          CAND_INTER => {
+            s.mvDir = DIR_FORWARD
+            s.mbIntra = false
+            mx = pmv[mxy][0]
+            my = pmv[mxy][1]
+            s.mv[0][0] = { mx, my }
+          },
+          CAND_INTER_I => {
+            s.mvDir = DIR_FORWARD
+            s.mvType = MV_FIELD
+            s.mbIntra = false
+            for (var i: usize = 0; i < 2; i++) {
+              const j = u8Slice(t.pFieldSel[i], t.mvTableSize)[mxy]
+              s.fieldSelect[0][i] = @cast<u32>(j)
+              const ft = mvSlice(t.pFieldMv[i][j], t.mvTableSize)
+              s.mv[0][i] = { ft[mxy][0], ft[mxy][1] }
+            }
+          },
+          CAND_BIDIR => {
+            s.mvDir = DIR_FORWARD | DIR_BACKWARD
+            s.mbIntra = false
+            s.mv[0][0] = { bdf[mxy][0], bdf[mxy][1] }
+            s.mv[1][0] = { bdb[mxy][0], bdb[mxy][1] }
+          },
+          CAND_BACKWARD => {
+            s.mvDir = DIR_BACKWARD
+            s.mbIntra = false
+            mx = bbm[mxy][0]
+            my = bbm[mxy][1]
+            s.mv[1][0] = { mx, my }
+          },
+          CAND_FORWARD => {
+            s.mvDir = DIR_FORWARD
+            s.mbIntra = false
+            mx = bfm[mxy][0]
+            my = bfm[mxy][1]
+            s.mv[0][0] = { mx, my }
+          },
+          CAND_FORWARD_I => {
+            s.mvDir = DIR_FORWARD
+            s.mvType = MV_FIELD
+            s.mbIntra = false
+            for (var i: usize = 0; i < 2; i++) {
+              const j = u8Slice(t.bFieldSel[0][i], t.mvTableSize)[mxy]
+              s.fieldSelect[0][i] = @cast<u32>(j)
+              const ft = mvSlice(t.bFieldMv[0][i][j], t.mvTableSize)
+              s.mv[0][i] = { ft[mxy][0], ft[mxy][1] }
+            }
+          },
+          CAND_BACKWARD_I => {
+            s.mvDir = DIR_BACKWARD
+            s.mvType = MV_FIELD
+            s.mbIntra = false
+            for (var i: usize = 0; i < 2; i++) {
+              const j = u8Slice(t.bFieldSel[1][i], t.mvTableSize)[mxy]
+              s.fieldSelect[1][i] = @cast<u32>(j)
+              const ft = mvSlice(t.bFieldMv[1][i][j], t.mvTableSize)
+              s.mv[1][i] = { ft[mxy][0], ft[mxy][1] }
+            }
+          },
+          CAND_BIDIR_I => {
+            s.mvDir = DIR_FORWARD | DIR_BACKWARD
+            s.mvType = MV_FIELD
+            s.mbIntra = false
+            for (var dir: usize = 0; dir < 2; dir++) {
+              for (var i: usize = 0; i < 2; i++) {
+                const j = u8Slice(t.bFieldSel[dir][i], t.mvTableSize)[mxy]
+                s.fieldSelect[dir][i] = @cast<u32>(j)
+                const ft = mvSlice(t.bFieldMv[dir][i][j], t.mvTableSize)
+                s.mv[dir][i] = { ft[mxy][0], ft[mxy][1] }
+              }
+            }
+          },
+          _ => {},
+        }
+        s.activeBlock = 0
+        encodeMb(s, pb, mx, my)
+        s.lastMvDir = s.mvDir
+        reconstructMb(s, 0)
+      }
+      qt[xy] = @cast<i8>(s.qscale)
+      if (s.mbIntra) pmv[mxy] = { 0, 0 }
+      if (s.cfg.isPsnr && s.mbX * 16 < s.cfg.width && s.mbY * 16 < s.cfg.height) {
+        const w = @cast<usize>(s.mbX * 16 + 16 > s.cfg.width ? s.cfg.width - s.mbX * 16 : 16)
+        const h = @cast<usize>(s.mbY * 16 + 16 > s.cfg.height ? s.cfg.height - s.mbY * 16 : 16)
+        const sy = t.curPic.stride[0]
+        const sc = t.curPic.stride[1]
+        const ch = 16usize >> s.cfg.chromaY
+        const ny = @cast<usize>(@cast<isize>(t.newPic.origin[0]) + @cast<isize>(s.mbY * 16) * sy + @cast<isize>(s.mbX * 16))
+        const nu = @cast<usize>(@cast<isize>(t.newPic.origin[1]) + @cast<isize>(s.mbY) * @cast<isize>(ch) * sc + @cast<isize>(s.mbX * 8))
+        const nv = @cast<usize>(@cast<isize>(t.newPic.origin[2]) + @cast<isize>(s.mbY) * @cast<isize>(ch) * sc + @cast<isize>(s.mbX * 8))
+        s.encodingError[0] += @cast<u64>(sseRect(t.newPic.plane(0), ny, t.curPic.plane(0), s.destAt[0], w, h, sy))
+        s.encodingError[1] += @cast<u64>(sseRect(t.newPic.plane(1), nu, t.curPic.plane(1), s.destAt[1], w >> 1, h >> s.cfg.chromaY, sc))
+        s.encodingError[2] += @cast<u64>(sseRect(t.newPic.plane(2), nv, t.curPic.plane(2), s.destAt[2], w >> 1, h >> s.cfg.chromaY, sc))
+      }
+    }
+  }
+  pb.flush()
+  if ((s.cfg.passes & FIRST_PASS) != 0) {
+    const bits = @cast<i32>(pb.count())
+    s.miscBits += bits - s.lastBits
+    s.lastBits = bits
+  }
+}
+
+struct LaneJob { slices: *SliceCtx, count: usize, mode: u32 }
+// SAFETY: each worker operates strictly on its own SliceCtx and disjoint MB rows [startMbY, endMbY).
+unsafe impl Sync for LaneJob {}
+
+fn runLaneJob(j: &LaneJob, idx: u32, worker: u32) {
+  _ = worker
+  const s = &mut scSlice(j.slices, j.count)[idx]
+  if (j.mode == 0) {
+    preEstMotionSlice(s)
+  } else if (j.mode == 1) {
+    estMotionSlice(s)
+  } else if (j.mode == 2) {
+    mbVarSlice(s)
+  } else {
+    s.ptrLastGob = 0
+    const ob = u8Slice(@cast<*u8>(s.outBuf.asMutSlice().ptr), s.outBuf.len())
+    var pb = BitWriter<BigEndian>.new(ob)
+    encodeSlice(s, &mut pb)
+    s.outLen = pb.bytes()
+  }
+}
+
+pub owned struct MpvEncoder {
+  alloc: SyncAllocRef,
+  pub cfg: EncConfig,
+  pub params: CodecParams,
+  hooks: EncHooks,
+  rc: RateControl,
+  mbWidth: i32,
+  mbHeight: i32,
+  mbStride: usize,
+  mbNum: i32,
+  b8Stride: usize,
+  mvTableOrigin: usize,
+  mvTableSize: usize,
+  strideY: isize,
+  strideC: isize,
+  inputPics: [MAX_B_FRAMES + 1]Option<EncPic>,
+  reorderedPics: [MAX_B_FRAMES + 1]Option<EncPic>,
+  curPic: Option<EncPic>,
+  newPic: Option<EncPic>,
+  lastPic: Option<EncPic>,
+  nextPic: Option<EncPic>,
+  mbType: Vec<u16>,
+  mbVar: Vec<u16>,
+  mcMbVar: Vec<u16>,
+  mbMean: Vec<u8>,
+  lambdaTable: Vec<i32>,
+  mvPool: Vec<[2]i16>,
+  fieldSelPool: Vec<u8>,
+  qIntra: [32][64]i32,
+  qInter: [32][64]i32,
+  shared: SharedTables,
+  slices: Vec<SliceCtx>,
+  gopSize: i32,
+  isIntraOnly: bool,
+  maxBFrames: i32,
+  picInGop: i32,
+  inputPicNum: i32,
+  codedPicNum: i32,
+  gopPicNum: i32,
+  userPts: Option<i64>,
+  dtsDelta: i64,
+  reorderedPts: i64,
+  totalBits: i64,
+  frameBits: i32,
+  headerBits: i32,
+  stuffingBits: i32,
+  nextLambda: i32,
+  lastLambdaFor: [5]i32,
+  lastPictType: PictureType,
+  lastNonBPictType: PictureType,
+  vbvIgnoreQmax: bool,
+  vbvDelayPos: usize,
+  mbVarSum: i64,
+  mcMbVarSum: i64,
+  lastTimeBase: i64,
+  headerBuf: Vec<u8>,
+  isFlushed: bool,
+  statsOut: Vec<u8>,
+}
+
+fn takePic(slot: &mut Option<EncPic>) -> Option<EncPic> {
+  return replace(slot, .None)
+}
+
+fn isSome<T>(o: &Option<T>) -> bool { return match o { .Some(_) => true, .None => false, } }
+
+fn clonePic(a: SyncAllocRef, p: &EncPic) -> Result<EncPic, Error> {
+  var y = Vec<u8>.new(a.asAllocRef())
+  var u = Vec<u8>.new(a.asAllocRef())
+  var v = Vec<u8>.new(a.asAllocRef())
+  try pushSlice(&mut y, p.data[0].asSlice())
+  try pushSlice(&mut u, p.data[1].asSlice())
+  try pushSlice(&mut v, p.data[2].asSlice())
+  var mv = Vec<[2]i16>.new(a.asAllocRef())
+  var mt = Vec<u16>.new(a.asAllocRef())
+  var qt = Vec<i8>.new(a.asAllocRef())
+  try pushSlice(&mut mv, p.motionVal.asSlice())
+  try pushSlice(&mut mt, p.mbType.asSlice())
+  try pushSlice(&mut qt, p.qscaleTable.asSlice())
+  var side = Vec<SideData<FrameSide>>.new(a.asAllocRef())
+  return .Ok({
+    .data = { y, u, v }, .origin = p.origin, .stride = p.stride, .width = p.width, .height = p.height, .pts = p.pts,
+    .duration = p.duration, .pictType = p.pictType, .isKey = p.isKey, .isTopFirst = p.isTopFirst, .quality = p.quality,
+    .displayNum = p.displayNum, .codedNum = p.codedNum, .bFrameScore = p.bFrameScore, .motionVal = mv, .mbType = mt, .qscaleTable = qt,
+    .side = side,
+  })
+}
+
+impl MpvEncoder {
+  /// `ff_mpv_encode_init`.
+  pub fn new(a: SyncAllocRef, cfgIn: EncConfig, paramsIn: CodecParams, hooks: EncHooks, rcEq: &[u8], statsIn: &[u8]) -> Result<Self, Error> {
+    var cfg = cfgIn
+    if (cfg.gopSize > 600 && cfg.compliance > -2) cfg.gopSize = 600
+    var gopSize = cfg.gopSize
+    if (cfg.maxBFrames > @cast<i32>(MAX_B_FRAMES)) cfg.maxBFrames = @cast<i32>(MAX_B_FRAMES)
+    if (cfg.maxBFrames < 0) return .Err(.InvalidArgument)
+    var isIntraOnly = false
+    if (gopSize <= 1) {
+      isIntraOnly = true
+      gopSize = 12
+    }
+    if (cfg.maxRate != 0 && cfg.bufSize == 0) {
+      const m = cfg.maxRate > 15000000 ? cfg.maxRate : 15000000
+      cfg.bufSize = @cast<i32>(m * 112 / 15000000 * 16384)
+    }
+    if ((cfg.maxRate == 0) != (cfg.bufSize == 0)) return .Err(.InvalidArgument)
+    if (cfg.minRate != 0 && cfg.minRate > cfg.bitRate) return .Err(.InvalidArgument)
+    if (cfg.maxRate != 0 && cfg.maxRate < cfg.bitRate) return .Err(.InvalidArgument)
+    if (cfg.bufSize != 0 && cfg.bitRate * cfg.timeUnit.num > @cast<i64>(cfg.bufSize) * cfg.timeUnit.den) return .Err(.InvalidArgument)
+    if (!cfg.fixedQscale && @cast<f64>(cfg.bitRate) * @cast<f64>(cfg.timeUnit.num) / @cast<f64>(cfg.timeUnit.den) > @cast<f64>(cfg.tolerance)) {
+      const nbt = @cast<f64>(cfg.bitRate) * @cast<f64>(cfg.timeUnit.num) / @cast<f64>(cfg.timeUnit.den) * 5.0
+      cfg.tolerance = nbt <= 2147483647.0 ? @cast<i32>(nbt) : 2147483647
+    }
+    if (cfg.qMin > cfg.qMax || cfg.qMin <= 0) return .Err(.InvalidArgument)
+    if (cfg.isLowDelay && cfg.maxBFrames != 0) return .Err(.InvalidArgument)
+    if (cfg.isLowDelay && cfg.codec != .Mpeg2video && cfg.compliance >= 0) return .Err(.InvalidArgument)
+    if ((cfg.mpvFlags & MPV_FLAG_CBP_RD) != 0 && cfg.trellis == 0) return .Err(.InvalidArgument)
+    if ((cfg.mpvFlags & MPV_FLAG_QP_RD) != 0 && cfg.mbDecision != MB_DECISION_RD) return .Err(.InvalidArgument)
+    if (cfg.scThreshold < 1000000000 && cfg.isClosedGop) return .Err(.PatchWelcome)
+    const g = gcd(cfg.timeUnit.den, cfg.timeUnit.num)
+    if (g > 1) {
+      cfg.timeUnit.den /= g
+      cfg.timeUnit.num /= g
+    }
+    if (cfg.lMin > cfg.lMax) cfg.lMin = cfg.lMax
+    if (cfg.codec == .Mpeg2video) cfg.rtpMode = true
+    const progSeqInit = !(cfg.isInterlacedDct || cfg.isInterlacedMe || cfg.alternateScan)
+    const mbWidth = (cfg.width + 15) >> 4
+    const mbHeight = cfg.codec == .Mpeg2video && !progSeqInit ? ((cfg.height + 31) / 32) * 2 : (cfg.height + 15) >> 4
+    const mbStride = @cast<usize>(mbWidth + 1)
+    const mbNum = mbWidth * mbHeight
+    const b8Stride = @cast<usize>(mbWidth * 2 + 1)
+    const strideY = @cast<isize>((mbWidth * 16 + 2 * @cast<i32>(EDGE_WIDTH) + 31) & ~15)
+    const strideC = @cast<isize>(((mbWidth * 16 >> cfg.chromaX) + 2 * @cast<i32>(EDGE_WIDTH >> cfg.chromaX) + 31) & ~15)
+    const mvTableOrigin = mbStride + 1
+    const mvTableSize = (@cast<usize>(mbHeight) + 2) * mbStride + 1
+    const hasB = cfg.maxBFrames > 0
+    const hasIlme = cfg.isInterlacedMe
+    const nbMvTables: usize = 1 + (hasB ? 5 : 0) + (hasIlme ? (4 + (hasB ? 8 : 0)) : 0)
+    var mvPool = Vec<[2]i16>.new(a.asAllocRef())
+    _ = try (mvPool.pushRepeated({}, mvTableSize * nbMvTables) |> Result.mapErr(noMemory))
+    var fieldSelPool = Vec<u8>.new(a.asAllocRef())
+    if (hasIlme) _ = try (fieldSelPool.pushRepeated(0, mvTableSize * (2 + (hasB ? 4 : 0))) |> Result.mapErr(noMemory))
+    const mbArrSz = mbStride * @cast<usize>(mbHeight)
+    var mbType = Vec<u16>.new(a.asAllocRef())
+    var mbVar = Vec<u16>.new(a.asAllocRef())
+    var mcMbVar = Vec<u16>.new(a.asAllocRef())
+    var mbMean = Vec<u8>.new(a.asAllocRef())
+    var lambdaTab = Vec<i32>.new(a.asAllocRef())
+    _ = try (mbType.pushRepeated(0, mbArrSz) |> Result.mapErr(noMemory))
+    _ = try (mbVar.pushRepeated(0, mbArrSz) |> Result.mapErr(noMemory))
+    _ = try (mcMbVar.pushRepeated(0, mbArrSz) |> Result.mapErr(noMemory))
+    _ = try (mbMean.pushRepeated(0, mbArrSz) |> Result.mapErr(noMemory))
+    _ = try (lambdaTab.pushRepeated(0, mbArrSz) |> Result.mapErr(noMemory))
+    const idsp = pickIdct(cfg.idctAlgo)
+    const fp = pickFdct(cfg.dctAlgo)
+    const fdct = fp.fdct
+    const isFastFdct = fp.isFast
+    const scanSrc: &[64]u8 = cfg.alternateScan ? &VERTICAL_SCAN : &ZIGZAG
+    const intraScan = initScanTable(&idsp.permutation, scanSrc)
+    const interScan = initScanTable(&idsp.permutation, scanSrc)
+    var intraMat: [64]u16 = {}
+    var interMat: [64]u16 = {}
+    for (var i: usize = 0; i < 64; i++) {
+      const j = @cast<usize>(idsp.permutation[i])
+      intraMat[j] = cfg.intraMatrix[i]
+      interMat[j] = cfg.interMatrix[i]
+    }
+    var qIntra: [32][64]i32 = {}
+    var qInter: [32][64]i32 = {}
+    convertMatrix(&mut qIntra, &intraMat, &idsp.permutation, cfg.qScaleType, isFastFdct, cfg.qMin, 31)
+    if (!isIntraOnly) convertMatrix(&mut qInter, &interMat, &idsp.permutation, cfg.qScaleType, isFastFdct, cfg.qMin, 31)
+    const cmp = compareDsp()
+    const ildctFn0 = cmpFn(&cmp, cfg.ildctCmp, 0, false)
+    const ildctFn1 = cmpFn(&cmp, cfg.ildctCmp, 1, true)
+    const nsse0: CompareFn = (cfg.mbCmp & 0xFF) == CMP_NSSE ? cmp.sse[0] : cmp.sse[0]
+    const nsse1: CompareFn = (cfg.mbCmp & 0xFF) == CMP_NSSE ? cmp.sse[1] : cmp.sse[1]
+    const adaptiveQ = (cfg.lumiMasking != 0.0f || cfg.darkMasking != 0.0f || cfg.tempCplxMasking != 0.0f ||
+      cfg.spatialCplxMasking != 0.0f || cfg.pMasking != 0.0f || cfg.borderMasking != 0.0f ||
+      (cfg.mpvFlags & MPV_FLAG_QP_RD) != 0) && !cfg.fixedQscale
+    const rcCfg: RcConfig = {
+      .codec = cfg.codec, .bitRate = cfg.bitRate, .timeUnit = cfg.timeUnit, .frameRate = cfg.frameRate,
+      .rate = {
+        .tolerance = cfg.tolerance, .most = cfg.maxRate, .least = cfg.minRate, .buffer = cfg.bufSize, .filled = cfg.initialBuf,
+        .mostUse = cfg.maxUse, .leastUse = cfg.minUse, .compression = cfg.qCompress, .blur = cfg.qBlur, .mostStep = cfg.maxQdiff,
+        .intraFactor = cfg.iFactor, .intraOffset = cfg.iOffset,
+      },
+      .bFactor = cfg.bFactor, .bOffset = cfg.bOffset, .qMin = cfg.qMin, .qMax = cfg.qMax, .lMin = cfg.lMin, .lMax = cfg.lMax,
+      .mbLMin = cfg.mbLMin, .mbLMax = cfg.mbLMax, .mbNum = mbNum, .mbWidth = mbWidth, .mbHeight = mbHeight, .mbStride = @cast<i32>(mbStride),
+      .gopSize = gopSize, .maxBFrames = cfg.maxBFrames, .isIntraOnly = isIntraOnly, .isLowDelay = cfg.isLowDelay,
+      .isAdaptiveQuant = adaptiveQ, .isNaq = (cfg.mpvFlags & 0x0010) != 0, .passes = cfg.passes, .qSquish = cfg.qSquish,
+      .qModAmp = cfg.qModAmp, .qModFreq = cfg.qModFreq, .initialCplx = cfg.initialCplx, .bufferAggressivity = cfg.bufferAggressivity,
+      .lumiMasking = cfg.lumiMasking, .darkMasking = cfg.darkMasking, .tempCplxMasking = cfg.tempCplxMasking,
+      .spatialCplxMasking = cfg.spatialCplxMasking, .pMasking = cfg.pMasking, .borderMasking = cfg.borderMasking,
+    }
+    const rc = try RateControl.new(a, rcCfg, rcEq, statsIn)
+    var params = paramsIn
+    params.videoDelay = @cast<u32>(cfg.isLowDelay ? 0 : cfg.maxBFrames + 1)
+    params.width = @cast<u32>(cfg.width)
+    params.height = @cast<u32>(cfg.height)
+    params.pixelFormat = cfg.pixFmt
+    var sliceCount: i32 = cfg.slices > 0 ? @cast<i32>(cfg.slices) : cfg.sliceThreads > 0 ? @cast<i32>(cfg.sliceThreads) : 1
+    if (sliceCount < 1) sliceCount = 1
+    if (sliceCount > mbHeight) sliceCount = mbHeight
+    if (sliceCount > 16) sliceCount = 16
+    if (sliceCount > 1) cfg.rtpMode = true
+    var slices = Vec<SliceCtx>.new(a.asAllocRef())
+    for (var i: i32 = 0; i < sliceCount; i++) {
+      var sc = try SliceCtx.new(a, cfg, strideY, strideC, mbWidth)
+      sc.startMbY = (mbHeight * i + sliceCount / 2) / sliceCount
+      sc.endMbY = (mbHeight * (i + 1) + sliceCount / 2) / sliceCount
+      sc.progressiveSeq = !(cfg.isInterlacedDct || cfg.isInterlacedMe || cfg.alternateScan)
+      sc.progressiveFrame = sc.progressiveSeq
+      sc.framePredFrameDct = sc.progressiveSeq
+      sc.frameReconMask = cfg.isPsnr || cfg.mbDecision == MB_DECISION_RD || cfg.skipThreshold != 0 || cfg.skipFactor != 0 ? 14u32 :
+        !isIntraOnly ? 6u32 : 0u32
+      _ = try (slices.push(move sc) |> Result.mapErr(noMemory))
+    }
+    if (cfg.codec == .Mpeg1video && sliceCount > 1 && slices.asSlice()[@cast<usize>(sliceCount - 1)].startMbY > 174) {
+      const nb = sliceCount - 1
+      slices.asMutSlice()[@cast<usize>(nb)].startMbY = 174
+      for (var i: i32 = 0; i < nb; i++) {
+        slices.asMutSlice()[@cast<usize>(i)].startMbY = (174 * i + nb / 2) / nb
+        slices.asMutSlice()[@cast<usize>(i)].endMbY = (174 * (i + 1) + nb / 2) / nb
+      }
+    }
+    var headerBuf = Vec<u8>.new(a.asAllocRef())
+    _ = try (headerBuf.pushRepeated(0, 65536) |> Result.mapErr(noMemory))
+    const mvBase = @cast<*[2]i16>(mvPool.asMutSlice().ptr)
+    const fsBase = hasIlme ? @cast<*u8>(fieldSelPool.asMutSlice().ptr) : nullptr
+    var shared: SharedTables = {
+      .mbWidth = mbWidth, .mbHeight = mbHeight, .mbStride = mbStride, .mbNum = mbNum, .b8Stride = b8Stride,
+      .mvTableOrigin = mvTableOrigin, .mvTableSize = mvTableSize,
+      .mbType = @cast<*u16>(mbType.asMutSlice().ptr), .mbVar = @cast<*u16>(mbVar.asMutSlice().ptr),
+      .mcMbVar = @cast<*u16>(mcMbVar.asMutSlice().ptr), .mbMean = @cast<*u8>(mbMean.asMutSlice().ptr),
+      .lambdaTable = @cast<*i32>(lambdaTab.asMutSlice().ptr),
+      .pMvTable = mvBase,
+      .bForwMv = hasB ? unsafe { mvBase + mvTableSize } : mvBase,
+      .bBackMv = hasB ? unsafe { mvBase + mvTableSize * 2 } : mvBase,
+      .bBidirForwMv = hasB ? unsafe { mvBase + mvTableSize * 3 } : mvBase,
+      .bBidirBackMv = hasB ? unsafe { mvBase + mvTableSize * 4 } : mvBase,
+      .bDirectMv = hasB ? unsafe { mvBase + mvTableSize * 5 } : mvBase,
+      .pFieldMv = {}, .bFieldMv = {}, .pFieldSel = {}, .bFieldSel = {},
+      .qIntra = nullptr, .qInter = nullptr, .intraMatrix = intraMat, .interMatrix = interMat,
+      .intraScan = intraScan, .interScan = interScan, .idsp = idsp, .fdct = fdct, .isFastFdct = isFastFdct,
+      .hdsp = hpelDsp(), .pdsp = pixBlockDsp8(), .vdsp = videoDsp8(), .cmp = cmp,
+      .mePreCmp = { cmpFn(&cmp, cfg.mePreCmp, 0, false), cmpFn(&cmp, cfg.mePreCmp, 1, false) },
+      .meCmp = { cmpFn(&cmp, cfg.meCmp, 0, false), cmpFn(&cmp, cfg.meCmp, 1, false) },
+      .meSubCmp = { cmpFn(&cmp, cfg.meSubCmp, 0, false), cmpFn(&cmp, cfg.meSubCmp, 1, false) },
+      .mbCmp = { cmpFn(&cmp, cfg.mbCmp, 0, false), cmpFn(&cmp, cfg.mbCmp, 1, false) },
+      .ildctCmp = { ildctFn0, ildctFn1 },
+      .nSseCmp = { nsse0, nsse1 },
+      .skipCmp = cmpFn(&cmp, cfg.skipCmp, 1, false),
+      .curPic = PicView.none(), .newPic = PicView.none(), .lastPic = PicView.none(), .nextPic = PicView.none(),
+      .curMv = nullptr, .curMbType = nullptr, .curQscale = nullptr, .curMbLen = 0, .curMvLen = 0, .hooks = hooks,
+    }
+    if (hasIlme) {
+      var off: usize = 1 + (hasB ? 5 : 0)
+      for (var i: usize = 0; i < 2; i++) {
+        for (var j: usize = 0; j < 2; j++) {
+          shared.pFieldMv[i][j] = unsafe { mvBase + mvTableSize * off }
+          off++
+        }
+        shared.pFieldSel[i] = unsafe { fsBase + mvTableSize * i }
+      }
+      if (hasB) {
+        var foff: usize = 2
+        for (var d: usize = 0; d < 2; d++) {
+          for (var i: usize = 0; i < 2; i++) {
+            for (var j: usize = 0; j < 2; j++) {
+              shared.bFieldMv[d][i][j] = unsafe { mvBase + mvTableSize * off }
+              off++
+            }
+            shared.bFieldSel[d][i] = unsafe { fsBase + mvTableSize * foff }
+            foff++
+          }
+        }
+      }
+    }
+    var inputs: [MAX_B_FRAMES + 1]Option<EncPic> = {}
+    var reordered: [MAX_B_FRAMES + 1]Option<EncPic> = {}
+    return .Ok({
+      .alloc = a, .cfg = cfg, .params = params, .hooks = hooks, .rc = move rc, .mbWidth = mbWidth, .mbHeight = mbHeight,
+      .mbStride = mbStride, .mbNum = mbNum, .b8Stride = b8Stride, .mvTableOrigin = mvTableOrigin, .mvTableSize = mvTableSize,
+      .strideY = strideY, .strideC = strideC, .inputPics = move inputs, .reorderedPics = move reordered,
+      .curPic = .None, .newPic = .None, .lastPic = .None, .nextPic = .None,
+      .mbType = move mbType, .mbVar = move mbVar, .mcMbVar = move mcMbVar, .mbMean = move mbMean, .lambdaTable = move lambdaTab,
+      .mvPool = move mvPool, .fieldSelPool = move fieldSelPool, .qIntra = qIntra, .qInter = qInter, .shared = shared,
+      .slices = move slices, .gopSize = gopSize, .isIntraOnly = isIntraOnly, .maxBFrames = cfg.maxBFrames, .picInGop = 0,
+      .inputPicNum = 0, .codedPicNum = 0, .gopPicNum = 0, .userPts = .None, .dtsDelta = 0, .reorderedPts = 0, .totalBits = 0,
+      .frameBits = 0, .headerBits = 0, .stuffingBits = 0, .nextLambda = 0, .lastLambdaFor = {},
+      .lastPictType = .None, .lastNonBPictType = .None, .vbvIgnoreQmax = false, .vbvDelayPos = 0, .mbVarSum = 0, .mcMbVarSum = 0,
+      .lastTimeBase = 0, .headerBuf = move headerBuf, .isFlushed = false, .statsOut = Vec<u8>.new(a.asAllocRef()),
+    })
+  }
+
+  fn syncShared(self: &mut Self) {
+    self.shared.qIntra = &self.qIntra
+    self.shared.qInter = &self.qInter
+    self.shared.mbType = @cast<*u16>(self.mbType.asMutSlice().ptr)
+    self.shared.mbVar = @cast<*u16>(self.mbVar.asMutSlice().ptr)
+    self.shared.mcMbVar = @cast<*u16>(self.mcMbVar.asMutSlice().ptr)
+    self.shared.mbMean = @cast<*u8>(self.mbMean.asMutSlice().ptr)
+    self.shared.lambdaTable = @cast<*i32>(self.lambdaTable.asMutSlice().ptr)
+    if let .Some(p) = &mut self.curPic {
+      self.shared.curPic = PicView.of(p)
+      self.shared.curMv = @cast<*[2]i16>(p.motionVal.asMutSlice().ptr)
+      self.shared.curMbType = @cast<*u16>(p.mbType.asMutSlice().ptr)
+      self.shared.curQscale = @cast<*i8>(p.qscaleTable.asMutSlice().ptr)
+      self.shared.curMbLen = p.mbType.len()
+      self.shared.curMvLen = p.motionVal.len()
+    } else {
+      self.shared.curPic = PicView.none()
+      self.shared.curMbLen = 0
+      self.shared.curMvLen = 0
+    }
+    self.shared.newPic = match &self.newPic { .Some(p) => PicView.of(p), .None => PicView.none(), }
+    self.shared.lastPic = match &self.lastPic { .Some(p) => PicView.of(p), .None => PicView.none(), }
+    self.shared.nextPic = match &self.nextPic { .Some(p) => PicView.of(p), .None => PicView.none(), }
+    const tabPtr = unsafe { @cast<*SharedTables>(&self.shared) }
+    for (var i: usize = 0; i < self.slices.len(); i++) {
+      self.slices.asMutSlice()[i].tables = tabPtr
+      self.slices.asMutSlice()[i].hasTables = true
+    }
+  }
+
+  fn allocPic(self: &Self) -> Result<EncPic, Error> {
+    return EncPic.alloc(
+      self.alloc, self.cfg.width, self.cfg.height, self.cfg.chromaX, self.cfg.chromaY,
+      self.strideY, self.strideC, self.mbStride, @cast<usize>(self.mbHeight), self.b8Stride
+    )
+  }
+
+  fn loadInputPicture(self: &mut Self, frame: Option<&VideoFrame>) -> Result<void, Error> {
+    var encodingDelay: usize = self.maxBFrames > 0 ? @cast<usize>(self.maxBFrames) : self.cfg.isLowDelay ? 0 : 1
+    var flushOffset: usize = 1
+    var pic: Option<EncPic> = .None
+    if let .Some(f) = frame {
+      const displayNum = self.inputPicNum
+      self.inputPicNum++
+      var pts: i64 = 0
+      if let .Some(up) = f.pts {
+        if let .Some(last) = self.userPts {
+          if (up <= last) return .Err(.InvalidArgument)
+          if (!self.cfg.isLowDelay && displayNum == 1) self.dtsDelta = up - last
+        }
+        self.userPts = .Some(up)
+        pts = up
+      } else if let .Some(last) = self.userPts {
+        pts = last + 1
+        self.userPts = .Some(pts)
+      } else {
+        pts = displayNum
+      }
+      var p = try self.allocPic()
+      for (var i: usize = 0; i < 3; i++) {
+        const hs = i == 0 ? 0u32 : self.cfg.chromaX
+        const vs = i == 0 ? 0u32 : self.cfg.chromaY
+        const w = @cast<usize>((self.cfg.width + (1i32 << hs) - 1) >> hs)
+        const h = @cast<usize>((self.cfg.height + (1i32 << vs) - 1) >> vs)
+        const dstStride = p.stride[i == 0 ? 0usize : 1usize]
+        const srcPlane = f.data.bytes()[f.planes[i].first..]
+        const srcStride = f.planes[i].stride
+        for (var y: usize = 0; y < h; y++) {
+          const sp = @cast<usize>(@cast<isize>(y) * srcStride)
+          const dp = @cast<usize>(@cast<isize>(p.origin[i]) + @cast<isize>(y) * dstStride)
+          copyBytes(p.data[i].asMutSlice()[dp..][..w], srcPlane[sp..][..w])
+        }
+        const progSeq = !(self.cfg.isInterlacedDct || self.cfg.isInterlacedMe || self.cfg.alternateScan)
+        var vpad: usize = 16
+        if (self.cfg.codec == .Mpeg2video && !progSeq && ((self.cfg.height + 31) & ~31) - self.cfg.height > 16) vpad = 32
+        if ((self.cfg.width & 15) != 0 || (self.cfg.height & (@cast<i32>(vpad) - 1)) != 0) {
+          drawEdges(p.data[i].asMutSlice(), p.origin[i], dstStride, w, h, 16usize >> hs, vpad >> vs, EDGE_BOTTOM)
+        }
+      }
+      p.displayNum = displayNum
+      p.pts = .Some(pts)
+      p.duration = f.duration
+      p.isTopFirst = f.isTopFieldFirst
+      p.pictType = f.kind
+      p.quality = self.cfg.fixedQscale ? self.cfg.fixedQuality : 0
+      // Copy A53 CC side data if present.
+      for (var i: usize = 0; i < f.side.len(); i++) {
+        const sd = &f.side.asSlice()[i]
+        if (sd.kind == .A53Cc || sd.kind == .Stereo3d || sd.kind == .Panscan) {
+          var buf = try Buffer.from(self.alloc, sd.data.bytes())
+          _ = try (p.side.push({ .kind = sd.kind, .data = move buf, .metadata = Dictionary.new() }) |> Result.mapErr(noMemory))
+        }
+      }
+      pic = .Some(move p)
+    } else if (!isSome(&self.reorderedPics[1])) {
+      flushOffset = 0
+      while (flushOffset < encodingDelay + 1) {
+        if (isSome(&self.inputPics[flushOffset])) break
+        flushOffset++
+      }
+      if (flushOffset >= 1) encodingDelay -= flushOffset - 1
+      else encodingDelay += 1
+    }
+    for (var i = flushOffset; i <= MAX_B_FRAMES; i++) {
+      self.inputPics[i - flushOffset] = takePic(&mut self.inputPics[i])
+    }
+    for (var i = MAX_B_FRAMES + 1 - flushOffset; i <= MAX_B_FRAMES; i++) self.inputPics[i] = .None
+    if (encodingDelay <= MAX_B_FRAMES) self.inputPics[encodingDelay] = move pic
+    return .Ok()
+  }
+
+  fn setBframeChainLength(self: &mut Self) {
+    if (isSome(&self.reorderedPics[0]) || !isSome(&self.inputPics[0])) return
+    if (!isSome(&self.nextPic) || self.isIntraOnly) {
+      self.reorderedPics[0] = takePic(&mut self.inputPics[0])
+      if let .Some(p) = &mut self.reorderedPics[0] {
+        p.pictType = .I
+        p.codedNum = self.codedPicNum
+        self.codedPicNum++
+      }
+      return
+    }
+    var bFrames: usize = @cast<usize>(self.maxBFrames)
+    while (bFrames > 0 && !isSome(&self.inputPics[bFrames])) bFrames--
+    var i = bFrames
+    while (i > 0) {
+      i--
+      if let .Some(p) = &self.inputPics[i] {
+        if (p.pictType != .None && p.pictType != .B) bFrames = i
+      }
+    }
+    if (self.picInGop + @cast<i32>(bFrames) >= self.gopSize) {
+      if ((self.cfg.mpvFlags & MPV_FLAG_STRICT_GOP) != 0 && self.gopSize > self.picInGop) {
+        bFrames = @cast<usize>(self.gopSize - self.picInGop - 1)
+      } else {
+        if (self.cfg.isClosedGop) bFrames = 0
+        if let .Some(p) = &mut self.inputPics[bFrames] { p.pictType = .I }
+      }
+    }
+    if (self.cfg.isClosedGop && bFrames > 0) {
+      if let .Some(p) = &self.inputPics[bFrames] {
+        if (p.pictType == .I) bFrames--
+      }
+    }
+    self.reorderedPics[0] = takePic(&mut self.inputPics[bFrames])
+    if let .Some(p) = &mut self.reorderedPics[0] {
+      if (p.pictType != .I) p.pictType = .P
+      p.codedNum = self.codedPicNum
+      self.codedPicNum++
+    }
+    for (var k: usize = 0; k < bFrames; k++) {
+      self.reorderedPics[k + 1] = takePic(&mut self.inputPics[k])
+      if let .Some(p) = &mut self.reorderedPics[k + 1] {
+        p.pictType = .B
+        p.codedNum = self.codedPicNum
+        self.codedPicNum++
+      }
+    }
+  }
+
+  fn selectInputPicture(self: &mut Self) -> Result<void, Error> {
+    for (var i: usize = 1; i <= MAX_B_FRAMES; i++) self.reorderedPics[i - 1] = takePic(&mut self.reorderedPics[i])
+    self.reorderedPics[MAX_B_FRAMES] = .None
+    self.setBframeChainLength()
+    self.newPic = .None
+    if (isSome(&self.reorderedPics[0])) {
+      var rp = takePic(&mut self.reorderedPics[0])
+      if let .Some(p) = &rp {
+        const srcCopy = try clonePic(self.alloc, p)
+        self.newPic = .Some(move srcCopy)
+      }
+      self.curPic = move rp
+    }
+    return .Ok()
+  }
+
+  fn updateQscale(self: &mut Self) {
+    const s = &mut self.slices.asMutSlice()[0]
+    const q = (@cast<i32>(s.lambda) * 139 + LAMBDA_SCALE * 64) >> (LAMBDA_SHIFT + 7)
+    s.qscale = clipI32(q, self.cfg.qMin, self.vbvIgnoreQmax ? 31 : self.cfg.qMax)
+    s.lambda2 = @cast<u32>((@cast<i64>(s.lambda) * @cast<i64>(s.lambda) + LAMBDA_SCALE / 2) >> LAMBDA_SHIFT)
+  }
+
+  fn estimateQp(self: &mut Self, dryRun: bool) -> Result<void, Error> {
+    var picNum: i32 = 0
+    var codedNum: i32 = 0
+    var pictType: PictureType = .I
+    var pts: Option<i64> = .None
+    var curQual: i32 = 0
+    match &self.curPic {
+      .Some(p) => {
+        picNum = p.displayNum
+        codedNum = p.codedNum
+        pictType = p.pictType
+        pts = p.pts
+        curQual = p.quality
+      },
+      .None => { return .Err(.InvalidArgument) },
+    }
+    const lastPts: Option<i64> = match &self.lastPic { .Some(p) => p.pts, .None => .None, }
+    var qVal = curQual
+    if (self.nextLambda != 0) {
+      qVal = self.nextLambda
+      if (!dryRun) self.nextLambda = 0
+    } else if (!self.cfg.fixedQscale) {
+      const s0 = &self.slices.asSlice()[0]
+      const info: RcFrameInfo = {
+        .pictureNumber = picNum, .codedPictureNumber = codedNum, .pictType = pictType, .pts = pts, .lastPts = lastPts,
+        .fCode = s0.fCode, .bCode = s0.bCode, .quality = curQual, .iTexBits = s0.iTexBits, .pTexBits = s0.pTexBits,
+        .mvBits = s0.mvBits, .miscBits = s0.miscBits, .headerBits = self.headerBits, .iCount = s0.iCount,
+        .mbVarSum = self.mbVarSum, .mcMbVarSum = self.mcMbVarSum, .frameBits = self.frameBits, .stuffingBits = self.stuffingBits,
+        .totalBits = self.totalBits, .lastPictType = self.lastPictType,
+      }
+      var mbIdx = Vec<i32>.new(self.alloc.asAllocRef())
+      for (var y: i32 = 0; y < self.mbHeight; y++) {
+        for (var x: i32 = 0; x < self.mbWidth; x++) _ = try (mbIdx.push(y * @cast<i32>(self.mbStride) + x) |> Result.mapErr(noMemory))
+      }
+      const qf = try self.rc.estimateQscale(
+        &info, dryRun, mbIdx.asSlice(), self.mbType.asSlice(), self.mbVar.asSlice(), self.mcMbVar.asSlice(),
+        self.mbMean.asSlice(), self.lambdaTable.asMutSlice()
+      )
+      qVal = @cast<i32>(qf)
+    }
+    if let .Some(p) = &mut self.curPic { p.quality = qVal }
+    if (self.rc.cfg.isAdaptiveQuant) {
+      if let .Some(p) = &mut self.curPic {
+        const qt = p.qscaleTable.asMutSlice()
+        const lt = self.lambdaTable.asSlice()
+        for (var y: i32 = 0; y < self.mbHeight; y++) {
+          for (var x: i32 = 0; x < self.mbWidth; x++) {
+            const xy = @cast<usize>(y) * self.mbStride + @cast<usize>(x)
+            const lam = @cast<u32>(lt[xy])
+            const qp = @cast<i32>((lam * 139 + @cast<u32>(LAMBDA_SCALE) * 64) >> (LAMBDA_SHIFT + 7))
+            qt[xy] = @cast<i8>(clipI32(qp, self.cfg.qMin, self.cfg.qMax))
+          }
+        }
+      }
+      self.slices.asMutSlice()[0].lambda = @cast<u32>(self.lambdaTable.asSlice()[0])
+    } else {
+      self.slices.asMutSlice()[0].lambda = @cast<u32>(qVal)
+    }
+    self.updateQscale()
+    return .Ok()
+  }
+
+  fn encodePicture(self: &mut Self, env: &Env) -> Result<Buffer, Error> {
+    const pictType = match &self.curPic { .Some(p) => p.pictType, .None => PictureType.I, }
+    const picNum = match &self.curPic { .Some(p) => p.displayNum, .None => 0, }
+    if ((self.cfg.passes & SECOND_PASS) != 0) {
+      try self.estimateQp(true)
+      const pair = try self.rc.twoPassFcode(picNum)
+      self.slices.asMutSlice()[0].fCode = pair.fCode
+      self.slices.asMutSlice()[0].bCode = pair.bCode
+    } else if (!self.cfg.fixedQscale) {
+      const srcType = pictType == .B ? pictIdx(.B) : pictIdx(self.lastNonBPictType)
+      self.slices.asMutSlice()[0].lambda = @cast<u32>(self.lastLambdaFor[srcType])
+      self.updateQscale()
+    } else {
+      const qual = match &self.curPic { .Some(p) => p.quality, .None => QP2LAMBDA * 5, }
+      self.slices.asMutSlice()[0].lambda = @cast<u32>(qual)
+      self.updateQscale()
+    }
+    const count = self.slices.len()
+    const baseLam = self.slices.asSlice()[0].lambda
+    const baseLam2 = self.slices.asSlice()[0].lambda2
+    const baseQ = self.slices.asSlice()[0].qscale
+    const baseFc = self.slices.asSlice()[0].fCode
+    const baseBc = self.slices.asSlice()[0].bCode
+    const curPts: i64 = match &self.curPic { .Some(p) => p.pts |> Option.unwrapOr(0), .None => 0, }
+    const lastPts: i64 = match &self.lastPic { .Some(p) => p.pts |> Option.unwrapOr(0), .None => 0, }
+    const nextPts: i64 = match &self.nextPic { .Some(p) => p.pts |> Option.unwrapOr(0), .None => 0, }
+    const ppTime = nextPts > lastPts ? nextPts - lastPts : 1
+    const pbTime = curPts > lastPts ? curPts - lastPts : 0
+    for (var i: usize = 0; i < count; i++) {
+      const sc = &mut self.slices.asMutSlice()[i]
+      sc.pictType = pictType
+      sc.pictureNumber = picNum
+      sc.lambda = baseLam
+      sc.lambda2 = baseLam2
+      sc.setQscale(baseQ)
+      sc.fCode = baseFc
+      sc.bCode = baseBc
+      sc.ppTime = ppTime
+      sc.pbTime = pbTime
+      sc.meSceneChangeScore = 0
+      sc.meMbVarSumTemp = 0
+      sc.meMcMbVarSumTemp = 0
+      const needBytes = 10000 + @cast<usize>(self.mbWidth * self.mbHeight) * 64 + MAX_MB_BYTES
+      if (sc.outBuf.len() < needBytes) _ = try (sc.outBuf.pushRepeated(0, needBytes - sc.outBuf.len()) |> Result.mapErr(noMemory))
+      sc.outLen = 0
+    }
+    self.syncShared()
+    if (pictType != .I) {
+      const meLam = (@cast<i32>(baseLam) * self.cfg.mePenaltyComp + 128) >> 8
+      const meLam2 = (@cast<i64>(baseLam2) * @cast<i64>(self.cfg.mePenaltyComp) + 128) >> 8
+      for (var i: usize = 0; i < count; i++) {
+        self.slices.asMutSlice()[i].lambda = @cast<u32>(meLam)
+        self.slices.asMutSlice()[i].lambda2 = @cast<u32>(meLam2)
+      }
+      if (pictType != .B && (self.cfg.mePre != 0 && self.lastNonBPictType == .I || self.cfg.mePre == 2)) {
+        const j: LaneJob = {
+          .slices = @cast<*SliceCtx>(self.slices.asMutSlice().ptr), .count = count, .mode = 0
+        }
+        if (self.cfg.sliceThreads > 1 && count > 1) forEachOf<LaneJob>(env.jobs, @cast<u32>(count), &j, runLaneJob)
+        else for (var i: u32 = 0; i < @cast<u32>(count); i++) runLaneJob(&j, i, 0)
+      }
+      const j: LaneJob = {
+        .slices = @cast<*SliceCtx>(self.slices.asMutSlice().ptr), .count = count, .mode = 1
+      }
+      if (self.cfg.sliceThreads > 1 && count > 1) forEachOf<LaneJob>(env.jobs, @cast<u32>(count), &j, runLaneJob)
+      else for (var i: u32 = 0; i < @cast<u32>(count); i++) runLaneJob(&j, i, 0)
+    } else {
+      const mbs = self.mbType.asMutSlice()
+      for (var i: usize = 0; i < mbs.len; i++) mbs[i] = CAND_INTRA
+      if (!self.cfg.fixedQscale) {
+        const j: LaneJob = {
+          .slices = @cast<*SliceCtx>(self.slices.asMutSlice().ptr), .count = count, .mode = 2
+        }
+        if (self.cfg.sliceThreads > 1 && count > 1) forEachOf<LaneJob>(env.jobs, @cast<u32>(count), &j, runLaneJob)
+        else for (var i: u32 = 0; i < @cast<u32>(count); i++) runLaneJob(&j, i, 0)
+      }
+    }
+    var sumMbVar: i64 = 0
+    var sumMcVar: i64 = 0
+    var sumSc: i32 = 0
+    for (var i: usize = 0; i < count; i++) {
+      sumMbVar += self.slices.asSlice()[i].meMbVarSumTemp
+      sumMcVar += self.slices.asSlice()[i].meMcMbVarSumTemp
+      sumSc += self.slices.asSlice()[i].meSceneChangeScore
+    }
+    self.mbVarSum = sumMbVar
+    self.mcMbVarSum = sumMcVar
+    var finalType = pictType
+    if (sumSc > self.cfg.scThreshold && finalType == .P) {
+      finalType = .I
+      const mbs = self.mbType.asMutSlice()
+      for (var i: usize = 0; i < mbs.len; i++) mbs[i] = CAND_INTRA
+    }
+    var fCode = self.slices.asSlice()[0].fCode
+    var bCode = self.slices.asSlice()[0].bCode
+    if (finalType == .P) {
+      fCode = getBestFcode(&self.slices.asSlice()[0], self.shared.pMvTable, CAND_INTER)
+      if (self.cfg.isInterlacedMe) {
+        const a = getBestFcode(&self.slices.asSlice()[0], self.shared.pFieldMv[0][0], CAND_INTER_I)
+        const b = getBestFcode(&self.slices.asSlice()[0], self.shared.pFieldMv[1][1], CAND_INTER_I)
+        if (a > fCode) fCode = a
+        if (b > fCode) fCode = b
+      }
+      fixLongMvs(&self.slices.asSlice()[0], nullptr, false, 0, self.shared.pMvTable, fCode, CAND_INTER, self.cfg.intraPenalty != 0)
+      if (self.cfg.isInterlacedMe) {
+        for (var i: usize = 0; i < 2; i++) {
+          for (var j: usize = 0; j < 2; j++) {
+            fixLongMvs(
+              &self.slices.asSlice()[0], self.shared.pFieldSel[i], true, @cast<u8>(j),
+              self.shared.pFieldMv[i][j], fCode, CAND_INTER_I, self.cfg.intraPenalty != 0
+            )
+          }
+        }
+      }
+    } else if (finalType == .B) {
+      const fa = getBestFcode(&self.slices.asSlice()[0], self.shared.bForwMv, CAND_FORWARD)
+      const fb = getBestFcode(&self.slices.asSlice()[0], self.shared.bBidirForwMv, CAND_BIDIR)
+      fCode = fa > fb ? fa : fb
+      const ba = getBestFcode(&self.slices.asSlice()[0], self.shared.bBackMv, CAND_BACKWARD)
+      const bb = getBestFcode(&self.slices.asSlice()[0], self.shared.bBidirBackMv, CAND_BIDIR)
+      bCode = ba > bb ? ba : bb
+      fixLongMvs(&self.slices.asSlice()[0], nullptr, false, 0, self.shared.bForwMv, fCode, CAND_FORWARD, true)
+      fixLongMvs(&self.slices.asSlice()[0], nullptr, false, 0, self.shared.bBackMv, bCode, CAND_BACKWARD, true)
+      fixLongMvs(&self.slices.asSlice()[0], nullptr, false, 0, self.shared.bBidirForwMv, fCode, CAND_BIDIR, true)
+      fixLongMvs(&self.slices.asSlice()[0], nullptr, false, 0, self.shared.bBidirBackMv, bCode, CAND_BIDIR, true)
+      if (self.cfg.isInterlacedMe) {
+        for (var dir: usize = 0; dir < 2; dir++) {
+          const fc = dir != 0 ? bCode : fCode
+          const mask: u16 = dir != 0 ? (CAND_BACKWARD_I | CAND_BIDIR_I) : (CAND_FORWARD_I | CAND_BIDIR_I)
+          for (var i: usize = 0; i < 2; i++) {
+            for (var j: usize = 0; j < 2; j++) {
+              fixLongMvs(&self.slices.asSlice()[0], self.shared.bFieldSel[dir][i], true, @cast<u8>(j), self.shared.bFieldMv[dir][i][j], fc, mask, true)
+            }
+          }
+        }
+      }
+    }
+    if let .Some(p) = &mut self.curPic {
+      p.pictType = finalType
+      p.isKey = finalType == .I
+    }
+    if (finalType == .I) self.picInGop = 0
+    self.slices.asMutSlice()[0].fCode = fCode
+    self.slices.asMutSlice()[0].bCode = bCode
+    try self.estimateQp(false)
+    const finLam = self.slices.asSlice()[0].lambda
+    const finLam2 = self.slices.asSlice()[0].lambda2
+    var finQ = self.slices.asSlice()[0].qscale
+    if (finQ < 3 && self.cfg.maxQcoeff <= 128 && finalType == .I && !self.cfg.fixedQscale) finQ = 3
+    for (var i: usize = 0; i < count; i++) {
+      const sc = &mut self.slices.asMutSlice()[i]
+      sc.pictType = finalType
+      sc.fCode = fCode
+      sc.bCode = bCode
+      sc.lambda = finLam
+      sc.lambda2 = finLam2
+      sc.setQscale(finQ)
+    }
+    var hdrPb = BitWriter<BigEndian>.new(self.headerBuf.asMutSlice())
+    const meta: PicMeta = match &self.curPic {
+      .Some(p) => PicMeta {
+        .isKey = p.isKey, .isTopFirst = p.isTopFirst, .codedNum = p.codedNum, .side = @cast<*const SideData<FrameSide>>(p.side.asSlice().ptr), .sideLen = p.side.len()
+      },
+      .None => PicMeta { .isKey = true, .isTopFirst = false, .codedNum = 0, .side = nullptr, .sideLen = 0 },
+    }
+    const wph = self.hooks.writePictureHeader
+    wph(
+      self.hooks.state, &self.cfg, &mut hdrPb, &meta, finalType, picNum, fCode, bCode, self.isIntraOnly,
+      &mut self.gopPicNum, &mut self.vbvDelayPos, self.slices.asSlice()[0].progressiveSeq
+    )
+    const wsh = self.hooks.writeSliceHeader
+    if (count == 1) {
+      wsh(self.hooks.state, &self.cfg, &mut hdrPb, 0, finQ)
+      self.headerBits = @cast<i32>(hdrPb.count())
+      encodeSlice(&mut self.slices.asMutSlice()[0], &mut hdrPb)
+      const totalBytes = hdrPb.bytes()
+      if (self.cfg.noiseReduction != 0) self.updateNoiseReduction()
+      self.frameBits = @cast<i32>(totalBytes * 8)
+      return Buffer.from(self.alloc, self.headerBuf.asSlice()[..totalBytes])
+    }
+    self.headerBits = @cast<i32>(hdrPb.count())
+    hdrPb.flush()
+    const hdrBytes = hdrPb.bytes()
+    const j: LaneJob = {
+      .slices = @cast<*SliceCtx>(self.slices.asMutSlice().ptr), .count = count, .mode = 3
+    }
+    if (self.cfg.sliceThreads > 1 && count > 1) forEachOf<LaneJob>(env.jobs, @cast<u32>(count), &j, runLaneJob)
+    else for (var i: u32 = 0; i < @cast<u32>(count); i++) runLaneJob(&j, i, 0)
+    var totalBytes = hdrBytes
+    for (var i: usize = 0; i < count; i++) totalBytes += self.slices.asSlice()[i].outLen
+    var out = Vec<u8>.new(self.alloc.asAllocRef())
+    try pushSlice(&mut out, self.headerBuf.asSlice()[..hdrBytes])
+    for (var i: usize = 0; i < count; i++) {
+      const sc = &self.slices.asSlice()[i]
+      try pushSlice(&mut out, sc.outBuf.asSlice()[..sc.outLen])
+    }
+    for (var i: usize = 1; i < count; i++) {
+      const mvB = self.slices.asSlice()[i].mvBits
+      const miscB = self.slices.asSlice()[i].miscBits
+      const iTex = self.slices.asSlice()[i].iTexBits
+      const pTex = self.slices.asSlice()[i].pTexBits
+      const iCnt = self.slices.asSlice()[i].iCount
+      const e0 = self.slices.asSlice()[i].encodingError[0]
+      const e1 = self.slices.asSlice()[i].encodingError[1]
+      const e2 = self.slices.asSlice()[i].encodingError[2]
+      const s0 = &mut self.slices.asMutSlice()[0]
+      s0.mvBits += mvB
+      s0.miscBits += miscB
+      s0.iTexBits += iTex
+      s0.pTexBits += pTex
+      s0.iCount += iCnt
+      s0.encodingError[0] += e0
+      s0.encodingError[1] += e1
+      s0.encodingError[2] += e2
+    }
+    if (self.cfg.noiseReduction != 0) self.updateNoiseReduction()
+    self.frameBits = @cast<i32>(totalBytes * 8)
+    return Buffer.from(self.alloc, out.asSlice())
+  }
+
+  fn emitOne(self: &mut Self, env: &Env, frame: Option<&VideoFrame>, out: &mut dyn PacketSink) -> Result<void, Error> {
+    self.curPic = .None
+    self.vbvIgnoreQmax = false
+    self.picInGop++
+    try self.loadInputPicture(frame)
+    try self.selectInputPicture()
+    if (!isSome(&self.newPic)) {
+      self.frameBits = 0
+      return .Ok()
+    }
+    const pictType = match &self.curPic { .Some(p) => p.pictType, .None => PictureType.I, }
+    if (pictType != .B) {
+      self.lastPic = takePic(&mut self.nextPic)
+      // Current picture becomes the next reference (cloned lazily or moved after encode via a clean reference swap).
+      if let .Some(cp) = &self.curPic {
+        self.nextPic = .Some(try clonePic(self.alloc, cp))
+      }
+    }
+    var pktData = try self.encodePicture(env)
+    // Copy reconstructed pixels back into nextPic if this picture is a reference.
+    if (pictType != .B) {
+      if let .Some(cp) = &self.curPic {
+        self.nextPic = .Some(try clonePic(self.alloc, cp))
+      }
+    }
+    if (self.cfg.bufSize != 0) {
+      var retries: i32 = 0
+      while (retries < 16) {
+        const use = self.rc.mostUse
+        const maxA = self.rc.bufferIndex * @cast<f64>(use)
+        const maxB = self.rc.bufferIndex - 500.0
+        const maxSize = maxA > maxB ? maxA : maxB
+        const s0 = &self.slices.asSlice()[0]
+        if (@cast<f64>(self.frameBits) <= maxSize || @cast<i32>(s0.lambda) >= self.cfg.lMax) break
+        const hq = self.cfg.mbDecision == MB_DECISION_RD || self.cfg.trellis != 0
+        const minStep: i32 = hq ? 1 : (1i32 << (LAMBDA_SHIFT + 7)) / 139
+        const a = @cast<i32>(s0.lambda) + minStep
+        const b = @cast<i32>(s0.lambda) * (s0.qscale + 1) / s0.qscale
+        self.nextLambda = a > b ? a : b
+        self.vbvIgnoreQmax = true
+        pktData = try self.encodePicture(env)
+        if (pictType != .B) {
+          if let .Some(cp) = &self.curPic {
+            self.nextPic = .Some(try clonePic(self.alloc, cp))
+          }
+        }
+        retries++
+      }
+    }
+    var finalType: PictureType = .I
+    var isKey = true
+    var pts: Option<i64> = .None
+    var dur: i64 = 0
+    var qual: i32 = 0
+    var dispNum: i32 = 0
+    var codedNum: i32 = 0
+    if let .Some(p) = &self.curPic {
+      finalType = p.pictType
+      isKey = p.isKey
+      pts = p.pts
+      dur = p.duration
+      qual = p.quality
+      dispNum = p.displayNum
+      codedNum = p.codedNum
+    }
+    self.lastPictType = finalType
+    self.lastLambdaFor[pictIdx(finalType)] = qual
+    if (finalType != .B) self.lastNonBPictType = finalType
+    if ((self.cfg.passes & FIRST_PASS) != 0) {
+      const s0 = &self.slices.asSlice()[0]
+      const info: RcFrameInfo = {
+        .pictureNumber = dispNum, .codedPictureNumber = codedNum, .pictType = finalType, .pts = pts, .lastPts = .None,
+        .fCode = s0.fCode, .bCode = s0.bCode, .quality = qual, .iTexBits = s0.iTexBits, .pTexBits = s0.pTexBits,
+        .mvBits = s0.mvBits, .miscBits = s0.miscBits, .headerBits = self.headerBits, .iCount = s0.iCount,
+        .mbVarSum = self.mbVarSum, .mcMbVarSum = self.mcMbVarSum, .frameBits = self.frameBits, .stuffingBits = 0,
+        .totalBits = self.totalBits, .lastPictType = self.lastPictType,
+      }
+      self.rc.writePass1Stats(&info)
+      self.statsOut.clear()
+      try pushSlice(&mut self.statsOut, self.rc.statsOut.asBytes())
+    }
+    const stuffBytes = self.rc.vbvUpdate(self.frameBits)
+    self.stuffingBits = stuffBytes * 8
+    if (stuffBytes > 0) {
+      var padded = Vec<u8>.new(self.alloc.asAllocRef())
+      try pushSlice(&mut padded, pktData.bytes())
+      if (self.cfg.codec == .Mpeg1video || self.cfg.codec == .Mpeg2video) {
+        _ = try (padded.pushRepeated(0, @cast<usize>(stuffBytes)) |> Result.mapErr(noMemory))
+      } else if (self.cfg.codec == .Mpeg4) {
+        _ = try (padded.push(0) |> Result.mapErr(noMemory))
+        _ = try (padded.push(0) |> Result.mapErr(noMemory))
+        _ = try (padded.push(1) |> Result.mapErr(noMemory))
+        _ = try (padded.push(0xC3) |> Result.mapErr(noMemory))
+        if (stuffBytes > 4) _ = try (padded.pushRepeated(0xFF, @cast<usize>(stuffBytes - 4)) |> Result.mapErr(noMemory))
+      }
+      self.frameBits += stuffBytes * 8
+      pktData = try Buffer.from(self.alloc, padded.asSlice())
+    }
+    // Patch MPEG-1/2 CBR vbv_delay.
+    if (self.cfg.maxRate != 0 && self.cfg.minRate == self.cfg.maxRate && self.cfg.format == .Mpeg1 &&
+      90000i64 * (@cast<i64>(self.cfg.bufSize) - 1) <= self.cfg.maxRate * 0xFFFFi64) {
+      const inbits = @cast<f64>(self.cfg.maxRate) * @cast<f64>(self.cfg.timeUnit.num) / @cast<f64>(self.cfg.timeUnit.den)
+      const minbits = self.frameBits - 8 * (@cast<i32>(self.vbvDelayPos) - 1)
+      const bits = self.rc.bufferIndex + @cast<f64>(minbits) - inbits
+      var delay = @cast<i32>(bits * 90000.0 / @cast<f64>(self.cfg.maxRate))
+      const minDelay = @cast<i32>((@cast<i64>(minbits) * 90000 + self.cfg.maxRate - 1) / self.cfg.maxRate)
+      if (delay < minDelay) delay = minDelay
+      if (delay < 0) delay = 0
+      if (delay > 0xFFFE) delay = 0xFFFE
+      if let .Some(bytes) = pktData.bytesMut() {
+        if (self.vbvDelayPos + 2 < bytes.len) {
+          bytes[self.vbvDelayPos] = (bytes[self.vbvDelayPos] & 0xF8) | @cast<u8>(delay >> 13)
+          bytes[self.vbvDelayPos + 1] = @cast<u8>(delay >> 5)
+          bytes[self.vbvDelayPos + 2] = (bytes[self.vbvDelayPos + 2] & 0x07) | @cast<u8>(delay << 3)
+        }
+      }
+    }
+    self.totalBits += @cast<i64>(self.frameBits)
+    var dts = pts
+    if (!self.cfg.isLowDelay && finalType != .B) {
+      if let .Some(pt) = pts {
+        if (codedNum == 0) dts = .Some(pt - self.dtsDelta)
+        else dts = .Some(self.reorderedPts)
+        self.reorderedPts = pt
+      }
+    }
+    self.curPic = .None
+    if (pktData.bytes().len == 0) return .Ok()
+    var pkt = Packet.over(move pktData)
+    pkt.pts = pts
+    pkt.dts = dts
+    pkt.duration = dur
+    pkt.flags = isKey ? PACKET_KEY : 0
+    try out.packet(move pkt)
+    return .Ok()
+  }
+
+  fn updateNoiseReduction(self: &mut Self) {
+    const count = self.slices.len()
+    const ss = self.slices.asMutSlice()
+    for (var i: usize = 1; i < count; i++) {
+      for (var intra: usize = 0; intra < 2; intra++) {
+        ss[0].dctCount[intra] += ss[i].dctCount[intra]
+        ss[i].dctCount[intra] = 0
+        for (var k: usize = 0; k < 64; k++) {
+          ss[0].dctErrorSum[intra][k] += ss[i].dctErrorSum[intra][k]
+          ss[i].dctErrorSum[intra][k] = 0
+        }
+      }
+    }
+    const nr = @cast<u64>(self.cfg.noiseReduction)
+    for (var intra: usize = 0; intra < 2; intra++) {
+      if (ss[0].dctCount[intra] > (1 << 16)) {
+        for (var k: usize = 0; k < 64; k++) ss[0].dctErrorSum[intra][k] >>= 1
+        ss[0].dctCount[intra] >>= 1
+      }
+      for (var k: usize = 0; k < 64; k++) {
+        const err = ss[0].dctErrorSum[intra][k]
+        ss[0].dctOffset[intra][k] = @cast<u16>((nr * @cast<u64>(ss[0].dctCount[intra]) + err / 2) / (err + 1))
+      }
+    }
+    const o0 = ss[0].dctOffset[0]
+    const o1 = ss[0].dctOffset[1]
+    for (var i: usize = 1; i < count; i++) {
+      ss[i].dctOffset[0] = o0
+      ss[i].dctOffset[1] = o1
+    }
+  }
+
+  pub fn encodeFrame(self: &mut Self, env: &Env, frame: &VideoFrame, out: &mut dyn PacketSink) -> Result<void, Error> {
+    return self.emitOne(env, .Some(frame), out)
+  }
+
+  pub fn drainFrames(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> {
+    if (self.isFlushed) return .Ok()
+    self.isFlushed = true
+    var guard: usize = 0
+    while (guard < MAX_B_FRAMES + 4) {
+      var any = false
+      for (var i: usize = 0; i <= MAX_B_FRAMES; i++) if (isSome(&self.inputPics[i]) || isSome(&self.reorderedPics[i])) any = true
+      if (!any) break
+      try self.emitOne(env, .None, out)
+      guard++
+    }
+    return .Ok()
+  }
+
+  pub fn statisticsBytes(self: &Self) -> &[u8] { return self.statsOut.asSlice() }
+}

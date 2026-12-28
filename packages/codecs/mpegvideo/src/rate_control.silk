@@ -1,0 +1,853 @@
+/*
+ * Rate control for video encoders
+ *
+ * Copyright (c) 2002-2004 Michael Niedermayer <michaelni@gmx.at>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/ratecontrol.c (FFmpeg 9.1).
+//! One-pass, two-pass, and VBV rate control for MPEG-video encoders.
+import av_core {
+  CodecId, Error, Expression, ExpressionFunctions, ExpressionNames, FIRST_PASS, Line, noMemory, PictureType, RateSettings, Rational,
+  rescale, SECOND_PASS
+}
+import std.collections.vec { Vec }
+import std.math { ceil, exp, log, pow, sqrt }
+import std.mem.allocator { SyncAllocRef }
+
+fn absF64(x: f64) -> f64 { return x < 0.0 ? -x : x }
+fn isNan(x: f64) -> bool { return x != x }
+
+struct QRange { lo: i32, hi: i32 }
+pub struct FcodePair { pub fCode: i32, pub bCode: i32 }
+struct ParsedPass1 { num: i32, entry: RcEntry }
+
+pub const QP2LAMBDA: i32 = 118
+pub const LAMBDA_SCALE: i32 = 128
+pub const LAMBDA_SHIFT: u32 = 7
+pub const LAMBDA_MAX: i32 = 256 * 128 - 1
+
+const MAX_FCODE: i32 = 7
+const PI: f64 = 3.14159265358979323846
+const E: f64 = 2.71828182845904523536
+
+const RC_CONSTS: [20]&'static [u8] = {
+  "PI", "E", "iTex", "pTex", "tex", "mv", "fCode", "iCount", "mcVar", "var", "isI", "isP", "isB", "avgQP", "qComp", "avgIITex", "avgPITex", "avgPPTex",
+  "avgBPTex", "avgTex",
+}
+const RC_FUNCS1: [2]&'static [u8] = { "bits2qp", "qp2bits" }
+const RC_NAMES: ExpressionNames = { .constants = RC_CONSTS[..], .functions1 = RC_FUNCS1[..], .functions2 = {} }
+
+fn pictureIndex(t: PictureType) -> usize {
+  return match t { .I => 1usize, .P => 2usize, .B => 3usize, _ => 0usize, }
+}
+
+fn indexToPicture(v: i32) -> PictureType {
+  return match v { 1 => .I, 2 => .P, 3 => .B, _ => .None, }
+}
+
+fn clipF64(v: f64, lo: f64, hi: f64) -> f64 { return v < lo ? lo : v > hi ? hi : v }
+fn clipI32(v: i32, lo: i32, hi: i32) -> i32 { return v < lo ? lo : v > hi ? hi : v }
+
+pub struct RcConfig {
+  pub codec: CodecId,
+  pub bitRate: i64,
+  pub timeUnit: Rational,
+  pub frameRate: Rational,
+  pub rate: RateSettings,
+  pub bFactor: f32,
+  pub bOffset: f32,
+  pub qMin: i32,
+  pub qMax: i32,
+  pub lMin: i32,
+  pub lMax: i32,
+  pub mbLMin: i32,
+  pub mbLMax: i32,
+  pub mbNum: i32,
+  pub mbWidth: i32,
+  pub mbHeight: i32,
+  pub mbStride: i32,
+  pub gopSize: i32,
+  pub maxBFrames: i32,
+  pub isIntraOnly: bool,
+  pub isLowDelay: bool,
+  pub isAdaptiveQuant: bool,
+  pub isNaq: bool,
+  pub passes: u32,
+  pub qSquish: f32,
+  pub qModAmp: f32,
+  pub qModFreq: i32,
+  pub initialCplx: f32,
+  pub bufferAggressivity: f32,
+  pub lumiMasking: f32,
+  pub darkMasking: f32,
+  pub tempCplxMasking: f32,
+  pub spatialCplxMasking: f32,
+  pub pMasking: f32,
+  pub borderMasking: f32,
+}
+
+pub struct Predictor { pub coeff: f64, pub count: f64, pub decay: f64 }
+
+pub struct RcEntry {
+  pub pictType: i32,
+  pub qscale: f32,
+  pub iCount: i32,
+  pub fCode: i32,
+  pub bCode: i32,
+  pub mvBits: i32,
+  pub iTexBits: i32,
+  pub pTexBits: i32,
+  pub miscBits: i32,
+  pub headerBits: i32,
+  pub expectedBits: u64,
+  pub newPictType: i32,
+  pub newQscale: f32,
+  pub mcMbVarSum: i64,
+  pub mbVarSum: i64,
+}
+
+impl RcEntry {
+  pub fn empty() -> Self {
+    return {
+      .pictType = 0, .qscale = 0.0f, .iCount = 0, .fCode = 0, .bCode = 0, .mvBits = 0, .iTexBits = 0, .pTexBits = 0, .miscBits = 0, .headerBits = 0,
+      .expectedBits = 0, .newPictType = 0, .newQscale = 0.0f, .mcMbVarSum = 0, .mbVarSum = 0,
+    }
+  }
+}
+
+/// Frame statistics handed from the encoder to `estimateQscale` and `writePass1Stats`.
+pub struct RcFrameInfo {
+  pub pictureNumber: i32,
+  pub codedPictureNumber: i32,
+  pub pictType: PictureType,
+  pub pts: Option<i64>,
+  pub lastPts: Option<i64>,
+  pub fCode: i32,
+  pub bCode: i32,
+  pub quality: i32,
+  pub iTexBits: i32,
+  pub pTexBits: i32,
+  pub mvBits: i32,
+  pub miscBits: i32,
+  pub headerBits: i32,
+  pub iCount: i32,
+  pub mbVarSum: i64,
+  pub mcMbVarSum: i64,
+  pub frameBits: i32,
+  pub stuffingBits: i32,
+  pub totalBits: i64,
+  pub lastPictType: PictureType,
+}
+
+struct RcFns<'a> { rce: &'a RcEntry }
+impl<'a> ExpressionFunctions for RcFns<'a> {
+  fn call1(self: &Self, index: u32, x: f64) -> f64 {
+    if (index == 0) return bits2qp(self.rce, x)
+    if (index == 1) return qp2bits(self.rce, x)
+    return 0.0 / 0.0
+  }
+  fn call2(self: &Self, index: u32, x: f64, y: f64) -> f64 { return 0.0 / 0.0 }
+}
+
+fn qp2bits(rce: &RcEntry, qp: f64) -> f64 {
+  return @cast<f64>(rce.qscale) * @cast<f64>(rce.iTexBits + rce.pTexBits + 1) / qp
+}
+
+fn bits2qp(rce: &RcEntry, bits: f64) -> f64 {
+  return @cast<f64>(rce.qscale) * @cast<f64>(rce.iTexBits + rce.pTexBits + 1) / bits
+}
+
+fn fpsQ(c: &RcConfig) -> Rational {
+  if (c.frameRate.num > 0 && c.frameRate.den > 0) return c.frameRate
+  return { c.timeUnit.den, c.timeUnit.num }
+}
+
+fn fpsOf(c: &RcConfig) -> f64 {
+  const r = fpsQ(c)
+  return @cast<f64>(r.num) / @cast<f64>(r.den)
+}
+
+fn predictSize(p: &Predictor, q: f64, variance: f64) -> f64 { return p.coeff * variance / (q * p.count) }
+
+fn updatePredictor(p: &mut Predictor, q: f64, variance: f64, size: f64) {
+  if (variance < 10.0) return
+  const newCoeff = size * q / (variance + 1.0)
+  p.count *= p.decay
+  p.coeff *= p.decay
+  p.count += 1.0
+  p.coeff += newCoeff
+}
+
+fn parseIntAt(s: &[u8], pos: &mut usize) -> Option<i64> {
+  var i = *pos
+  if (i >= s.len) return .None
+  var neg = false
+  if (s[i] == '-') {
+    neg = true
+    i++
+  }
+  const start = i
+  var v: i64 = 0
+  while (i < s.len && s[i] >= '0' && s[i] <= '9') {
+    v = v * 10 + @cast<i64>(s[i] - '0')
+    i++
+  }
+  if (i == start) return .None
+  *pos = i
+  return .Some(neg ? -v : v)
+}
+
+fn parseF32At(s: &[u8], pos: &mut usize) -> Option<f32> {
+  var i = *pos
+  if (i >= s.len) return .None
+  var neg = false
+  if (s[i] == '-') {
+    neg = true
+    i++
+  }
+  const start = i
+  var v: f64 = 0.0
+  while (i < s.len && s[i] >= '0' && s[i] <= '9') {
+    v = v * 10.0 + @cast<f64>(s[i] - '0')
+    i++
+  }
+  if (i < s.len && s[i] == '.') {
+    i++
+    var scale: f64 = 0.1
+    while (i < s.len && s[i] >= '0' && s[i] <= '9') {
+      v += @cast<f64>(s[i] - '0') * scale
+      scale *= 0.1
+      i++
+    }
+  }
+  if (i == start) return .None
+  *pos = i
+  return .Some(@cast<f32>(neg ? -v : v))
+}
+
+fn expectTag(s: &[u8], pos: &mut usize, tag: &[u8]) -> bool {
+  var i = *pos
+  while (i < s.len && (s[i] == ' ' || s[i] == '\n' || s[i] == '\r' || s[i] == '\t')) i++
+  if (i + tag.len > s.len) return false
+  for (var k: usize = 0; k < tag.len; k++) if (s[i + k] != tag[k]) return false
+  *pos = i + tag.len
+  return true
+}
+
+fn parsePass1Line(line: &[u8]) -> Option<ParsedPass1> {
+  var pos: usize = 0
+  if (!expectTag(line, &mut pos, "in:")) return .None
+  const inNum = match parseIntAt(line, &mut pos) { .Some(v) => v, .None => { return .None }, }
+  if (!expectTag(line, &mut pos, "out:")) return .None
+  _ = match parseIntAt(line, &mut pos) { .Some(v) => v, .None => { return .None }, }
+  if (!expectTag(line, &mut pos, "type:")) return .None
+  const ptype = match parseIntAt(line, &mut pos) { .Some(v) => @cast<i32>(v), .None => { return .None }, }
+  if (!expectTag(line, &mut pos, "q:")) return .None
+  const q = match parseF32At(line, &mut pos) { .Some(v) => v, .None => { return .None }, }
+  if (!expectTag(line, &mut pos, "itex:")) return .None
+  const itex = match parseIntAt(line, &mut pos) { .Some(v) => @cast<i32>(v), .None => { return .None }, }
+  if (!expectTag(line, &mut pos, "ptex:")) return .None
+  const ptex = match parseIntAt(line, &mut pos) { .Some(v) => @cast<i32>(v), .None => { return .None }, }
+  if (!expectTag(line, &mut pos, "mv:")) return .None
+  const mv = match parseIntAt(line, &mut pos) { .Some(v) => @cast<i32>(v), .None => { return .None }, }
+  if (!expectTag(line, &mut pos, "misc:")) return .None
+  const misc = match parseIntAt(line, &mut pos) { .Some(v) => @cast<i32>(v), .None => { return .None }, }
+  if (!expectTag(line, &mut pos, "fcode:")) return .None
+  const fcode = match parseIntAt(line, &mut pos) { .Some(v) => @cast<i32>(v), .None => { return .None }, }
+  if (!expectTag(line, &mut pos, "bcode:")) return .None
+  const bcode = match parseIntAt(line, &mut pos) { .Some(v) => @cast<i32>(v), .None => { return .None }, }
+  if (!expectTag(line, &mut pos, "mc-var:")) return .None
+  const mcVar = match parseIntAt(line, &mut pos) { .Some(v) => v, .None => { return .None }, }
+  if (!expectTag(line, &mut pos, "var:")) return .None
+  const mbVar = match parseIntAt(line, &mut pos) { .Some(v) => v, .None => { return .None }, }
+  if (!expectTag(line, &mut pos, "icount:")) return .None
+  const icount = match parseIntAt(line, &mut pos) { .Some(v) => @cast<i32>(v), .None => { return .None }, }
+  if (!expectTag(line, &mut pos, "hbits:")) return .None
+  const hbits = match parseIntAt(line, &mut pos) { .Some(v) => @cast<i32>(v), .None => { return .None }, }
+  return .Some({
+    .num = @cast<i32>(inNum),
+    .entry = {
+      .pictType = ptype, .qscale = q, .iCount = icount, .fCode = fcode, .bCode = bcode, .mvBits = mv, .iTexBits = itex, .pTexBits = ptex,
+      .miscBits = misc, .headerBits = hbits, .expectedBits = 0, .newPictType = ptype, .newQscale = q, .mcMbVarSum = mcVar, .mbVarSum = mbVar,
+    },
+  })
+}
+
+pub owned struct RateControl {
+  pub cfg: RcConfig,
+  pub mostUse: f32,
+  entries: Vec<RcEntry>,
+  pub bufferIndex: f64,
+  pred: [5]Predictor,
+  shortTermQsum: f64,
+  shortTermQcount: f64,
+  pass1OutputSum: f64,
+  pass1WantedBits: f64,
+  pub lastQscale: f64,
+  lastQscaleFor: [5]f64,
+  lastMcMbVarSum: i64,
+  lastMbVarSum: i64,
+  iCplxSum: [5]u64,
+  pCplxSum: [5]u64,
+  mvBitsSum: [5]u64,
+  qscaleSum: [5]u64,
+  frameCount: [5]i32,
+  lastNonBPictType: usize,
+  eval: Expression,
+  cplxTab: Vec<f32>,
+  bitsTab: Vec<f32>,
+  pub statsOut: Line,
+}
+
+impl RateControl {
+  /// `ff_rate_control_init`.
+  pub fn new(a: SyncAllocRef, cfgIn: RcConfig, rcEq: &[u8], statsIn: &[u8]) -> Result<Self, Error> {
+    var cfg = cfgIn
+    if (cfg.rate.mostUse == 0.0f && cfg.rate.buffer != 0) {
+      cfg.rate.mostUse = cfg.rate.most == 0 ? 1.0f :
+        @cast<f32>(clipF64(@cast<f64>(cfg.rate.most) / (@cast<f64>(cfg.rate.buffer) * fpsOf(&cfg)), 1.0 / 3.0, 1.0))
+    }
+    const eq = rcEq.len > 0 ? rcEq : "tex^qComp"
+    const eval = try Expression.parse(a, eq, &RC_NAMES)
+    var pred: [5]Predictor = {}
+    var iCplx: [5]u64 = {}
+    var pCplx: [5]u64 = {}
+    var mvSum: [5]u64 = {}
+    var qSum: [5]u64 = {}
+    var fCnt: [5]i32 = {}
+    var lastQFor: [5]f64 = {}
+    for (var i: usize = 0; i < 5; i++) {
+      pred[i] = { .coeff = @cast<f64>(QP2LAMBDA) * 7.0, .count = 1.0, .decay = 0.4 }
+      iCplx[i] = 1
+      pCplx[i] = 1
+      mvSum[i] = 1
+      qSum[i] = 1
+      fCnt[i] = 1
+      lastQFor[i] = @cast<f64>(QP2LAMBDA * 5)
+    }
+    const bufIdx: f64 = cfg.rate.filled != 0 ? @cast<f64>(cfg.rate.filled) : @cast<f64>(cfg.rate.buffer * 3 / 4)
+    var self: Self = {
+      .cfg = cfg, .mostUse = cfg.rate.mostUse, .entries = Vec<RcEntry>.new(a.asAllocRef()), .bufferIndex = bufIdx, .pred = pred,
+      .shortTermQsum = 0.001, .shortTermQcount = 0.001, .pass1OutputSum = 0.001, .pass1WantedBits = 0.001, .lastQscale = 0.0,
+      .lastQscaleFor = lastQFor, .lastMcMbVarSum = 0, .lastMbVarSum = 0, .iCplxSum = iCplx, .pCplxSum = pCplx, .mvBitsSum = mvSum,
+      .qscaleSum = qSum, .frameCount = fCnt, .lastNonBPictType = 0, .eval = eval, .cplxTab = Vec<f32>.new(a.asAllocRef()),
+      .bitsTab = Vec<f32>.new(a.asAllocRef()), .statsOut = Line.new(),
+    }
+    if ((cfg.passes & SECOND_PASS) != 0) {
+      var count: usize = 0
+      for (var i: usize = 0; i < statsIn.len; i++) if (statsIn[i] == ';') count++
+      const total = count + @cast<usize>(cfg.maxBFrames)
+      if (total == 0) return .Err(.InvalidData)
+      _ = try (self.entries.reserve(total) |> Result.mapErr(noMemory))
+      for (var i: usize = 0; i < total; i++) {
+        const e: RcEntry = {
+          .pictType = 2, .qscale = @cast<f32>(QP2LAMBDA * 2), .iCount = 0, .fCode = 0, .bCode = 0, .mvBits = 0, .iTexBits = 0, .pTexBits = 0,
+          .miscBits = cfg.mbNum + 10, .headerBits = 0, .expectedBits = 0, .newPictType = 2, .newQscale = @cast<f32>(QP2LAMBDA * 2),
+          .mcMbVarSum = 0, .mbVarSum = @cast<i64>(cfg.mbNum) * 100,
+        }
+        _ = try (self.entries.push(e) |> Result.mapErr(noMemory))
+      }
+      var start: usize = 0
+      var read: usize = 0
+      while (read < count) {
+        var end = start
+        while (end < statsIn.len && statsIn[end] != ';') end++
+        const parsed = match parsePass1Line(statsIn[start..end]) { .Some(v) => v, .None => { return .Err(.InvalidData) }, }
+        const num = parsed.num
+        const entry = parsed.entry
+        if (num < 0 || @cast<usize>(num) >= total) return .Err(.InvalidData)
+        if (entry.pictType < 1 || entry.pictType > 3) return .Err(.InvalidData)
+        if (entry.fCode < 0 || entry.fCode > MAX_FCODE || entry.bCode < 0 || entry.bCode > MAX_FCODE) return .Err(.InvalidData)
+        self.entries.asMutSlice()[@cast<usize>(num)] = entry
+        start = end + 1
+        read++
+      }
+      try self.initPass2(a)
+    } else {
+      if (cfg.rate.blur > 1.0f) return .Err(.InvalidArgument)
+      if (cfg.initialCplx != 0.0f) {
+        const gopStep = (cfg.gopSize + 3) / 4
+        const bStep = cfg.maxBFrames + 1
+        for (var i: i32 = 0; i < 60 * 30; i++) {
+          const bits = @cast<f64>(cfg.initialCplx) * (@cast<f64>(i) / 10000.0 + 1.0) * @cast<f64>(cfg.mbNum)
+          const pt: i32 = gopStep > 0 && i % gopStep == 0 ? 1 : i % bStep != 0 ? 3 : 2
+          var rce = RcEntry.empty()
+          rce.pictType = pt
+          rce.newPictType = pt
+          rce.mcMbVarSum = @cast<i64>(bits * @cast<f64>(cfg.mbNum) / 100000.0)
+          rce.mbVarSum = @cast<i64>(cfg.mbNum)
+          rce.qscale = @cast<f32>(QP2LAMBDA * 2)
+          rce.fCode = 2
+          rce.bCode = 1
+          rce.miscBits = 1
+          rce.pTexBits = @cast<i32>(bits * 0.9)
+          rce.mvBits = @cast<i32>(bits * 0.1)
+          const pi = @cast<usize>(pt)
+          self.iCplxSum[pi] += @cast<u64>(@cast<f64>(rce.iTexBits) * @cast<f64>(rce.qscale))
+          self.pCplxSum[pi] += @cast<u64>(@cast<f64>(rce.pTexBits) * @cast<f64>(rce.qscale))
+          self.mvBitsSum[pi] += @cast<u64>(rce.mvBits)
+          self.frameCount[pi]++
+          _ = self.getQscale(&mut rce, self.pass1WantedBits / self.pass1OutputSum)
+          self.pass1WantedBits += @cast<f64>(cfg.bitRate) / fpsOf(&cfg)
+        }
+      }
+    }
+    if (cfg.isAdaptiveQuant) {
+      const sz = @cast<usize>(cfg.mbStride) * @cast<usize>(cfg.mbHeight)
+      _ = try (self.cplxTab.pushRepeated(0.0f, sz) |> Result.mapErr(noMemory))
+      _ = try (self.bitsTab.pushRepeated(0.0f, sz) |> Result.mapErr(noMemory))
+    }
+    return .Ok(move self)
+  }
+
+  fn qMinMax(self: &Self, pictType: usize) -> QRange {
+    var qmin = self.cfg.lMin
+    var qmax = self.cfg.lMax
+    if (pictType == 3) {
+      const f = absF64(@cast<f64>(self.cfg.bFactor))
+      qmin = @cast<i32>(@cast<f64>(@cast<f32>(@cast<f64>(qmin) * f + @cast<f64>(self.cfg.bOffset))) + 0.5)
+      qmax = @cast<i32>(@cast<f64>(@cast<f32>(@cast<f64>(qmax) * f + @cast<f64>(self.cfg.bOffset))) + 0.5)
+    } else if (pictType == 1) {
+      const f = absF64(@cast<f64>(self.cfg.rate.intraFactor))
+      qmin = @cast<i32>(@cast<f64>(@cast<f32>(@cast<f64>(qmin) * f + @cast<f64>(self.cfg.rate.intraOffset))) + 0.5)
+      qmax = @cast<i32>(@cast<f64>(@cast<f32>(@cast<f64>(qmax) * f + @cast<f64>(self.cfg.rate.intraOffset))) + 0.5)
+    }
+    qmin = clipI32(qmin, 1, LAMBDA_MAX)
+    qmax = clipI32(qmax, 1, LAMBDA_MAX)
+    return { .lo = qmin, .hi = qmax < qmin ? qmin : qmax }
+  }
+
+  fn getDiffLimitedQ(self: &mut Self, pictType: usize, qIn: f64) -> f64 {
+    var q = qIn
+    const lastPQ = self.lastQscaleFor[2]
+    const lastNonBQ = self.lastQscaleFor[self.lastNonBPictType]
+    if (pictType == 1 && (self.cfg.rate.intraFactor > 0.0f || self.lastNonBPictType == 2)) {
+      q = lastPQ * absF64(@cast<f64>(self.cfg.rate.intraFactor)) + @cast<f64>(self.cfg.rate.intraOffset)
+    } else if (pictType == 3 && self.cfg.bFactor > 0.0f) {
+      q = lastNonBQ * @cast<f64>(self.cfg.bFactor) + @cast<f64>(self.cfg.bOffset)
+    }
+    if (q < 1.0) q = 1.0
+    if (self.lastNonBPictType == pictType || pictType != 1) {
+      const lastQ = self.lastQscaleFor[pictType]
+      const maxDiff = @cast<f64>(QP2LAMBDA * self.cfg.rate.mostStep)
+      if (q > lastQ + maxDiff) q = lastQ + maxDiff
+      else if (q < lastQ - maxDiff) q = lastQ - maxDiff
+    }
+    self.lastQscaleFor[pictType] = q
+    if (pictType != 3) self.lastNonBPictType = pictType
+    return q
+  }
+
+  fn modifyQscale(self: &Self, rce: &RcEntry, qIn: f64, frameNum: i32) -> f64 {
+    const bufSize = @cast<f64>(self.cfg.rate.buffer)
+    const fps = fpsOf(&self.cfg)
+    const minRate = @cast<f64>(self.cfg.rate.least) / fps
+    const maxRate = @cast<f64>(self.cfg.rate.most) / fps
+    const qr = self.qMinMax(@cast<usize>(rce.newPictType))
+    const qmin = qr.lo
+    const qmax = qr.hi
+    var q = qIn
+    if (self.cfg.qModFreq != 0 && frameNum % self.cfg.qModFreq == 0 && rce.newPictType == 2) q *= @cast<f64>(self.cfg.qModAmp)
+    if (bufSize != 0.0) {
+      const expected = self.bufferIndex
+      if (minRate != 0.0) {
+        const d = clipF64(2.0 * (bufSize - expected) / bufSize, 0.0001, 1.0)
+        q *= pow(d, 1.0 / @cast<f64>(self.cfg.bufferAggressivity))
+        const room = (minRate - bufSize + self.bufferIndex) * @cast<f64>(self.cfg.rate.leastUse)
+        const lim = bits2qp(rce, room > 1.0 ? room : 1.0)
+        if (q > lim) q = lim
+      }
+      if (maxRate != 0.0) {
+        const d = clipF64(2.0 * expected / bufSize, 0.0001, 1.0)
+        q /= pow(d, 1.0 / @cast<f64>(self.cfg.bufferAggressivity))
+        const room = self.bufferIndex * @cast<f64>(self.mostUse)
+        const lim = bits2qp(rce, room > 1.0 ? room : 1.0)
+        if (q < lim) q = lim
+      }
+    }
+    if (self.cfg.qSquish == 0.0f || qmin == qmax) {
+      q = clipF64(q, @cast<f64>(qmin), @cast<f64>(qmax))
+    } else {
+      const min2 = log(@cast<f64>(qmin))
+      const max2 = log(@cast<f64>(qmax))
+      q = (log(q) - min2) / (max2 - min2) - 0.5
+      q = 1.0 / (1.0 + exp(-4.0 * q))
+      q = exp(q * (max2 - min2) + min2)
+    }
+    return q
+  }
+
+  fn getQscale(self: &mut Self, rce: &RcEntry, rateFactor: f64) -> f64 {
+    const pt = @cast<usize>(rce.newPictType)
+    const oldPt = @cast<usize>(rce.pictType)
+    const mbNum = @cast<f64>(self.cfg.mbNum)
+    const fCode = rce.pictType == 3 ? @cast<f64>(rce.fCode + rce.bCode) * 0.5 : @cast<f64>(rce.fCode)
+    const vals: [20]f64 = {
+      PI,
+      E,
+      @cast<f64>(rce.iTexBits) * @cast<f64>(rce.qscale),
+      @cast<f64>(rce.pTexBits) * @cast<f64>(rce.qscale),
+      @cast<f64>(rce.iTexBits + rce.pTexBits) * @cast<f64>(rce.qscale),
+      @cast<f64>(rce.mvBits) / mbNum,
+      fCode,
+      @cast<f64>(rce.iCount) / mbNum,
+      @cast<f64>(rce.mcMbVarSum) / mbNum,
+      @cast<f64>(rce.mbVarSum) / mbNum,
+      oldPt == 1 ? 1.0 : 0.0,
+      oldPt == 2 ? 1.0 : 0.0,
+      oldPt == 3 ? 1.0 : 0.0,
+      @cast<f64>(self.qscaleSum[pt]) / @cast<f64>(self.frameCount[pt]),
+      @cast<f64>(self.cfg.rate.compression),
+      @cast<f64>(self.iCplxSum[1]) / @cast<f64>(self.frameCount[1]),
+      @cast<f64>(self.iCplxSum[2]) / @cast<f64>(self.frameCount[2]),
+      @cast<f64>(self.pCplxSum[2]) / @cast<f64>(self.frameCount[2]),
+      @cast<f64>(self.pCplxSum[3]) / @cast<f64>(self.frameCount[3]),
+      @cast<f64>(self.iCplxSum[pt] + self.pCplxSum[pt]) / @cast<f64>(self.frameCount[pt]),
+    }
+    const fns: RcFns = { .rce = rce }
+    var bits = self.eval.evalWith(vals[..], &fns)
+    if (isNan(bits)) return -1.0
+    self.pass1OutputSum += bits
+    bits *= rateFactor
+    if (bits < 0.0) bits = 0.0
+    bits += 1.0
+    var q = bits2qp(rce, bits)
+    if (pt == 1 && self.cfg.rate.intraFactor < 0.0f) q = -q * @cast<f64>(self.cfg.rate.intraFactor) + @cast<f64>(self.cfg.rate.intraOffset)
+    else if (pt == 3 && self.cfg.bFactor < 0.0f) q = -q * @cast<f64>(self.cfg.bFactor) + @cast<f64>(self.cfg.bOffset)
+    if (q < 1.0) q = 1.0
+    return q
+  }
+
+  fn initPass2(self: &mut Self, a: SyncAllocRef) -> Result<void, Error> {
+    const n = self.entries.len()
+    const fps = fpsQ(&self.cfg)
+    var constBits: [5]u64 = {}
+    const allAvailable = rescale(self.cfg.bitRate, @cast<i64>(n) * fps.den, fps.num, .NearInf) |> Option.unwrapOr(0)
+    for (var i: usize = 0; i < n; i++) {
+      const rce = &mut self.entries.asMutSlice()[i]
+      rce.newPictType = rce.pictType
+      const pt = @cast<usize>(rce.pictType)
+      self.iCplxSum[pt] += @cast<u64>(@cast<f64>(rce.iTexBits) * @cast<f64>(rce.qscale))
+      self.pCplxSum[pt] += @cast<u64>(@cast<f64>(rce.pTexBits) * @cast<f64>(rce.qscale))
+      self.mvBitsSum[pt] += @cast<u64>(rce.mvBits)
+      self.frameCount[pt]++
+      constBits[pt] += @cast<u64>(rce.mvBits + rce.miscBits)
+    }
+    const allConst = constBits[1] + constBits[2] + constBits[3]
+    if (@cast<u64>(allAvailable) < allConst) return .Err(.InvalidArgument)
+    var qscale = Vec<f64>.new(a.asAllocRef())
+    var blurred = Vec<f64>.new(a.asAllocRef())
+    _ = try (qscale.pushRepeated(0.0, n) |> Result.mapErr(noMemory))
+    _ = try (blurred.pushRepeated(0.0, n) |> Result.mapErr(noMemory))
+    const filterSize = @cast<i32>(@cast<f64>(self.cfg.rate.blur) * 4.0) | 1
+    var rateFactor: f64 = 0.0
+    var expectedBits: f64 = 0.0
+    var tooBig: i32 = 0
+    var step: f64 = 65536.0
+    while (step > 0.0000001) {
+      expectedBits = 0.0
+      rateFactor += step
+      self.bufferIndex = @cast<f64>(self.cfg.rate.buffer / 2)
+      for (var i: usize = 0; i < n; i++) {
+        const rce = self.entries.asSlice()[i]
+        const q = self.getQscale(&rce, rateFactor)
+        qscale.asMutSlice()[i] = q
+        self.lastQscaleFor[@cast<usize>(rce.pictType)] = q
+      }
+      const start = n > 300 ? n - 300 : 0
+      for (var i = start; i < n; i++) {
+        const pt = @cast<usize>(self.entries.asSlice()[i].newPictType)
+        const qin = qscale.asSlice()[i]
+        qscale.asMutSlice()[i] = self.getDiffLimitedQ(pt, qin)
+      }
+      for (var i = n; i > 0; i--) {
+        const pt = @cast<usize>(self.entries.asSlice()[i - 1].newPictType)
+        const qin = qscale.asSlice()[i - 1]
+        qscale.asMutSlice()[i - 1] = self.getDiffLimitedQ(pt, qin)
+      }
+      for (var i: usize = 0; i < n; i++) {
+        const pt = self.entries.asSlice()[i].newPictType
+        var q: f64 = 0.0
+        var sum: f64 = 0.0
+        for (var j: i32 = 0; j < filterSize; j++) {
+          const idx = @cast<i64>(i) + j - filterSize / 2
+          if (idx < 0 || idx >= @cast<i64>(n)) continue
+          const k = @cast<usize>(idx)
+          if (self.entries.asSlice()[k].newPictType != pt) continue
+          const d = @cast<f64>(idx - @cast<i64>(i))
+          const c = self.cfg.rate.blur == 0.0f ? 1.0 : exp(-d * d / (@cast<f64>(self.cfg.rate.blur) * @cast<f64>(self.cfg.rate.blur)))
+          q += qscale.asSlice()[k] * c
+          sum += c
+        }
+        blurred.asMutSlice()[i] = q / sum
+      }
+      for (var i: usize = 0; i < n; i++) {
+        const rceCopy = self.entries.asSlice()[i]
+        const nq = self.modifyQscale(&rceCopy, blurred.asSlice()[i], @cast<i32>(i))
+        self.entries.asMutSlice()[i].newQscale = @cast<f32>(nq)
+        var bits = qp2bits(&self.entries.asSlice()[i], nq) + @cast<f64>(rceCopy.mvBits + rceCopy.miscBits)
+        bits += 8.0 * @cast<f64>(self.vbvUpdate(@cast<i32>(bits)))
+        self.entries.asMutSlice()[i].expectedBits = @cast<u64>(expectedBits)
+        expectedBits += bits
+      }
+      if (expectedBits > @cast<f64>(allAvailable)) {
+        rateFactor -= step
+        tooBig++
+      }
+      step *= 0.5
+    }
+    if (tooBig == 40) return .Err(.InvalidArgument)
+    if (tooBig != 0 && absF64(expectedBits / @cast<f64>(allAvailable) - 1.0) > 0.01) return .Err(.InvalidArgument)
+    return .Ok()
+  }
+
+  /// `ff_vbv_update`. Returns stuffing bytes needed when buffer overflows.
+  pub fn vbvUpdate(self: &mut Self, frameSize: i32) -> i32 {
+    const bufSize = self.cfg.rate.buffer
+    if (bufSize == 0) return 0
+    const fps = fpsOf(&self.cfg)
+    const minRate = @cast<f64>(self.cfg.rate.least) / fps
+    const maxRate = @cast<f64>(self.cfg.rate.most) / fps
+    self.bufferIndex -= @cast<f64>(frameSize)
+    if (self.bufferIndex < 0.0) self.bufferIndex = 0.0
+    const left = @cast<f64>(bufSize) - self.bufferIndex - 1.0
+    const add = left < minRate ? minRate : left > maxRate ? maxRate : left
+    self.bufferIndex += @cast<f64>(@cast<i32>(add))
+    if (self.bufferIndex > @cast<f64>(bufSize)) {
+      var stuffing = @cast<i32>(ceil((self.bufferIndex - @cast<f64>(bufSize)) / 8.0))
+      if (stuffing < 4 && self.cfg.codec == .Mpeg4) stuffing = 4
+      self.bufferIndex -= @cast<f64>(8 * stuffing)
+      return stuffing
+    }
+    return 0
+  }
+
+  /// `ff_get_2pass_fcode`.
+  pub fn twoPassFcode(self: &Self, pictureNumber: i32) -> Result<FcodePair, Error> {
+    if (pictureNumber < 0 || @cast<usize>(pictureNumber) >= self.entries.len()) return .Err(.InvalidArgument)
+    const rce = &self.entries.asSlice()[pictureNumber]
+    return .Ok({ .fCode = rce.fCode, .bCode = rce.bCode })
+  }
+
+  /// `ff_write_pass1_stats`.
+  pub fn writePass1Stats(self: &mut Self, f: &RcFrameInfo) {
+    self.statsOut = Line.new()
+    self.statsOut.text("in:")
+    self.statsOut.number(f.pictureNumber, 0)
+    self.statsOut.text(" out:")
+    self.statsOut.number(f.codedPictureNumber, 0)
+    self.statsOut.text(" type:")
+    self.statsOut.number(@cast<i64>(pictureIndex(f.pictType)), 0)
+    self.statsOut.text(" q:")
+    self.statsOut.number(f.quality, 0)
+    self.statsOut.text(" itex:")
+    self.statsOut.number(f.iTexBits, 0)
+    self.statsOut.text(" ptex:")
+    self.statsOut.number(f.pTexBits, 0)
+    self.statsOut.text(" mv:")
+    self.statsOut.number(f.mvBits, 0)
+    self.statsOut.text(" misc:")
+    self.statsOut.number(f.miscBits, 0)
+    self.statsOut.text(" fcode:")
+    self.statsOut.number(f.fCode, 0)
+    self.statsOut.text(" bcode:")
+    self.statsOut.number(f.bCode, 0)
+    self.statsOut.text(" mc-var:")
+    self.statsOut.number(f.mcMbVarSum, 0)
+    self.statsOut.text(" var:")
+    self.statsOut.number(f.mbVarSum, 0)
+    self.statsOut.text(" icount:")
+    self.statsOut.number(f.iCount, 0)
+    self.statsOut.text(" hbits:")
+    self.statsOut.number(f.headerBits, 0)
+    self.statsOut.text(";\n")
+  }
+
+  /// `ff_rate_estimate_qscale`.
+  pub fn estimateQscale(
+    self: &mut Self, info: &RcFrameInfo, dryRun: bool, mbIndex2xy: &[i32], mbType: &[u16], mbVar: &[u16], mcMbVar: &[u16], mbMean: &[u8],
+    lambdaTable: &mut [i32]
+  ) -> Result<f32, Error> {
+    const pt = pictureIndex(info.pictType)
+    const qr = self.qMinMax(pt)
+    const qmin = qr.lo
+    const qmax = qr.hi
+    const fps = fpsOf(&self.cfg)
+    if (info.pictureNumber > 2 && !dryRun) {
+      const lastPt = pictureIndex(info.lastPictType)
+      const lastVar = info.lastPictType == .I ? self.lastMbVarSum : self.lastMcMbVarSum
+      updatePredictor(&mut self.pred[lastPt], self.lastQscale, sqrt(@cast<f64>(lastVar)), @cast<f64>(info.frameBits - info.stuffingBits))
+    }
+    var wantedBits: i64 = 0
+    var localRce = RcEntry.empty()
+    var pass2Idx: usize = 0
+    const isPass2 = (self.cfg.passes & SECOND_PASS) != 0
+    if (isPass2) {
+      if (info.pictureNumber < 0 || @cast<usize>(info.pictureNumber) >= self.entries.len()) return .Err(.InvalidArgument)
+      pass2Idx = @cast<usize>(info.pictureNumber)
+      wantedBits = @cast<i64>(self.entries.asSlice()[pass2Idx].expectedBits)
+    } else {
+      const refPts = info.pictType == .B || self.cfg.isLowDelay ? info.pts : info.lastPts
+      const wDouble = match refPts {
+        .Some(t) => @cast<f64>(self.cfg.bitRate) * @cast<f64>(t) / fps,
+        .None => @cast<f64>(self.cfg.bitRate) * @cast<f64>(info.pictureNumber) / fps,
+      }
+      wantedBits = wDouble >= 0x1p63 ? 0x7FFFFFFFFFFFFFFF : wDouble <= -0x1p63 ? -0x7FFFFFFFFFFFFFFF - 1 : @cast<i64>(wDouble)
+    }
+    const diff = @cast<f64>(info.totalBits) - @cast<f64>(wantedBits)
+    var brComp = @cast<f32>((@cast<f64>(self.cfg.rate.tolerance) - diff) / @cast<f64>(self.cfg.rate.tolerance))
+    if (brComp <= 0.0f) brComp = 0.001f
+    const variance = info.pictType == .I ? info.mbVarSum : info.mcMbVarSum
+    var q: f32 = 0.0f
+    if (isPass2) {
+      q = self.entries.asSlice()[pass2Idx].newQscale / brComp
+    } else {
+      localRce.pictType = @cast<i32>(pt)
+      localRce.newPictType = @cast<i32>(pt)
+      localRce.mcMbVarSum = info.mcMbVarSum
+      localRce.mbVarSum = info.mbVarSum
+      localRce.qscale = @cast<f32>(QP2LAMBDA * 2)
+      localRce.fCode = info.fCode
+      localRce.bCode = info.bCode
+      localRce.miscBits = 1
+      const bits = predictSize(&self.pred[pt], @cast<f64>(localRce.qscale), sqrt(@cast<f64>(variance)))
+      if (info.pictType == .I) {
+        localRce.iCount = self.cfg.mbNum
+        localRce.iTexBits = @cast<i32>(bits)
+      } else {
+        localRce.pTexBits = @cast<i32>(bits * 0.9)
+        localRce.mvBits = @cast<i32>(bits * 0.1)
+      }
+      self.iCplxSum[pt] += @cast<u64>(@cast<f64>(localRce.iTexBits) * @cast<f64>(localRce.qscale))
+      self.pCplxSum[pt] += @cast<u64>(@cast<f64>(localRce.pTexBits) * @cast<f64>(localRce.qscale))
+      self.mvBitsSum[pt] += @cast<u64>(localRce.mvBits)
+      self.frameCount[pt]++
+      const rateFactor = self.pass1WantedBits / self.pass1OutputSum * @cast<f64>(brComp)
+      var qd = self.getQscale(&localRce, rateFactor)
+      if (qd < 0.0) return .Err(.InvalidArgument)
+      q = @cast<f32>(qd)
+      qd = self.getDiffLimitedQ(pt, @cast<f64>(q))
+      q = @cast<f32>(qd)
+      if (info.pictType == .P || self.cfg.isIntraOnly) {
+        self.shortTermQsum *= @cast<f64>(self.cfg.rate.blur)
+        self.shortTermQcount *= @cast<f64>(self.cfg.rate.blur)
+        self.shortTermQsum += @cast<f64>(q)
+        self.shortTermQcount += 1.0
+        q = @cast<f32>(self.shortTermQsum / self.shortTermQcount)
+      }
+      q = @cast<f32>(self.modifyQscale(&localRce, @cast<f64>(q), info.pictureNumber))
+      self.pass1WantedBits += @cast<f64>(self.cfg.bitRate) / fps
+    }
+    if (q < @cast<f32>(qmin)) q = @cast<f32>(qmin)
+    else if (q > @cast<f32>(qmax)) q = @cast<f32>(qmax)
+    if (self.cfg.isAdaptiveQuant) {
+      self.adaptiveQuant(@cast<f64>(q), mbIndex2xy, mbType, mbVar, mcMbVar, mbMean, lambdaTable)
+    } else {
+      q = @cast<f32>(@cast<i32>(@cast<f64>(q) + 0.5))
+    }
+    if (!dryRun) {
+      self.lastQscale = @cast<f64>(q)
+      self.lastMcMbVarSum = info.mcMbVarSum
+      self.lastMbVarSum = info.mbVarSum
+    }
+    return .Ok(q)
+  }
+
+  /// `adaptive_quantization`.
+  fn adaptiveQuant(
+    self: &mut Self, q: f64, mbIndex2xy: &[i32], mbType: &[u16], mbVar: &[u16], mcMbVar: &[u16], mbMean: &[u8], lambdaTable: &mut [i32]
+  ) {
+    const lumiMask = @cast<f32>(@cast<f64>(self.cfg.lumiMasking) / (128.0 * 128.0))
+    const darkMask = @cast<f32>(@cast<f64>(self.cfg.darkMasking) / (128.0 * 128.0))
+    const tempMask = self.cfg.tempCplxMasking
+    const spatMask = self.cfg.spatialCplxMasking
+    const pMask = self.cfg.pMasking
+    const borderMask = self.cfg.borderMasking
+    const qmin = self.cfg.mbLMin
+    const qmax = self.cfg.mbLMax
+    const mbW = self.cfg.mbWidth
+    const mbH = self.cfg.mbHeight
+    const stride = self.cfg.mbStride
+    const n = @cast<usize>(self.cfg.mbNum)
+    var bitsSum: f32 = 0.0f
+    var cplxSum: f32 = 0.0f
+    const cplxTab = self.cplxTab.asMutSlice()
+    const bitsTab = self.bitsTab.asMutSlice()
+    for (var i: usize = 0; i < n; i++) {
+      const xy = @cast<usize>(mbIndex2xy[i])
+      var tempCplx = @cast<f32>(sqrt(@cast<f64>(mcMbVar[xy])))
+      var spatCplx = @cast<f32>(sqrt(@cast<f64>(mbVar[xy])))
+      const lumi: i32 = mbMean[xy]
+      const mx = @cast<i32>(xy) % stride
+      const my = @cast<i32>(xy) / stride
+      if (spatCplx < 4.0f) spatCplx = 4.0f
+      if (tempCplx < 4.0f) tempCplx = 4.0f
+      var cplx: f32 = 0.0f
+      var factor: f32 = 0.0f
+      if ((mbType[xy] & 1) != 0) {
+        cplx = spatCplx
+        factor = 1.0f + pMask
+      } else {
+        cplx = tempCplx
+        factor = @cast<f32>(pow(@cast<f64>(tempCplx), @cast<f64>(-tempMask)))
+      }
+      factor *= @cast<f32>(pow(@cast<f64>(spatCplx), @cast<f64>(-spatMask)))
+      const dl = @cast<f32>((lumi - 128) * (lumi - 128))
+      factor *= lumi > 127 ? 1.0f - dl * lumiMask : 1.0f - dl * darkMask
+      var mbFactor: f32 = 0.0f
+      if (mx < mbW / 5) mbFactor = @cast<f32>(mbW / 5 - mx) / @cast<f32>(mbW / 5)
+      else if (mx > 4 * mbW / 5) mbFactor = @cast<f32>(mx - 4 * mbW / 5) / @cast<f32>(mbW / 5)
+      if (my < mbH / 5) {
+        const f = @cast<f32>(mbH / 5 - my) / @cast<f32>(mbH / 5)
+        if (f > mbFactor) mbFactor = f
+      } else if (my > 4 * mbH / 5) {
+        const f = @cast<f32>(my - 4 * mbH / 5) / @cast<f32>(mbH / 5)
+        if (f > mbFactor) mbFactor = f
+      }
+      factor *= 1.0f - borderMask * mbFactor
+      if (factor < 0.00001f) factor = 0.00001f
+      const bits = cplx * factor
+      cplxSum += cplx
+      bitsSum += bits
+      cplxTab[i] = cplx
+      bitsTab[i] = bits
+    }
+    if (self.cfg.isNaq) {
+      const f = bitsSum / cplxSum
+      for (var i: usize = 0; i < n; i++) {
+        const newQ = @cast<f32>(q) * cplxTab[i] / bitsTab[i] * f
+        if (newQ > @cast<f32>(qmax)) {
+          bitsSum -= bitsTab[i]
+          cplxSum -= cplxTab[i] * @cast<f32>(q) / @cast<f32>(qmax)
+        } else if (newQ < @cast<f32>(qmin)) {
+          bitsSum -= bitsTab[i]
+          cplxSum -= cplxTab[i] * @cast<f32>(q) / @cast<f32>(qmin)
+        }
+      }
+      if (bitsSum < 0.001f) bitsSum = 0.001f
+      if (cplxSum < 0.001f) cplxSum = 0.001f
+    }
+    for (var i: usize = 0; i < n; i++) {
+      const xy = @cast<usize>(mbIndex2xy[i])
+      var newQ = @cast<f32>(q) * cplxTab[i] / bitsTab[i]
+      if (self.cfg.isNaq) newQ *= bitsSum / cplxSum
+      lambdaTable[xy] = clipI32(@cast<i32>(@cast<f64>(newQ) + 0.5), qmin, qmax)
+    }
+  }
+}
