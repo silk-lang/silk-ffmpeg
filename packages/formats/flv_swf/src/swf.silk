@@ -1,0 +1,908 @@
+/*
+ * Flash Compatible Streaming Format common header, demuxer, and muxer.
+ * Copyright (c) 2000 Fabrice Bellard
+ * Copyright (c) 2003 Tinic Uro
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/swf.h, swf.c, swfdec.c, and swfenc.c (FFmpeg 9.1), without tier-4 `avm2`.
+import av_bits { BigEndian, BitReader, BitWriter, Inflate }
+import av_core {
+  AnyDemuxer, AnyMuxer, Buffer, ChannelLayout, CodecId, CodecParams, CodecTag, Container, copyBytes, Demuxer, DemuxerDesc, Env, Error,
+  FileOpening, MediaKind, Muxer, MUXER_EQUAL_TIMES, MUXER_ONE_OF_EACH, MuxerDesc, MuxerOpening, noMemory, Padded, Packet, PACKET_KEY,
+  ParamChange, PixelFormat, Probing, Reader, reduce, SeekMode, soundDuration, Stream, Writer
+}
+import flv { codecFromTag, findTag, FLV_FRAME_KEY, FLV_VIDEO_FRAMETYPE_MASK, readU24Be }
+import std.collections.vec { Vec }
+import std.encoding.endian { readU32Be, writeU32Le }
+
+const DUMMY_FILE_SIZE: u32 = 100 * 1024 * 1024
+const DUMMY_DURATION: i64 = 600
+
+const TAG_END: u32 = 0
+const TAG_SHOWFRAME: u32 = 1
+const TAG_DEFINESHAPE: u32 = 2
+const TAG_FREECHARACTER: u32 = 3
+const TAG_PLACEOBJECT: u32 = 4
+const TAG_REMOVEOBJECT: u32 = 5
+const TAG_DEFINESOUND: u32 = 14
+const TAG_STREAMHEAD: u32 = 18
+const TAG_STREAMBLOCK: u32 = 19
+const TAG_DEFINEBITSLOSSLESS: u32 = 20
+const TAG_JPEG2: u32 = 21
+const TAG_PLACEOBJECT2: u32 = 26
+const TAG_DEFINEBITSLOSSLESS2: u32 = 36
+const TAG_STREAMHEAD2: u32 = 45
+const TAG_VIDEOSTREAM: u32 = 60
+const TAG_VIDEOFRAME: u32 = 61
+const TAG_FILEATTRIBUTES: u32 = 69
+const TAG_LONG: u32 = 0x100
+
+const FLAG_MOVETO: u64 = 0x01
+const FLAG_SETFILL0: u64 = 0x02
+const BITMAP_ID: u32 = 0
+const VIDEO_ID: u32 = 0
+const SHAPE_ID: u32 = 1
+const FRAC_BITS: u32 = 16
+const AUDIO_FIFO_SIZE: usize = 65536
+const ZBUF_SIZE: usize = 4096
+
+const SWF_VIDEO_TAGS: [4]CodecTag = {
+  { .Flv1, 0x02 }, { .Flashsv, 0x03 }, { .Vp6f, 0x04 }, { .Vp6a, 0x05 },
+}
+
+const SWF_AUDIO_TAGS: [5]CodecTag = {
+  { .PcmS16le, 0x00 }, { .AdpcmSwf, 0x01 }, { .Mp3, 0x02 }, { .PcmS16le, 0x03 }, { .Nellymoser, 0x06 },
+}
+
+fn readBeBits(b: &[u8], bitPos: &mut usize, n: u32) -> u32 {
+  var v: u32 = 0
+  for (var i: u32 = 0; i < n; i++) {
+    const bp = *bitPos
+    const byteIdx = bp >> 3
+    const bit: u32 = byteIdx < b.len ? (@cast<u32>(b[byteIdx]) >> (7 - (bp & 7))) & 1u32 : 0u32
+    v = (v << 1) | bit
+    *bitPos += 1
+  }
+  return v
+}
+
+fn probeSwf(p: &Probing) -> u32 {
+  const b = p.head
+  if (b.len < 15) return 0
+  const isCws = b[0] == 'C' && b[1] == 'W' && b[2] == 'S'
+  const isFws = b[0] == 'F' && b[1] == 'W' && b[2] == 'S'
+  if (!isCws && !isFws) return 0
+  if (isCws && b[3] <= 20) return 26
+  var bp: usize = 0
+  const rect = b[8..]
+  const len = readBeBits(rect, &mut bp, 5)
+  if (len == 0) return 0
+  const xmin = readBeBits(rect, &mut bp, len)
+  const xmax = readBeBits(rect, &mut bp, len)
+  const ymin = readBeBits(rect, &mut bp, len)
+  const ymax = readBeBits(rect, &mut bp, len)
+  if (xmin != 0 || ymin != 0 || xmax == 0 || ymax == 0) return 0
+  if (b[3] >= 20 || xmax < 16 || ymax < 16) return 25
+  return 51
+}
+
+/// Streaming byte source wrapping either raw `Reader` or zlib-inflated `CWS` stream.
+owned struct SwfInput {
+  compressed: bool,
+  inflate: Inflate,
+  inBuf: Vec<u8>,
+  inPos: usize,
+  inLen: usize,
+  outBuf: Vec<u8>,
+  outPos: usize,
+  outLen: usize,
+  pos: u64,
+  eof: bool,
+}
+
+impl SwfInput {
+  fn refill(self: &mut Self, io: &mut Reader) -> Result<bool, Error> {
+    if (self.outPos < self.outLen) return .Ok(true)
+    while (true) {
+      if (self.inPos >= self.inLen) {
+        const n = io.read(self.inBuf.asMutSlice())
+        if (n == 0) {
+          self.eof = true
+          return .Ok(false)
+        }
+        self.inPos = 0
+        self.inLen = n
+      }
+      const step = self.inflate.read(self.inBuf.asSlice()[self.inPos..self.inLen], self.outBuf.asMutSlice())
+      self.inPos += step.used
+      if (step.written > 0) {
+        self.outPos = 0
+        self.outLen = step.written
+        return .Ok(true)
+      }
+      if (step.state == .End) {
+        self.eof = true
+        return .Ok(false)
+      }
+      if (step.state != .More) return .Err(.InvalidArgument)
+      if (step.used == 0 && step.written == 0) return .Err(.InvalidData)
+    }
+  }
+
+  fn isEnd(self: &Self, io: &Reader) -> bool {
+    return self.compressed ? (self.eof && self.outPos >= self.outLen) : io.isEnd()
+  }
+
+  fn position(self: &Self, io: &Reader) -> u64 {
+    return self.compressed ? self.pos : io.position()
+  }
+
+  fn read(self: &mut Self, io: &mut Reader, dst: &mut [u8]) -> Result<usize, Error> {
+    if (!self.compressed) return .Ok(io.read(dst))
+    var total: usize = 0
+    while (total < dst.len) {
+      if (!(try self.refill(io))) break
+      const avail = self.outLen - self.outPos
+      const take = dst.len - total < avail ? dst.len - total : avail
+      copyBytes(dst[total..total + take], self.outBuf.asSlice()[self.outPos..self.outPos + take])
+      self.outPos += take
+      self.pos += take
+      total += take
+    }
+    return .Ok(total)
+  }
+
+  fn byte(self: &mut Self, io: &mut Reader) -> Result<u32, Error> {
+    if (!self.compressed) return .Ok(io.byte())
+    var one: [1]u8 = {}
+    _ = try self.read(io, one[..])
+    return .Ok(one[0])
+  }
+
+  fn le16(self: &mut Self, io: &mut Reader) -> Result<u32, Error> {
+    if (!self.compressed) return .Ok(io.le16())
+    var b: [2]u8 = {}
+    _ = try self.read(io, b[..])
+    return .Ok(@cast<u32>(b[0]) | (@cast<u32>(b[1]) << 8))
+  }
+
+  fn le32(self: &mut Self, io: &mut Reader) -> Result<u32, Error> {
+    if (!self.compressed) return .Ok(io.le32())
+    var b: [4]u8 = {}
+    _ = try self.read(io, b[..])
+    return .Ok(@cast<u32>(b[0]) | (@cast<u32>(b[1]) << 8) | (@cast<u32>(b[2]) << 16) | (@cast<u32>(b[3]) << 24))
+  }
+
+  fn skip(self: &mut Self, io: &mut Reader, count: u64) -> Result<void, Error> {
+    if (!self.compressed) {
+      io.skip(count)
+      return .Ok()
+    }
+    var left = count
+    var tmp: [1024]u8 = {}
+    while (left > 0) {
+      const n = left < 1024 ? @cast<usize>(left) : 1024
+      const got = try self.read(io, tmp[..n])
+      if (got == 0) break
+      left -= got
+    }
+    return .Ok()
+  }
+
+  fn packet(self: &mut Self, env: &Env, io: &mut Reader, size: usize) -> Result<Packet, Error> {
+    if (!self.compressed) return io.packet(env.alloc, size)
+    var p = try Packet.new(env.alloc, size)
+    var have: usize = 0
+    if let .Some(out) = p.data.bytesMut() { have = try self.read(io, out) }
+    if (have == 0 && size != 0) return .Err(.EndOfFile)
+    p.data.shorten(have)
+    return .Ok(p)
+  }
+}
+
+fn inflateAll(env: &Env, src: &[u8], outLen: usize) -> Result<Vec<u8>, Error> {
+  var inf = try Inflate.new(env.alloc, true)
+  var dst = try (Vec<u8>.zeroed(env.alloc.asAllocRef(), outLen) |> Result.mapErr(noMemory))
+  var inPos: usize = 0
+  var outPos: usize = 0
+  while (true) {
+    const step = inf.read(src[inPos..], dst.asMutSlice()[outPos..])
+    inPos += step.used
+    outPos += step.written
+    if (step.state == .End) return .Ok(dst)
+    if (step.state != .More || step.used == 0 && step.written == 0) return .Err(.InvalidData)
+  }
+}
+
+struct SwfTag { tag: u32, len: i32 }
+
+fn getSwfTag(src: &mut SwfInput, io: &mut Reader) -> Result<Option<SwfTag>, Error> {
+  if (src.isEnd(io)) return .Ok(.None)
+  const raw = try src.le16(io)
+  if (src.isEnd(io)) return .Ok(.None)
+  var len = @cast<i32>(raw & 0x3F)
+  const t = raw >> 6
+  if (len == 0x3F) len = @cast<i32>(try src.le32(io))
+  return .Ok(.Some({ .tag = t, .len = len }))
+}
+
+fn createAudioStream(file: &mut Container, id: i32, info: u32) -> Result<u32, Error> {
+  var p = CodecParams.new(.None)
+  p.kind = .Audio
+  p.layout = ChannelLayout.usual(1 + (info & 1))
+  p.codec = codecFromTag(SWF_AUDIO_TAGS[..], (info >> 4) & 15)
+  const srCode = (info >> 2) & 3
+  const ssCode = (info >> 1) & 1
+  if (ssCode == 0 && p.codec == CodecId.PcmS16le) p.codec = .PcmU8
+  const sr = 44100u32 >> (3 - srCode)
+  p.sampleRate = sr
+  var st = Stream.new(p, { 1, @cast<i32>(sr) })
+  st.wrapBits = 64
+  st.id = id
+  st.parsing = .Full
+  return file.add(st)
+}
+
+owned struct SwfDemuxer {
+  src: SwfInput,
+  samplesPerFrame: u32,
+  frameRate: u32,
+}
+
+fn openDemux(env: &Env, io: &mut Reader, o: &mut FileOpening) -> Result<AnyDemuxer, Error> {
+  const a = env.alloc
+  const magic = io.be32() & 0xFFFFFF00
+  _ = io.le32()
+  var compressed = false
+  if (magic == 0x43575300) {
+    compressed = true
+  } else if (magic != 0x46575300) {
+    return .Err(.InvalidData)
+  }
+  var src: SwfInput = {
+    .compressed = compressed,
+    .inflate = try Inflate.new(a, true),
+    .inBuf = compressed ? try (Vec<u8>.zeroed(a.asAllocRef(), ZBUF_SIZE) |> Result.mapErr(noMemory)) : Vec<u8>.new(a.asAllocRef()),
+    .inPos = 0, .inLen = 0,
+    .outBuf = compressed ? try (Vec<u8>.zeroed(a.asAllocRef(), ZBUF_SIZE) |> Result.mapErr(noMemory)) : Vec<u8>.new(a.asAllocRef()),
+    .outPos = 0, .outLen = 0, .pos = 0, .eof = false,
+  }
+  const nbits = (try src.byte(io)) >> 3
+  const skipLen: u64 = (4 * nbits + 4) / 8
+  try src.skip(io, skipLen)
+  const frameRate = try src.le16(io)
+  _ = try src.le16(io)
+  o.file.mayGrow = true
+  return AnyDemuxer.new<SwfDemuxer>(a, { .src = src, .samplesPerFrame = 0, .frameRate = frameRate })
+}
+
+impl Demuxer for SwfDemuxer {
+  fn next(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader) -> Result<Option<Packet>, Error> {
+    const src = &mut self.src
+    while (true) {
+      const pos = src.position(io)
+      const opt = try getSwfTag(src, io)
+      const stg = match opt { .Some(v) => v, .None => { return .Ok(.None) }, }
+      const tag = stg.tag
+      var len = stg.len
+      if (len < 0) return .Err(.InvalidData)
+
+      if (tag == TAG_VIDEOSTREAM) {
+        const chId = @cast<i32>(try src.le16(io))
+        len -= 2
+        var exists = false
+        for (var i: u32 = 0; i < file.streams.len(); i++) {
+          if (file.stream(i).params.kind == MediaKind.Video && file.stream(i).id == chId) {
+            exists = true
+            break
+          }
+        }
+        if (!exists) {
+          _ = try src.le16(io)
+          _ = try src.le16(io)
+          _ = try src.le16(io)
+          _ = try src.byte(io)
+          const codecTag = try src.byte(io)
+          var p = CodecParams.new(codecFromTag(SWF_VIDEO_TAGS[..], codecTag))
+          p.kind = .Video
+          var st = Stream.new(p, reduce(256, self.frameRate, 0x7FFFFFFF).value)
+          st.wrapBits = 16
+          st.id = chId
+          _ = try file.add(st)
+          len -= 8
+        }
+      } else if (tag == TAG_STREAMHEAD || tag == TAG_STREAMHEAD2) {
+        var exists = false
+        for (var i: u32 = 0; i < file.streams.len(); i++) {
+          if (file.stream(i).params.kind == MediaKind.Audio && file.stream(i).id == -1) {
+            exists = true
+            break
+          }
+        }
+        if (!exists) {
+          _ = try src.byte(io)
+          const v = try src.byte(io)
+          self.samplesPerFrame = try src.le16(io)
+          _ = try createAudioStream(file, -1, v)
+          len -= 4
+        }
+      } else if (tag == TAG_DEFINESOUND) {
+        const chId = @cast<i32>(try src.le16(io))
+        var exists = false
+        for (var i: u32 = 0; i < file.streams.len(); i++) {
+          if (file.stream(i).params.kind == MediaKind.Audio && file.stream(i).id == chId) {
+            exists = true
+            break
+          }
+        }
+        if (!exists) {
+          const v = try src.byte(io)
+          const idx = try createAudioStream(file, chId, v)
+          file.stream(idx).duration = .Some(@cast<i64>(try src.le32(io)))
+          if (((v >> 4) & 15) == 2) {
+            file.stream(idx).skip.start = try src.le16(io)
+            len -= 2
+          }
+          len -= 7
+          if (len < 0) return .Err(.InvalidData)
+          var pkt = try src.packet(env, io, @cast<usize>(len))
+          pkt.position = .Some(pos)
+          pkt.stream = idx
+          return .Ok(.Some(pkt))
+        }
+      } else if (tag == TAG_VIDEOFRAME) {
+        const chId = @cast<i32>(try src.le16(io))
+        len -= 2
+        for (var i: u32 = 0; i < file.streams.len(); i++) {
+          const st = file.stream(i)
+          if (st.params.kind == MediaKind.Video && st.id == chId) {
+            const frame = try src.le16(io)
+            len -= 2
+            if (len <= 0) break
+            var pktFlags: u32 = 0
+            if (st.params.codec == CodecId.Flashsv) {
+              const fl = try src.byte(io)
+              len--
+              if (len <= 0) break
+              if ((fl & FLV_VIDEO_FRAMETYPE_MASK) == FLV_FRAME_KEY) pktFlags |= PACKET_KEY
+            }
+            var pkt = try src.packet(env, io, @cast<usize>(len))
+            pkt.position = .Some(pos)
+            pkt.pts = .Some(@cast<i64>(frame))
+            pkt.stream = i
+            pkt.flags |= pktFlags
+            return .Ok(.Some(pkt))
+          }
+        }
+      } else if (tag == TAG_DEFINEBITSLOSSLESS || tag == TAG_DEFINEBITSLOSSLESS2) {
+        const alphaBmp = tag == TAG_DEFINEBITSLOSSLESS2
+        const cmapBpp: usize = alphaBmp ? 4 : 3
+        _ = try src.le16(io)
+        const bmpFmt = try src.byte(io)
+        const width = try src.le16(io)
+        const height = try src.le16(io)
+        len -= 7
+        var linesize: u64 = 0
+        var cmapSize: usize = 0
+        var valid = true
+        if (bmpFmt == 3) {
+          linesize = width
+          cmapSize = @cast<usize>(try src.byte(io)) + 1
+          len--
+        } else if (bmpFmt == 4) {
+          linesize = @cast<u64>(width) * 2
+        } else if (bmpFmt == 5) {
+          linesize = @cast<u64>(width) * 4
+        } else {
+          valid = false
+        }
+        linesize = (linesize + 3) & ~3u64
+        if (
+          valid && width > 0 && height > 0 && linesize < 0x7FFFFFFF / height
+          && linesize * height < 0x7FFFFFFF - @cast<u64>(cmapSize * cmapBpp)
+        ) {
+          const rawLen = @cast<usize>(linesize * height)
+          const outLen = cmapSize * cmapBpp + rawLen
+          if (len > 0 && @cast<i64>(len) * 17373 >= @cast<i64>(outLen)) {
+            var zbuf = try (Vec<u8>.zeroed(env.alloc.asAllocRef(), @cast<usize>(len)) |> Result.mapErr(noMemory))
+            const got = try src.read(io, zbuf.asMutSlice())
+            if (got == @cast<usize>(len)) {
+              if let .Ok(buf) = inflateAll(env, zbuf.asSlice(), outLen) {
+                var foundIdx: Option<u32> = .None
+                for (var i: u32 = 0; i < file.streams.len(); i++) {
+                  if (file.stream(i).params.codec == CodecId.Rawvideo && file.stream(i).id == -3) {
+                    foundIdx = .Some(i)
+                    break
+                  }
+                }
+                const stIdx: u32 = match foundIdx {
+                  .Some(i) => i,
+                  .None => {
+                    var p = CodecParams.new(.Rawvideo)
+                    p.kind = .Video
+                    var st = Stream.new(p, reduce(256, self.frameRate, 0x7FFFFFFF).value)
+                    st.wrapBits = 64
+                    st.id = -3
+                    try file.add(st)
+                  },
+                }
+                var pkt = try Packet.new(env.alloc, rawLen)
+                const st = file.stream(stIdx)
+                if (st.params.width == 0 && st.params.height == 0) {
+                  st.params.width = width
+                  st.params.height = height
+                } else {
+                  const pc: ParamChange = {
+                    .sampleRate = .None, .width = @cast<i32>(width), .height = @cast<i32>(height), .hasSize = true
+                  }
+                  const sw = pc.toBytes()
+                  try pkt.side.set(env.alloc, .ParamChange, try Buffer.from(env.alloc, sw.asBytes()))
+                }
+                pkt.position = .Some(pos)
+                pkt.stream = stIdx
+                var pixFmt: PixelFormat = .None
+                if (bmpFmt == 3) {
+                  pixFmt = .Pal8
+                  var pal: [1024]u8 = {}
+                  const bs = buf.asSlice()
+                  for (var i: usize = 0; i < cmapSize; i++) {
+                    const col: u32 = alphaBmp
+                      ? (@cast<u32>(bs[3]) << 24) | readU24Be(bs, 4 * i)
+                    : 0xFF000000u32 | readU24Be(bs, 3 * i)
+                    writeU32Le(pal[..], 4 * i, col)
+                  }
+                  try pkt.side.set(env.alloc, .Palette, try Buffer.from(env.alloc, pal[..]))
+                } else if (bmpFmt == 4) {
+                  pixFmt = .Rgb555le
+                } else {
+                  pixFmt = alphaBmp ? .Argb : .N0rgb
+                }
+                if (st.params.pixelFormat == PixelFormat.None) st.params.pixelFormat = pixFmt
+                if let .Some(dst) = pkt.data.bytesMut() {
+                  copyBytes(dst, buf.asSlice()[cmapSize * cmapBpp..outLen])
+                }
+                return .Ok(.Some(pkt))
+              }
+            }
+            len = 0
+          }
+        }
+      } else if (tag == TAG_STREAMBLOCK) {
+        for (var i: u32 = 0; i < file.streams.len(); i++) {
+          const st = file.stream(i)
+          if (st.params.kind == MediaKind.Audio && st.id == -1) {
+            if (st.params.codec == CodecId.Mp3) {
+              try src.skip(io, 4)
+              len -= 4
+            }
+            if (len <= 0) break
+            var pkt = try src.packet(env, io, @cast<usize>(len))
+            pkt.position = .Some(pos)
+            pkt.stream = i
+            return .Ok(.Some(pkt))
+          }
+        }
+      } else if (tag == TAG_JPEG2) {
+        var foundIdx: Option<u32> = .None
+        for (var i: u32 = 0; i < file.streams.len(); i++) {
+          if (file.stream(i).params.codec == CodecId.Mjpeg && file.stream(i).id == -2) {
+            foundIdx = .Some(i)
+            break
+          }
+        }
+        const stIdx: u32 = match foundIdx {
+          .Some(i) => i,
+          .None => {
+            var p = CodecParams.new(.Mjpeg)
+            p.kind = .Video
+            var st = Stream.new(p, reduce(256, self.frameRate, 0x7FFFFFFF).value)
+            st.wrapBits = 64
+            st.id = -2
+            try file.add(st)
+          },
+        }
+        _ = try src.le16(io)
+        len -= 2
+        if (len >= 4) {
+          var pkt = try Packet.new(env.alloc, @cast<usize>(len))
+          var head4: [4]u8 = {}
+          if ((try src.read(io, head4[..])) != 4) return .Err(.InvalidData)
+          const sig = readU32Be(head4[..], 0)
+          var got: usize = 0
+          if (sig == 0xFFD8FFD9 || sig == 0xFFD9FFD8) {
+            const want = @cast<usize>(len) - 4
+            if let .Some(out) = pkt.data.bytesMut() {
+              got = try src.read(io, out[..want])
+              pkt.data.shorten(got)
+            }
+          } else {
+            if let .Some(out) = pkt.data.bytesMut() {
+              copyBytes(out[..4], head4[..])
+              got = 4 + (try src.read(io, out[4..]))
+              pkt.data.shorten(got)
+            }
+          }
+          pkt.position = .Some(pos)
+          pkt.stream = stIdx
+          return .Ok(.Some(pkt))
+        }
+      }
+      if (len > 0) try src.skip(io, @cast<u64>(len))
+    }
+  }
+
+  fn seek(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader, stream: u32, time: i64, mode: SeekMode) -> Result<Option<i64>, Error> {
+    return .Err(.NotSeekable)
+  }
+}
+
+/// `swf_muxer` (`libavformat/swfenc.c`, without tier-4 `avm2`).
+owned struct SwfMuxer {
+  durationPos: u64,
+  tagPos: u64,
+  vframesPos: u64,
+  samplesPerFrame: u32,
+  soundSamples: i64,
+  swfFrameNumber: i32,
+  videoFrameNumber: i32,
+  curTag: u32,
+  audioFifo: Vec<u8>,
+  audioHead: usize,
+  hasAudio: bool,
+  hasVideo: bool,
+  videoCodec: CodecId,
+  videoWidth: u32,
+  videoHeight: u32,
+  rate: i64,
+  rateBase: i64,
+  sampleRate: u32,
+  channels: u32,
+}
+
+fn maxNbits(nbits: &mut u32, val: i32) {
+  if (val == 0) return
+  var v: u32 = val < 0 ? @cast<u32>(-val) : @cast<u32>(val)
+  var n: u32 = 1
+  while (v != 0) {
+    n++
+    v >>= 1
+  }
+  if (n > *nbits) *nbits = n
+}
+
+fn putSwfRect(out: &mut Writer, xmin: i32, xmax: i32, ymin: i32, ymax: i32) {
+  var buf: [256]u8 = {}
+  var pb = BitWriter<BigEndian>.new(buf[..])
+  var nbits: u32 = 0
+  maxNbits(&mut nbits, xmin)
+  maxNbits(&mut nbits, xmax)
+  maxNbits(&mut nbits, ymin)
+  maxNbits(&mut nbits, ymax)
+  const mask: u64 = (1u64 << nbits) - 1
+  pb.put(5, nbits)
+  pb.put(nbits, @cast<u64>(xmin) & mask)
+  pb.put(nbits, @cast<u64>(xmax) & mask)
+  pb.put(nbits, @cast<u64>(ymin) & mask)
+  pb.put(nbits, @cast<u64>(ymax) & mask)
+  pb.flush()
+  out.write(pb.written())
+}
+
+fn putSwfLineEdge(pb: &mut BitWriter<BigEndian>, dx: i32, dy: i32) {
+  pb.put(1, 1)
+  pb.put(1, 1)
+  var nbits: u32 = 2
+  maxNbits(&mut nbits, dx)
+  maxNbits(&mut nbits, dy)
+  const mask: u64 = (1u64 << nbits) - 1
+  pb.put(4, nbits - 2)
+  if (dx == 0) {
+    pb.put(1, 0)
+    pb.put(1, 1)
+    pb.put(nbits, @cast<u64>(dy) & mask)
+  } else if (dy == 0) {
+    pb.put(1, 0)
+    pb.put(1, 0)
+    pb.put(nbits, @cast<u64>(dx) & mask)
+  } else {
+    pb.put(1, 1)
+    pb.put(nbits, @cast<u64>(dx) & mask)
+    pb.put(nbits, @cast<u64>(dy) & mask)
+  }
+}
+
+fn putSwfMatrix(out: &mut Writer, a: i32, b: i32, c: i32, d: i32, tx: i32, ty: i32) {
+  var buf: [256]u8 = {}
+  var pb = BitWriter<BigEndian>.new(buf[..])
+  pb.put(1, 1)
+  var nbits: u32 = 1
+  maxNbits(&mut nbits, a)
+  maxNbits(&mut nbits, d)
+  pb.put(5, nbits)
+  pb.put(nbits, @cast<u64>(a))
+  pb.put(nbits, @cast<u64>(d))
+  pb.put(1, 1)
+  nbits = 1
+  maxNbits(&mut nbits, c)
+  maxNbits(&mut nbits, b)
+  pb.put(5, nbits)
+  pb.put(nbits, @cast<u64>(c))
+  pb.put(nbits, @cast<u64>(b))
+  nbits = 1
+  maxNbits(&mut nbits, tx)
+  maxNbits(&mut nbits, ty)
+  pb.put(5, nbits)
+  pb.put(nbits, @cast<u64>(tx))
+  pb.put(nbits, @cast<u64>(ty))
+  pb.flush()
+  out.write(pb.written())
+}
+
+impl SwfMuxer {
+  fn startTag(self: &mut Self, out: &mut Writer, tag: u32) {
+    self.tagPos = out.position()
+    self.curTag = tag
+    if ((tag & TAG_LONG) != 0) {
+      out.le16(0)
+      out.le32(0)
+    } else {
+      out.le16(0)
+    }
+  }
+
+  fn endTag(self: &Self, out: &mut Writer) {
+    const pos = out.position()
+    const tagLen = @cast<u32>(pos - self.tagPos - 2)
+    out.seek(self.tagPos)
+    if ((self.curTag & TAG_LONG) != 0) {
+      const t = self.curTag & ~TAG_LONG
+      out.le16((t << 6) | 0x3F)
+      out.le32(tagLen - 4)
+    } else {
+      out.le16((self.curTag << 6) | tagLen)
+    }
+    out.seek(pos)
+  }
+
+  fn fifoLen(self: &Self) -> usize { return self.audioFifo.len() - self.audioHead }
+
+  fn writeVideo(self: &mut Self, out: &mut Writer, data: &[u8], isKey: bool) {
+    const codecTag = findTag(SWF_VIDEO_TAGS[..], self.videoCodec)
+    if (codecTag != 0) {
+      if (self.videoFrameNumber == 0) {
+        self.startTag(out, TAG_VIDEOSTREAM)
+        out.le16(VIDEO_ID)
+        self.vframesPos = out.position()
+        out.le16(15000)
+        out.le16(self.videoWidth)
+        out.le16(self.videoHeight)
+        out.byte(0)
+        out.byte(codecTag)
+        self.endTag(out)
+
+        self.startTag(out, TAG_PLACEOBJECT2)
+        out.byte(0x36)
+        out.le16(1)
+        out.le16(VIDEO_ID)
+        putSwfMatrix(out, 1 << FRAC_BITS, 0, 0, 1 << FRAC_BITS, 0, 0)
+        out.le16(@cast<u32>(self.videoFrameNumber))
+        out.write("video")
+        out.byte(0)
+        self.endTag(out)
+      } else {
+        self.startTag(out, TAG_PLACEOBJECT2)
+        out.byte(0x11)
+        out.le16(1)
+        out.le16(@cast<u32>(self.videoFrameNumber))
+        self.endTag(out)
+      }
+      self.startTag(out, TAG_VIDEOFRAME | TAG_LONG)
+      out.le16(VIDEO_ID)
+      out.le16(@cast<u32>(self.videoFrameNumber))
+      self.videoFrameNumber++
+      if (self.videoCodec == CodecId.Flashsv) {
+        out.byte(codecTag | (isKey ? FLV_FRAME_KEY : 0x20u32))
+      }
+      out.write(data)
+      self.endTag(out)
+    } else if (self.videoCodec == CodecId.Mjpeg || self.videoCodec == CodecId.Png) {
+      if (self.swfFrameNumber > 0) {
+        self.startTag(out, TAG_REMOVEOBJECT)
+        out.le16(SHAPE_ID)
+        out.le16(1)
+        self.endTag(out)
+        self.startTag(out, TAG_FREECHARACTER)
+        out.le16(BITMAP_ID)
+        self.endTag(out)
+      }
+      self.startTag(out, TAG_JPEG2 | TAG_LONG)
+      out.le16(BITMAP_ID)
+      if (self.videoCodec == CodecId.Mjpeg) out.be32(0xFFD8FFD9)
+      out.write(data)
+      self.endTag(out)
+      self.startTag(out, TAG_PLACEOBJECT)
+      out.le16(SHAPE_ID)
+      out.le16(1)
+      putSwfMatrix(out, 20 << FRAC_BITS, 0, 0, 20 << FRAC_BITS, 0, 0)
+      self.endTag(out)
+    }
+    self.swfFrameNumber++
+    if (self.hasAudio && self.fifoLen() != 0) {
+      self.startTag(out, TAG_STREAMBLOCK | TAG_LONG)
+      out.le16(@cast<u32>(self.soundSamples))
+      out.le16(0)
+      out.write(self.audioFifo.asSlice()[self.audioHead..])
+      self.audioFifo.truncate(0)
+      self.audioHead = 0
+      self.endTag(out)
+      self.soundSamples = 0
+    }
+    self.startTag(out, TAG_SHOWFRAME)
+    self.endTag(out)
+  }
+}
+
+fn openMux(o: &mut MuxerOpening) -> Result<AnyMuxer, Error> {
+  const streams = o.file.streams.asSlice()
+  var hasAudio = false
+  var hasVideo = false
+  var videoCodec: CodecId = .None
+  var videoWidth: u32 = 320
+  var videoHeight: u32 = 200
+  var rate: i64 = 10
+  var rateBase: i64 = 1
+  var sampleRate: u32 = 44100
+  var channels: u32 = 1
+
+  for (var i: usize = 0; i < streams.len; i++) {
+    const p = &streams[i].params
+    if (p.kind == MediaKind.Audio) {
+      if (p.codec != CodecId.Mp3) return .Err(.InvalidArgument)
+      if (p.sampleRate != 11025 && p.sampleRate != 22050 && p.sampleRate != 44100) return .Err(.InvalidArgument)
+      hasAudio = true
+      sampleRate = p.sampleRate
+      channels = p.layout.channels
+    } else {
+      if (findTag(SWF_VIDEO_TAGS[..], p.codec) == 0 && p.codec != CodecId.Png && p.codec != CodecId.Mjpeg) {
+        return .Err(.InvalidArgument)
+      }
+      hasVideo = true
+      videoCodec = p.codec
+      videoWidth = p.width
+      videoHeight = p.height
+      rate = streams[i].timeUnit.den
+      rateBase = streams[i].timeUnit.num
+    }
+  }
+  if (rateBase <= 0 || rate <= 0 || (rate * 256) / rateBase >= (1 << 16)) return .Err(.InvalidArgument)
+  const spf = @cast<u32>((@cast<i64>(sampleRate) * rateBase) / rate)
+  return AnyMuxer.new<SwfMuxer>(o.alloc, {
+    .durationPos = 0, .tagPos = 0, .vframesPos = 0, .samplesPerFrame = spf, .soundSamples = 0,
+    .swfFrameNumber = 0, .videoFrameNumber = 0, .curTag = 0,
+    .audioFifo = Vec<u8>.new(o.alloc.asAllocRef()), .audioHead = 0,
+    .hasAudio = hasAudio, .hasVideo = hasVideo, .videoCodec = videoCodec,
+    .videoWidth = videoWidth, .videoHeight = videoHeight, .rate = rate, .rateBase = rateBase,
+    .sampleRate = sampleRate, .channels = channels,
+  })
+}
+
+impl Muxer for SwfMuxer {
+  fn begin(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    out.write("FWS")
+    const version: u32 = self.hasVideo && (self.videoCodec == CodecId.Vp6a || self.videoCodec == CodecId.Vp6f || self.videoCodec == CodecId.Png) ? 8
+      : self.hasVideo && self.videoCodec == CodecId.Flashsv ? 7
+      : self.hasVideo && self.videoCodec == CodecId.Flv1 ? 6 : 4
+    out.byte(version)
+    out.le32(DUMMY_FILE_SIZE)
+    putSwfRect(out, 0, @cast<i32>(self.videoWidth) * 20, 0, @cast<i32>(self.videoHeight) * 20)
+    out.le16(@cast<u32>((self.rate * 256) / self.rateBase))
+    self.durationPos = out.position()
+    out.le16(@cast<u32>(DUMMY_DURATION * self.rate / self.rateBase))
+
+    if (version >= 8) {
+      self.startTag(out, TAG_FILEATTRIBUTES)
+      out.le32(0)
+      self.endTag(out)
+    }
+    if (self.hasVideo && (self.videoCodec == CodecId.Mjpeg || self.videoCodec == CodecId.Png)) {
+      const w = @cast<i32>(self.videoWidth)
+      const h = @cast<i32>(self.videoHeight)
+      self.startTag(out, TAG_DEFINESHAPE)
+      out.le16(SHAPE_ID)
+      putSwfRect(out, 0, w, 0, h)
+      out.byte(1)
+      out.byte(0x41)
+      out.le16(BITMAP_ID)
+      putSwfMatrix(out, 1 << FRAC_BITS, 0, 0, 1 << FRAC_BITS, 0, 0)
+      out.byte(0)
+      var buf: [256]u8 = {}
+      var pb = BitWriter<BigEndian>.new(buf[..])
+      pb.put(4, 1)
+      pb.put(4, 0)
+      pb.put(1, 0)
+      pb.put(5, FLAG_MOVETO | FLAG_SETFILL0)
+      pb.put(5, 1)
+      pb.put(1, 0)
+      pb.put(1, 0)
+      pb.put(1, 1)
+      putSwfLineEdge(&mut pb, w, 0)
+      putSwfLineEdge(&mut pb, 0, h)
+      putSwfLineEdge(&mut pb, -w, 0)
+      putSwfLineEdge(&mut pb, 0, -h)
+      pb.put(1, 0)
+      pb.put(5, 0)
+      pb.flush()
+      out.write(pb.written())
+      self.endTag(out)
+    }
+    if (self.hasAudio) {
+      self.startTag(out, TAG_STREAMHEAD2)
+      var v: u32 = self.sampleRate == 11025 ? 4 : self.sampleRate == 22050 ? 8 : 12
+      v |= 0x02
+      if (self.channels == 2) v |= 0x01
+      out.byte(v)
+      out.byte(v | 0x20)
+      out.le16(self.samplesPerFrame)
+      out.le16(0)
+      self.endTag(out)
+    }
+    return .Ok()
+  }
+
+  fn packet(self: &mut Self, env: &Env, file: &Container, p: &Packet, out: &mut Writer) -> Result<void, Error> {
+    const par = &file.streams.asSlice()[p.stream].params
+    const data = p.bytes()
+    if (par.kind == MediaKind.Audio) {
+      if (self.fifoLen() + data.len > AUDIO_FIFO_SIZE) return .Err(.InvalidArgument)
+      _ = try (self.audioFifo.pushSlice(data) |> Result.mapErr(noMemory))
+      self.soundSamples += soundDuration(par, data.len)
+      if (!self.hasVideo) self.writeVideo(out, "", false)
+    } else {
+      self.writeVideo(out, data, (p.flags & PACKET_KEY) != 0)
+    }
+    return .Ok()
+  }
+
+  fn end(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    self.startTag(out, TAG_END)
+    self.endTag(out)
+    if (out.isSeekable() && self.hasVideo) {
+      const fileSize = out.position()
+      out.seek(4)
+      out.le32(@cast<u32>(fileSize))
+      out.seek(self.durationPos)
+      out.le16(@cast<u32>(self.videoFrameNumber))
+      if (self.vframesPos != 0) {
+        out.seek(self.vframesPos)
+        out.le16(@cast<u32>(self.videoFrameNumber))
+      }
+      out.seek(fileSize)
+    }
+    return .Ok()
+  }
+}
+
+pub const SWF_DEMUXER: DemuxerDesc = {
+  .name = "swf", .license = 0, .flags = 0, .options = {}, .extensions = "", .probe = .Some(probeSwf), .open = openDemux,
+}
+
+pub const SWF_MUXER: MuxerDesc = {
+  .name = "swf", .license = 0, .flags = MUXER_EQUAL_TIMES | MUXER_ONE_OF_EACH, .options = {}, .extensions = "swf",
+  .audioCodec = .Mp3, .videoCodec = .Flv1, .subtitleCodec = .None, .tags = {}, .open = openMux,
+}
