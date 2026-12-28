@@ -25,14 +25,14 @@
 // strftime, hls_enc, hls_key_info_file, hls_start_number_source != generic, method,
 // http_persistent, headers, http_user_agent, and delete_segments return PatchWelcome.
 import av_core {
-  AnyMuxer, AnyOutput, Container, Dictionary, Env, Error, findMuxer, Linked, linkedSets,
+  AnyMuxer, AnyOutput, Container, Dictionary, Env, Error, Fifo, findMuxer, Linked, linkedSets,
   MediaKind, MemoryOutput, MICROSECONDS, Muxer, MUXER_GLOBAL_HEADER, MUXER_NO_FILE,
   MUXER_NO_SIZE, MuxerDesc, MuxerOpening, noMemory, OptionDesc, Packet, PACKET_KEY,
   rescaleTime, setOptions, Stream, WriteBuffer, Writer
 }
 import common {
-  baseName, cloneContainer, cloneDict, dirName, eqBytes, formatFrameFilename, joinPath,
-  NonSeekOutput, openChild, pushBytes, pushDecimal, pushStrCopy, writeFileBytes
+  applyChildCheck, baseName, cloneContainer, drainBsfs, initBsfs, cloneDict, dirName, eqBytes, formatFrameFilename, joinPath,
+  NonSeekOutput, openChild, pushBytes, pushDecimal, pushStrCopy, StreamBsf, writeFileBytes
 }
 import hlsplaylist {
   PLAYLIST_TYPE_EVENT, PLAYLIST_TYPE_NONE, PLAYLIST_TYPE_VOD, writeEndList,
@@ -290,6 +290,7 @@ owned struct HlsMuxer {
   childFile: Option<Container>,
   childMem: MemoryOutput,
   childBuf: WriteBuffer,
+  bsfs: Vec<StreamBsf>,
   fmp4All: Vec<u8>,
   fmp4SplitPts: Vec<i64>,
   fmp4SplitDurs: Vec<f64>,
@@ -308,6 +309,12 @@ fn openHls(o: &mut MuxerOpening) -> Result<AnyMuxer, Error> {
   const sets = linkedSets(o.linked)
   const childName: &'static [u8] = opts.segType == SEG_TYPE_FMP4 ? "mp4" : "mpegts"
   const desc = match findMuxer(sets, childName) { .Some(d) => d, .None => { return .Err(.NotFound) }, }
+  if (opts.segType == SEG_TYPE_MPEGTS) {
+    for (var si: usize = 0; si < o.file.streams.len(); si++) {
+      o.file.streams.asMutSlice()[si].timeUnit = { 1, 90000 }
+      o.file.streams.asMutSlice()[si].wrapBits = 33
+    }
+  }
 
   const plPath = try pushStrCopy(a.asAllocRef(), o.file.name.asSlice())
   const stem = stripExt(plPath.asSlice())
@@ -379,6 +386,7 @@ fn openHls(o: &mut MuxerOpening) -> Result<AnyMuxer, Error> {
     .childFile = .None,
     .childMem = MemoryOutput.new(a.asAllocRef()),
     .childBuf = WriteBuffer.new(a.asAllocRef()),
+    .bsfs = try initBsfs(a, o.file.streams.len()),
     .fmp4All = Vec<u8>.new(a.asAllocRef()),
     .fmp4SplitPts = Vec<i64>.new(a.asAllocRef()),
     .fmp4SplitDurs = Vec<f64>.new(a.asAllocRef()),
@@ -628,6 +636,10 @@ impl Muxer for HlsMuxer {
     }
 
     if (shouldSplit) {
+      if let .Some(pt) = p.pts {
+        const ep = match self.endPts { .Some(v) => v, .None => pt, }
+        self.duration = @cast<f64>(pt - ep) * tbSec
+      }
       if (self.opts.segType == SEG_TYPE_MPEGTS) {
         try self.flushTsSegment(env, file, false)
         try self.openSegmentChild(env, file)
@@ -642,20 +654,25 @@ impl Muxer for HlsMuxer {
     }
 
     var kp = p.share()
+    var filtered = Fifo<Packet>.new(env.alloc)
+    try applyChildCheck(env, self.linked, self.desc, st, p.stream, &mut self.bsfs, kp, &mut filtered)
     if let .Some(ch) = &mut self.child {
       if let .Some(cf) = &self.childFile {
         const cTb = cf.streams.asSlice()[stIdx].timeUnit
-        if (cTb.num != tb.num || cTb.den != tb.den) {
-          if let .Some(pt) = kp.pts { kp.pts = rescaleTime(pt, tb, cTb, .NearInf) }
-          if let .Some(dt) = kp.dts { kp.dts = rescaleTime(dt, tb, cTb, .NearInf) }
-          if (kp.duration > 0) {
-            kp.duration = match rescaleTime(kp.duration, tb, cTb, .NearInf) { .Some(v) => v, .None => 0, }
+        while let .Some(t_fq) = filtered.pop() {
+          var fq = t_fq
+          if (cTb.num != tb.num || cTb.den != tb.den) {
+            if let .Some(pt) = fq.pts { fq.pts = rescaleTime(pt, tb, cTb, .NearInf) }
+            if let .Some(dt) = fq.dts { fq.dts = rescaleTime(dt, tb, cTb, .NearInf) }
+            if (fq.duration > 0) {
+              fq.duration = match rescaleTime(fq.duration, tb, cTb, .NearInf) { .Some(v) => v, .None => 0, }
+            }
           }
+          var w = Writer.new(&mut self.childBuf, &mut self.childMem)
+          try ch.get().packet(env, cf, &fq, &mut w)
+          w.flush()
+          try w.check()
         }
-        var w = Writer.new(&mut self.childBuf, &mut self.childMem)
-        try ch.get().packet(env, cf, &kp, &mut w)
-        w.flush()
-        try w.check()
       }
     }
     self.packetsWritten++
@@ -663,6 +680,26 @@ impl Muxer for HlsMuxer {
   }
 
   fn end(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    var drained = Fifo<Packet>.new(env.alloc)
+    try drainBsfs(env, file, &mut self.bsfs, &mut drained)
+    if let .Some(ch) = &mut self.child {
+      if let .Some(cf) = &self.childFile {
+        while let .Some(t_fq) = drained.pop() {
+          var fq = t_fq
+          const si = @cast<usize>(fq.stream)
+          const tb = file.streams.asSlice()[si].timeUnit
+          const cTb = cf.streams.asSlice()[si].timeUnit
+          if (cTb.num != tb.num || cTb.den != tb.den) {
+            if let .Some(pt) = fq.pts { fq.pts = rescaleTime(pt, tb, cTb, .NearInf) }
+            if let .Some(dt) = fq.dts { fq.dts = rescaleTime(dt, tb, cTb, .NearInf) }
+          }
+          var w = Writer.new(&mut self.childBuf, &mut self.childMem)
+          try ch.get().packet(env, cf, &fq, &mut w)
+          w.flush()
+          try w.check()
+        }
+      }
+    }
     if (self.opts.segType == SEG_TYPE_MPEGTS) {
       self.duration += self.dpp
       try self.flushTsSegment(env, file, true)
