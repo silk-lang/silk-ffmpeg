@@ -1,0 +1,290 @@
+/*
+ * H.266 / VVC parser
+ *
+ * Copyright (C) 2021 Nuo Mi <nuomi2021@gmail.com>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/vvc_parser.c (FFmpeg 9.1).
+//! Puts the units of a picture together, and the pictures of all layers with one time, and reads what their headers say.
+import av_cbs { readFragment }
+import av_cbs_h266 { H266Bitstream, H266NalUnitHeader, H266PictureHeader, H266Pps, H266Sps }
+import av_codec { Joiner }
+import av_core {
+  AnyParser, Buffer, CodecId, CodecParams, ColorPrimaries, ColorSpace, ColorTransfer, Error, noMemory, Padded, Parsed, Parser, ParserDesc,
+  ParserState, PictureType, PixelFormat, reduce
+}
+import av_headers {
+  VVC_AUD_NUT, VVC_CRA_NUT, VVC_GDR_NUT, VVC_IDR_N_LP, VVC_IDR_W_RADL, VVC_OPI_NUT, VVC_PH_NUT, VVC_PPS_NUT, VVC_PREFIX_APS_NUT,
+  VVC_PREFIX_SEI_NUT, VVC_RADL_NUT, VVC_RASL_NUT, VVC_SLICE_TYPE_B, VVC_SLICE_TYPE_P, VVC_SPS_NUT, VVC_STSA_NUT, VVC_TRAIL_NUT, VVC_VPS_NUT
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+
+const START_CODE: u64 = 1
+const VVC_RSV_NVCL_26: u32 = 26
+const VVC_UNSPEC_28: u32 = 28
+const VVC_UNSPEC_29: u32 = 29
+/// `INT_MAX`: no picture before.
+const NO_POC: i32 = 0x7FFFFFFF
+
+/// `decompose_unit_types`.
+const KINDS: u32 = 1u32 << VVC_TRAIL_NUT | 1u32 << VVC_STSA_NUT | 1u32 << VVC_RADL_NUT | 1u32 << VVC_RASL_NUT | 1u32 << VVC_IDR_W_RADL |
+  1u32 << VVC_IDR_N_LP | 1u32 << VVC_CRA_NUT | 1u32 << VVC_GDR_NUT | 1u32 << VVC_VPS_NUT | 1u32 << VVC_SPS_NUT | 1u32 << VVC_PPS_NUT |
+  1u32 << VVC_PH_NUT | 1u32 << VVC_AUD_NUT
+
+/// `IS_H266_SLICE`.
+pub fn isSlice(kind: u32) -> bool { return kind <= VVC_RASL_NUT || kind >= VVC_IDR_W_RADL && kind <= VVC_GDR_NUT }
+/// `IS_IDR`.
+pub fn isIdr(kind: u32) -> bool { return kind == VVC_IDR_W_RADL || kind == VVC_IDR_N_LP }
+
+/// The picture order count that follows `prev`, as VTM has it: `get_slice_poc` and `poc`.
+pub fn pocAfter(sps: &H266Sps, ph: &H266PictureHeader, isIdrPicture: bool, prev: i32) -> i32 {
+  const most: i32 = 1 << (sps.spsLog2MaxPicOrderCntLsbMinus4 + 4)
+  const lsb: i32 = ph.phPicOrderCntLsb
+  if (ph.phPocMsbCyclePresentFlag != 0) return @cast<i32>(@cast<u32>(ph.phPocMsbCycleVal) * @cast<u32>(most)) + lsb
+  if (isIdrPicture) return lsb
+  const prevLsb = prev & (most - 1)
+  const prevMsb = prev - prevLsb
+  var msb = prevMsb
+  if (lsb < prevLsb && prevLsb - lsb >= most / 2) msb = @cast<i32>(@cast<u32>(prevMsb) + @cast<u32>(most))
+  else if (lsb > prevLsb && lsb - prevLsb > most / 2) msb = @cast<i32>(@cast<u32>(prevMsb) - @cast<u32>(most))
+  return @cast<i32>(@cast<u32>(msb) + @cast<u32>(lsb))
+}
+
+/// `VVCParserContext`.
+owned struct VvcParser {
+  alloc: SyncAllocRef,
+  joiner: Joiner,
+  bitstream: H266Bitstream,
+  /// The access unit that grows, and the one that was given last.
+  unit: Vec<u8>,
+  last: Option<Buffer>,
+  // `AuDetector`.
+  lastLayer: u32,
+  lastTid0Poc: i32,
+  lastPoc: i32,
+  isStarted: bool,
+}
+
+fn open(a: SyncAllocRef, params: &CodecParams) -> Result<AnyParser, Error> {
+  var p: VvcParser = {
+    .alloc = a, .joiner = Joiner.new(a), .bitstream = try H266Bitstream.new(a), .unit = Vec<u8>.new(a.asAllocRef()), .last = .None,
+    .lastLayer = 255, .lastTid0Poc = NO_POC, .lastPoc = NO_POC, .isStarted = false,
+  }
+  p.bitstream.kinds = KINDS
+  return AnyParser.new<VvcParser>(a, p)
+}
+
+fn formatOf(sps: &H266Sps) -> PixelFormat {
+  const narrow: [4]PixelFormat = { .Gray, .Yuv420p, .Yuv422p, .Yuv444p }
+  const wide: [4]PixelFormat = { .Gray10le, .Yuv420p10le, .Yuv422p10le, .Yuv444p10le }
+  return sps.spsBitdepthMinus8 == 0 ? narrow[sps.spsChromaFormatIdc] : sps.spsBitdepthMinus8 == 2 ? wide[sps.spsChromaFormatIdc] : PixelFormat.None
+}
+
+/// What a frame that came is.
+enum Found {
+  /// `ret` > 0: the access unit goes on.
+  Nothing,
+  /// It is damaged, and what came before still waits.
+  Failed,
+  /// The frame alone is the access unit.
+  Whole,
+  /// `last` has it.
+  Joined,
+}
+
+/// `set_parser_ctx`.
+fn describe(s: &mut ParserState, params: &mut CodecParams, sps: &H266Sps, pps: &H266Pps, kind: u32, picture: PictureType) {
+  const wide: [4]u32 = { 1, 2, 2, 1 }
+  const high: [4]u32 = { 1, 2, 1, 1 }
+  s.kind = @cast<u8>(picture)
+  s.format = formatOf(sps)
+  s.structure = 3
+  s.isKey = .Some(isIdr(kind) || kind == VVC_CRA_NUT || kind == VVC_GDR_NUT)
+  s.codedWidth = pps.ppsPicWidthInLumaSamples
+  s.codedHeight = pps.ppsPicHeightInLumaSamples
+  s.width = s.codedWidth - (@cast<u32>(pps.ppsConfWinLeftOffset) + pps.ppsConfWinRightOffset) * wide[sps.spsChromaFormatIdc]
+  s.height = s.codedHeight - (@cast<u32>(pps.ppsConfWinTopOffset) + pps.ppsConfWinBottomOffset) * high[sps.spsChromaFormatIdc]
+  params.profile = .Some(sps.profileTierLevel.generalProfileIdc)
+  params.level = .Some(sps.profileTierLevel.generalLevelIdc)
+  const c = &mut params.color
+  c.space = Type.enumFrom<ColorSpace>(sps.vui.vuiMatrixCoeffs) |> Option.unwrapOr(ColorSpace.Unspecified)
+  c.primaries = Type.enumFrom<ColorPrimaries>(sps.vui.vuiColourPrimaries) |> Option.unwrapOr(ColorPrimaries.Unspecified)
+  c.transfer = Type.enumFrom<ColorTransfer>(sps.vui.vuiTransferCharacteristics) |> Option.unwrapOr(ColorTransfer.Unspecified)
+  c.range = sps.vui.vuiFullRangeFlag != 0 ? .Jpeg : .Mpeg
+  if (sps.spsPtlDpbHrdParamsPresentFlag != 0 && sps.spsTimingHrdParamsPresentFlag != 0) {
+    const units = sps.spsGeneralTimingHrdParameters.numUnitsInTick
+    const scale = sps.spsGeneralTimingHrdParameters.timeScale
+    if (units != 0 && scale != 0) {
+      const r = reduce(units, scale, 1 << 30)
+      params.frameRate = .Some({ r.value.den, r.value.num })
+    }
+  }
+}
+
+impl VvcParser {
+  /// `find_frame_end`.
+  fn findEnd(self: &mut Self, b: &[u8]) -> Option<i32> {
+    var state = self.joiner.state64
+    var isFound = self.joiner.isFound
+    for (var i: usize = 0; i < b.len; i++) {
+      state = state << 8 | b[i]
+      if ((state >> 24 & 0xFFFFFF) != START_CODE) continue
+      const kind = @cast<u32>(state >> 11) & 0x1F
+      var isEnd = false
+      if (kind >= VVC_OPI_NUT && kind <= VVC_PREFIX_APS_NUT && kind != VVC_PH_NUT || kind == VVC_AUD_NUT || kind == VVC_PREFIX_SEI_NUT ||
+        kind == VVC_RSV_NVCL_26 || kind == VVC_UNSPEC_28 || kind == VVC_UNSPEC_29) {
+        isEnd = isFound
+        isFound = false
+      } else if (kind == VVC_PH_NUT || isSlice(kind) && b[i] >> 7 != 0) {
+        isEnd = isFound
+        isFound = !isFound
+      }
+      if (!isEnd) continue
+      self.joiner.state64 = state
+      self.joiner.isFound = isFound
+      return .Some(@cast<i32>(i) - ((state >> 48 & 0xFF) == 0 ? 6 : 5))
+    }
+    self.joiner.state64 = state
+    self.joiner.isFound = isFound
+    return .None
+  }
+
+  /// `is_au_start`.
+  fn startsUnit(self: &mut Self, sps: &H266Sps, ph: &H266PictureHeader, n: H266NalUnitHeader) -> bool {
+    const poc = pocAfter(sps, ph, isIdr(n.nalUnitType), self.lastTid0Poc)
+    const isStart = n.nuhLayerId <= self.lastLayer || poc != self.lastPoc
+    self.lastLayer = n.nuhLayerId
+    self.lastPoc = poc
+    if (n.nuhTemporalIdPlus1 == 1 && ph.phNonRefPicFlag == 0 && n.nalUnitType != VVC_RADL_NUT && n.nalUnitType != VVC_RASL_NUT) self.lastTid0Poc = poc
+    return isStart
+  }
+
+  /// `get_pu_info`, and what `parse_nal_units` does with it. False when the access unit is not complete.
+  fn look(self: &mut Self, s: &mut ParserState, params: &mut CodecParams) -> Result<bool, Error> {
+    const n = self.bitstream.fragment.units.len()
+    var header: Option<usize> = .None
+    var first: Option<usize> = .None
+    for (var i: usize = 0; i < n; i++) {
+      const c = match self.bitstream.content(i) { .Some(c) => c, .None => { continue }, }
+      match c {
+        .Ph(_) => { header = .Some(i) },
+        .Slice(h) => {
+          if (h.header.shPictureHeaderInSliceHeaderFlag != 0) header = .Some(i)
+          first = .Some(i)
+        },
+        _ => {},
+      }
+      if let .Some(_) = first { break }
+    }
+    const at = match first { .Some(i) => i, .None => { return .Err(.InvalidData) }, }
+    // The slice holds the sets that its header was read with.
+    if let .None = header { return .Err(.InvalidData) }
+    const slice = match self.bitstream.slice(at) { .Some(h) => h, .None => { return .Err(.InvalidData) }, }
+    const ph = match &slice.ph { .Some(p) => p.clone(), .None => { return .Err(.InvalidData) }, }
+    const pps = match &slice.pps { .Some(p) => p.clone(), .None => { return .Err(.InvalidData) }, }
+    const sps = match &slice.sps { .Some(p) => p.clone(), .None => { return .Err(.InvalidData) }, }
+    const unit = slice.header.nalUnitHeader
+    const kind: u32 = unit.nalUnitType
+    var picture: PictureType = .I
+    for (var i: usize = 0; i < n; i++) {
+      const h = match self.bitstream.slice(i) { .Some(h) => h, .None => { continue }, }
+      if (h.header.shSliceType == VVC_SLICE_TYPE_B) {
+        picture = .B
+        break
+      }
+      if (h.header.shSliceType == VVC_SLICE_TYPE_P) picture = .P
+    }
+    const isStart = self.startsUnit(sps.get().set(), ph.get(), unit)
+    if (isStart) describe(s, params, sps.get().set(), pps.get().set(), kind, picture)
+    return .Ok(isStart)
+  }
+
+  /// `combine_au`.
+  fn combine(self: &mut Self, s: &mut ParserState, params: &mut CodecParams, data: Padded) -> Result<Found, Error> {
+    const a = self.alloc
+    self.last = .None
+    if (data.len() == 0) {
+      if (self.unit.len() == 0) return .Ok(.Nothing)
+      self.last = .Some(try Buffer.from(a, self.unit.asSlice()))
+      self.unit.clear()
+      return .Ok(.Joined)
+    }
+    const held = try Buffer.from(a, data.bytes())
+    var r = readFragment(&mut self.bitstream, a, &held, false, true)
+    var isStart = false
+    if let .Ok(_) = r {
+      match self.look(s, params) {
+        .Ok(v) => { isStart = v },
+        .Err(e) => { r = .Err(e) },
+      }
+    }
+    self.bitstream.contents.clear()
+    self.bitstream.fragment.units.clear()
+    if let .Err(e) = r { return e.isKind(.OutOfMemory) ? .Err(e) : .Ok(.Failed) }
+    if (isStart && self.unit.len() == 0) return .Ok(.Whole)
+    _ = try (self.unit.pushSlice(data.bytes()) |> Result.mapErr(noMemory))
+    if (!isStart) return .Ok(.Nothing)
+    self.last = .Some(try Buffer.from(a, self.unit.asSlice()))
+    self.unit.clear()
+    return .Ok(.Joined)
+  }
+}
+
+impl Parser for VvcParser {
+  /// `vvc_parser_parse`.
+  fn parse<'a>(self: &'a mut Self, a: SyncAllocRef, state: &mut ParserState, params: &mut CodecParams, data: Padded<'a>) -> Result<Parsed<'a>, Error> {
+    if (!self.isStarted) {
+      if let .Some(e) = &params.extradata {
+        if (e.len() != 0) {
+          self.isStarted = true
+          if let .Err(e) = readFragment(&mut self.bitstream, a, e, true, true) { if (e.isKind(.OutOfMemory)) return .Err(e) }
+          self.bitstream.contents.clear()
+          self.bitstream.fragment.units.clear()
+        }
+      }
+    }
+    var used: Option<i32> = .Some(@cast<i32>(data.len()))
+    var frame = data
+    if (!state.isWhole) {
+      used = self.findEnd(data.bytes())
+      if let .Some(f) = try self.joiner.join(used, data) {
+        // SAFETY: the bytes are those of `data` or of the joiner, and only the next `join` changes these.
+        frame = unsafe { Padded.assume({ .ptr = f.bytes().ptr, .len = f.len() }) }
+      } else return .Ok({ @cast<i32>(data.len()), Padded.empty() })
+    }
+    const next = used |> Option.unwrapOr(-100i32)
+    if (data.len() == 0 && frame.len() == 0) return .Ok({ next, Padded.empty() })
+    var found = try self.combine(state, params, frame)
+    if let .Nothing = found { if (data.len() == 0) found = try self.combine(state, params, Padded.empty()) }
+    match found {
+      .Nothing | .Failed => { return .Ok({ next, Padded.empty() }) },
+      .Whole => { return .Ok({ next, frame }) },
+      .Joined => {
+        if let .Some(b) = &self.last { return .Ok({ next, b.padded() }) }
+        return .Ok({ next, Padded.empty() })
+      },
+    }
+  }
+}
+
+const CODECS: [1]CodecId = { .Vvc }
+pub const VVC_PARSER: ParserDesc = {
+  .name = "vvc", .codecs = CODECS[..], .license = 0, .open = open,
+}

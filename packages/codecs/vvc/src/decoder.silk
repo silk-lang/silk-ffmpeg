@@ -1,0 +1,566 @@
+/*
+ * VVC video decoder
+ *
+ * Copyright (C) 2021 Nuo Mi
+ * Copyright (C) 2022 Xu Mu
+ * Copyright (C) 2023 Nuo Mi
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software
+ you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation
+ either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY
+ without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg
+ if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/vvc/dec.c and single-threaded pipeline of thread.c (FFmpeg 9.1).
+import av_bits { CabacDecoder }
+import av_cbs { Coded }
+import av_cbs_h266 { H266Bitstream, H266PictureHeader, H266PpsUnit, H266SliceHeader, H266SpsUnit }
+import av_core {
+  AnyDecoder, Buffer, CodecId, CodecParams, Decoder, DECODER_DELAY, DECODER_EXPORTS_CROPPING,
+  DECODER_SETS_DTS, DecoderDesc, DecoderOpening, DecodeSettings, Env, Error, Frame, FramePool, FrameSides,
+  FrameSink, noMemory, Packet, Padded, PictureType, setPicturePropertiesWith, VideoFrame
+}
+import av_headers {
+  NAL_IN_PLACE, NAL_LENGTHS, NalUnits, VVC_EOB_NUT, VVC_EOS_NUT, VVC_RADL_NUT, VVC_RASL_NUT
+}
+import cabac { epInitWpp }
+import context {
+  decodeNeighbour, EntryPoint, epInitStatCoeff, FrameCtx, FrameTables, RefPic, RefPicListTab, Scratch, SliceCtx
+}
+import ctu { codingTreeUnit }
+import filter {
+  _alfCopyCtuToHv, _alfFilter, _deblockHorizontal, _deblockVertical, _lmcsFilter, _saoCopyCtbToHv, _saoFilter, deblockBs
+}
+import inter { _predictCiip, _predictInter }
+import intra { _reconstruct }
+import ps {
+  decodeAps, decodeFramePs, decodeSh, isB, isI, isIdrNut, isIrapNut, VvcFrameParamSets, VvcParamSets, VvcSh, VvcSps
+}
+import refs { Dpb }
+import sei { VvcSei }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { take }
+import std.sync.arc { Arc }
+import types { CHROMA, INV_POC, MvField, NO_UNIT }
+
+fn ciipU8(fc: &mut FrameCtx, cuIdx: usize) { _predictCiip<u8>(fc, cuIdx, fc.ps.spsRef().bitDepth) }
+fn ciipU16(fc: &mut FrameCtx, cuIdx: usize) { _predictCiip<u16>(fc, cuIdx, fc.ps.spsRef().bitDepth) }
+
+fn computeSkippedPos(a: SyncAllocRef, raw: &[u8]) -> Result<Vec<u32>, Error> {
+  var out = Vec<u32>.new(a.asAllocRef())
+  var si: usize = 0
+  var di: usize = 0
+  while (si + 2 < raw.len) {
+    if (raw[si] == 0 && raw[si + 1] == 0 && raw[si + 2] == 3) {
+      di += 2
+      _ = try (out.push(@cast<u32>(di - 1)) |> Result.mapErr(noMemory))
+      si += 3
+    } else {
+      si++
+      di++
+    }
+  }
+  return .Ok(out)
+}
+
+fn getEpSize(eps: &[u32], epIdx: usize, start: usize, total: usize, headerSize: usize, skippedPos: &[u32]) -> usize {
+  if (epIdx >= eps.len) return total >= start ? total - start : 0
+  var end = start + @cast<usize>(eps[epIdx]) + 1
+  var sk: usize = 0
+  while (sk < skippedPos.len && @cast<usize>(skippedPos[sk]) <= start + headerSize) sk++
+  while (sk < skippedPos.len && @cast<usize>(skippedPos[sk]) <= end + headerSize) {
+    if (end > 0) end--
+    sk++
+  }
+  if (end < start) return 0
+  const sz = end - start
+  const left = total >= start ? total - start : 0
+  return sz < left ? sz : left
+}
+
+fn runFramePipeline<P>(fc: &mut FrameCtx, a: SyncAllocRef, bitDepth: u32, ciipFn: fn(&mut FrameCtx, usize) -> void) -> Result<void, Error> {
+  const _sps = match &fc.ps.sps { .Some(x) => x.clone(), .None => { return .Err(.InvalidData) }, }
+  const _pps = match &fc.ps.pps { .Some(x) => x.clone(), .None => { return .Err(.InvalidData) }, }
+  const sps = _sps.get()
+  const pps = _pps.get()
+  const ctbW = pps.ctbWidth
+  const ctbH = pps.ctbHeight
+  const saoEn = sps.r().spsSaoEnabledFlag != 0
+  const alfEn = sps.r().spsAlfEnabledFlag != 0
+  const addrs = pps.ctbAddrInSlice.asSlice()
+
+  // 1. Parse all slices and entry points.
+  const nbSlices = fc.slices.len()
+  for (var si: usize = 0; si < nbSlices; si++) {
+    fc.curSlice = si
+    fc.curSubpicIdx = fc.slices.asSlice()[si].sh.hdr().currSubpicIdx
+    const nbEps = fc.slices.asSlice()[si].eps.len()
+    for (var ei: usize = 0; ei < nbEps; ei++) {
+      fc.curEp = ei
+      const dataStart = fc.slices.asSlice()[si].eps.asSlice()[ei].dataStart
+      const dataLen = fc.slices.asSlice()[si].eps.asSlice()[ei].dataLen
+      const epBytes = fc.slices.asSlice()[si].data.asSlice()[dataStart..][..dataLen]
+      const buf = try Buffer.from(a, epBytes)
+      var cc = try CabacDecoder.new(buf.padded())
+      const ctuStart = fc.slices.asSlice()[si].eps.asSlice()[ei].ctuStart
+      const ctuEnd = fc.slices.asSlice()[si].eps.asSlice()[ei].ctuEnd
+      const ctbStart = fc.slices.asSlice()[si].sh.ctbAddrStart
+      for (var ctuIdx = ctuStart; ctuIdx < ctuEnd; ctuIdx++) {
+        const rs: usize = @cast<usize>(addrs[ctbStart + ctuIdx])
+        const rx = @cast<i32>(rs) % ctbW
+        const ry = @cast<i32>(rs) / ctbW
+        try codingTreeUnit(fc, &mut cc, ctuIdx, rs, rx, ry)
+        if (sps.r().spsEntropyCodingSyncEnabledFlag != 0 && rx == @cast<i32>(pps.ctbToColBd.asSlice()[@cast<usize>(rx)]) &&
+          ei + 1 < nbEps && ry + 1 < ctbH && @cast<i32>(pps.ctbToRowBd.asSlice()[@cast<usize>(ry + 1)]) != ry + 1) {
+          epInitWpp(fc, ei + 1, ei)
+        }
+      }
+    }
+  }
+
+  // 2. Compute deblocking boundary strength.
+  for (var ry = 0; ry < ctbH; ry++) {
+    for (var rx = 0; rx < ctbW; rx++) {
+      const rs = ry * ctbW + rx
+      const siVal = fc.tab.sliceIdx.asSlice()[@cast<usize>(rs)]
+      if (siVal < 0) continue
+      fc.curSlice = @cast<usize>(siVal)
+      fc.curSubpicIdx = fc.slices.asSlice()[fc.curSlice].sh.hdr().currSubpicIdx
+      if (fc.slices.asSlice()[fc.curSlice].sh.hdr().shDeblockingFilterDisabledFlag == 0) {
+        deblockBs(fc, rx, ry, rs)
+      }
+    }
+  }
+
+  // 3. Inter prediction + 4. Intra/residual reconstruction.
+  for (var ry = 0; ry < ctbH; ry++) {
+    for (var rx = 0; rx < ctbW; rx++) {
+      const rs = ry * ctbW + rx
+      const siVal = fc.tab.sliceIdx.asSlice()[@cast<usize>(rs)]
+      if (siVal < 0) continue
+      fc.curSlice = @cast<usize>(siVal)
+      fc.curSubpicIdx = fc.slices.asSlice()[fc.curSlice].sh.hdr().currSubpicIdx
+      try _predictInter<P>(fc, @cast<usize>(rs), bitDepth)
+      try _reconstruct<P>(fc, @cast<usize>(rs), rx, ry, bitDepth, ciipFn)
+    }
+  }
+
+  // 5. Inverse LMCS.
+  for (var ry = 0; ry < ctbH; ry++) {
+    for (var rx = 0; rx < ctbW; rx++) {
+      const rs = ry * ctbW + rx
+      const siVal = fc.tab.sliceIdx.asSlice()[@cast<usize>(rs)]
+      if (siVal < 0) continue
+      fc.curSlice = @cast<usize>(siVal)
+      fc.curSubpicIdx = fc.slices.asSlice()[fc.curSlice].sh.hdr().currSubpicIdx
+      _lmcsFilter<P>(fc, rx << sps.ctbLog2SizeY, ry << sps.ctbLog2SizeY)
+    }
+  }
+
+  // 6. Deblock vertical.
+  for (var ry = 0; ry < ctbH; ry++) {
+    for (var rx = 0; rx < ctbW; rx++) {
+      const rs = ry * ctbW + rx
+      const siVal = fc.tab.sliceIdx.asSlice()[@cast<usize>(rs)]
+      if (siVal < 0) continue
+      fc.curSlice = @cast<usize>(siVal)
+      fc.curSubpicIdx = fc.slices.asSlice()[fc.curSlice].sh.hdr().currSubpicIdx
+      if (fc.slices.asSlice()[fc.curSlice].sh.hdr().shDeblockingFilterDisabledFlag == 0) {
+        const x0 = rx << sps.ctbLog2SizeY
+        const y0 = ry << sps.ctbLog2SizeY
+        decodeNeighbour(fc, x0, y0, rx, ry, rs)
+        _deblockVertical<P>(fc, x0, y0, rs, bitDepth)
+      }
+    }
+  }
+
+  // 7. Deblock horizontal + save SAO edges.
+  for (var ry = 0; ry < ctbH; ry++) {
+    for (var rx = 0; rx < ctbW; rx++) {
+      const rs = ry * ctbW + rx
+      const siVal = fc.tab.sliceIdx.asSlice()[@cast<usize>(rs)]
+      if (siVal < 0) continue
+      fc.curSlice = @cast<usize>(siVal)
+      fc.curSubpicIdx = fc.slices.asSlice()[fc.curSlice].sh.hdr().currSubpicIdx
+      const x0 = rx << sps.ctbLog2SizeY
+      const y0 = ry << sps.ctbLog2SizeY
+      if (fc.slices.asSlice()[fc.curSlice].sh.hdr().shDeblockingFilterDisabledFlag == 0) {
+        decodeNeighbour(fc, x0, y0, rx, ry, rs)
+        _deblockHorizontal<P>(fc, x0, y0, rs, bitDepth)
+      }
+      if (saoEn) _saoCopyCtbToHv<P>(fc, rx, ry, ry == ctbH - 1)
+    }
+  }
+
+  // 8. SAO + save ALF edges.
+  for (var ry = 0; ry < ctbH; ry++) {
+    for (var rx = 0; rx < ctbW; rx++) {
+      const rs = ry * ctbW + rx
+      const siVal = fc.tab.sliceIdx.asSlice()[@cast<usize>(rs)]
+      if (siVal < 0) continue
+      fc.curSlice = @cast<usize>(siVal)
+      fc.curSubpicIdx = fc.slices.asSlice()[fc.curSlice].sh.hdr().currSubpicIdx
+      const x0 = rx << sps.ctbLog2SizeY
+      const y0 = ry << sps.ctbLog2SizeY
+      if (saoEn) {
+        decodeNeighbour(fc, x0, y0, rx, ry, rs)
+        _saoFilter<P>(fc, x0, y0, bitDepth)
+      }
+      if (alfEn) _alfCopyCtuToHv<P>(fc, x0, y0)
+    }
+  }
+
+  // 9. ALF.
+  if (alfEn) {
+    for (var ry = 0; ry < ctbH; ry++) {
+      for (var rx = 0; rx < ctbW; rx++) {
+        const rs = ry * ctbW + rx
+        const siVal = fc.tab.sliceIdx.asSlice()[@cast<usize>(rs)]
+        if (siVal < 0) continue
+        fc.curSlice = @cast<usize>(siVal)
+        fc.curSubpicIdx = fc.slices.asSlice()[fc.curSlice].sh.hdr().currSubpicIdx
+        const x0 = rx << sps.ctbLog2SizeY
+        const y0 = ry << sps.ctbLog2SizeY
+        decodeNeighbour(fc, x0, y0, rx, ry, rs)
+        _alfFilter<P>(fc, x0, y0, bitDepth)
+      }
+    }
+  }
+  return .Ok()
+}
+
+pub owned struct VvcDecoder {
+  params: CodecParams,
+  settings: DecodeSettings,
+  cbs: H266Bitstream,
+  nals: NalUnits,
+  ps: VvcParamSets,
+  fps: VvcFrameParamSets,
+  sei: VvcSei,
+  dpb: Dpb,
+  pool: FramePool,
+  pocTid0: i32,
+  seqDecode: u16,
+  seqOutput: u16,
+  noOutputBeforeRecovery: bool,
+  gdrRecoveryPointPoc: i32,
+  eos: bool,
+  lastEos: bool,
+  extradataLoaded: bool,
+}
+
+impl VvcDecoder {
+  fn loadExtradata(self: &mut Self, a: SyncAllocRef) -> Result<void, Error> {
+    if (self.extradataLoaded) return .Ok()
+    self.extradataLoaded = true
+    const extra = match &self.params.extradata { .Some(b) => b.share(), .None => { return .Ok() }, }
+    if (extra.bytes().len == 0) return .Ok()
+    self.cbs.clear()
+    try self.cbs.split(a, &extra, true)
+    const n = self.cbs.fragment.units.len()
+    for (var i: usize = 0; i < n; i++) {
+      _ = self.cbs.readUnit(a, i)
+    }
+    return .Ok()
+  }
+
+  fn emitFrame(self: &mut Self, out: &mut dyn FrameSink, vf: VideoFrame) -> Result<void, Error> {
+    return out.frame(Frame.Video(vf))
+  }
+
+  fn decodePacket(self: &mut Self, env: &Env, packet: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const a = env.alloc
+    try self.loadExtradata(a)
+    if (data.bytes().len == 0) return .Ok(0)
+    self.lastEos = self.eos
+    self.eos = false
+
+    const buf = try Buffer.from(a, data.bytes())
+    self.cbs.clear()
+    try self.cbs.split(a, &buf, false)
+    const nUnits = self.cbs.fragment.units.len()
+    const isMp4 = self.cbs.state.stream.isMp4
+    const lenSz = self.cbs.state.stream.lengthSize
+    try self.nals.split(a, buf.padded(), lenSz, CodecId.Vvc, NAL_IN_PLACE | (isMp4 ? NAL_LENGTHS : 0))
+
+    var hasSlice = false
+    var slices = Vec<SliceCtx>.new(a.asAllocRef())
+    var curRplTab: Option<Arc<Vec<RefPicListTab>>> = .None
+    var curRplMap: Option<Arc<Vec<u32>>> = .None
+    var curPoc: i32 = 0
+    var curSubpicIdx: usize = 0
+    var vclUnitType: u32 = 0
+    var noOutputPrior = false
+    var isFirstSlice = true
+
+    for (var i: usize = 0; i < nUnits; i++) {
+      const kind = self.cbs.fragment.units.at(i).kind
+      if (kind == VVC_EOB_NUT || kind == VVC_EOS_NUT) {
+        self.lastEos = true
+        continue
+      }
+      if let .Err(e) = self.cbs.readUnit(a, i) {
+        if (!isFirstSlice) break
+        return .Err(e)
+      }
+      const partLen: usize = match &self.cbs.fragment.units.at(i).data { .Some(d) => d.bytes().len, .None => 0, }
+      var nuhLayerId: u8 = 0
+      var nuhTempPlus1: u8 = 1
+      if let .Some(hdr) = self.cbs.header(i) {
+        nuhLayerId = hdr.nuhLayerId
+        nuhTempPlus1 = hdr.nuhTemporalIdPlus1
+      }
+      var isSlice = false
+      var slHeader: H266SliceHeader = {}
+      var slEps = Vec<u32>.new(a.asAllocRef())
+      var slDataVec = Vec<u8>.new(a.asAllocRef())
+      var rppsOpt: Option<Arc<H266PpsUnit>> = .None
+      var rspsOpt: Option<Arc<H266SpsUnit>> = .None
+      var rphOpt: Option<Arc<H266PictureHeader>> = .None
+      if let .Some(content) = self.cbs.content(i) {
+        match content {
+          .Aps(u) => {
+            try decodeAps(&mut self.ps, a, u)
+          },
+          .Sei(s) => {
+            const spsOpt: Option<&VvcSps> = match &self.fps.sps { .Some(sp) => .Some(sp.get()), .None => { .None }, }
+            _ = self.sei.decode(a, s, spsOpt)
+          },
+          .Slice(sl) => {
+            isSlice = true
+            slHeader = sl.header
+            slEps = try (Vec<u32>.fromSlice(a.asAllocRef(), sl.entryPoints.asSlice()) |> Result.mapErr(noMemory))
+            rppsOpt = match &sl.pps { .Some(p) => .Some(p.clone()), .None => { .None }, }
+            rspsOpt = match &sl.sps { .Some(sp) => .Some(sp.clone()), .None => { .None }, }
+            rphOpt = match &sl.ph { .Some(p) => .Some(p.clone()), .None => { .None }, }
+            if let .Some(d) = &sl.data {
+              slDataVec = try (Vec<u8>.fromSlice(a.asAllocRef(), d.bytes()) |> Result.mapErr(noMemory))
+            }
+          },
+          _ => {},
+        }
+      }
+      if (!isSlice) continue
+      if (nuhLayerId > 0) return .Err(.PatchWelcome)
+      const rpps = match rppsOpt { .Some(p) => p, .None => { return .Err(.InvalidData) }, }
+      const rsps = match rspsOpt { .Some(sp) => sp, .None => { return .Err(.InvalidData) }, }
+      const rph = match rphOpt { .Some(p) => p, .None => { return .Err(.InvalidData) }, }
+      vclUnitType = kind
+      if (isFirstSlice) {
+        try decodeFramePs(
+          &mut self.fps, &mut self.ps, a, &rpps, &rsps, &rph, vclUnitType, self.lastEos,
+          self.pocTid0, &mut self.noOutputBeforeRecovery, &mut self.gdrRecoveryPointPoc,
+          &mut self.seqDecode, self.settings.strictness > 0
+        )
+        const sps = self.fps.spsRef()
+        const pps = self.fps.ppsRef()
+        const rp = pps.r()
+        self.params.pixelFormat = sps.pixFmt
+        self.params.width = @cast<u32>(pps.width - ((@cast<i32>(rp.ppsConfWinLeftOffset) + @cast<i32>(rp.ppsConfWinRightOffset)) << sps.hshift[CHROMA]))
+        self.params.height = @cast<u32>(pps.height - ((@cast<i32>(rp.ppsConfWinTopOffset) + @cast<i32>(rp.ppsConfWinBottomOffset)) << sps.vshift[CHROMA]))
+        self.params.sampleAspect = .Some(sps.params.sar)
+        self.params.color = sps.params.color
+        self.params.videoDelay = @cast<u32>(sps.r().spsDpbParams.dpbMaxNumReorderPics[@cast<usize>(sps.r().spsMaxSublayersMinus1)])
+      }
+      var sh = VvcSh.new(a)
+      try decodeSh(&mut sh, &self.fps, &slHeader, slEps.asSlice(), a)
+      curSubpicIdx = sh.hdr().currSubpicIdx
+      noOutputPrior = sh.hdr().shNoOutputOfPriorPicsFlag != 0
+
+      if (isFirstSlice) {
+        const temporalId: u32 = nuhTempPlus1 > 0 ? @cast<u32>(nuhTempPlus1 - 1) : 0
+        curPoc = self.fps.ph.poc
+        if (temporalId == 0 && rph.get().phNonRefPicFlag == 0 && vclUnitType != VVC_RASL_NUT && vclUnitType != VVC_RADL_NUT) {
+          self.pocTid0 = curPoc
+        }
+        if (isIdrNut(vclUnitType)) self.dpb.clearRefs()
+        const isKey = isIrapNut(vclUnitType)
+        const hasB = isB(&slHeader)
+        const hasInter = !isI(&slHeader)
+        const picType: PictureType = (isKey || !hasInter) ? .I : (hasB ? .B : .P)
+        const spsArc = match &self.fps.sps { .Some(x) => x.clone(), .None => { return .Err(.InvalidData) }, }
+        const ppsArc = match &self.fps.pps { .Some(x) => x.clone(), .None => { return .Err(.InvalidData) }, }
+        const slot = try self.dpb.setNewRef(
+          a, &spsArc, &ppsArc, rph.get(), curPoc, self.seqDecode, vclUnitType,
+          self.noOutputBeforeRecovery, self.gdrRecoveryPointPoc, nUnits, &mut self.pool, isKey, picType
+        )
+        const curDpb = &mut self.dpb.frames.asMutSlice()[slot]
+        if let .Some(vf) = &mut curDpb.frame {
+          _ = self.sei.addSides(a, vf, spsArc.get(), @cast<u32>(curPoc), self.settings.exports)
+          const emptySides = FrameSides.new()
+          _ = setPicturePropertiesWith(vf, a, &self.params, .Some(packet), &emptySides)
+        }
+        if (!isIdrNut(vclUnitType)) self.dpb.bumpFrame(spsArc.get(), curPoc, self.seqOutput)
+        curRplTab = take(&mut self.dpb.frames.asMutSlice()[slot].rplTab)
+        curRplMap = take(&mut self.dpb.frames.asMutSlice()[slot].rplMap)
+      }
+
+      const headerSize = partLen >= slDataVec.len() ? partLen - slDataVec.len() : 0
+      var skipped = Vec<u32>.new(a.asAllocRef())
+      const nalsArr = self.nals.units()
+      if (i < nalsArr.len) {
+        const nu = nalsArr[i]
+        skipped = try computeSkippedPos(a, buf.bytes()[nu.rawAt..][..nu.rawLen])
+      }
+      var sCtx: SliceCtx = {
+        .sliceIdx = slices.len(), .sh = sh, .rpl = {}, .refPics = { Vec<RefPic>.new(a.asAllocRef()), Vec<RefPic>.new(a.asAllocRef()) },
+        .data = slDataVec, .headerSize = headerSize, .skippedPos = skipped,
+        .eps = Vec<EntryPoint>.new(a.asAllocRef()), .colRef = .None,
+      }
+      const spsArc = match &self.fps.sps { .Some(x) => x.clone(), .None => { return .Err(.InvalidData) }, }
+      const ppsArc = match &self.fps.pps { .Some(x) => x.clone(), .None => { return .Err(.InvalidData) }, }
+      if (isFirstSlice || !isI(&slHeader)) {
+        if let .Some(rt) = &mut curRplTab {
+          if let .Some(rm) = &mut curRplMap {
+            if let .Some(rtM) = rt.getMut() {
+              if let .Some(rmM) = rm.getMut() {
+                try self.dpb.buildSliceRpl(
+                  a, &mut sCtx, &spsArc, &ppsArc, rph.get(), curPoc, self.seqDecode, vclUnitType,
+                  self.noOutputBeforeRecovery, self.gdrRecoveryPointPoc, self.settings.showsCorrupt,
+                  isFirstSlice, &mut self.pool, rtM, rmM
+                )
+              }
+            }
+          }
+        }
+      }
+      const nbEps: usize = @cast<usize>(sCtx.sh.hdr().numEntryPoints) + 1
+      var ctuAddr: usize = 0
+      var byteOff: usize = 0
+      for (var ei: usize = 0; ei < nbEps; ei++) {
+        const epLen = getEpSize(sCtx.sh.entryPoints.asSlice(), ei, byteOff, sCtx.data.len(), sCtx.headerSize, sCtx.skippedPos.asSlice())
+        const ctuEnd: usize = ei + 1 == nbEps ? sCtx.sh.numCtusInCurrSlice : @cast<usize>(sCtx.sh.entryPointStartCtu[ei])
+        var ep = EntryPoint.new(ctuAddr, ctuEnd, byteOff, epLen)
+        epInitStatCoeff(&mut ep, spsArc.get().bitDepth, spsArc.get().r().spsPersistentRiceAdaptationEnabledFlag != 0)
+        try (sCtx.eps.push(ep) |> Result.mapErr(noMemory))
+        byteOff += epLen
+        if (ei + 1 < nbEps) ctuAddr = @cast<usize>(sCtx.sh.entryPointStartCtu[ei])
+      }
+      try (slices.push(sCtx) |> Result.mapErr(noMemory))
+      hasSlice = true
+      isFirstSlice = false
+    }
+
+    if (!hasSlice) return .Ok(data.bytes().len)
+    const curSlot = self.dpb.curIdx
+    const spsArc = match &self.fps.sps { .Some(x) => x.clone(), .None => { return .Err(.InvalidData) }, }
+    const ppsArc = match &self.fps.pps { .Some(x) => x.clone(), .None => { return .Err(.InvalidData) }, }
+    const tab = try FrameTables.new(a, spsArc.get(), ppsArc.get())
+    const scratch = try Scratch.new(a)
+    if let .Some(rt) = curRplTab { self.dpb.frames.asMutSlice()[curSlot].rplTab = .Some(rt) }
+    if let .Some(rm) = curRplMap { self.dpb.frames.asMutSlice()[curSlot].rplMap = .Some(rm) }
+    const curDpb2 = &self.dpb.frames.asSlice()[curSlot]
+    const rplTabArc = match &curDpb2.rplTab { .Some(x) => x.clone(), .None => { return .Err(.InvalidData) }, }
+    const rplMapArc = match &curDpb2.rplMap { .Some(x) => x.clone(), .None => { return .Err(.InvalidData) }, }
+    const mvTabRef = match &curDpb2.mvTab { .Some(x) => x, .None => { return .Err(.InvalidData) }, }
+    var colRef: Option<RefPic> = .None
+    if let .Some(c) = &slices.asSlice()[0].colRef { colRef = .Some(c.share()) }
+
+    var fpsCopy = try VvcFrameParamSets.new(a)
+    fpsCopy.sps = .Some(spsArc.clone())
+    fpsCopy.pps = .Some(ppsArc.clone())
+    fpsCopy.ph.r = match &self.fps.ph.r { .Some(x) => .Some(x.clone()), .None => .None, }
+    fpsCopy.ph.maxNumSubblockMergeCand = self.fps.ph.maxNumSubblockMergeCand
+    fpsCopy.ph.poc = self.fps.ph.poc
+    fpsCopy.ph.numVerVbs = self.fps.ph.numVerVbs
+    fpsCopy.ph.vbPosX = self.fps.ph.vbPosX
+    fpsCopy.ph.numHorVbs = self.fps.ph.numHorVbs
+    fpsCopy.ph.vbPosY = self.fps.ph.vbPosY
+    fpsCopy.ph.pwt = self.fps.ph.pwt
+    for (var k: usize = 0; k < 8; k++) fpsCopy.alfList[k] = match &self.fps.alfList[k] { .Some(x) => .Some(x.clone()), .None => .None, }
+    const lmcsTmp = *self.fps.lmcsRef()
+    *fpsCopy.lmcsMut() = lmcsTmp
+    fpsCopy.sl = match &self.fps.sl { .Some(x) => .Some(x.clone()), .None => .None, }
+
+    var fc: FrameCtx = {
+      .ps = fpsCopy, .tab = tab, .slices = slices, .pixels = curDpb2.pixels,
+      .mvTabPtr = unsafe { @cast<*MvField>(mvTabRef.get().asSlice().ptr) }, .mvTabLen = mvTabRef.get().len(),
+      .curPoc = curPoc, .curScalingWin = curDpb2.scalingWin, .curRefWidth = curDpb2.refWidth, .curRefHeight = curDpb2.refHeight,
+      .curSubpicIdx = curSubpicIdx, .rplTab = rplTabArc, .rplMap = rplMapArc, .colRef = colRef,
+      .ctbLeftFlag = false, .ctbUpFlag = false, .ctbUpRightFlag = false, .ctbUpLeftFlag = false,
+      .endOfTilesX = 0, .endOfTilesY = 0, .boundaryFlags = 0, .na = {},
+      .parseSbtNumFourthsTb0 = 0, .parseIsCuQpDeltaCoded = false, .parseCuQgTopLeftX = 0, .parseCuQgTopLeftY = 0,
+      .parseIsCuChromaQpOffsetCoded = false, .parseChromaQpOffset = {}, .parseInferTuCbfLuma = 0, .parsePrevTuCbfY = 0,
+      .parseLfnstDcOnly = 0, .parseLfnstZeroOutSigCoeffFlag = 0, .parseMtsDcOnly = 0, .parseMtsZeroOutSigCoeffFlag = 0,
+      .lmcsChromaScale = 0, .lmcsXVpdu = -1, .lmcsYVpdu = -1,
+      .curSlice = 0, .curEp = 0, .curCu = NO_UNIT, .curCoeffsOff = 0, .scratch = scratch,
+    }
+    const addrs = ppsArc.get().ctbAddrInSlice.asSlice()
+    for (var si: usize = 0; si < fc.slices.len(); si++) {
+      const cStart = fc.slices.asSlice()[si].sh.ctbAddrStart
+      const cCnt = fc.slices.asSlice()[si].sh.numCtusInCurrSlice
+      for (var k: usize = 0; k < cCnt; k++) fc.tab.sliceIdx.asMutSlice()[@cast<usize>(addrs[cStart + k])] = @cast<i16>(si)
+    }
+
+    const bd = spsArc.get().bitDepth
+    const pr = spsArc.get().pixelShift == 0 ? runFramePipeline<u8>(&mut fc, a, bd, ciipU8) : runFramePipeline<u16>(&mut fc, a, bd, ciipU16)
+    if let .Err(e) = pr {
+      self.dpb.unrefFrame(curSlot, 0xFF)
+      return .Err(e)
+    }
+    const outOpt = self.dpb.outputFrame(.Some(spsArc.get()), curPoc, self.seqDecode, &mut self.seqOutput, noOutputPrior, false)
+    if let .Some(vf) = outOpt { try self.emitFrame(out, vf) }
+    return .Ok(data.bytes().len)
+  }
+}
+
+impl Decoder for VvcDecoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    return self.decodePacket(env, packet, data, out)
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> {
+    const _spsHeld: Option<Arc<VvcSps>> = match &self.fps.sps { .Some(sp) => .Some(sp.clone()), .None => .None, }
+    const spsOpt: Option<&VvcSps> = match &_spsHeld { .Some(sp) => .Some(sp.get()), .None => .None, }
+    while (true) {
+      match self.dpb.outputFrame(spsOpt, 0, self.seqDecode, &mut self.seqOutput, false, true) {
+        .Some(vf) => { try self.emitFrame(out, vf) },
+        .None => { break },
+      }
+    }
+    return .Ok()
+  }
+  fn flush(self: &mut Self) {
+    self.dpb.flush()
+    self.sei.reset()
+    self.ps.spsIdUsed = 0
+    self.eos = true
+    self.lastEos = true
+    self.gdrRecoveryPointPoc = INV_POC
+  }
+}
+
+fn openDecoder(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  const a = o.alloc
+  var d: VvcDecoder = {
+    .params = o.params.share(), .settings = o.settings,
+    .cbs = try H266Bitstream.new(a), .nals = try NalUnits.new(a),
+    .ps = VvcParamSets.new(), .fps = try VvcFrameParamSets.new(a),
+    .sei = VvcSei.new(a), .dpb = try Dpb.new(a), .pool = FramePool.new(),
+    .pocTid0 = 0, .seqDecode = 0, .seqOutput = 0, .noOutputBeforeRecovery = false,
+    .gdrRecoveryPointPoc = INV_POC, .eos = true, .lastEos = true, .extradataLoaded = false,
+  }
+  return AnyDecoder.new<VvcDecoder>(a, d)
+}
+
+pub const VVC_DECODER: DecoderDesc = {
+  .name = "vvc", .codec = .Vvc, .license = 0,
+  .flags = DECODER_DELAY | DECODER_EXPORTS_CROPPING | DECODER_SETS_DTS,
+  .options = {}, .filters = "", .open = openDecoder,
+}
