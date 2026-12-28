@@ -75,13 +75,14 @@ const hevc = (s) => {
   const parts = [`${['', 'A', 'B', 'C'][s[1] >> 6]}${s[1] & 31}`, compatible.toString(16), `${s[1] & 32 ? 'H' : 'L'}${s[12]}`, ...constraints.map((n) => n.toString(16))]
   return { codec: `hvc1.${parts.join('.')}`, description: s }
 }
-const vp9 = (s, t) => ({ codec: `vp09.${two(Math.max(t.profile, 0))}.${t.level > 0 ? t.level : 10}.${t.profile > 1 ? 10 : '08'}` })
+const vp9 = (s, t) => ({ codec: `vp09.${two(Math.max(t.profile, 0))}.${two(t.level > 0 ? t.level : 10)}.${t.profile > 1 ? 10 : '08'}` })
+const opus = (s) => (s?.length ? { codec: 'opus', description: s } : { codec: 'opus' })
 const av1 = (s) => {
   if (!(s?.length >= 4)) return null
   const level = s[1] & 31, depth = s[2] & 64 ? (s[2] & 32 ? 12 : 10) : 8
   return { codec: `av01.${s[1] >> 5}.${two(level)}${s[2] & 128 ? 'H' : 'M'}.${two(depth)}` }
 }
-const CONFIGS = { h264, aac, hevc, vp9, av1, vp8: () => ({ codec: 'vp8' }) }
+const CONFIGS = { h264, aac, opus, hevc, vp9, av1, vp8: () => ({ codec: 'vp8' }) }
 
 const RGB = 0, UNKNOWN = 2, YCGCO = 8
 /** Whether a file that does not say how it stores colours is taken for HD, and otherwise for television. The renderer guesses the same. */

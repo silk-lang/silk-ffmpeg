@@ -4,12 +4,13 @@ import { answer } from './source.js'
 
 export { MediaError }
 
+const BUILTIN = { mp4: () => new URL('./mp4.wasm', import.meta.url), webm: () => new URL('./webm.wasm', import.meta.url) }
 const modules = new Map()
 /** The module, compiled once for each address. Nothing is loaded before the first file is opened. */
 const compiled = (given) => {
   if (given instanceof WebAssembly.Module) return given
   if (given instanceof ArrayBuffer || ArrayBuffer.isView(given)) return WebAssembly.compile(given)
-  const url = String(given ?? new URL('./mp4.wasm', import.meta.url))
+  const url = String(typeof given === 'string' && Object.hasOwn(BUILTIN, given) ? BUILTIN[given]() : given ?? BUILTIN.mp4())
   if (!modules.has(url)) {
     const load = async () => {
       if (url.startsWith('file:') && globalThis.process?.versions?.node) return WebAssembly.compile(process.getBuiltinModule('node:fs').readFileSync(new URL(url)))
