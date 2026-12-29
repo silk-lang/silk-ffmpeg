@@ -1,0 +1,722 @@
+/*
+ * "Real" compatible demuxer.
+ * Copyright (c) 2000, 2001 Fabrice Bellard
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/rmdec.c (FFmpeg 9.1).
+//! `rm` and `ivr`: RealMedia (`.rm`/`.ra`/`.rv`/`.rmvb`) and RealPlayer IVR demuxers.
+import av_core {
+  AnyDemuxer, Buffer, ChannelLayout, CodecId, CodecParams, Container, Demuxer, DemuxerDesc, Env, Error, FileOpening, MediaKind,
+  Packet, PACKET_KEY, Probing, Reader, SeekMode, Stream
+}
+import av_tags { reorderSipr }
+import rm_common { eqBytes, mktag, RM_METADATA_KEYS, rmCodecOfTag }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import wtv_common { rb16, rb32, rb64, rl32 }
+
+const DEINT_INT0: u32 = mktag('I', 'n', 't', '0')
+const DEINT_INT4: u32 = mktag('I', 'n', 't', '4')
+const DEINT_GENR: u32 = mktag('g', 'e', 'n', 'r')
+const DEINT_SIPR: u32 = mktag('s', 'i', 'p', 'r')
+const DEINT_VBRF: u32 = mktag('v', 'b', 'r', 'f')
+const DEINT_VBRS: u32 = mktag('v', 'b', 'r', 's')
+
+pub const RM_DEMUXER: DemuxerDesc = {
+  .name = "rm",
+  .extensions = "rm,ra,rv,rmvb",
+  .license = 0,
+  .flags = 0,
+  .probe = .Some(probeRm),
+  .open = openRm,
+}
+
+pub const IVR_DEMUXER: DemuxerDesc = {
+  .name = "ivr",
+  .extensions = "ivr",
+  .license = 0,
+  .flags = 0,
+  .probe = .Some(probeIvr),
+  .open = openIvr,
+}
+
+fn probeRm(p: &Probing) -> u32 {
+  const b = p.head
+  if (b.len >= 6 && b[0] == '.' && b[1] == 'R' && b[2] == 'M' && (b[3] == 'F' || b[3] == 'P') && b[4] == 0 && b[5] == 0) return 100
+  if (b.len >= 4 && b[0] == '.' && b[1] == 'r' && b[2] == 'a' && b[3] == 0xFD) return 100
+  return 0
+}
+
+fn probeIvr(p: &Probing) -> u32 {
+  const b = p.head
+  if (b.len >= 7 && b[0] == '.' && b[1] == 'R' && b[2] == '1' && b[3] == 'M' && b[4] == 0 && b[5] == 1 && b[6] == 1) return 100
+  if (b.len >= 4 && b[0] == '.' && b[1] == 'R' && b[2] == 'E' && b[3] == 'C') return 100
+  return 0
+}
+
+owned struct RmStreamState {
+  id: i32,
+  deintId: u32,
+  audioFramesize: usize,
+  subPacketSize: usize,
+  subPacketH: usize,
+  codedFramesize: usize,
+  subPacketCnt: usize,
+  audioTs: i64,
+  blockAlign: usize,
+  audioBuf: Vec<u8>,
+  vbrLens: [16]usize,
+  vbrRead: usize,
+  vbrTotal: usize,
+  vbrBuf: Vec<u8>,
+  vidBuf: Vec<u8>,
+  vidNeed: usize,
+  vidHave: usize,
+  vidTs: i64,
+  vidKey: bool,
+}
+
+owned struct RmDemuxer {
+  alloc: SyncAllocRef,
+  isIvr: bool,
+  oldFormat: bool,
+  dataEnd: bool,
+  nbPackets: i64,
+  curPacket: i64,
+  audioPktCnt: usize,
+  audioStreamIdx: usize,
+  remainingLen: usize,
+  streams: Vec<RmStreamState>,
+  dataStart: u64,
+}
+
+fn emptyRmStream(a: SyncAllocRef, id: i32) -> RmStreamState {
+  return {
+    .id = id, .deintId = 0, .audioFramesize = 0, .subPacketSize = 0, .subPacketH = 0,
+    .codedFramesize = 0, .subPacketCnt = 0, .audioTs = 0, .blockAlign = 0,
+    .audioBuf = Vec<u8>.new(a.asAllocRef()), .vbrLens = {}, .vbrRead = 0, .vbrTotal = 0,
+    .vbrBuf = Vec<u8>.new(a.asAllocRef()), .vidBuf = Vec<u8>.new(a.asAllocRef()),
+    .vidNeed = 0, .vidHave = 0, .vidTs = 0, .vidKey = false,
+  }
+}
+
+fn readStr8(r: &mut Reader, out: &mut [256]u8) -> Result<usize, Error> {
+  const n = @cast<usize>(r.byte())
+  var tmp: [256]u8 = {}
+  if (n > 0) _ = r.read(tmp[..n])
+  for (var i: usize = 0; i < n; i++) out[i] = tmp[i]
+  return .Ok(n)
+}
+
+fn readStr16(a: SyncAllocRef, r: &mut Reader, len: usize) -> Result<Vec<u8>, Error> {
+  var v = Vec<u8>.new(a.asAllocRef())
+  if (len == 0) return .Ok(v)
+  if (len > 65536 || r.isEnd()) return .Err(.InvalidData)
+  _ = try (v.pushRepeated(0, len) |> Result.mapErr(|_| Error.OutOfMemory))
+  if (r.read(v.asMutSlice()) < len) return .Err(.InvalidData)
+  return .Ok(v)
+}
+
+fn readRmMetadata(a: SyncAllocRef, file: &mut Container, r: &mut Reader, wide: bool) -> Result<void, Error> {
+  for (var i: usize = 0; i < 4; i++) {
+    const len = wide ? @cast<usize>(r.be16()) : @cast<usize>(r.byte())
+    const v = try readStr16(a, r, len)
+    if (len > 0) try file.metadata.set(a, RM_METADATA_KEYS[i], v.asSlice(), 0)
+  }
+  return .Ok()
+}
+
+fn parseAudioInfo(a: SyncAllocRef, r: &mut Reader, st: &mut Stream, rst: &mut RmStreamState, readAll: bool) -> Result<void, Error> {
+  const ver = r.be16()
+  if (ver == 3) {
+    r.skip(2)
+    r.skip(10)
+    st.params.codec = .Ra144
+    st.params.kind = .Audio
+    st.params.sampleRate = 8000
+    st.params.layout = ChannelLayout.usual(1)
+    st.params.blockAlign = 20
+    rst.blockAlign = 20
+    rst.deintId = DEINT_INT0
+    return .Ok()
+  }
+  r.skip(2) // unused
+  r.skip(4) // .ra4/.ra5
+  r.skip(4) // data size
+  r.skip(2) // version2
+  r.skip(4) // header size
+  const flavor = r.be16()
+  rst.codedFramesize = @cast<usize>(r.be32())
+  r.skip(4) // unknown
+  st.params.bitRate = @cast<i64>(r.be32())
+  r.skip(4) // unknown
+  const subPacketH = @cast<usize>(r.be16())
+  const frameSize = @cast<usize>(r.be16())
+  const subPacketSize = @cast<usize>(r.be16())
+  r.skip(2)
+  if (ver == 5) r.skip(6)
+  const sr = @cast<u32>(r.be16())
+  r.skip(4)
+  const ch = @cast<u32>(r.be16())
+  if (ver == 5) {
+    rst.deintId = r.le32()
+    const tag = r.le32()
+    st.params.tag = tag
+    st.params.codec = rmCodecOfTag(tag)
+  } else {
+    var dBuf: [256]u8 = {}
+    const dn = try readStr8(r, &mut dBuf)
+    if (dn == 4) rst.deintId = rl32(dBuf[..4], 0)
+    var tBuf: [256]u8 = {}
+    const tn = try readStr8(r, &mut tBuf)
+    if (tn == 4) {
+      const tag = rl32(tBuf[..4], 0)
+      st.params.tag = tag
+      st.params.codec = rmCodecOfTag(tag)
+    }
+  }
+  st.params.kind = .Audio
+  st.params.sampleRate = sr > 0 ? sr : 8000
+  st.params.layout = ChannelLayout.usual(ch > 0 ? ch : 1)
+  rst.subPacketH = subPacketH
+  rst.audioFramesize = frameSize
+  rst.subPacketSize = subPacketSize
+  if (st.params.codec == .Ra288) {
+    st.params.blockAlign = rst.codedFramesize
+  } else if (st.params.codec == .Cook || st.params.codec == .Atrac3 || st.params.codec == .Sipr) {
+    st.params.blockAlign = subPacketSize > 0 ? @cast<u32>(subPacketSize) : @cast<u32>(frameSize)
+  } else {
+    st.params.blockAlign = @cast<u32>(rst.codedFramesize)
+  }
+  rst.blockAlign = @cast<usize>(st.params.blockAlign)
+  if (st.params.codec == .Cook || st.params.codec == .Atrac3 || st.params.codec == .Sipr) {
+    if (ver == 5) r.skip(4)
+    else r.skip(3)
+    const exLen = @cast<usize>(r.be32())
+    if (exLen > 0 && exLen < 65536) {
+      var b = try Buffer.zeroed(a, exLen)
+      if let .Some(bm) = b.bytesMut() { _ = r.read(bm) }
+      st.params.extradata = .Some(move b)
+    }
+  } else if (st.params.codec == .Aac) {
+    r.skip(3)
+    if (ver == 5) r.skip(1)
+    const exLen = @cast<usize>(r.be32())
+    if (exLen >= 1 && exLen < 65536) {
+      r.skip(1)
+      if (exLen > 1) {
+        var b = try Buffer.zeroed(a, exLen - 1)
+        if let .Some(bm) = b.bytesMut() { _ = r.read(bm) }
+        st.params.extradata = .Some(move b)
+      }
+    }
+  }
+  if (rst.deintId == DEINT_INT4 || rst.deintId == DEINT_GENR || rst.deintId == DEINT_SIPR) {
+    if (rst.audioFramesize == 0 || rst.subPacketH == 0 || rst.blockAlign == 0) return .Err(.InvalidData)
+    if (rst.audioFramesize * rst.subPacketH > 16 * 1024 * 1024) return .Err(.InvalidData)
+    rst.audioBuf.clear()
+    _ = try (rst.audioBuf.pushRepeated(0, rst.audioFramesize * rst.subPacketH) |> Result.mapErr(|_| Error.OutOfMemory))
+  }
+  if (readAll) {
+    r.skip(3)
+    var tmpC = Container.new(a)
+    try readRmMetadata(a, &mut tmpC, r, false)
+  }
+  _ = flavor
+  return .Ok()
+}
+
+fn parseMdprCodec(a: SyncAllocRef, r: &mut Reader, st: &mut Stream, rst: &mut RmStreamState, size: usize) -> Result<void, Error> {
+  if (size == 0) return .Ok()
+  st.timeUnit = { 1, 1000 }
+  const endPos = r.position() + @cast<u64>(size)
+  const v = r.be32()
+  if (v == 0x2E7261FD) { // .ra\xfd
+    try parseAudioInfo(a, r, st, rst, false)
+  } else {
+    const v2 = r.be32()
+    if (v2 == 0x5649444F) { // VIDO
+      const tag = r.le32()
+      st.params.kind = .Video
+      st.params.tag = tag
+      st.params.codec = rmCodecOfTag(tag)
+      st.params.width = @cast<u32>(r.be16())
+      st.params.height = @cast<u32>(r.be16())
+      const fps = r.be16()
+      r.skip(10)
+      if (fps > 0) st.averageRate = { @cast<i32>(fps), 1 }
+      const rem = endPos > r.position() ? @cast<usize>(endPos - r.position()) : 0
+      const exLen = rem >= 4 ? (rem + 4) : 0
+      if (exLen > 0 && exLen < 65536) {
+        var b = try Buffer.zeroed(a, rem + 4)
+        if let .Some(bm) = b.bytesMut() {
+          const skip = @cast<usize>(0)
+          bm[0] = 0
+          bm[1] = 0
+          bm[2] = 0
+          bm[3] = 0
+          _ = r.read(bm[4..])
+          _ = skip
+        }
+        st.params.extradata = .Some(move b)
+      }
+    }
+  }
+  if (r.position() < endPos) r.skip(endPos - r.position())
+  return .Ok()
+}
+
+fn openRm(env: &Env, r: &mut Reader, o: &mut FileOpening) -> Result<AnyDemuxer, Error> {
+  const a = env.alloc
+  var dm: RmDemuxer = {
+    .alloc = a, .isIvr = false, .oldFormat = false, .dataEnd = false,
+    .nbPackets = 0, .curPacket = 0, .audioPktCnt = 0, .audioStreamIdx = 0,
+    .remainingLen = 0, .streams = Vec<RmStreamState>.new(a.asAllocRef()), .dataStart = 0,
+  }
+  const magic = r.be32()
+  if (magic == 0x2E7261FD) {
+    dm.oldFormat = true
+    var st = Stream.new(CodecParams.new(.None), { 1, 1000 })
+    var rst = emptyRmStream(a, 0)
+    try parseAudioInfo(a, r, &mut st, &mut rst, true)
+    _ = try o.file.add(st)
+    _ = try (dm.streams.push(move rst) |> Result.mapErr(|_| Error.OutOfMemory))
+    dm.dataStart = r.position()
+    return AnyDemuxer.new<RmDemuxer>(a, dm)
+  }
+  if (magic != 0x2E524D46 && magic != 0x2E524D50) return .Err(.InvalidData)
+  const rmfSz = r.be32()
+  if (rmfSz > 8) r.skip(@cast<u64>(rmfSz - 8))
+  while (!r.isEnd()) {
+    const tag = r.le32()
+    const tagSz = @cast<usize>(r.be32())
+    const ver = r.be16()
+    if (tagSz < 10 && tag != mktag('D', 'A', 'T', 'A')) return .Err(.InvalidData)
+    if (ver != 0 && ver != 2) return .Err(.InvalidData)
+    if (tag == mktag('P', 'R', 'O', 'P')) {
+      r.skip(16)
+      dm.nbPackets = @cast<i64>(r.be32())
+      const dur = @cast<i64>(r.be32())
+      o.file.duration = .Some(dur * 1000)
+      r.skip(4)
+      if (ver == 2) r.skip(8)
+      else r.skip(4)
+      r.skip(8)
+    } else if (tag == mktag('C', 'O', 'N', 'T')) {
+      try readRmMetadata(a, o.file, r, true)
+    } else if (tag == mktag('M', 'D', 'P', 'R')) {
+      const id = @cast<i32>(r.be16())
+      r.skip(4)
+      const br = @cast<i64>(r.be32())
+      r.skip(8)
+      const start = @cast<i64>(r.be32())
+      r.skip(4)
+      const dur = @cast<i64>(r.be32())
+      var desc: [256]u8 = {}
+      var mime: [256]u8 = {}
+      _ = try readStr8(r, &mut desc)
+      _ = try readStr8(r, &mut mime)
+      const csz = @cast<usize>(r.be32())
+      var st = Stream.new(CodecParams.new(.None), { 1, 1000 })
+      st.id = id
+      st.params.bitRate = br
+      st.start = .Some(start)
+      st.duration = .Some(dur)
+      var rst = emptyRmStream(a, id)
+      const nextTag = r.be32()
+      if (nextTag == 0x4D4C5449) { // MLTI
+        const ns = @cast<usize>(r.be16())
+        r.skip(@cast<u64>(ns * 2))
+        const nMdpr = @cast<usize>(r.be16())
+        if (nMdpr >= 1) {
+          const s2 = @cast<usize>(r.be32())
+          try parseMdprCodec(a, r, &mut st, &mut rst, s2)
+        }
+        const used = 6 + ns * 2 + 4
+        if (csz > used) r.skip(@cast<u64>(csz - used))
+      } else {
+        r.seek(r.position() - 4)
+        try parseMdprCodec(a, r, &mut st, &mut rst, csz)
+      }
+      _ = try o.file.add(st)
+      _ = try (dm.streams.push(move rst) |> Result.mapErr(|_| Error.OutOfMemory))
+    } else if (tag == mktag('D', 'A', 'T', 'A')) {
+      dm.nbPackets = @cast<i64>(r.be32())
+      r.skip(4)
+      dm.dataStart = r.position()
+      break
+    } else {
+      if (tagSz > 10) r.skip(@cast<u64>(tagSz - 10))
+    }
+  }
+  return AnyDemuxer.new<RmDemuxer>(a, dm)
+}
+
+fn openIvr(env: &Env, r: &mut Reader, o: &mut FileOpening) -> Result<AnyDemuxer, Error> {
+  const a = env.alloc
+  var dm: RmDemuxer = {
+    .alloc = a, .isIvr = true, .oldFormat = false, .dataEnd = false,
+    .nbPackets = 0, .curPacket = 0, .audioPktCnt = 0, .audioStreamIdx = 0,
+    .remainingLen = 0, .streams = Vec<RmStreamState>.new(a.asAllocRef()), .dataStart = 0,
+  }
+  var recPos = r.position()
+  var tag = r.le32()
+  if (tag == mktag('.', 'R', '1', 'M')) {
+    if (r.be16() != 1 || r.byte() != 1) return .Err(.InvalidData)
+    const l = r.be32()
+    r.skip(@cast<u64>(l))
+    r.skip(5)
+    var off: u64 = 0
+    while (!r.isEnd()) {
+      const t = r.be64()
+      if (t == 0) break
+      off = t
+    }
+    if (off == 0 || off < r.position()) return .Err(.InvalidData)
+    r.skip(off - r.position())
+    if (r.byte() != 1) return .Err(.InvalidData)
+    const l2 = r.be32()
+    r.skip(@cast<u64>(l2))
+    if (r.byte() != 2) return .Err(.InvalidData)
+    r.skip(16)
+    recPos = r.position()
+    tag = r.le32()
+  }
+  if (tag != mktag('.', 'R', 'E', 'C')) return .Err(.InvalidData)
+  if (r.byte() != 0) return .Err(.InvalidData)
+  const count = @cast<usize>(r.be32())
+  if (count > 4096) return .Err(.InvalidData)
+  var nbSt: usize = 0
+  for (var i: usize = 0; i < count; i++) {
+    if (r.isEnd()) return .Err(.InvalidData)
+    const ty = r.byte()
+    const tlen = @cast<usize>(r.be32())
+    if (tlen > 65536) return .Err(.InvalidData)
+    const key = try readStr16(a, r, tlen)
+    const len = @cast<usize>(r.be32())
+    if (len > 16 * 1024 * 1024) return .Err(.InvalidData)
+    if (ty == 5) {
+      const val = try readStr16(a, r, len)
+      try o.file.metadata.set(a, key.asSlice(), val.asSlice(), 0)
+    } else if (ty == 3 && len == 4 && eqBytes(key.asSlice(), "StreamCount")) {
+      nbSt = @cast<usize>(r.be32())
+    } else {
+      r.skip(@cast<u64>(len))
+    }
+  }
+  if (nbSt > 64) return .Err(.InvalidData)
+  for (var i: usize = 0; i < nbSt; i++) {
+    if (r.isEnd()) return .Err(.InvalidData)
+    if (r.byte() != 1) return .Err(.InvalidData)
+    var st = Stream.new(CodecParams.new(.None), { 1, 1000 })
+    st.id = @cast<i32>(i)
+    var rst = emptyRmStream(a, @cast<i32>(i))
+    const scnt = @cast<usize>(r.be32())
+    if (scnt > 4096) return .Err(.InvalidData)
+    for (var j: usize = 0; j < scnt; j++) {
+      if (r.isEnd()) return .Err(.InvalidData)
+      const ty = r.byte()
+      const tlen = @cast<usize>(r.be32())
+      if (tlen > 65536) return .Err(.InvalidData)
+      const key = try readStr16(a, r, tlen)
+      const len = @cast<usize>(r.be32())
+      if (len > 16 * 1024 * 1024) return .Err(.InvalidData)
+      if (ty == 4 && eqBytes(key.asSlice(), "OpaqueData")) {
+        try parseMdprCodec(a, r, &mut st, &mut rst, len)
+      } else if (ty == 3 && len == 4 && eqBytes(key.asSlice(), "Duration")) {
+        st.duration = .Some(@cast<i64>(r.be32()))
+      } else {
+        r.skip(@cast<u64>(len))
+      }
+    }
+    _ = try o.file.add(st)
+    _ = try (dm.streams.push(move rst) |> Result.mapErr(|_| Error.OutOfMemory))
+  }
+  if (r.isEnd() || r.byte() != 6) return .Err(.InvalidData)
+  r.skip(12)
+  const jump = r.be64()
+  const target = recPos + jump
+  if (target < r.position()) return .Err(.InvalidData)
+  if (!r.trySeek(target)) return .Err(.InvalidData)
+  if (r.isEnd() || r.byte() != 8) return .Err(.InvalidData)
+  r.skip(8)
+  dm.dataStart = r.position()
+  return AnyDemuxer.new<RmDemuxer>(a, dm)
+}
+
+fn ac3Swap(codec: CodecId, data: &mut [u8]) {
+  if (codec != .Ac3) return
+  var i: usize = 0
+  while (i + 1 < data.len) {
+    const tmp = data[i]
+    data[i] = data[i + 1]
+    data[i + 1] = tmp
+    i += 2
+  }
+}
+
+fn retrieveCached(dm: &mut RmDemuxer, file: &Container) -> Result<Packet, Error> {
+  const si = dm.audioStreamIdx
+  var rst = &mut dm.streams.asMutSlice()[si]
+  const st = &file.streams.asSlice()[si]
+  dm.audioPktCnt--
+  if (rst.deintId == DEINT_VBRF || rst.deintId == DEINT_VBRS) {
+    const idx = rst.vbrRead
+    const sz = rst.vbrLens[idx]
+    rst.vbrRead++
+    var pkt = try Packet.new(dm.alloc, sz)
+    if (sz > 0) {
+      var off: usize = 0
+      for (var k: usize = 0; k < idx; k++) off += rst.vbrLens[k]
+      if (off + sz <= rst.vbrBuf.len()) {
+        if let .Some(bm) = pkt.data.bytesMut() {
+          for (var j: usize = 0; j < sz; j++) bm[j] = rst.vbrBuf.asSlice()[off + j]
+        }
+      }
+    }
+    pkt.stream = @cast<u32>(si)
+    pkt.pts = .Some(rst.audioTs)
+    pkt.dts = .Some(rst.audioTs)
+    return .Ok(pkt)
+  }
+  const ba = rst.blockAlign > 0 ? rst.blockAlign : rst.audioFramesize
+  const totalPkts = (rst.audioFramesize * rst.subPacketH) / ba
+  const pos = (totalPkts - dm.audioPktCnt - 1) * ba
+  var pkt = try Packet.new(dm.alloc, ba)
+  if (pos + ba <= rst.audioBuf.len()) {
+    if let .Some(bm) = pkt.data.bytesMut() {
+      for (var j: usize = 0; j < ba; j++) bm[j] = rst.audioBuf.asSlice()[pos + j]
+      ac3Swap(st.params.codec, bm)
+    }
+  }
+  pkt.stream = @cast<u32>(si)
+  pkt.pts = .Some(rst.audioTs)
+  pkt.dts = .Some(rst.audioTs)
+  return .Ok(pkt)
+}
+
+impl Demuxer for RmDemuxer {
+  fn next(self: &mut Self, env: &Env, file: &mut Container, r: &mut Reader) -> Result<Option<Packet>, Error> {
+    _ = env
+    if (self.audioPktCnt > 0) return .Ok(.Some(try retrieveCached(self, file)))
+    if (self.dataEnd || r.isEnd()) return .Ok(.None)
+    if (self.oldFormat) {
+      const si: usize = 0
+      const ba = self.streams.asSlice()[0].blockAlign > 0 ? self.streams.asSlice()[0].blockAlign : 1024
+      var pkt = try Packet.new(self.alloc, ba)
+      if let .Some(bm) = pkt.data.bytesMut() { _ = r.read(bm) }
+      pkt.stream = @cast<u32>(si)
+      return .Ok(.Some(pkt))
+    }
+    while (!r.isEnd()) {
+      var len: usize = 0
+      var sid: i32 = 0
+      var ts: i64 = 0
+      var flags: u8 = 0
+      if (self.isIvr) {
+        const op = r.byte()
+        if (op == 2) {
+          ts = @cast<i64>(r.be32())
+          sid = @cast<i32>(r.be16())
+          r.skip(4)
+          len = @cast<usize>(r.be32())
+          if (len == 0 || len > 16 * 1024 * 1024) return .Err(.InvalidData)
+          r.skip(4)
+        } else if (op == 7) {
+          r.skip(8)
+          continue
+        } else {
+          self.dataEnd = true
+          return .Ok(.None)
+        }
+      } else {
+        const ver = r.be16()
+        if (ver != 0 && ver != 1) {
+          self.dataEnd = true
+          return .Ok(.None)
+        }
+        len = @cast<usize>(r.be16())
+        if (len < 12 || len > 16 * 1024 * 1024) {
+          self.dataEnd = true
+          return .Ok(.None)
+        }
+        sid = @cast<i32>(r.be16())
+        ts = @cast<i64>(r.be32())
+        len -= 12
+        if (ver == 1) {
+          if (len < 1) return .Err(.InvalidData)
+          r.skip(1)
+          len--
+        } else {
+          r.skip(1)
+        }
+        flags = r.byte()
+        self.curPacket++
+      }
+      var sIdx: isize = -1
+      for (var i: usize = 0; i < self.streams.len(); i++) {
+        if (self.streams.asSlice()[i].id == sid) {
+          sIdx = @cast<isize>(i)
+          break
+        }
+      }
+      if (sIdx < 0) {
+        r.skip(@cast<u64>(len))
+        continue
+      }
+      const ui = @cast<usize>(sIdx)
+      const st = &file.streams.asSlice()[ui]
+      var rst = &mut self.streams.asMutSlice()[ui]
+      if (match st.params.kind { .Audio => true, _ => false, }) {
+        if (rst.deintId == DEINT_INT4 || rst.deintId == DEINT_GENR || rst.deintId == DEINT_SIPR) {
+          const h = rst.subPacketH
+          const w = rst.audioFramesize
+          const cfs = rst.codedFramesize
+          const sps = rst.subPacketSize
+          if ((flags & 2) != 0) rst.subPacketCnt = 0
+          if (rst.subPacketCnt == 0) rst.audioTs = ts
+          const y = rst.subPacketCnt
+          if (rst.deintId == DEINT_INT4 && cfs > 0) {
+            for (var x: usize = 0; x < h / 2; x++) {
+              const off = x * 2 * w + y * cfs
+              if (off + cfs <= rst.audioBuf.len()) _ = r.read(rst.audioBuf.asMutSlice()[off..off + cfs])
+              else r.skip(@cast<u64>(cfs))
+            }
+          } else if (rst.deintId == DEINT_GENR && sps > 0) {
+            for (var x: usize = 0; x < w / sps; x++) {
+              const off = sps * (h * x + ((h + 1) / 2) * (y & 1) + (y >> 1))
+              if (off + sps <= rst.audioBuf.len()) _ = r.read(rst.audioBuf.asMutSlice()[off..off + sps])
+              else r.skip(@cast<u64>(sps))
+            }
+          } else if (rst.deintId == DEINT_SIPR) {
+            const off = y * w
+            if (off + w <= rst.audioBuf.len()) _ = r.read(rst.audioBuf.asMutSlice()[off..off + w])
+            else r.skip(@cast<u64>(w))
+          }
+          rst.subPacketCnt++
+          if (rst.subPacketCnt < h) continue
+          if (rst.deintId == DEINT_SIPR) reorderSipr(rst.audioBuf.asMutSlice(), @cast<usize>(h), @cast<usize>(w))
+          rst.subPacketCnt = 0
+          self.audioStreamIdx = ui
+          self.audioPktCnt = (h * w) / rst.blockAlign
+          return .Ok(.Some(try retrieveCached(self, file)))
+        } else if (rst.deintId == DEINT_VBRF || rst.deintId == DEINT_VBRS) {
+          const nSub = @cast<usize>((r.be16() & 0xF0) >> 4)
+          if (nSub == 0 || nSub > 16) return .Err(.InvalidData)
+          var tot: usize = 0
+          for (var x: usize = 0; x < nSub; x++) {
+            const sl = @cast<usize>(r.be16())
+            rst.vbrLens[x] = sl
+            tot += sl
+          }
+          rst.vbrBuf.clear()
+          _ = try (rst.vbrBuf.pushRepeated(0, tot) |> Result.mapErr(|_| Error.OutOfMemory))
+          if (tot > 0) _ = r.read(rst.vbrBuf.asMutSlice())
+          rst.vbrRead = 0
+          rst.vbrTotal = nSub
+          rst.audioTs = ts
+          self.audioStreamIdx = ui
+          self.audioPktCnt = nSub
+          return .Ok(.Some(try retrieveCached(self, file)))
+        }
+        var pkt = try Packet.new(self.alloc, len)
+        if (len > 0) {
+          if let .Some(bm) = pkt.data.bytesMut() {
+            _ = r.read(bm)
+            ac3Swap(st.params.codec, bm)
+          }
+        }
+        pkt.stream = @cast<u32>(ui)
+        pkt.pts = .Some(ts)
+        pkt.dts = .Some(ts)
+        if ((flags & 2) != 0) pkt.flags |= PACKET_KEY
+        return .Ok(.Some(pkt))
+      }
+      // Video packet: unwrap RealMedia slice header (0x81 / 0x4000|size / seq)
+      if (len >= 7 && (st.params.codec == .Rv10 || st.params.codec == .Rv20)) {
+        const b0 = r.byte()
+        const b1 = r.byte()
+        var rem = len - 2
+        if ((b0 & 0xC0) == 0x80 && rem >= 5) {
+          const l0 = r.be16()
+          rem -= 2
+          var totalSz: usize = @cast<usize>(l0 & 0x3FFF)
+          if ((l0 & 0xC000) == 0 && rem >= 2) {
+            totalSz = (totalSz << 16) | @cast<usize>(r.be16())
+            rem -= 2
+          }
+          const off0 = r.be16()
+          rem -= 2
+          if ((off0 & 0xC000) == 0 && rem >= 2) {
+            _ = r.be16()
+            rem -= 2
+          }
+          if (rem >= 1) {
+            _ = r.byte()
+            rem--
+          }
+          _ = totalSz
+        } else {
+          r.seek(r.position() - 2)
+          rem = len
+        }
+        var pkt = try Packet.new(self.alloc, rem + 9)
+        if let .Some(bm) = pkt.data.bytesMut() {
+          bm[0] = 0
+          bm[1] = 1
+          bm[2] = 0
+          bm[3] = 0
+          bm[4] = 0
+          bm[5] = 0
+          bm[6] = 0
+          bm[7] = 0
+          bm[8] = 0
+          if (rem > 0) _ = r.read(bm[9..])
+        }
+        pkt.stream = @cast<u32>(ui)
+        pkt.pts = .Some(ts)
+        pkt.dts = .Some(ts)
+        if ((flags & 2) != 0 || (b1 & 0x80) != 0) pkt.flags |= PACKET_KEY
+        return .Ok(.Some(pkt))
+      }
+      var pkt = try Packet.new(self.alloc, len)
+      if (len > 0) {
+        if let .Some(bm) = pkt.data.bytesMut() { _ = r.read(bm) }
+      }
+      pkt.stream = @cast<u32>(ui)
+      pkt.pts = .Some(ts)
+      pkt.dts = .Some(ts)
+      if ((flags & 2) != 0) pkt.flags |= PACKET_KEY
+      return .Ok(.Some(pkt))
+    }
+    return .Ok(.None)
+  }
+
+  fn seek(self: &mut Self, env: &Env, file: &mut Container, r: &mut Reader, stream: u32, timestamp: i64, mode: SeekMode) -> Result<Option<i64>, Error> {
+    _ = env
+    _ = file
+    _ = stream
+    _ = timestamp
+    _ = mode
+    self.audioPktCnt = 0
+    self.dataEnd = false
+    r.seek(self.dataStart)
+    return .Ok(.Some(0))
+  }
+}
