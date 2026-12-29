@@ -1,0 +1,455 @@
+/*
+ * Apple HTTP Live Streaming demuxer
+ * Copyright (c) 2010 Martin Storsjo
+ * Copyright (c) 2013 Anssi Hannula
+ * Copyright (c) 2021 Nachiket Tarate
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/hls.c (FFmpeg 9.1): `hls` demuxer.
+// Omits AES-128 / SAMPLE-AES encryption (`#EXT-X-KEY` with METHOD != NONE returns PatchWelcome).
+import av_core {
+  AnyDemuxer, AnyInput, ComponentSet, Container, Demuxer, DEMUXER_OPENS_FILES, DemuxerDesc,
+  Dictionary, Env, Error, FileOpening, Input, Linked, linkedSets, MICROSECONDS, noMemory,
+  OptionDesc, Packet, Probing, Reader, rescaleTime, SeekMode, setOptions, Stream
+}
+import av_demux { Demuxing, DemuxSettings, EVERY_DEMUX_PART, findFormat, findStreamInfo, seekWithin }
+import playlist {
+  containsBytes, copyBytesVec, DEFAULT_ALLOWED_EXTS, DEFAULT_ALLOWED_SEG_EXTS, eqBytes,
+  isAllowedUrl, matchUrlExt, parsePlaylist, Playlist, startsWith, VariantInfo
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { take }
+
+owned struct HlsDemuxOptions {
+  liveStartIndex: i32,
+  preferXStart: bool,
+  allowedExtensions: Option<Vec<u8>>,
+  allowedSegmentExtensions: Option<Vec<u8>>,
+  extensionPicky: bool,
+  maxReload: i32,
+  m3u8HoldCounters: i32,
+  httpPersistent: bool,
+  httpMultiple: i32,
+  httpSeekable: i32,
+  segFormatOpts: Dictionary,
+}
+
+const HLS_OPTIONS: [11]OptionDesc = {
+  {
+    .name = "live_start_index", .field = "liveStartIndex", .kind = .Int, .usual = .Number(-3), .min = -2147483648.0, .max = 2147483647.0
+  },
+  { .name = "prefer_x_start", .field = "preferXStart", .kind = .Bool },
+  {
+    .name = "allowed_extensions", .field = "allowedExtensions", .kind = .Text, .usual = .Text(DEFAULT_ALLOWED_EXTS)
+  },
+  {
+    .name = "allowed_segment_extensions", .field = "allowedSegmentExtensions", .kind = .Text, .usual = .Text(DEFAULT_ALLOWED_SEG_EXTS)
+  },
+  {
+    .name = "extension_picky", .field = "extensionPicky", .kind = .Bool, .usual = .Number(1)
+  },
+  {
+    .name = "max_reload", .field = "maxReload", .kind = .Int, .usual = .Number(100), .min = 0.0, .max = 2147483647.0
+  },
+  {
+    .name = "m3u8_hold_counters", .field = "m3u8HoldCounters", .kind = .Int, .usual = .Number(1000), .min = 0.0, .max = 2147483647.0
+  },
+  {
+    .name = "http_persistent", .field = "httpPersistent", .kind = .Bool, .usual = .Number(1)
+  },
+  {
+    .name = "http_multiple", .field = "httpMultiple", .kind = .Bool, .usual = .Number(-1), .min = -1.0, .max = 1.0
+  },
+  {
+    .name = "http_seekable", .field = "httpSeekable", .kind = .Bool, .usual = .Number(-1), .min = -1.0, .max = 1.0
+  },
+  { .name = "seg_format_options", .field = "segFormatOpts", .kind = .Dictionary },
+}
+
+const MAX_PLAYLIST_BYTES: usize = 8 * 1024 * 1024
+const MAX_INIT_BYTES: usize = 16 * 1024 * 1024
+
+/// Exact port of `hls_probe`.
+fn probe(p: &Probing) -> u32 {
+  if (!startsWith(p.head, "#EXTM3U")) return 0
+  if (!containsBytes(p.head, "#EXT-X-STREAM-INF:") &&
+    !containsBytes(p.head, "#EXT-X-TARGETDURATION:") &&
+    !containsBytes(p.head, "#EXT-X-MEDIA-SEQUENCE:")) {
+    return 0
+  }
+  if (p.name.len > 0 && !matchUrlExt(p.name, "m3u8,m3u")) return 0
+  return 100
+}
+
+fn readAllBytes(a: SyncAllocRef, r: &mut Reader, maxBytes: usize) -> Result<Vec<u8>, Error> {
+  var out = Vec<u8>.new(a.asAllocRef())
+  var tmp: [8192]u8 = {}
+  while (true) {
+    const n = r.read(tmp[..])
+    try r.check()
+    if (n == 0) break
+    if (out.len() + n > maxBytes) return .Err(.InvalidData)
+    _ = try (out.pushSlice(tmp[..n]) |> Result.mapErr(noMemory))
+  }
+  return .Ok(out)
+}
+
+fn readInputSlice(a: SyncAllocRef, inp: &mut dyn Input, offset: i64, size: i64, maxBytes: usize) -> Result<Vec<u8>, Error> {
+  var out = Vec<u8>.new(a.asAllocRef())
+  var tmp: [16384]u8 = {}
+  var pos: u64 = offset > 0 ? @cast<u64>(offset) : 0
+  var rem: usize = size >= 0 ? @cast<usize>(size) : maxBytes
+  if (rem > maxBytes) return .Err(.InvalidData)
+  while (rem > 0) {
+    const want = rem < tmp[..].len ? rem : tmp[..].len
+    const n = try inp.readAt(pos, tmp[..want])
+    if (n == 0) break
+    _ = try (out.pushSlice(tmp[..n]) |> Result.mapErr(noMemory))
+    pos += @cast<u64>(n)
+    rem -= n
+  }
+  return .Ok(out)
+}
+
+/// Presents `initBytes || segment_slice` as one seekable `Input` for fMP4 / byte-range segments.
+owned struct SegInput {
+  init: Vec<u8>,
+  body: Vec<u8>,
+}
+
+impl Input for SegInput {
+  fn size(self: &mut Self) -> Option<u64> {
+    return .Some(@cast<u64>(self.init.len() + self.body.len()))
+  }
+
+  fn readAt(self: &mut Self, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+    const initLen = self.init.len()
+    const total = initLen + self.body.len()
+    if (@cast<usize>(offset) >= total || out.len == 0) return .Ok(0)
+    var at = @cast<usize>(offset)
+    var wrote: usize = 0
+    if (at < initLen) {
+      const avail = initLen - at
+      const takeN = avail < out.len ? avail : out.len
+      for (var i: usize = 0; i < takeN; i++) out[i] = self.init.asSlice()[at + i]
+      at += takeN
+      wrote += takeN
+    }
+    if (wrote < out.len && at >= initLen && at < total) {
+      const bAt = at - initLen
+      const avail = self.body.len() - bAt
+      const rem = out.len - wrote
+      const takeN = avail < rem ? avail : rem
+      for (var i: usize = 0; i < takeN; i++) out[wrote + i] = self.body.asSlice()[bAt + i]
+      wrote += takeN
+    }
+    return .Ok(wrote)
+  }
+}
+
+owned struct OpenedSeg {
+  input: AnyInput,
+  demux: Demuxing,
+  streamMap: Vec<u32>,
+}
+
+fn cloneDict(a: SyncAllocRef, src: &Dictionary) -> Result<Dictionary, Error> {
+  var d = Dictionary.new()
+  for (var i: usize = 0; i < src.len(); i++) {
+    const e = src.at(i)
+    try d.set(a, e.key, e.value, 0)
+  }
+  return .Ok(d)
+}
+
+owned struct HlsDemux {
+  opts: HlsDemuxOptions,
+  sets: &'static [ComponentSet],
+  linked: Linked,
+  pl: Playlist,
+  cachedInitIdx: i32,
+  cachedInitBytes: Vec<u8>,
+  curSeg: usize,
+  opened: Option<OpenedSeg>,
+  firstTimestampUs: Option<i64>,
+  seekTargetUs: Option<i64>,
+  isEnd: bool,
+  lastSegUrl: Vec<u8>,
+  lastSegBytes: Vec<u8>,
+}
+
+impl HlsDemux {
+  fn pickStartIndex(self: &Self) -> usize {
+    const n = self.pl.segments.len()
+    if (n == 0 || self.pl.finished) return 0
+    if (self.pl.hasStartOffset && self.opts.preferXStart) {
+      var off = self.pl.startOffsetUs
+      if (off < 0) off = self.pl.totalDurUs + off
+      if (off < 0) off = 0
+      for (var i: usize = 0; i < n; i++) {
+        const s = &self.pl.segments.asSlice()[i]
+        if (off >= s.startUs && off < s.startUs + s.durationUs) return i
+      }
+    }
+    if (!self.pl.finished) {
+      const idx = self.opts.liveStartIndex
+      if (idx < 0) {
+        const fromEnd = @cast<usize>(-idx)
+        return n > fromEnd ? n - fromEnd : 0
+      }
+      return @cast<usize>(idx) < n ? @cast<usize>(idx) : (n - 1)
+    }
+    return 0
+  }
+
+  fn loadInit(self: &mut Self, env: &Env, idx: i32) -> Result<Vec<u8>, Error> {
+    if (idx < 0) return .Ok(Vec<u8>.new(env.alloc.asAllocRef()))
+    if (idx == self.cachedInitIdx) return copyBytesVec(env.alloc.asAllocRef(), self.cachedInitBytes.asSlice())
+    const sec = &self.pl.inits.asSlice()[@cast<usize>(idx)]
+    const files = try env.ownFiles()
+    var f = try files.open(sec.url.asSlice())
+    const bytes = try readInputSlice(env.alloc, f.get(), sec.offset, sec.size, MAX_INIT_BYTES)
+    self.cachedInitIdx = idx
+    self.cachedInitBytes = try copyBytesVec(env.alloc.asAllocRef(), bytes.asSlice())
+    return .Ok(bytes)
+  }
+
+  fn openSegment(self: &mut Self, env: &Env, parent: &mut Container, segIdx: usize, addStreams: bool) -> Result<void, Error> {
+    self.opened = .None
+    if (segIdx >= self.pl.segments.len()) {
+      self.isEnd = true
+      return .Ok()
+    }
+    const segUrl = try copyBytesVec(env.alloc.asAllocRef(), self.pl.segments.asSlice()[segIdx].url.asSlice())
+    const segOff = self.pl.segments.asSlice()[segIdx].offset
+    const segSz = self.pl.segments.asSlice()[segIdx].size
+    const initIdx = self.pl.segments.asSlice()[segIdx].initIdx
+    const initBytes = try self.loadInit(env, initIdx)
+    var bodyBytes = Vec<u8>.new(env.alloc.asAllocRef())
+    if (segSz >= 0 && eqBytes(segUrl.asSlice(), self.lastSegUrl.asSlice())) {
+      const start = @cast<usize>(segOff)
+      const end = start + @cast<usize>(segSz)
+      if (end <= self.lastSegBytes.len()) {
+        bodyBytes = try copyBytesVec(env.alloc.asAllocRef(), self.lastSegBytes.asSlice()[start..end])
+      }
+    }
+    if (bodyBytes.len() == 0) {
+      const files = try env.ownFiles()
+      var f = try files.open(segUrl.asSlice())
+      if (segSz >= 0) {
+        // Cache single-file backing buffer once for byte-range HLS segments.
+        const whole = try readInputSlice(env.alloc, f.get(), 0, -1, 128 * 1024 * 1024)
+        const start = @cast<usize>(segOff)
+        const end = start + @cast<usize>(segSz)
+        if (end > whole.len()) return .Err(.InvalidData)
+        bodyBytes = try copyBytesVec(env.alloc.asAllocRef(), whole.asSlice()[start..end])
+        self.lastSegUrl = try copyBytesVec(env.alloc.asAllocRef(), segUrl.asSlice())
+        self.lastSegBytes = whole
+      } else {
+        bodyBytes = try readInputSlice(env.alloc, f.get(), segOff, -1, 128 * 1024 * 1024)
+      }
+    }
+    const si: SegInput = { .init = initBytes, .body = bodyBytes }
+    var inp = try AnyInput.new<SegInput>(env.alloc, si)
+    const found = try findFormat(env.alloc, self.sets, inp.get(), segUrl.asSlice())
+    if (eqBytes(found.demuxer.name, "hls")) return .Err(.InvalidData)
+    var sd = try cloneDict(env.alloc, &self.opts.segFormatOpts)
+    const ds = DemuxSettings.new()
+    var dm = try Demuxing.new(env, self.sets, &EVERY_DEMUX_PART, found.demuxer, inp.get(), 0, segUrl.asSlice(), ds, &mut sd)
+    try findStreamInfo(&mut dm, env, inp.get())
+
+    var smap = Vec<u32>.new(env.alloc.asAllocRef())
+    for (var i: usize = 0; i < dm.file.streams.len(); i++) {
+      const st = &dm.file.streams.asSlice()[i]
+      if (addStreams) {
+        const idx = try parent.add(st.share())
+        _ = try (smap.push(idx) |> Result.mapErr(noMemory))
+      } else {
+        const mapped: u32 = i < parent.streams.len() ? @cast<u32>(i) : 0
+        _ = try (smap.push(mapped) |> Result.mapErr(noMemory))
+      }
+    }
+    if (addStreams) {
+      if let .Some(st0) = dm.file.start {
+        self.firstTimestampUs = .Some(st0)
+      }
+      if (self.pl.finished && self.pl.totalDurUs > 0) {
+        parent.duration = .Some(self.pl.totalDurUs)
+      }
+      if (self.pl.variants.len() > 0) {
+        for (var vi: usize = 0; vi < smap.len(); vi++) {
+          const pst = &mut parent.streams.asMutSlice()[smap.asSlice()[vi]]
+          try pst.metadata.setNumber(env.alloc, "variant_bitrate", self.pl.variants.asSlice()[0].bandwidth, 0)
+        }
+      }
+    }
+    self.curSeg = segIdx
+    self.opened = .Some({ .input = inp, .demux = dm, .streamMap = smap })
+    return .Ok()
+  }
+}
+
+fn open(env: &Env, io: &mut Reader, o: &mut FileOpening) -> Result<AnyDemuxer, Error> {
+  const a = env.alloc
+  var opts: HlsDemuxOptions = { .segFormatOpts = Dictionary.new() }
+  try setOptions<HlsDemuxOptions>(a, &mut opts, HLS_OPTIONS[..], o.options)
+  const allowed: &[u8] = match &opts.allowedExtensions {
+    .Some(v) => v.asSlice(),
+    .None => DEFAULT_ALLOWED_EXTS,
+  }
+  const allowedSeg: &[u8] = match &opts.allowedSegmentExtensions {
+    .Some(v) => v.asSlice(),
+    .None => DEFAULT_ALLOWED_SEG_EXTS,
+  }
+  const raw = try readAllBytes(a, io, MAX_PLAYLIST_BYTES)
+  var pl = try parsePlaylist(a, raw.asSlice(), o.name, allowed, opts.extensionPicky)
+  var variantsKeep = Vec<VariantInfo>.new(a.asAllocRef())
+
+  if (pl.isMaster) {
+    if (pl.variants.len() == 0) return .Err(.InvalidData)
+    // Follow first variant media playlist (matching FFmpeg default program 0).
+    const firstUrl = try copyBytesVec(a.asAllocRef(), pl.variants.asSlice()[0].url.asSlice())
+    const firstBw = pl.variants.asSlice()[0].bandwidth
+    const files = try env.ownFiles()
+    var vf = try files.open(firstUrl.asSlice())
+    const vRaw = try readInputSlice(a, vf.get(), 0, -1, MAX_PLAYLIST_BYTES)
+    pl = try parsePlaylist(a, vRaw.asSlice(), firstUrl.asSlice(), allowedSeg, opts.extensionPicky)
+    _ = try (variantsKeep.push({
+      .bandwidth = firstBw,
+      .url = firstUrl,
+      .audioGroup = Vec<u8>.new(a.asAllocRef()),
+      .subGroup = Vec<u8>.new(a.asAllocRef()),
+    }) |> Result.mapErr(noMemory))
+    pl.variants = variantsKeep
+  }
+  if (pl.segments.len() == 0) return .Err(.InvalidData)
+
+  // Re-validate segment URLs against allowed_segment_extensions when media playlist had them.
+  for (var i: usize = 0; i < pl.segments.len(); i++) {
+    if (!isAllowedUrl(pl.segments.asSlice()[i].url.asSlice(), allowedSeg, opts.extensionPicky)) {
+      return .Err(.InvalidArgument)
+    }
+  }
+
+  var h: HlsDemux = {
+    .opts = opts,
+    .sets = linkedSets(o.linked),
+    .linked = o.linked,
+    .pl = pl,
+    .cachedInitIdx = -1,
+    .cachedInitBytes = Vec<u8>.new(a.asAllocRef()),
+    .curSeg = 0,
+    .opened = .None,
+    .firstTimestampUs = .None,
+    .seekTargetUs = .None,
+    .isEnd = false,
+    .lastSegUrl = Vec<u8>.new(a.asAllocRef()),
+    .lastSegBytes = Vec<u8>.new(a.asAllocRef()),
+  }
+  const startIdx = h.pickStartIndex()
+  try h.openSegment(env, o.file, startIdx, true)
+  return AnyDemuxer.new<HlsDemux>(a, h)
+}
+
+impl Demuxer for HlsDemux {
+  fn next(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader) -> Result<Option<Packet>, Error> {
+    while (!self.isEnd) {
+      if let .Some(t_op) = take(&mut self.opened) {
+        var op = t_op
+        const r = op.demux.next(env, op.input.get())
+        match r {
+          .Ok(optPkt) => {
+            if let .Some(pktVal) = optPkt {
+              var p = pktVal
+              const stIdx = @cast<usize>(p.stream)
+              if (stIdx < op.streamMap.len()) p.stream = op.streamMap.asSlice()[stIdx]
+              self.opened = .Some(op)
+              return .Ok(.Some(p))
+            }
+            // Segment ended; open next segment.
+            self.opened = .None
+            if (self.curSeg + 1 >= self.pl.segments.len()) {
+              self.isEnd = true
+              return .Ok(.None)
+            }
+            try self.openSegment(env, file, self.curSeg + 1, false)
+          },
+          .Err(e) => {
+            self.opened = .Some(op)
+            return .Err(e)
+          },
+        }
+      } else {
+        if (self.curSeg >= self.pl.segments.len()) {
+          self.isEnd = true
+          return .Ok(.None)
+        }
+        try self.openSegment(env, file, self.curSeg, false)
+      }
+    }
+    return .Ok(.None)
+  }
+
+  fn seek(
+    self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader,
+    stream: u32, time: i64, mode: SeekMode
+  ) -> Result<Option<i64>, Error> {
+    if (@cast<usize>(stream) >= file.streams.len()) return .Err(.InvalidArgument)
+    const tb = file.streams.asSlice()[@cast<usize>(stream)].timeUnit
+    const targetUs: i64 = match rescaleTime(time, tb, MICROSECONDS, .NearInf) { .Some(v) => v, .None => 0, }
+    const firstUs = self.firstTimestampUs |> Option.unwrapOr(0i64)
+    const adjUs = targetUs >= firstUs ? (targetUs - firstUs) : 0
+    var chosen: usize = 0
+    for (var i: usize = 0; i < self.pl.segments.len(); i++) {
+      const s = &self.pl.segments.asSlice()[i]
+      if (adjUs >= s.startUs) chosen = i
+      else break
+    }
+    self.isEnd = false
+    try self.openSegment(env, file, chosen, false)
+    if let .Some(t_op) = take(&mut self.opened) {
+      var op = t_op
+      const seg = &self.pl.segments.asSlice()[chosen]
+      const segStart = seg.startUs
+      if (adjUs > segStart + 1000) {
+        const opTb = op.demux.file.streams.asSlice()[@cast<usize>(stream)].timeUnit
+        const opStart = op.demux.file.streams.asSlice()[@cast<usize>(stream)].start |> Option.unwrapOr(0i64)
+        const relUs = adjUs - segStart
+        if let .Some(relTs) = rescaleTime(relUs, MICROSECONDS, opTb, .NearInf) {
+          const aim = opStart + relTs
+          _ = seekWithin(&mut op.demux, env, op.input.get(), .Some(stream), opStart, aim, aim, mode.isBackward)
+        }
+      }
+      self.opened = .Some(op)
+      return .Ok(rescaleTime(firstUs + segStart, MICROSECONDS, tb, .NearInf))
+    }
+    return .Ok(.None)
+  }
+}
+
+pub const HLS_DEMUXER: DemuxerDesc = {
+  .name = "hls",
+  .license = 0,
+  .flags = DEMUXER_OPENS_FILES,
+  .options = HLS_OPTIONS[..],
+  .extensions = "m3u8,m3u",
+  .probe = .Some(probe),
+  .open = open,
+}
