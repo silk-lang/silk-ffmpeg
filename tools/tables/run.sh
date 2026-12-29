@@ -126,3 +126,9 @@ silk fmt "$here/../../packages/formats/mxf_mux/src/tables.silk"
 
 python3 -I "$here/ac3_dec.py" "$1" "$here/../../packages/codecs/ac3_eac3_dec/src/tables.silk"
 silk fmt "$here/../../packages/codecs/ac3_eac3_dec/src/tables.silk"
+
+python3 -I "$here/dv_video.py" "$1" "$here/../../packages/codecs/dv_video/src/dv_tables.silk"
+silk fmt "$here/../../packages/codecs/dv_video/src/dv_tables.silk"
+
+python3 -I "$here/bluetooth_dolbye.py" "$1" "$here/../../packages/codecs/bluetooth_dolbye/src"
+silk fmt "$here"/../../packages/codecs/bluetooth_dolbye/src/{aptx_tables,sbc_tables,dolbye_tables}.silk
