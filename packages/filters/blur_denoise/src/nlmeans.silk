@@ -25,13 +25,15 @@
 // Port of libavfilter/vf_nlmeans.c and vf_nlmeans_init.h (FFmpeg 9.1).
 //! `nlmeans`: non-local means denoiser using summed-area-table SSD integral images.
 import av_core {
-  AnyFilter, Env, Error, FILTER_TIMELINE, FilterCreation, FilterDesc, FilterSetup, FormatQuery, Frame, FrameFilter, noMemory, OptionDesc,
-  Pads, PixelFormat, setDefaults, setGiven, VideoFrame
+  AnyFilter, copyBytes, Env, Error, FILTER_TIMELINE, FilterCreation, FilterDesc, FilterSetup, FormatQuery, Frame, FrameFilter, FramePool, HAS_VECTORS, I32x4, load, loadQuarter, loadWords,
+  lowHalves, lowWords, noMemory, OptionDesc, Pads, PixelFormat, setDefaults, setGiven, store, U64x2, VideoFrame
 }
-import av_graph { newPicture, ONE_VIDEO }
+import av_graph { ONE_VIDEO, pooledPicture }
 import common { clipI32, clipU8, dimsOf, maxI32, minI32, optInt, PlaneDims }
 import std.collections.vec { Vec }
 import std.math
+import std.num { f32FromBits, f32ToBits }
+import std.simd.vector { SIMD_SHL, SIMD_SHUFFLE, Vector }
 
 const NLMEANS_FMTS: [13]i32 = {
   @cast<i32>(PixelFormat.Yuv410p), @cast<i32>(PixelFormat.Yuv411p),
@@ -62,12 +64,15 @@ owned struct NlMeans {
   rHalf: i32,
   rHalfUv: i32,
   maxDiff: u32,
-  weightLut: Vec<f32>,
+  /// The bits of numbers of `f32`, which `weigh` takes in pairs.
+  weightLut: Vec<u32>,
   ii: Vec<u32>,
   iiLz: usize,
   totalWeight: Vec<f32>,
   sumBuf: Vec<f32>,
   bufLz: usize,
+  wide: Vec<u8>,
+  pool: FramePool,
 }
 
 fn open(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
@@ -78,10 +83,10 @@ fn open(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
   const pdiffScale = 1.0 / (h * h)
   const maxDiff = @cast<u32>(math.log(255.0) / pdiffScale)
   const a = c.alloc.asAllocRef()
-  var lut = Vec<f32>.new(a)
-  _ = try (lut.pushRepeated(0.0f32, @cast<usize>(maxDiff) + 1) |> Result.mapErr(noMemory))
+  var lut = Vec<u32>.new(a)
+  _ = try (lut.pushRepeated(0u32, @cast<usize>(maxDiff) + 1) |> Result.mapErr(noMemory))
   const ls = lut.asMutSlice()
-  for (var i: u32 = 0; i < maxDiff; i++) ls[@cast<usize>(i)] = @cast<f32>(math.exp(-@cast<f64>(i) * pdiffScale))
+  for (var i: u32 = 0; i < maxDiff; i++) ls[@cast<usize>(i)] = f32ToBits(@cast<f32>(math.exp(-@cast<f64>(i) * pdiffScale)))
   var rSz = opts.rSize | 1
   var pSz = opts.pSize | 1
   var rUv = opts.rSizeUv == 0 ? rSz : (opts.rSizeUv | 1)
@@ -89,8 +94,82 @@ fn open(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
   return AnyFilter.new<NlMeans>(c.alloc, {
     { 0, {}, {}, 8, 1, 255, false, 0, 0 },
     pSz / 2, pUv / 2, rSz / 2, rUv / 2, maxDiff, lut,
-    Vec<u32>.new(a), 0, Vec<f32>.new(a), Vec<f32>.new(a), 0,
+    Vec<u32>.new(a), 0, Vec<f32>.new(a), Vec<f32>.new(a), 0, Vec<u8>.new(a), FramePool.new(),
   })
+}
+
+/// A row of the integral image of squared differences: each number is the one above it, at `above`, and the squares up to its place.
+[[gnu::noinline]]
+fn addSquares(ii: &mut [u32], to: usize, above: usize, a: &[u8], b: &[u8]) {
+  var sum: u32 = 0
+  var x: usize = 0
+  static if (HAS_VECTORS) {
+    const none = I32x4.splat(0)
+    var last = none
+    for (; x + 8 <= a.len; x += 8) {
+      const d = loadWords<u8>(a, x).subtract(loadWords<u8>(b, x))
+      const squares = d.multiply(d).bitcast<u16>()
+      last = sumsOf(squares.widenLow<u32>().bitcast<i32>(), last)
+      store<u32>(last.bitcast<u32>().add(load<u32>(ii, above + x)), ii, to + x)
+      last = sumsOf(squares.widenHigh<u32>().bitcast<i32>(), last)
+      store<u32>(last.bitcast<u32>().add(load<u32>(ii, above + x + 4)), ii, to + x + 4)
+    }
+    sum = last.bitcast<u32>().data[3]
+  }
+  for (; x < a.len; x++) {
+    const d = @cast<i32>(a[x]) - @cast<i32>(b[x])
+    sum += @cast<u32>(d * d)
+    ii[to + x] = ii[above + x] + sum
+  }
+}
+
+/// The sums of the first one to four numbers of `v`, and of the last one of `before`.
+[[gnu::always_inline]]
+fn sumsOf<W>(v: Vector<i32, W>, before: Vector<i32, W>) -> Vector<i32, W> {
+  const by = Vector<u64, W>.splat(32)
+  const pairs = v.bitcast<u64>()
+  var up: Vector<u64, W> = {}
+  unsafe { @simd(SIMD_SHL, &mut up.data, &pairs.data, &by.data) }
+  // The sums in each half, and then that of the lower half for both numbers of the upper one.
+  const two = v.add(up.bitcast<i32>())
+  var low: Vector<i32, W> = {}
+  var all: Vector<i32, W> = {}
+  unsafe {
+    @simd(SIMD_SHUFFLE, &mut low.data, &two.data, &two.data, 1, 1, 1, 1)
+    @simd(SIMD_SHUFFLE, &mut all.data, &before.data, &before.data, 3, 3, 3, 3)
+  }
+  return two.add(lowHalves<i32>(Vector<i32, W>.splat(0), low)).add(all)
+}
+
+/// `compute_weights_line_c`. A patch has at most 99 x 99 samples, so its sum is below 2^31.
+[[gnu::noinline]]
+fn weigh(total: &mut [f32], sum: &mut [f32], ii: &[u32], at: usize, right: usize, down: usize, src: &[u8], lut: &[u32], most: u32) {
+  var x: usize = 0
+  static if (HAS_VECTORS) {
+    const top = I32x4.splat(@cast<i32>(most))
+    for (; x + 4 <= total.len; x += 4) {
+      const d = load<u32>(ii, at + x + down + right).subtract(load<u32>(ii, at + x + down)).subtract(load<u32>(ii, at + x + right)).add(load<u32>(ii, at + x))
+      const i = d.bitcast<i32>().minimum(top).bitcast<u64>()
+      const first = i.data[0]
+      const second = i.data[1]
+      const pairs: U64x2 = {
+        {
+          @cast<u64>(lut[@cast<u32>(first)]) | @cast<u64>(lut[@cast<usize>(first >> 32)]) << 32,
+          @cast<u64>(lut[@cast<u32>(second)]) | @cast<u64>(lut[@cast<usize>(second >> 32)]) << 32,
+        }
+      }
+      const weights = pairs.bitcast<f32>()
+      const samples = lowWords(loadQuarter<u8>(src, x)).bitcast<u16>().widenLow<u32>().bitcast<i32>().toFloat()
+      store<f32>(load<f32>(total, x).add(weights), total, x)
+      store<f32>(load<f32>(sum, x).add(weights.multiply(samples)), sum, x)
+    }
+  }
+  for (; x < total.len; x++) {
+    const d = ii[at + x + down + right] - ii[at + x + down] - ii[at + x + right] + ii[at + x]
+    const weight = f32FromBits(lut[@cast<usize>(d < most ? d : most)])
+    total[x] += weight
+    sum[x] += weight * @cast<f32>(src[x])
+  }
 }
 
 impl NlMeans {
@@ -116,6 +195,21 @@ impl NlMeans {
       }
     }
 
+    // The picture with its first and last column repeated beside it, as far as a patch and an offset lead.
+    const beside = @cast<usize>(e + r)
+    const wideLz = @cast<usize>(w) + 2 * beside
+    const wide = self.wide.asMutSlice()
+    for (var y: usize = 0; y < @cast<usize>(h); y++) {
+      const sr = src.row(y)[..@cast<usize>(w)]
+      const row = wide[y * wideLz..][..wideLz]
+      for (var x: usize = 0; x < beside; x++) {
+        row[x] = sr[0]
+        row[beside + sr.len + x] = sr[sr.len - 1]
+      }
+      copyBytes(row[beside..][..sr.len], sr)
+    }
+    const padded = self.wide.asSlice()
+
     // Offset base skips top 0-row and left 0-col.
     for (var offy: i32 = -r; offy <= r; offy++) {
       for (var offx: i32 = -r; offx <= r; offx++) {
@@ -124,23 +218,16 @@ impl NlMeans {
         for (var y: i32 = 0; y < iiH; y++) {
           const s1y = @cast<usize>(clipI32(y - e, 0, h - 1))
           const s2y = @cast<usize>(clipI32(y - (e + offy), 0, h - 1))
-          const r1 = src.row(s1y)
-          const r2 = src.row(s2y)
-          const rowO = @cast<usize>(y + 1) * lz
-          const prevO = @cast<usize>(y) * lz
-          var acc: u32 = 0
-          for (var x: i32 = 0; x < iiW; x++) {
-            const s1x = @cast<usize>(clipI32(x - e, 0, w - 1))
-            const s2x = @cast<usize>(clipI32(x - (e + offx), 0, w - 1))
-            const d = @cast<i32>(r1[s1x]) - @cast<i32>(r2[s2x])
-            acc += @cast<u32>(d * d)
-            ii[rowO + @cast<usize>(x + 1)] = ii[prevO + @cast<usize>(x + 1)] + acc
-          }
+          const n = @cast<usize>(iiW)
+          const one = padded[s1y * wideLz + @cast<usize>(r)..][..n]
+          const two = padded[s2y * wideLz + @cast<usize>(r - offx)..][..n]
+          addSquares(ii, @cast<usize>(y + 1) * lz + 1, @cast<usize>(y) * lz + 1, one, two)
         }
         const sx0 = maxI32(0, -offx)
         const sy0 = maxI32(0, -offy)
         const ex0 = minI32(w, w - offx)
         const ey0 = minI32(h, h - offy)
+        if (ex0 <= sx0) continue
         const distB = @cast<usize>(2 * p + 1)
         const distD = distB * lz
         const iiBase = @cast<usize>(e + offy + 1) * lz + @cast<usize>(e + offx + 1)
@@ -148,17 +235,9 @@ impl NlMeans {
           const sr = src.row(@cast<usize>(y + offy))
           const iiRow = iiBase + @cast<usize>(y - p - 1) * lz - @cast<usize>(p + 1)
           const bOff = @cast<usize>(y) * bLz
-          for (var x: i32 = sx0; x < ex0; x++) {
-            const xi = @cast<usize>(x)
-            const a = ii[iiRow + xi]
-            const b = ii[iiRow + xi + distB]
-            const d = ii[iiRow + xi + distD]
-            const ee = ii[iiRow + xi + distD + distB]
-            const diffSq = ee - d - b + a
-            const wt = lut[@cast<usize>(diffSq < maxD ? diffSq : maxD)]
-            tw[bOff + xi] += wt
-            sb[bOff + xi] += wt * @cast<f32>(sr[@cast<usize>(x + offx)])
-          }
+          const first = @cast<usize>(sx0)
+          const n = @cast<usize>(ex0 - sx0)
+          weigh(tw[bOff + first..][..n], sb[bOff + first..][..n], ii, iiRow + first, distB, distD, sr[@cast<usize>(sx0 + offx)..][..n], lut, maxD)
         }
       }
     }
@@ -190,6 +269,9 @@ impl FrameFilter for NlMeans {
     self.iiLz = (iiW + 4) & ~3usize
     self.ii.clear()
     _ = try (self.ii.pushRepeated(0u32, (iiH + 1) * self.iiLz) |> Result.mapErr(noMemory))
+    const beside = @cast<usize>(e + maxI32(self.rHalf, self.rHalfUv))
+    self.wide.clear()
+    _ = try (self.wide.pushRepeated(0u8, (@cast<usize>(inp.width) + 2 * beside) * @cast<usize>(inp.height)) |> Result.mapErr(noMemory))
     self.bufLz = @cast<usize>(inp.width) + 100
     self.totalWeight.clear()
     self.sumBuf.clear()
@@ -199,7 +281,7 @@ impl FrameFilter for NlMeans {
   }
   fn frame(self: &mut Self, env: &Env, input: u32, f: Frame, pads: &mut dyn Pads) -> Result<void, Error> {
     const v = match f { .Video(v) => v, _ => { return .Err(.InvalidArgument) }, }
-    var out = try newPicture(env.alloc, pads.output(0))
+    var out = try pooledPicture(&mut self.pool, env.alloc, pads.output(0))
     out.takeProperties(&v)
     for (var i: usize = 0; i < self.dims.count; i++) {
       const p = i != 0 ? self.pHalfUv : self.pHalf

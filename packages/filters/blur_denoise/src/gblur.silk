@@ -29,15 +29,16 @@
 // Port of libavfilter/vf_gblur.c and vf_gblur_init.h (FFmpeg 9.1).
 //! `gblur`: IIR Gaussian blur filter for planar integer and float formats.
 import av_core {
-  AnyFilter, Commands, Env, Error, FILTER_TIMELINE, FilterCreation, FilterDesc, FilterSetup, FormatQuery, Frame, FrameFilter, noMemory, OptionDesc,
-  Pads, setDefaults, setGiven, setRuntimeOption
+  AnyFilter, Commands, Env, Error, F32x4, FILTER_TIMELINE, FilterCreation, FilterDesc, FilterSetup, FormatQuery, Frame, FrameFilter, FramePool, HAS_VECTORS, highHalves, I32x4, load, loadSamples,
+  lowHalves, noMemory, OptionDesc, Pads, setDefaults, setGiven, setRuntimeOption, store, storeSamples
 }
-import av_graph { keepMemory, newPicture, ONE_VIDEO, pixelsWith }
+import av_graph { keepMemory, ONE_VIDEO, pixelsWith, pooledPicture }
 import common {
-  clipF32, copyPlane, dimsOf, isPlanarIntOrFloat, optFlt, optInt, PlaneDims, readF32Le, readU16Le, writeF32Le, writeU16Le
+  copyPlane, dimsOf, isPlanarIntOrFloat, optFlt, optInt, PlaneDims, readF32Le, writeF32Le
 }
 import std.collections.vec { Vec }
 import std.math
+import std.num { f32ToBits }
 
 struct Options { sigma: f32, steps: i32, planes: i32, sigmaV: f32 }
 
@@ -67,14 +68,158 @@ fn calcParams(sigma: f32, steps: i32) -> IirParams {
   return { ps, bs, nu }
 }
 
-owned struct GBlur { opts: Options, dims: PlaneDims, buf: Vec<f32> }
+/// A whole number from 0 to 65535 as `f32` plus this has the number in its lowest bits, rounded to the nearest and to even in the middle, as `lrintf` does.
+const ROUNDER: f32 = 12582912.0f32
+const ROUNDER_BITS: i32 = 0x4B400000
+
+[[gnu::noinline]]
+fn toFloats<P>(to: &mut [f32], from: &[P]) {
+  var x: usize = 0
+  static if (HAS_VECTORS) {
+    for (; x + 8 <= to.len; x += 8) {
+      const v = loadSamples<P>(from, x).bitcast<u16>()
+      store<f32>(v.widenLow<u32>().bitcast<i32>().toFloat(), to, x)
+      store<f32>(v.widenHigh<u32>().bitcast<i32>().toFloat(), to, x + 4)
+    }
+  }
+  for (; x < to.len; x++) to[x] = @cast<f32>(from[x])
+}
+
+/// The numbers are inside the range of the samples.
+[[gnu::noinline]]
+fn toSamples<P>(to: &mut [P], from: &[f32]) {
+  var x: usize = 0
+  static if (HAS_VECTORS) {
+    const rounder = F32x4.splat(ROUNDER)
+    for (; x + 8 <= from.len; x += 8) {
+      // The lower half of each number is that of the result, since the lower half of `ROUNDER_BITS` is 0.
+      const a = load<f32>(from, x).add(rounder).bitcast<i32>()
+      const b = load<f32>(from, x + 4).add(rounder).bitcast<i32>()
+      storeSamples<P>(a.narrowTruncate<i16>(b), to, x)
+    }
+  }
+  for (; x < from.len; x++) to[x] = @cast<P>(@cast<i32>(f32ToBits(from[x] + ROUNDER)) - ROUNDER_BITS)
+}
+
+/// `horiz_slice_c`. Each number needs the one before it, so the vectors go along four rows at once, which `room` holds turned.
+fn blurRows(b: &mut [f32], room: &mut [f32], w: usize, steps: i32, nu: f32, edge: f32) {
+  const h = b.len / w
+  var y: usize = 0
+  static if (HAS_VECTORS) {
+    for (; y + 4 <= h; y += 4) blurFourRows(b[y * w..][..4 * w], room[..4 * w], w, steps, nu, edge)
+  }
+  for (; y < h; y++) {
+    const line = b[y * w..][..w]
+    for (var k: i32 = 0; k < steps; k++) {
+      line[0] *= edge
+      for (var x: usize = 1; x < w; x++) line[x] += nu * line[x - 1]
+      line[w - 1] *= edge
+      for (var x = w - 1; x > 0; x--) line[x - 1] += nu * line[x]
+    }
+  }
+}
+
+/// Four rows of `from`, `step` apart, become columns `x` to `x + 3` of `to`, whose rows are `turned` apart.
+[[gnu::always_inline]]
+fn turnFour<W>(to: &mut [f32], at: usize, turned: usize, from: &[f32], x: usize, step: usize) {
+  const a = load<f32>(from, x).bitcast<i32>()
+  const b = load<f32>(from, x + step).bitcast<i32>()
+  const c = load<f32>(from, x + 2 * step).bitcast<i32>()
+  const d = load<f32>(from, x + 3 * step).bitcast<i32>()
+  const e = a.interleaveLow(b)
+  const f = c.interleaveLow(d)
+  const g = a.interleaveHigh(b)
+  const i = c.interleaveHigh(d)
+  store<f32>(lowHalves<i32>(e, f).bitcast<f32>(), to, at)
+  store<f32>(highHalves<i32>(e, f).bitcast<f32>(), to, at + turned)
+  store<f32>(lowHalves<i32>(g, i).bitcast<f32>(), to, at + 2 * turned)
+  store<f32>(highHalves<i32>(g, i).bitcast<f32>(), to, at + 3 * turned)
+}
+
+[[gnu::noinline]]
+fn blurFourRows(b: &mut [f32], room: &mut [f32], w: usize, steps: i32, nu: f32, edge: f32) {
+  var x: usize = 0
+  for (; x + 4 <= w; x += 4) turnFour<u128>(room, 4 * x, 4, b, x, w)
+  for (; x < w; x++) for (var k: usize = 0; k < 4; k++) room[4 * x + k] = b[k * w + x]
+  const by = F32x4.splat(nu)
+  const end = F32x4.splat(edge)
+  for (var k: i32 = 0; k < steps; k++) {
+    var last = load<f32>(room, 0).multiply(end).bitcast<i32>()
+    store<f32>(last.bitcast<f32>(), room, 0)
+    for (var i: usize = 4; i < 4 * w; i += 4) {
+      last = load<f32>(room, i).add(by.multiply(last.bitcast<f32>())).bitcast<i32>()
+      store<f32>(last.bitcast<f32>(), room, i)
+    }
+    last = load<f32>(room, 4 * w - 4).multiply(end).bitcast<i32>()
+    store<f32>(last.bitcast<f32>(), room, 4 * w - 4)
+    for (var i = 4 * w - 4; i > 0; i -= 4) {
+      last = load<f32>(room, i - 4).add(by.multiply(last.bitcast<f32>())).bitcast<i32>()
+      store<f32>(last.bitcast<f32>(), room, i - 4)
+    }
+  }
+  x = 0
+  for (; x + 4 <= w; x += 4) turnFour<u128>(b, x, w, room, 4 * x, 4)
+  for (; x < w; x++) for (var k: usize = 0; k < 4; k++) b[k * w + x] = room[4 * x + k]
+}
+
+/// `verti_slice_c`, by rows: the columns do not depend on each other.
+fn blurColumns(b: &mut [f32], w: usize, steps: i32, nu: f32, edge: f32) {
+  const last = b.len - w
+  for (var k: i32 = 0; k < steps; k++) {
+    for (var x: usize = 0; x < w; x++) b[x] *= edge
+    for (var i = w; i <= last; i += w) addTimes(b, i, i - w, w, nu)
+    for (var x = last; x < last + w; x++) b[x] *= edge
+    for (var i = last; i > 0; i -= w) addTimes(b, i - w, i, w, nu)
+  }
+}
+
+/// Adds `nu` times the row at `from` to the one at `to`.
+[[gnu::noinline]]
+fn addTimes(b: &mut [f32], to: usize, from: usize, w: usize, nu: f32) {
+  var x: usize = 0
+  static if (HAS_VECTORS) {
+    const by = F32x4.splat(nu)
+    for (; x + 8 <= w; x += 8) {
+      store<f32>(load<f32>(b, to + x).add(by.multiply(load<f32>(b, from + x))), b, to + x)
+      store<f32>(load<f32>(b, to + x + 4).add(by.multiply(load<f32>(b, from + x + 4))), b, to + x + 4)
+    }
+  }
+  for (; x < w; x++) b[to + x] += nu * b[from + x]
+}
+
+/// `av_clipf`, where a NaN becomes the lowest number.
+[[gnu::always_inline]]
+fn clip(v: f32, low: f32, high: f32) -> f32 {
+  const a = v > low ? v : low
+  return a > high ? high : a
+}
+
+/// `postscale_c` for whole samples, from 0 to `highest`. With many steps the numbers get infinite, and then 0 times that is NaN.
+[[gnu::noinline]]
+fn scaleWithin(b: &mut [f32], by: f32, highest: f32) {
+  var x: usize = 0
+  static if (HAS_VECTORS) {
+    const factor = F32x4.splat(by)
+    // All numbers from 0 on have the order of their bits, and those below 0 are below 0 as `i32`.
+    const top = F32x4.splat(highest).bitcast<i32>()
+    const none = I32x4.splat(0)
+    for (; x + 4 <= b.len; x += 4) {
+      const v = load<f32>(b, x).multiply(factor)
+      const isNumber = v.equalMask(v).bitcast<i32>()
+      store<f32>(v.bitcast<i32>().bitAnd(isNumber).maximum(none).minimum(top).bitcast<f32>(), b, x)
+    }
+  }
+  for (; x < b.len; x++) b[x] = clip(b[x] * by, 0.0f32, highest)
+}
+
+owned struct GBlur { opts: Options, dims: PlaneDims, buf: Vec<f32>, room: Vec<f32>, pool: FramePool }
 
 fn open(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
   var opts: Options = { 0.5, 1, 15, -1.0 }
   try setDefaults<Options>(c.alloc, &mut opts, OPTIONS[..])
   try setGiven<Options>(c.alloc, &mut opts, OPTIONS[..], c.options)
   return AnyFilter.withCommands<GBlur>(c.alloc, {
-    opts, { 0, {}, {}, 8, 1, 255, false, 0, 0 }, Vec<f32>.new(c.alloc.asAllocRef())
+    opts, { 0, {}, {}, 8, 1, 255, false, 0, 0 }, Vec<f32>.new(c.alloc.asAllocRef()), Vec<f32>.new(c.alloc.asAllocRef()), FramePool.new()
   })
 }
 
@@ -90,12 +235,14 @@ impl FrameFilter for GBlur {
     const ah = (@cast<usize>(inp.height) + 63) & ~63usize
     self.buf.clear()
     _ = try (self.buf.pushRepeated(0.0f32, aw * ah) |> Result.mapErr(noMemory))
+    self.room.clear()
+    _ = try (self.room.pushRepeated(0.0f32, 4 * aw) |> Result.mapErr(noMemory))
     if (self.opts.sigmaV < 0.0f32) self.opts.sigmaV = self.opts.sigma
     return .Ok()
   }
   fn frame(self: &mut Self, env: &Env, input: u32, f: Frame, pads: &mut dyn Pads) -> Result<void, Error> {
     var v = match f { .Video(v) => v, _ => { return .Err(.InvalidArgument) }, }
-    var out = try newPicture(env.alloc, pads.output(0))
+    var out = try pooledPicture(&mut self.pool, env.alloc, pads.output(0))
     out.takeProperties(&v)
     keepMemory(&mut out, &mut v, false)
     const hp = calcParams(self.opts.sigma, self.opts.steps)
@@ -106,6 +253,7 @@ impl FrameFilter for GBlur {
     const maxV = isFlt ? 3.40282347e+38f32 : @cast<f32>(self.dims.maxVal)
     const postscale = hp.postscale * vp.postscale
     const bptr = self.buf.asMutSlice()
+    const four = self.room.asMutSlice()
 
     for (var p: usize = 0; p < self.dims.count; p++) {
       const w = self.dims.w[p]
@@ -115,66 +263,32 @@ impl FrameFilter for GBlur {
         continue
       }
       const src = match v.plane<u8>(@cast<u32>(p)) { .Some(pl) => pl, .None => { continue }, }
-      var dst = match out.planeMut<u8>(@cast<u32>(p)) { .Some(pl) => pl, .None => { continue }, }
       for (var y: usize = 0; y < h; y++) {
-        const sr = src.row(y)
-        const base = y * w
+        const line = bptr[y * w..][..w]
         if (isFlt) {
-          for (var x: usize = 0; x < w; x++) bptr[base + x] = readF32Le(sr, x)
+          const sr = src.row(y)
+          for (var x: usize = 0; x < w; x++) line[x] = readF32Le(sr, x)
         } else if (is16) {
-          for (var x: usize = 0; x < w; x++) bptr[base + x] = @cast<f32>(readU16Le(sr, x))
-        } else {
-          for (var x: usize = 0; x < w; x++) bptr[base + x] = @cast<f32>(sr[x])
+          if let .Some(pl) = v.plane<u16>(@cast<u32>(p)) { toFloats<u16>(line, pl.row(y)) }
         }
+        else { toFloats<u8>(line, src.row(y)) }
       }
       if (self.opts.sigma >= 0.0f32 && self.opts.steps >= 0) {
-        // Horizontal IIR.
-        for (var y: usize = 0; y < h; y++) {
-          const base = y * w
-          for (var st: i32 = 0; st < self.opts.steps; st++) {
-            bptr[base] *= hp.boundaryscale
-            for (var x: usize = 1; x < w; x++) bptr[base + x] += hp.nu * bptr[base + x - 1]
-            bptr[base + w - 1] *= hp.boundaryscale
-            var x = w - 1
-            while (x > 0) {
-              bptr[base + x - 1] += hp.nu * bptr[base + x]
-              x--
-            }
-          }
-        }
-        // Vertical IIR.
-        const npix = w * h
-        for (var x: usize = 0; x < w; x++) {
-          for (var st: i32 = 0; st < self.opts.steps; st++) {
-            bptr[x] *= vp.boundaryscale
-            var idx = w
-            while (idx < npix) {
-              bptr[idx + x] += vp.nu * bptr[idx - w + x]
-              idx += w
-            }
-            idx = npix - w
-            bptr[idx + x] *= vp.boundaryscale
-            while (idx > 0) {
-              bptr[idx - w + x] += vp.nu * bptr[idx + x]
-              idx -= w
-            }
-          }
-        }
-        // Postscale.
-        for (var k: usize = 0; k < npix; k++) {
-          bptr[k] = clipF32(bptr[k] * postscale, minV, maxV)
-        }
+        blurRows(bptr[..w * h], four, w, self.opts.steps, hp.nu, hp.boundaryscale)
+        blurColumns(bptr[..w * h], w, self.opts.steps, vp.nu, vp.boundaryscale)
+        if (isFlt) for (var k: usize = 0; k < w * h; k++) bptr[k] = clip(bptr[k] * postscale, minV, maxV)
+        else scaleWithin(bptr[..w * h], postscale, maxV)
       }
+      if (is16) if let .Some(pl) = out.planeMut<u16>(@cast<u32>(p)) {
+        for (var y: usize = 0; y < h; y++) toSamples<u16>(pl.row(y), bptr[y * w..][..w])
+        continue
+      }
+      var dst = match out.planeMut<u8>(@cast<u32>(p)) { .Some(pl) => pl, .None => { continue }, }
       for (var y: usize = 0; y < h; y++) {
+        const line = bptr[y * w..][..w]
         const dr = dst.row(y)
-        const base = y * w
-        if (isFlt) {
-          for (var x: usize = 0; x < w; x++) writeF32Le(dr, x, bptr[base + x])
-        } else if (is16) {
-          for (var x: usize = 0; x < w; x++) writeU16Le(dr, x, @cast<u16>(math.roundEven(@cast<f64>(bptr[base + x]))))
-        } else {
-          for (var x: usize = 0; x < w; x++) dr[x] = @cast<u8>(math.roundEven(@cast<f64>(bptr[base + x])))
-        }
+        if (isFlt) for (var x: usize = 0; x < w; x++) writeF32Le(dr, x, line[x])
+        else toSamples<u8>(dr, line)
       }
     }
     return pads.give(0, .Video(out))
