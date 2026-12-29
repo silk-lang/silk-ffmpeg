@@ -752,7 +752,7 @@ Those that belong to one package stand in its `src/lib.silk`. These are of the d
 | Where | C | The port | Why |
 | --- | --- | --- | --- |
 | Float samples to integers that do not fit | `lrintf` gives the smallest number or 0 | the largest or smallest number | Undefined in C. The port checks the range first, so it is the same on all targets. The smallest value that differed was 65,569.3 for 16 bits, where the limit is 65,536 |
-| `pad`, `overlay` and `nullsrc` | depends on memory and threads | does not | `packages/filters/video/src/lib.silk` |
+| `pad` behind a decoder, `overlay` and `nullsrc` | depends on memory and threads | does not | `packages/filters/video/src/lib.silk` |
 | A cover beside sound, with `-frames:v`, `-shortest` or a copy to `framecrc` | the number of sound packets and the place of the cover change from run to run | the cover comes first, and the sound ends soon after it | Threads: it depends on how far the sound is when the cover ends |
 | Graph with several inputs, one of which has no frame behind `-ss` | mostly an empty stream, sometimes 234, from run to run | mostly 234 | Threads: it depends on which input ends first |
 | 69, too many packets that cannot be decoded | stops somewhere | may have written more before it stops | Threads |
