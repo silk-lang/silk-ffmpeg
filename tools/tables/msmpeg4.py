@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""Generate packages/codecs/msmpeg4_wmv12/src/tables.silk from FFmpeg 9.1.
+
+Extracts verbatim constants from:
+  - libavcodec/msmpeg4data.c
+  - libavcodec/msmpeg4_vc1_data.c
+  - libavcodec/wmv2data.c
+  - libavcodec/mpeg4videodata.h (ff_mpeg4_DCtab_{lum,chrom}, ff_mpeg4_{y,c}_dc_scale_table)
+  - libavcodec/h263data.c (ff_h263_rl_inter uses already-exported av_h263_h261 tables)
+
+Usage: python3 -I tools/tables/msmpeg4.py <ffmpeg-9.1-src> <out.silk>
+"""
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+
+def strip_comments(text: str) -> str:
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    text = re.sub(r"//[^\n]*", "", text)
+    return text
+
+
+def eval_int_list(body: str) -> list[int]:
+    vals = []
+    for tok in re.findall(r"0[xX][0-9a-fA-F]+|-?\d+", body):
+        vals.append(int(tok, 0))
+    return vals
+
+
+def extract_array_body(text: str, name: str) -> str:
+    m = re.search(rf"\b{re.escape(name)}\b(?:\s*\[[^\]]*\])*\s*=\s*\{{", text)
+    if not m:
+        raise ValueError(f"Array not found: {name}")
+    start = m.end()
+    depth = 1
+    i = start
+    while i < len(text) and depth > 0:
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+        i += 1
+    return text[start : i - 1]
+
+
+def extract_pairs(body: str) -> list[tuple[int, int]]:
+    pairs = []
+    for m in re.finditer(r"\{\s*(0[xX][0-9a-fA-F]+|-?\d+)\s*,\s*(0[xX][0-9a-fA-F]+|-?\d+)\s*\}", body):
+        pairs.append((int(m.group(1), 0), int(m.group(2), 0)))
+    return pairs
+
+
+def fmt_ints(name: str, ty: str, vals: list[int], cols: int = 12) -> str:
+    lines = [f"pub const {name}: [{len(vals)}]{ty} = {{"]
+    for i in range(0, len(vals), cols):
+        row = ", ".join(str(v) for v in vals[i : i + cols])
+        lines.append(f"  {row},")
+    lines.append("}")
+    return "\n".join(lines)
+
+
+def fmt_u16_hex(name: str, vals: list[int], cols: int = 10) -> str:
+    lines = [f"pub const {name}: [{len(vals)}]u16 = {{"]
+    for i in range(0, len(vals), cols):
+        row = ", ".join(f"0x{v:04X}" for v in vals[i : i + cols])
+        lines.append(f"  {row},")
+    lines.append("}")
+    return "\n".join(lines)
+
+
+def fmt_pairs_u32(name: str, pairs: list[tuple[int, int]], cols: int = 4) -> str:
+    lines = [f"pub const {name}: [{len(pairs)}][2]u32 = {{"]
+    for i in range(0, len(pairs), cols):
+        row = ", ".join(f"{{ 0x{a:X}, {b} }}" for a, b in pairs[i : i + cols])
+        lines.append(f"  {row},")
+    lines.append("}")
+    return "\n".join(lines)
+
+
+def fmt_pairs_u16(name: str, pairs: list[tuple[int, int]], cols: int = 4) -> str:
+    lines = [f"pub const {name}: [{len(pairs)}][2]u16 = {{"]
+    for i in range(0, len(pairs), cols):
+        row = ", ".join(f"{{ 0x{a:X}, {b} }}" for a, b in pairs[i : i + cols])
+        lines.append(f"  {row},")
+    lines.append("}")
+    return "\n".join(lines)
+
+
+def fmt_pairs_u8(name: str, pairs: list[tuple[int, int]], cols: int = 6) -> str:
+    lines = [f"pub const {name}: [{len(pairs)}][2]u8 = {{"]
+    for i in range(0, len(pairs), cols):
+        row = ", ".join(f"{{ 0x{a:X}, {b} }}" for a, b in pairs[i : i + cols])
+        lines.append(f"  {row},")
+    lines.append("}")
+    return "\n".join(lines)
+
+
+def main() -> None:
+    if len(sys.argv) != 3:
+        sys.exit("Usage: python3 -I tools/tables/msmpeg4.py <ffmpeg-9.1-src> <out.silk>")
+    src = Path(sys.argv[1]) / "libavcodec"
+    out_path = Path(sys.argv[2])
+
+    ms_data = strip_comments((src / "msmpeg4data.c").read_text())
+    vc1_data = strip_comments((src / "msmpeg4_vc1_data.c").read_text())
+    wmv2_data = strip_comments((src / "wmv2data.c").read_text())
+    mp4_data = strip_comments((src / "mpeg4data.h").read_text())
+    h263_data = strip_comments((src / "h263data.c").read_text())
+
+    out = [
+        "/*",
+        " * MSMPEG4 / WMV1 / WMV2 tables",
+        " * Copyright (c) 2001 Fabrice Bellard",
+        " * Copyright (c) 2002-2004 Michael Niedermayer <michaelni@gmx.at>",
+        " *",
+        " * This file is part of FFmpeg.",
+        " *",
+        " * FFmpeg is free software; you can redistribute it and/or",
+        " * modify it under the terms of the GNU Lesser General Public",
+        " * License as published by the Free Software Foundation; either",
+        " * version 2.1 of the License, or (at your option) any later version.",
+        " *",
+        " * FFmpeg is distributed in the hope that it will be useful,",
+        " * but WITHOUT ANY WARRANTY; without even the implied warranty of",
+        " * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU",
+        " * Lesser General Public License for more details.",
+        " *",
+        " * You should have received a copy of the GNU Lesser General Public",
+        " * License along with FFmpeg; if not, write to the Free Software",
+        " * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA",
+        " */",
+        "",
+        "// Generated by tools/tables/msmpeg4.py from FFmpeg 9.1.",
+        "",
+    ]
+
+    # Non-intra MB tables (WMV2 has 4 tables; table 0 == ff_table_mb_non_intra used by MSMPEG4v3/WMV1)
+    for idx, cname in [
+        (0, "ff_table_mb_non_intra"),
+        (1, "table_mb_non_intra2"),
+        (2, "table_mb_non_intra3"),
+        (3, "table_mb_non_intra4"),
+    ]:
+        pairs = extract_pairs(extract_array_body(ms_data, cname))
+        assert len(pairs) == 128, (cname, len(pairs))
+        out.append(fmt_pairs_u32(f"TABLE_MB_NON_INTRA_{idx}", pairs))
+    out.append(
+        "pub const TABLE_MB_NON_INTRA: [4][128][2]u32 = {\n"
+        "  TABLE_MB_NON_INTRA_1, TABLE_MB_NON_INTRA_2, TABLE_MB_NON_INTRA_3, TABLE_MB_NON_INTRA_0,\n}"
+    )
+
+    # RL tables: [0]=table0, [1]=table2, [2]=mpeg4_intra, [3]=table1, [4]=table4, [5]=h263_inter
+    for out_idx, (src_t, prefix) in [
+        (0, (ms_data, "table0")),
+        (1, (ms_data, "table2")),
+        (2, (mp4_data, "ff_mpeg4_intra")),
+        (3, (ms_data, "table1")),
+        (4, (ms_data, "table4")),
+        (5, (h263_data, "ff_inter")),
+    ]:
+        vlc = extract_pairs(extract_array_body(src_t, f"{prefix}_vlc"))
+        lvl = eval_int_list(extract_array_body(src_t, f"{prefix}_level"))
+        run = eval_int_list(extract_array_body(src_t, f"{prefix}_run"))
+        assert len(vlc) == len(lvl) + 1 == len(run) + 1, (out_idx, prefix, len(vlc), len(lvl), len(run))
+        out.append(fmt_pairs_u16(f"RL{out_idx}_VLC", vlc))
+        out.append(fmt_ints(f"RL{out_idx}_LEVEL", "i8", lvl))
+        out.append(fmt_ints(f"RL{out_idx}_RUN", "i8", run))
+
+    # MV tables 0 and 1 (E(mvx, mvy) = (mvx << 8) | mvy, ESCAPE = 0)
+    def eval_mv(body: str) -> list[int]:
+        res = []
+        for tok in re.findall(r"ESCAPE|E\(\s*\d+\s*,\s*\d+\s*\)", body):
+            if tok == "ESCAPE":
+                res.append(0)
+            else:
+                x, y = map(int, re.findall(r"\d+", tok))
+                res.append((x << 8) | y)
+        return res
+
+    for idx in (0, 1):
+        mv = eval_mv(extract_array_body(ms_data, f"ff_msmp4_mv_table{idx}"))
+        lens = eval_int_list(extract_array_body(ms_data, f"ff_msmp4_mv_table{idx}_lens"))
+        assert len(mv) == len(lens) == 1100, (idx, len(mv), len(lens))
+        out.append(fmt_u16_hex(f"MSMP4_MV_TABLE{idx}", mv))
+        out.append(fmt_ints(f"MSMP4_MV_TABLE{idx}_LENS", "u8", lens, 16))
+
+    # V2 tables & DC scale tables & inter_intra
+    out.append(fmt_pairs_u8("V2_MB_TYPE", extract_pairs(extract_array_body(ms_data, "ff_v2_mb_type"))))
+    out.append(fmt_pairs_u8("V2_INTRA_CBPC", extract_pairs(extract_array_body(ms_data, "ff_v2_intra_cbpc"))))
+    out.append(fmt_ints("WMV1_Y_DC_SCALE", "u8", eval_int_list(extract_array_body(ms_data, "ff_wmv1_y_dc_scale_table")), 16))
+    out.append(fmt_ints("WMV1_C_DC_SCALE", "u8", eval_int_list(extract_array_body(ms_data, "ff_wmv1_c_dc_scale_table")), 16))
+    out.append(fmt_ints("OLD_FF_Y_DC_SCALE", "u8", eval_int_list(extract_array_body(ms_data, "ff_old_ff_y_dc_scale_table")), 16))
+    out.append(fmt_pairs_u8("TABLE_INTER_INTRA", extract_pairs(extract_array_body(ms_data, "ff_table_inter_intra"))))
+
+    # MPEG-4 DC scale tables & DC VLCs (used by MSMP4 v2/v3)
+    out.append(fmt_ints("MPEG4_Y_DC_SCALE", "u8", eval_int_list(extract_array_body(mp4_data, "ff_mpeg4_y_dc_scale_table")), 16))
+    out.append(fmt_ints("MPEG4_C_DC_SCALE", "u8", eval_int_list(extract_array_body(mp4_data, "ff_mpeg4_c_dc_scale_table")), 16))
+    out.append(fmt_pairs_u8("MPEG4_DC_TAB_LUM", extract_pairs(extract_array_body(mp4_data, "ff_mpeg4_DCtab_lum"))))
+    out.append(fmt_pairs_u8("MPEG4_DC_TAB_CHROMA", extract_pairs(extract_array_body(mp4_data, "ff_mpeg4_DCtab_chrom"))))
+
+    # MSMP4 / VC1 shared tables
+    mb_i = extract_pairs(extract_array_body(vc1_data, "ff_msmp4_mb_i_table"))
+    assert len(mb_i) == 64
+    out.append(fmt_pairs_u16("MSMP4_MB_I_TABLE", mb_i))
+
+    dc_body = extract_array_body(vc1_data, "ff_msmp4_dc_tables")
+    dc_pairs = extract_pairs(dc_body)
+    assert len(dc_pairs) == 2 * 2 * 120, len(dc_pairs)
+    for t in range(2):
+        for c in range(2):
+            off = (t * 2 + c) * 120
+            out.append(fmt_pairs_u32(f"MSMP4_DC_TABLE_{t}_{c}", dc_pairs[off : off + 120]))
+
+    sc_body = extract_array_body(vc1_data, "ff_wmv1_scantable")
+    sc_vals = eval_int_list(sc_body)
+    assert len(sc_vals) == 4 * 64, len(sc_vals)
+    for i in range(4):
+        out.append(fmt_ints(f"WMV1_SCANTABLE_{i}", "u8", sc_vals[i * 64 : (i + 1) * 64], 8))
+
+    # WMV2 scantables A & B (32 active entries padded to 64 with zeros)
+    sa = eval_int_list(extract_array_body(wmv2_data, "ff_wmv2_scantableA"))
+    sb = eval_int_list(extract_array_body(wmv2_data, "ff_wmv2_scantableB"))
+    sa += [0] * (64 - len(sa))
+    sb += [0] * (64 - len(sb))
+    out.append(fmt_ints("WMV2_SCANTABLE_A", "u8", sa, 8))
+    out.append(fmt_ints("WMV2_SCANTABLE_B", "u8", sb, 8))
+
+    # Check ff_rl_table[3] & [4] & [5] mapping in msmpeg4data.c
+    rl_m = re.search(r"RLTable\s+ff_rl_table\[NB_RL_TABLES\]\s*=\s*\{(.*?)\};", ms_data, re.S)
+    rl_info = re.findall(r"table\d+_vlc|ff_h263_rl_inter", rl_m.group(1)) if rl_m else []
+
+    out_path.write_text("\n\n".join(out) + "\n")
+    print(f"Wrote {out_path}: rl_refs={rl_info}, mv={len(mv)}, dc={len(dc_pairs)}")
+
+
+if __name__ == "__main__":
+    main()
