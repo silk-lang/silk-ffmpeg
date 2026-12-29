@@ -20,14 +20,15 @@
  */
 
 // Port of libavfilter/vf_minterpolate.c (FFmpeg 9.1).
-//! `minterpolate`: motion-compensated frame interpolation (`dup`, `blend`, `mci` with `bidir`/`bilat`, `obmc`/`aobmc`, `scd`, all 9 ME methods).
+//! `minterpolate`: more pictures between those of the input, by copies, by mixing or along the motion.
 import av_core {
-  AnyFilter, copyBytes, Env, Error, Filter, FilterCreation, FilterDesc, FilterSetup, FormatQuery, Frame, Link,
-  OptionDesc, Pads, PixelFormat, Rational, reduce, rescale, rescaleTime, Rounding, setOptions, VideoFrame
+  AnyFilter, compareTimes, copyBytes, Env, Error, Filter, FilterCreation, FilterDesc, FilterSetup, FormatQuery, isSome, Line, Link,
+  OptionDesc, Pads, Rational, rescale, rescaleTime, setOptions, VideoFrame
 }
-import av_graph { ONE_VIDEO }
-import common { allocLike, ceilShift, countPlanes, endInUnit, infoOf }
-import motion_est { ME_EPZS, ME_UMH, meAddPred, MeContext, meSearch }
+import av_graph { ONE_VIDEO, passRefusal }
+import common { allocLike, allowPixels, ceilShift, countPlanes, endInUnit, infoOf }
+import mestimate { ME_FMTS }
+import motion_est { ME_DS, ME_EPZS, ME_UMH, meAddPred, meBothWays, MeContext, meCost, meSearch }
 import obmc_tables { OBMC_LINEAR16, OBMC_LINEAR32, OBMC_LINEAR4, OBMC_LINEAR8 }
 import std.collections.vec { Vec }
 import std.mem.ops { take }
@@ -36,12 +37,8 @@ const ALPHA_MAX: i32 = 1024
 const NB_PIXEL_MVS: usize = 32
 const NB_FRAMES: usize = 4
 
-const MI_FMTS: [11]i32 = {
-  @cast<i32>(PixelFormat.Yuv410p), @cast<i32>(PixelFormat.Yuv411p), @cast<i32>(PixelFormat.Yuv420p),
-  @cast<i32>(PixelFormat.Yuv422p), @cast<i32>(PixelFormat.Yuv440p), @cast<i32>(PixelFormat.Yuv444p),
-  @cast<i32>(PixelFormat.Yuvj444p), @cast<i32>(PixelFormat.Yuvj440p), @cast<i32>(PixelFormat.Yuvj422p),
-  @cast<i32>(PixelFormat.Yuvj420p), @cast<i32>(PixelFormat.Yuvj411p),
-}
+/// `AV_NOPTS_VALUE`.
+const NO_PTS: i64 = -0x7FFFFFFFFFFFFFFF - 1
 
 struct MiOpts {
   fps: Rational,
@@ -56,7 +53,7 @@ struct MiOpts {
   scdThreshold: f64,
 }
 
-const OPTIONS: [25]OptionDesc = {
+const OPTIONS: [28]OptionDesc = {
   { .name = "fps", .kind = .Rate, .usual = .Real(60.0), .help = "output frame rate" },
   {
     .name = "mi_mode", .field = "miMode", .kind = .Int, .usual = .Number(2), .min = 0.0, .max = 2.0, .help = "motion interpolation mode", .unit = "mi_mode"
@@ -96,6 +93,11 @@ const OPTIONS: [25]OptionDesc = {
     .name = "vsbmc", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 1.0, .help = "variable-size block motion compensation"
   },
   {
+    .name = "scd", .kind = .Int, .usual = .Number(1), .min = 0.0, .max = 1.0, .help = "scene change detection method", .unit = "scene"
+  },
+  { .name = "none", .kind = .Constant, .usual = .Number(0), .unit = "scene" },
+  { .name = "fdiff", .kind = .Constant, .usual = .Number(1), .unit = "scene" },
+  {
     .name = "scd_threshold", .field = "scdThreshold", .kind = .Double, .usual = .Real(10.0), .min = 0.0, .max = 100.0, .help = "scene change threshold"
   },
 }
@@ -105,10 +107,15 @@ pub const MINTERPOLATE_FILTER: FilterDesc = {
   .options = OPTIONS[..], .inOrder = {}, .open = open,
 }
 
+/// A block and how it moves: to the picture before and after it, or `mvs[0]` alone for both.
 struct MiBlock {
-  mvs: [2][2]i32,
+  mvs: [2][2]i16,
   sbad: u64,
+  cluster: u32,
 }
+/// A part of a block, for `vsbmc`. The four parts of part `i` are `4 * i + 1` and the next three, and part 0 is the block itself.
+struct SubBlock { mv: [2]i16, isSplit: bool }
+struct Cluster { sum: [2]i64, count: i32 }
 
 struct PixAccum {
   nb: usize,
@@ -133,22 +140,25 @@ owned struct MinterpolateFilter {
   outTb: Rational,
   meCtx: MeContext,
   frames: [4]Option<VideoFrame>,
+  /// The blocks of `frames[k]` are in `(k + firstBlocks) % 4`.
   fBlocks: [4]Vec<MiBlock>,
+  firstBlocks: usize,
   intBlocks: Vec<MiBlock>,
+  subBlocks: Vec<SubBlock>,
+  subCount: usize,
   mvTable: [3]Vec<[2][2]i32>,
   px: Vec<PixAccum>,
   prevMafd: f64,
   sceneChanged: bool,
   outPts: i64,
-  hasOutPts: bool,
-  eof: bool,
+  /// Pictures are due before the next one is taken.
+  isGiving: bool,
 }
 
 fn open(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
   var o: MiOpts = { { 60, 1 }, 2, 0, 1, 8, 16, 32, 0, 1, 10.0 }
   try setOptions(c.alloc, &mut o, OPTIONS[..], c.options)
   if (o.fps.num <= 0 || o.fps.den <= 0) return .Err(.InvalidArgument)
-  if (o.vsbmc != 0) return .Err(.PatchWelcome)
   const a = c.alloc.asAllocRef()
   return AnyFilter.active<MinterpolateFilter>(c.alloc, {
     .o = o, .log2Mb = 4, .nbPlanes = 0, .log2CW = 0, .log2CH = 0, .width = 0, .height = 0,
@@ -156,24 +166,25 @@ fn open(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
     .meCtx = {
       .width = 0, .height = 0, .mbSize = o.mbSize, .searchParam = o.searchParam,
       .xMin = 0, .xMax = 0, .yMin = 0, .yMax = 0, .predX = 0, .predY = 0,
-      .preds = { { .mvs = {}, .nb = 0 }, { .mvs = {}, .nb = 0 } },
+      .preds = { { .mvs = {}, .nb = 0 }, { .mvs = {}, .nb = 0 } }, .cost = o.meMode == 0 ? .WideSad : .WideBothWays,
     },
     .frames = { .None, .None, .None, .None },
     .fBlocks = {
       Vec<MiBlock>.new(a), Vec<MiBlock>.new(a), Vec<MiBlock>.new(a), Vec<MiBlock>.new(a)
     },
-    .intBlocks = Vec<MiBlock>.new(a),
+    .firstBlocks = 0, .intBlocks = Vec<MiBlock>.new(a), .subBlocks = Vec<SubBlock>.new(a), .subCount = 0,
     .mvTable = {
       Vec<[2][2]i32>.new(a), Vec<[2][2]i32>.new(a), Vec<[2][2]i32>.new(a)
     },
     .px = Vec<PixAccum>.new(a),
-    .prevMafd = 0.0, .sceneChanged = false, .outPts = 0, .hasOutPts = false, .eof = false,
+    .prevMafd = 0.0, .sceneChanged = false, .outPts = 0, .isGiving = false,
   })
 }
 
 fn absI(v: i32) -> i32 { return v < 0 ? -v : v }
-fn absF(v: f64) -> f64 { return v < 0.0 ? -v : v }
 fn clipI(v: i32, lo: i32, hi: i32) -> i32 { return v < lo ? lo : v > hi ? hi : v }
+fn i16Of(v: i32) -> i16 { return @cast<i16>(v) }
+fn i32Of(v: i16) -> i32 { return @cast<i32>(v) }
 
 fn midPred(a: i32, b: i32, c: i32) -> i32 {
   if (a > b) {
@@ -193,406 +204,488 @@ fn obmcWeight(log2Mb: u32, idx: usize) -> i32 {
   }
 }
 
-fn copyFrameAll(dst: &mut VideoFrame, src: &VideoFrame, nbPlanes: u32, log2CW: u8, log2CH: u8) {
-  for (var p: u32 = 0; p < nbPlanes; p++) {
-    const sw: u8 = (p == 1 || p == 2) ? log2CW : 0
-    const sh: u8 = (p == 1 || p == 2) ? log2CH : 0
-    const w = @cast<usize>(ceilShift(dst.width, sw))
-    const h = @cast<usize>(ceilShift(dst.height, sh))
-    var dp = match dst.planeMut<u8>(p) { .Some(v) => v, .None => { continue }, }
-    for (var y: usize = 0; y < h; y++) {
-      const sr = src.row(p, @cast<u32>(y))
-      var dr = dp.row(y)
-      const n = w < sr.len && w < dr.len ? w : (sr.len < dr.len ? sr.len : dr.len)
-      copyBytes(dr[..n], sr[..n])
-    }
-  }
-}
-
-fn sbadAt(cur: &VideoFrame, refF: &VideoFrame, mbSize: i32, xMb: i32, yMb: i32, xMv: i32, yMv: i32, w: i32, h: i32) -> u64 {
-  const bx = xMv - xMb
-  const by = yMv - yMb
-  if (xMb + bx < 0 || xMb + bx + mbSize > w || yMb + by < 0 || yMb + by + mbSize > h ||
-    xMb - bx < 0 || xMb - bx + mbSize > w || yMb - by < 0 || yMb - by + mbSize > h) {
-    return 0xFFFFFFFFFFFFFFFFu64
-  }
-  var sad: u64 = 0
-  const m = @cast<usize>(mbSize)
-  for (var j: usize = 0; j < m; j++) {
-    const rc = cur.row(0, @cast<u32>(yMb + by) + @cast<u32>(j))
-    const rr = refF.row(0, @cast<u32>(yMb - by) + @cast<u32>(j))
-    for (var i: usize = 0; i < m; i++) {
-      sad += @cast<u64>(absI(@cast<i32>(rc[@cast<usize>(xMb + bx) + i]) - @cast<i32>(rr[@cast<usize>(xMb - bx) + i])))
-    }
-  }
-  return sad
-}
-
+/// `ADD_PIXELS`.
 fn addPixels(pa: &mut PixAccum, bw: i32, mvX: i32, mvY: i32, alpha: i32, xMin: i32, xMax: i32, yMin: i32, yMax: i32) {
   if (bw == 0 || pa.nb + 1 >= NB_PIXEL_MVS) return
   const idx0 = pa.nb
   pa.refs[idx0] = 1
   pa.w[idx0] = bw * (ALPHA_MAX - alpha)
-  pa.mx[idx0] = @cast<i16>(clipI((mvX * alpha) / ALPHA_MAX, xMin, xMax))
-  pa.my[idx0] = @cast<i16>(clipI((mvY * alpha) / ALPHA_MAX, yMin, yMax))
+  pa.mx[idx0] = i16Of(clipI((mvX * alpha) / ALPHA_MAX, xMin, xMax))
+  pa.my[idx0] = i16Of(clipI((mvY * alpha) / ALPHA_MAX, yMin, yMax))
   const idx1 = idx0 + 1
   pa.refs[idx1] = 2
   pa.w[idx1] = bw * alpha
-  pa.mx[idx1] = @cast<i16>(clipI((-mvX * (ALPHA_MAX - alpha)) / ALPHA_MAX, xMin, xMax))
-  pa.my[idx1] = @cast<i16>(clipI((-mvY * (ALPHA_MAX - alpha)) / ALPHA_MAX, yMin, yMax))
+  pa.mx[idx1] = i16Of(clipI((-mvX * (ALPHA_MAX - alpha)) / ALPHA_MAX, xMin, xMax))
+  pa.my[idx1] = i16Of(clipI((-mvY * (ALPHA_MAX - alpha)) / ALPHA_MAX, yMin, yMax))
   pa.nb = idx0 + 2
 }
 
 impl MinterpolateFilter {
-  fn searchMv(self: &mut Self, isInt: bool, frameIdx: usize, cur: &VideoFrame, refF: &VideoFrame, mbX: usize, mbY: usize, dir: usize) {
-    const mbI = mbX + mbY * self.bWidth
+  /// The median of what the neighbours do, from `preds[0]`.
+  fn predict(self: &mut Self) {
+    const p = &self.meCtx.preds[0]
+    var x: i32 = 0
+    var y: i32 = 0
+    if (p.nb == 4) {
+      x = midPred(p.mvs[1][0], p.mvs[2][0], p.mvs[3][0])
+      y = midPred(p.mvs[1][1], p.mvs[2][1], p.mvs[3][1])
+    } else if (p.nb == 3) {
+      x = midPred(0, p.mvs[1][0], p.mvs[2][0])
+      y = midPred(0, p.mvs[1][1], p.mvs[2][1])
+    } else if (p.nb == 2) {
+      x = p.mvs[1][0]
+      y = p.mvs[1][1]
+    }
+    self.meCtx.predX = x
+    self.meCtx.predY = y
+  }
+
+  fn addTablePred(self: &mut Self, set: usize, table: usize, at: usize, dir: usize) {
+    const mv = self.mvTable[table].asSlice()[at][dir]
+    meAddPred(&mut self.meCtx.preds[set], mv[0], mv[1])
+  }
+
+  fn addBlockPred(self: &mut Self, isInt: bool, at: usize, dir: usize) {
+    const blocks = isInt ? self.intBlocks.asSlice() : self.fBlocks[(2 + self.firstBlocks) % 4].asSlice()
+    const mv = blocks[at].mvs[dir]
+    meAddPred(&mut self.meCtx.preds[0], i32Of(mv[0]), i32Of(mv[1]))
+  }
+
+  /// `search_mv`, for a block between two pictures, or for one of `frames[2]`.
+  fn searchMv(self: &mut Self, isInt: bool, cur: &VideoFrame, refF: &VideoFrame, mbX: usize, mbY: usize, dir: usize) {
+    const w = self.bWidth
+    const mbI = mbX + mbY * w
     const xMb = @cast<i32>(mbX << self.log2Mb)
     const yMb = @cast<i32>(mbY << self.log2Mb)
     var mv: [2]i32 = { xMb, yMb }
     self.meCtx.preds[0].nb = 0
     self.meCtx.preds[1].nb = 0
-    self.meCtx.predX = 0
-    self.meCtx.predY = 0
-    if (self.o.me == ME_EPZS || self.o.me == ME_UMH) {
+    if (self.o.me == ME_EPZS) {
       meAddPred(&mut self.meCtx.preds[0], 0, 0)
-      if (mbX > 0) {
-        const p = self.mvTable[0].asSlice()[mbI - 1][dir]
-        meAddPred(&mut self.meCtx.preds[0], p[0], p[1])
-      }
+      if (mbX > 0) self.addTablePred(0, 0, mbI - 1, dir)
+      if (mbY > 0) self.addTablePred(0, 0, mbI - w, dir)
+      if (mbY > 0 && mbX + 1 < w) self.addTablePred(0, 0, mbI - w + 1, dir)
+      self.predict()
+      self.addTablePred(0, 1, mbI, dir)
+      const one = self.mvTable[1].asSlice()[mbI][dir]
+      const two = self.mvTable[2].asSlice()[mbI][dir]
+      meAddPred(&mut self.meCtx.preds[1], one[0] + (one[0] - two[0]), one[1] + (one[1] - two[1]))
+      if (mbX > 0) self.addTablePred(1, 1, mbI - 1, dir)
+      if (mbY > 0) self.addTablePred(1, 1, mbI - w, dir)
+      if (mbX + 1 < w) self.addTablePred(1, 1, mbI + 1, dir)
+      if (mbY + 1 < self.bHeight) self.addTablePred(1, 1, mbI + w, dir)
+    } else if (self.o.me == ME_UMH) {
+      meAddPred(&mut self.meCtx.preds[0], 0, 0)
+      if (mbX > 0) self.addBlockPred(isInt, mbI - 1, dir)
       if (mbY > 0) {
-        const p = self.mvTable[0].asSlice()[mbI - self.bWidth][dir]
-        meAddPred(&mut self.meCtx.preds[0], p[0], p[1])
-        if (mbX + 1 < self.bWidth) {
-          const p2 = self.mvTable[0].asSlice()[mbI - self.bWidth + 1][dir]
-          meAddPred(&mut self.meCtx.preds[0], p2[0], p2[1])
-        }
+        self.addBlockPred(isInt, mbI - w, dir)
+        if (mbX + 1 < w) self.addBlockPred(isInt, mbI - w + 1, dir)
+        else if (mbX > 0) self.addBlockPred(isInt, mbI - w - 1, dir)
       }
-      if (self.meCtx.preds[0].nb == 4) {
-        self.meCtx.predX = midPred(self.meCtx.preds[0].mvs[1][0], self.meCtx.preds[0].mvs[2][0], self.meCtx.preds[0].mvs[3][0])
-        self.meCtx.predY = midPred(self.meCtx.preds[0].mvs[1][1], self.meCtx.preds[0].mvs[2][1], self.meCtx.preds[0].mvs[3][1])
-      } else if (self.meCtx.preds[0].nb == 3) {
-        self.meCtx.predX = midPred(0, self.meCtx.preds[0].mvs[1][0], self.meCtx.preds[0].mvs[2][0])
-        self.meCtx.predY = midPred(0, self.meCtx.preds[0].mvs[1][1], self.meCtx.preds[0].mvs[2][1])
-      } else if (self.meCtx.preds[0].nb == 2) {
-        self.meCtx.predX = self.meCtx.preds[0].mvs[1][0]
-        self.meCtx.predY = self.meCtx.preds[0].mvs[1][1]
-      }
-      if (self.o.me == ME_EPZS) {
-        const pt = self.mvTable[1].asSlice()[mbI][dir]
-        meAddPred(&mut self.meCtx.preds[0], pt[0], pt[1])
-        meAddPred(&mut self.meCtx.preds[1], pt[0] - self.mvTable[2].asSlice()[mbI][dir][0], pt[1] - self.mvTable[2].asSlice()[mbI][dir][1])
-        if (mbY > 0) {
-          const q = self.mvTable[1].asSlice()[mbI - self.bWidth][dir]
-          meAddPred(&mut self.meCtx.preds[1], q[0], q[1])
-        }
-        if (mbX > 0) {
-          const q = self.mvTable[1].asSlice()[mbI - 1][dir]
-          meAddPred(&mut self.meCtx.preds[1], q[0], q[1])
-        }
-        if (mbX + 1 < self.bWidth) {
-          const q = self.mvTable[1].asSlice()[mbI + 1][dir]
-          meAddPred(&mut self.meCtx.preds[1], q[0], q[1])
-        }
-        if (mbY + 1 < self.bHeight) {
-          const q = self.mvTable[1].asSlice()[mbI + self.bWidth][dir]
-          meAddPred(&mut self.meCtx.preds[1], q[0], q[1])
-        }
-      }
+      self.predict()
     }
     _ = meSearch(self.o.me, &self.meCtx, cur, refF, xMb, yMb, &mut mv)
     const dx = mv[0] - xMb
     const dy = mv[1] - yMb
-    self.mvTable[0].asMutSlice()[mbI][dir] = { dx, dy }
-    if (isInt) self.intBlocks.asMutSlice()[mbI].mvs[dir] = { dx, dy }
-    else self.fBlocks[frameIdx].asMutSlice()[mbI].mvs[dir] = { dx, dy }
+    if (self.o.me == ME_EPZS) self.mvTable[0].asMutSlice()[mbI][dir] = { dx, dy }
+    if (isInt) self.intBlocks.asMutSlice()[mbI].mvs[dir] = { i16Of(dx), i16Of(dy) }
+    else self.fBlocks[(2 + self.firstBlocks) % 4].asMutSlice()[mbI].mvs[dir] = { i16Of(dx), i16Of(dy) }
   }
 
-  fn runMotion(self: &mut Self) {
-    if (self.o.miMode != 2 || self.sceneChanged) return
+  /// `var_size_bme`: part `at` of block `block`, which is `1 << n` wide. Splits it when that makes each part four times better.
+  fn split(self: &mut Self, cur: &VideoFrame, refF: &VideoFrame, block: usize, at: usize, xMb: i32, yMb: i32, n: u32) {
+    const from = block * self.subCount
+    const mv0 = self.subBlocks.asSlice()[from + at].mv
+    const mvX = i32Of(mv0[0])
+    const mvY = i32Of(mv0[1])
+    const mbSize = self.meCtx.mbSize
+    const searchParam = self.meCtx.searchParam
+    self.meCtx.mbSize = 1i32 << n
+    const old = meCost(&self.meCtx, cur, refF, xMb, yMb, xMb + mvX, yMb + mvY)
+    self.meCtx.mbSize = mbSize
+    self.subBlocks.asMutSlice()[from + at].isSplit = old != 0
+    if (old == 0) return
+    for (var k: usize = 0; k < 4; k++) {
+      var mv: [2]i32 = { xMb + mvX, yMb + mvY }
+      self.meCtx.mbSize = 1i32 << (n - 1)
+      self.meCtx.searchParam = 2
+      self.meCtx.predX = mvX
+      self.meCtx.predY = mvY
+      const cost = meSearch(ME_DS, &self.meCtx, cur, refF, xMb + mvX, yMb + mvY, &mut mv)
+      self.meCtx.mbSize = mbSize
+      self.meCtx.searchParam = searchParam
+      if (cost >= old / 4) {
+        self.subBlocks.asMutSlice()[from + at].isSplit = false
+        return
+      }
+      const child = 4 * at + 1 + k
+      self.subBlocks.asMutSlice()[from + child] = { { i16Of(mv[0] - xMb), i16Of(mv[1] - yMb) }, false }
+      if (n > 1) {
+        const half = 1i32 << (n - 1)
+        self.split(cur, refF, block, child, xMb + ((k & 1) != 0 ? half : 0), yMb + ((k & 2) != 0 ? half : 0), n - 1)
+      }
+    }
+  }
+
+  /// `cluster_mvs`: blocks that move alike belong together, and those at the edge of such a group are split.
+  fn clusterMvs(self: &mut Self, cur: &VideoFrame, refF: &VideoFrame) {
+    var clusters: [128]Cluster = {}
+    const w = self.bWidth
+    const h = self.bHeight
+    for (var i: usize = 0; i < self.bCount; i++) {
+      const mv = self.intBlocks.asSlice()[i].mvs[0]
+      clusters[0].sum[0] += @cast<i64>(mv[0])
+      clusters[0].sum[1] += @cast<i64>(mv[1])
+    }
+    clusters[0].count = @cast<i32>(self.bCount)
+    var most: u32 = 0
+    var hasChanged = true
+    while (hasChanged) {
+      hasChanged = false
+      const blocks = self.intBlocks.asMutSlice()
+      for (var y: usize = 0; y < h; y++) {
+        for (var x: usize = 0; x < w; x++) {
+          const at = x + y * w
+          const own = blocks[at].cluster
+          const mv = blocks[at].mvs[0]
+          const now = clusters[own]
+          if (now.count < 2) continue
+          const dx = @cast<i32>(now.sum[0] / @cast<i64>(now.count)) - i32Of(mv[0])
+          const dy = @cast<i32>(now.sum[1] / @cast<i64>(now.count)) - i32Of(mv[1])
+          if (absI(dx) <= 4 && absI(dy) <= 4) continue
+          var c = own
+          for (var d: usize = 1; d < 5; d++) {
+            for (var ny = y > d ? y - d : 0; ny < y + d + 1 && ny < h; ny++) {
+              for (var nx = x > d ? x - d : 0; nx < x + d + 1 && nx < w; nx++) {
+                const other = blocks[nx + ny * w].cluster
+                if (other > own && (other < c || c == own)) c = other
+              }
+            }
+          }
+          if (c == own) c = most + 1
+          if (c >= 128) continue
+          clusters[c].sum[0] += @cast<i64>(mv[0])
+          clusters[c].sum[1] += @cast<i64>(mv[1])
+          clusters[c].count++
+          clusters[own].sum[0] -= @cast<i64>(mv[0])
+          clusters[own].sum[1] -= @cast<i64>(mv[1])
+          clusters[own].count--
+          if (c > most) most = c
+          blocks[at].cluster = c
+          hasChanged = true
+        }
+      }
+    }
+    for (var y: usize = 1; y + 1 < h; y++) {
+      for (var x: usize = 1; x + 1 < w; x++) {
+        const at = x + y * w
+        // Above, left, right, below, each with what is on the other side.
+        const near: [4][2]usize = { { at - w, at + w }, { at - 1, at + 1 }, { at + 1, at - 1 }, { at + w, at - w } }
+        for (var k: usize = 0; k < 4; k++) {
+          const blocks = self.intBlocks.asSlice()
+          if (blocks[at].cluster == blocks[near[k][0]].cluster || blocks[at].cluster != blocks[near[k][1]].cluster) continue
+          self.split(cur, refF, at, 0, @cast<i32>(x << self.log2Mb), @cast<i32>(y << self.log2Mb), self.log2Mb)
+        }
+      }
+    }
+  }
+
+  /// `inject_frame`.
+  fn inject(self: &mut Self, vf: VideoFrame) {
+    self.frames[0] = take(&mut self.frames[1])
+    self.frames[1] = take(&mut self.frames[2])
+    self.frames[2] = take(&mut self.frames[3])
+    self.frames[3] = .Some(vf)
+    self.firstBlocks = (self.firstBlocks + 1) % 4
+    if (self.o.miMode != 2) return
     if (self.o.me == ME_EPZS) {
       for (var i: usize = 0; i < self.bCount; i++) {
-        const t1 = self.mvTable[1].asSlice()[i]
-        self.mvTable[2].asMutSlice()[i] = t1
-        const t0 = self.mvTable[0].asSlice()[i]
-        self.mvTable[1].asMutSlice()[i] = t0
+        const one = self.mvTable[1].asSlice()[i]
+        self.mvTable[2].asMutSlice()[i] = one
+        const newest = self.mvTable[0].asSlice()[i]
+        self.mvTable[1].asMutSlice()[i] = newest
       }
     }
+    if (self.o.meMode != 0 && !isSome(&self.frames[0])) return
+    const f1 = match &self.frames[1] { .Some(v) => v.share(), .None => { return }, }
+    const f2 = match &self.frames[2] { .Some(v) => v.share(), .None => { return }, }
     if (self.o.meMode == 0) {
-      // BIDIR
-      const f1 = match take(&mut self.frames[1]) { .Some(v) => v, .None => { return }, }
-      const f2 = match take(&mut self.frames[2]) {
-        .Some(v) => v, .None => {
-          self.frames[1] = .Some(f1)
-          return
-        },
+      const f3 = match &self.frames[3] { .Some(v) => v.share(), .None => { return }, }
+      for (var i: usize = 0; i < self.bCount; i++) self.searchMv(false, &f2, &f1, i % self.bWidth, i / self.bWidth, 0)
+      for (var i: usize = 0; i < self.bCount; i++) self.searchMv(false, &f2, &f3, i % self.bWidth, i / self.bWidth, 1)
+      return
+    }
+    // `bilateral_me`.
+    for (var i: usize = 0; i < self.bCount; i++) {
+      self.intBlocks.asMutSlice()[i].cluster = 0
+      self.intBlocks.asMutSlice()[i].mvs[0] = { 0, 0 }
+    }
+    for (var i: usize = 0; i < self.bCount; i++) self.searchMv(true, &f1, &f2, i % self.bWidth, i / self.bWidth, 0)
+    if (self.o.mcMode == 1) {
+      for (var i: usize = 0; i < self.bCount; i++) {
+        const xMb = @cast<i32>((i % self.bWidth) << self.log2Mb)
+        const yMb = @cast<i32>((i / self.bWidth) << self.log2Mb)
+        const mv = self.intBlocks.asSlice()[i].mvs[0]
+        self.intBlocks.asMutSlice()[i].sbad = meBothWays(&self.meCtx, &f1, &f2, xMb, yMb, xMb + i32Of(mv[0]), yMb + i32Of(mv[1]))
       }
-      const f3Opt = take(&mut self.frames[3])
-      for (var mbY: usize = 0; mbY < self.bHeight; mbY++) {
-        for (var mbX: usize = 0; mbX < self.bWidth; mbX++) {
-          self.searchMv(false, 2, &f2, &f1, mbX, mbY, 0)
-        }
+    }
+    if (self.o.vsbmc != 0) {
+      for (var i: usize = 0; i < self.bCount; i++) {
+        const mv = self.intBlocks.asSlice()[i].mvs[0]
+        self.subBlocks.asMutSlice()[i * self.subCount] = { mv, false }
       }
-      if let .Some(f3) = f3Opt {
-        for (var mbY: usize = 0; mbY < self.bHeight; mbY++) {
-          for (var mbX: usize = 0; mbX < self.bWidth; mbX++) {
-            self.searchMv(false, 2, &f2, &f3, mbX, mbY, 1)
-          }
-        }
-        self.frames[3] = .Some(f3)
-      }
-      self.frames[1] = .Some(f1)
-      self.frames[2] = .Some(f2)
-    } else {
-      // BILAT
-      if (match &self.frames[0] { .None => true, _ => false, }) return
-      const f1 = match take(&mut self.frames[1]) { .Some(v) => v, .None => { return }, }
-      const f2 = match take(&mut self.frames[2]) {
-        .Some(v) => v, .None => {
-          self.frames[1] = .Some(f1)
-          return
-        },
-      }
-      for (var i: usize = 0; i < self.bCount; i++) self.intBlocks.asMutSlice()[i].mvs[0] = { 0, 0 }
-      for (var mbY: usize = 0; mbY < self.bHeight; mbY++) {
-        for (var mbX: usize = 0; mbX < self.bWidth; mbX++) {
-          self.searchMv(true, 0, &f1, &f2, mbX, mbY, 0)
-        }
-      }
-      if (self.o.mcMode == 1) {
-        for (var mbY: usize = 0; mbY < self.bHeight; mbY++) {
-          for (var mbX: usize = 0; mbX < self.bWidth; mbX++) {
-            const idx = mbX + mbY * self.bWidth
-            const xMb = @cast<i32>(mbX << self.log2Mb)
-            const yMb = @cast<i32>(mbY << self.log2Mb)
-            const mv = self.intBlocks.asSlice()[idx].mvs[0]
-            self.intBlocks.asMutSlice()[idx].sbad = sbadAt(&f1, &f2, self.o.mbSize, xMb, yMb, xMb + mv[0], yMb + mv[1], self.width, self.height)
-          }
-        }
-      }
-      self.frames[1] = .Some(f1)
-      self.frames[2] = .Some(f2)
+      self.clusterMvs(&f1, &f2)
     }
   }
 
+  /// `detect_scene_change`.
   fn detectScene(self: &mut Self) -> bool {
     if (self.o.scd == 0) return false
     const f1 = match &self.frames[1] { .Some(v) => v, .None => { return false }, }
     const f2 = match &self.frames[2] { .Some(v) => v, .None => { return false }, }
     var sad: u64 = 0
-    for (var y: usize = 0; y < @cast<usize>(self.height); y++) {
-      const r1 = f1.row(0, @cast<u32>(y))
-      const r2 = f2.row(0, @cast<u32>(y))
-      for (var x: usize = 0; x < @cast<usize>(self.width) && x < r1.len && x < r2.len; x++) {
-        sad += @cast<u64>(absI(@cast<i32>(r1[x]) - @cast<i32>(r2[x])))
-      }
+    for (var y: u32 = 0; y < @cast<u32>(self.height); y++) {
+      const r1 = f1.row(0, y)
+      const r2 = f2.row(0, y)
+      var sum: u32 = 0
+      for (var x: usize = 0; x < @cast<usize>(self.width); x++) sum += @cast<u32>(absI(@cast<i32>(r1[x]) - @cast<i32>(r2[x])))
+      sad += @cast<u64>(sum)
     }
     const mafd = @cast<f64>(sad) * 100.0 / @cast<f64>(self.height * self.width) / 256.0
-    const diff = absF(mafd - self.prevMafd)
-    var score = mafd < diff ? mafd : diff
-    if (score < 0.0) score = 0.0
-    if (score > 100.0) score = 100.0
+    const change = mafd - self.prevMafd
+    const diff = change < 0.0 ? -change : change
+    // `av_clipf`: the score is a float.
+    var score = @cast<f32>(mafd > diff ? diff : mafd)
+    if (score > 100.0f32) score = 100.0f32
     self.prevMafd = mafd
-    return score >= self.o.scdThreshold
+    return @cast<f64>(score) >= self.o.scdThreshold
   }
 
-  fn interpolateFrame(self: &mut Self, env: &Env, link: &Link, pts: i64) -> Result<VideoFrame, Error> {
-    const f1 = match &self.frames[1] { .Some(v) => v.share(), .None => { return .Err(.InvalidArgument) }, }
-    const f2 = match &self.frames[2] { .Some(v) => v.share(), .None => { return .Err(.InvalidArgument) }, }
-    var out = try allocLike(env.alloc, link, &f1)
-    out.pts = .Some(pts)
-    out.duration = 1
-    const num = @cast<i64>(ALPHA_MAX) * @cast<i64>(self.outTb.num) * @cast<i64>(self.inTb.den)
-    const den = @cast<i64>(self.outTb.den) * @cast<i64>(self.inTb.num)
-    const pScaled = rescale(pts, num, den, Rounding.NearInf) |> Option.unwrapOr(0)
-    const p1 = f1.pts |> Option.unwrapOr(0)
-    const p2 = f2.pts |> Option.unwrapOr(0)
-    var alpha: i32 = 0
-    if (p2 > p1) {
-      alpha = clipI(@cast<i32>((pScaled - p1 * @cast<i64>(ALPHA_MAX)) / (p2 - p1)), 0, ALPHA_MAX)
-    }
-    if (alpha == 0 || alpha == ALPHA_MAX) {
-      copyFrameAll(&mut out, alpha != 0 ? &f2 : &f1, self.nbPlanes, self.log2CW, self.log2CH)
-      return .Ok(move out)
-    }
-    if (self.sceneChanged || self.o.miMode == 0) {
-      copyFrameAll(&mut out, alpha > ALPHA_MAX / 2 ? &f2 : &f1, self.nbPlanes, self.log2CW, self.log2CH)
-      return .Ok(move out)
-    }
-    if (self.o.miMode == 1) {
-      for (var p: u32 = 0; p < self.nbPlanes; p++) {
-        const sw: u8 = (p == 1 || p == 2) ? self.log2CW : 0
-        const sh: u8 = (p == 1 || p == 2) ? self.log2CH : 0
-        const w = @cast<usize>(ceilShift(out.width, sw))
-        const h = @cast<usize>(ceilShift(out.height, sh))
-        var dp = match out.planeMut<u8>(p) { .Some(v) => v, .None => { continue }, }
-        for (var y: usize = 0; y < h; y++) {
-          const r1 = f1.row(p, @cast<u32>(y))
-          const r2 = f2.row(p, @cast<u32>(y))
-          var dr = dp.row(y)
-          for (var x: usize = 0; x < w && x < dr.len && x < r1.len && x < r2.len; x++) {
-            dr[x] = @cast<u8>((alpha * @cast<i32>(r2[x]) + (ALPHA_MAX - alpha) * @cast<i32>(r1[x]) + 512) >> 10)
-          }
+  /// `var_size_bmc`.
+  fn drawParts(self: &mut Self, block: usize, at: usize, xMb: i32, yMb: i32, n: u32, alpha: i32) {
+    const half = 1i32 << (n - 1)
+    for (var k: usize = 0; k < 4; k++) {
+      const x0 = xMb + ((k & 1) != 0 ? half : 0)
+      const y0 = yMb + ((k & 2) != 0 ? half : 0)
+      const part = self.subBlocks.asSlice()[block * self.subCount + 4 * at + 1 + k]
+      if (part.isSplit) {
+        self.drawParts(block, 4 * at + 1 + k, x0, y0, n - 1, alpha)
+        continue
+      }
+      const pxs = self.px.asMutSlice()
+      for (var y = y0; y < y0 + half; y++) {
+        for (var x = x0; x < x0 + half; x++) {
+          addPixels(
+            &mut pxs[@cast<usize>(x + y * self.width)], 255, i32Of(part.mv[0]) * 2, i32Of(part.mv[1]) * 2, alpha,
+            -x, self.width - x - 1, -y, self.height - y - 1
+          )
         }
       }
-      return .Ok(move out)
     }
-    // MI_MODE_MCI
+  }
+
+  /// `bidirectional_obmc`.
+  fn drawBidirectional(self: &mut Self, alpha: i32) {
     const pxs = self.px.asMutSlice()
-    for (var i: usize = 0; i < pxs.len; i++) pxs[i].nb = 0
     const wI = self.width
     const hI = self.height
     const mbS = self.o.mbSize
-    if (self.o.meMode == 0) {
-      for (var dir: usize = 0; dir < 2; dir++) {
-        const a = dir != 0 ? alpha : (ALPHA_MAX - alpha)
-        for (var mbY: usize = 0; mbY < self.bHeight; mbY++) {
-          for (var mbX: usize = 0; mbX < self.bWidth; mbX++) {
-            const mv = self.fBlocks[2 - dir].asSlice()[mbX + mbY * self.bWidth].mvs[dir]
-            var mvX = mv[0]
-            var mvY = mv[1]
-            const sx = @cast<i32>(mbX << self.log2Mb) - mbS / 2 + (mvX * a) / ALPHA_MAX
-            const sy = @cast<i32>(mbY << self.log2Mb) - mbS / 2 + (mvY * a) / ALPHA_MAX
-            const scx = clipI(sx, 0, wI - 1)
-            const scy = clipI(sy, 0, hI - 1)
-            const ecx = clipI(sx + (2 << self.log2Mb), 0, wI - 1)
-            const ecy = clipI(sy + (2 << self.log2Mb), 0, hI - 1)
-            if (dir != 0) {
-              mvX = -mvX
-              mvY = -mvY
-            }
-            for (var y = scy; y < ecy; y++) {
-              for (var x = scx; x < ecx; x++) {
-                const wi = obmcWeight(self.log2Mb, @cast<usize>((x - sx) + ((y - sy) << (self.log2Mb + 1))))
-                addPixels(&mut pxs[@cast<usize>(x + y * wI)], wi, mvX, mvY, alpha, -x, wI - x - 1, -y, hI - y - 1)
-              }
-            }
-          }
-        }
-      }
-    } else {
+    for (var dir: usize = 0; dir < 2; dir++) {
+      const a = dir != 0 ? alpha : (ALPHA_MAX - alpha)
+      const blocks = self.fBlocks[(2 - dir + self.firstBlocks) % 4].asSlice()
       for (var mbY: usize = 0; mbY < self.bHeight; mbY++) {
         for (var mbX: usize = 0; mbX < self.bWidth; mbX++) {
-          const blk = self.intBlocks.asSlice()[mbX + mbY * self.bWidth]
-          const mvX = blk.mvs[0][0] * 2
-          const mvY = blk.mvs[0][1] * 2
-          var sbads: [9]u64 = {}
-          if (self.o.mcMode == 1) {
-            const y0 = mbY > 0 ? mbY - 1 : 0
-            const y1 = mbY + 2 < self.bHeight ? mbY + 2 : self.bHeight
-            const x0 = mbX > 0 ? mbX - 1 : 0
-            const x1 = mbX + 2 < self.bWidth ? mbX + 2 : self.bWidth
-            for (var nby = y0; nby < y1; nby++) {
-              for (var nbx = x0; nbx < x1; nbx++) {
-                if (nbx != mbX || nby != mbY) {
-                  const xNb = @cast<i32>(nbx << self.log2Mb)
-                  const yNb = @cast<i32>(nby << self.log2Mb)
-                  sbads[(nbx + 1 - mbX) + (nby + 1 - mbY) * 3] = sbadAt(&f1, &f2, mbS, xNb, yNb, xNb + blk.mvs[0][0], yNb + blk.mvs[0][1], wI, hI)
-                }
-              }
-            }
-          }
-          const sx = @cast<i32>(mbX << self.log2Mb) - mbS / 2
-          const sy = @cast<i32>(mbY << self.log2Mb) - mbS / 2
-          const scx = clipI(sx, 0, wI - 1)
-          const scy = clipI(sy, 0, hI - 1)
+          const mv = blocks[mbX + mbY * self.bWidth].mvs[dir]
+          var mvX = i32Of(mv[0])
+          var mvY = i32Of(mv[1])
+          const sx = @cast<i32>(mbX << self.log2Mb) - mbS / 2 + (mvX * a) / ALPHA_MAX
+          const sy = @cast<i32>(mbY << self.log2Mb) - mbS / 2 + (mvY * a) / ALPHA_MAX
           const ecx = clipI(sx + (2 << self.log2Mb), 0, wI - 1)
           const ecy = clipI(sy + (2 << self.log2Mb), 0, hI - 1)
-          for (var y = scy; y < ecy; y++) {
-            for (var x = scx; x < ecx; x++) {
-              var wi = obmcWeight(self.log2Mb, @cast<usize>((x - sx) + ((y - sy) << (self.log2Mb + 1))))
-              if (self.o.mcMode == 1) {
-                const nbxOff = (((x - sx) >> (self.log2Mb - 1)) * 2 - 3) / 2
-                const nbyOff = (((y - sy) >> (self.log2Mb - 1)) * 2 - 3) / 2
-                const nbxI = @cast<i32>(mbX) + nbxOff
-                const nbyI = @cast<i32>(mbY) + nbyOff
-                if ((nbxOff != 0 || nbyOff != 0) && nbxI >= 0 && nbyI >= 0 && @cast<usize>(nbxI) < self.bWidth && @cast<usize>(nbyI) < self.bHeight) {
-                  const sbad = sbads[@cast<usize>((nbxOff + 1) + (nbyOff + 1) * 3)]
-                  const nbSbad = self.intBlocks.asSlice()[@cast<usize>(nbxI) + @cast<usize>(nbyI) * self.bWidth].sbad
-                  if (sbad != 0 && sbad != 0xFFFFFFFFFFFFFFFFu64 && nbSbad != 0xFFFFFFFFFFFFFFFFu64) {
-                    const phi = clipI(@cast<i32>((@cast<u64>(ALPHA_MAX) * nbSbad) / sbad), 0, ALPHA_MAX)
-                    wi = (wi * phi) / ALPHA_MAX
-                  }
-                }
-              }
+          if (dir != 0) {
+            mvX = -mvX
+            mvY = -mvY
+          }
+          for (var y = clipI(sy, 0, hI - 1); y < ecy; y++) {
+            for (var x = clipI(sx, 0, wI - 1); x < ecx; x++) {
+              const wi = obmcWeight(self.log2Mb, @cast<usize>((x - sx) + ((y - sy) << (self.log2Mb + 1))))
               addPixels(&mut pxs[@cast<usize>(x + y * wI)], wi, mvX, mvY, alpha, -x, wI - x - 1, -y, hI - y - 1)
             }
           }
         }
       }
     }
-    for (var p: u32 = 0; p < self.nbPlanes; p++) {
-      const chroma = p == 1 || p == 2
-      var dp = match out.planeMut<u8>(p) { .Some(v) => v, .None => { continue }, }
-      for (var y: i32 = 0; y < hI; y++) {
-        for (var x: i32 = 0; x < wI; x++) {
-          var pa = &mut pxs[@cast<usize>(x + y * wI)]
-          var wSum: i32 = 0
-          for (var i: usize = 0; i < pa.nb; i++) wSum += pa.w[i]
-          if (wSum == 0 || pa.nb == 0) {
-            pa.w[0] = ALPHA_MAX - alpha
-            pa.refs[0] = 1
-            pa.mx[0] = 0
-            pa.my[0] = 0
-            pa.w[1] = alpha
-            pa.refs[1] = 2
-            pa.mx[1] = 0
-            pa.my[1] = 0
-            pa.nb = 2
-            wSum = ALPHA_MAX
-          }
-          var val: i32 = 0
-          if (chroma) {
-            const cw = @cast<i32>(dp.width())
-            const ch = @cast<i32>(dp.height())
-            for (var i: usize = 0; i < pa.nb; i++) {
-              const srcF = pa.refs[i] == 1 ? &f1 : &f2
-              const xm = clipI((x >> @cast<u32>(self.log2CW)) + (@cast<i32>(pa.mx[i]) / (1i32 << @cast<u32>(self.log2CW))), 0, cw - 1)
-              const ym = clipI((y >> @cast<u32>(self.log2CH)) + (@cast<i32>(pa.my[i]) / (1i32 << @cast<u32>(self.log2CH))), 0, ch - 1)
-              val += pa.w[i] * @cast<i32>(srcF.row(p, @cast<u32>(ym))[@cast<usize>(xm)])
-            }
-            const ox = @cast<usize>(x >> @cast<u32>(self.log2CW))
-            const oy = @cast<usize>(y >> @cast<u32>(self.log2CH))
-            dp.row(oy)[ox] = @cast<u8>((val + (wSum >> 1)) / wSum)
-          } else {
-            for (var i: usize = 0; i < pa.nb; i++) {
-              const srcF = pa.refs[i] == 1 ? &f1 : &f2
-              const xm = clipI(x + @cast<i32>(pa.mx[i]), 0, wI - 1)
-              const ym = clipI(y + @cast<i32>(pa.my[i]), 0, hI - 1)
-              val += pa.w[i] * @cast<i32>(srcF.row(p, @cast<u32>(ym))[@cast<usize>(xm)])
-            }
-            dp.row(@cast<usize>(y))[@cast<usize>(x)] = @cast<u8>((val + (wSum >> 1)) / wSum)
-          }
+  }
+
+  /// `bilateral_obmc`.
+  fn drawBilateral(self: &mut Self, f1: &VideoFrame, f2: &VideoFrame, mbX: usize, mbY: usize, alpha: i32) {
+    const pxs = self.px.asMutSlice()
+    const wI = self.width
+    const hI = self.height
+    const mbS = self.o.mbSize
+    const blocks = self.intBlocks.asSlice()
+    const mv = blocks[mbX + mbY * self.bWidth].mvs[0]
+    const mvX = i32Of(mv[0]) * 2
+    const mvY = i32Of(mv[1]) * 2
+    var sbads: [9]u64 = {}
+    if (self.o.mcMode == 1) {
+      for (var ny = mbY > 0 ? mbY - 1 : 0; ny < mbY + 2 && ny < self.bHeight; ny++) {
+        for (var nx = mbX > 0 ? mbX - 1 : 0; nx < mbX + 2 && nx < self.bWidth; nx++) {
+          if (nx == mbX && ny == mbY) continue
+          const xNb = @cast<i32>(nx << self.log2Mb)
+          const yNb = @cast<i32>(ny << self.log2Mb)
+          sbads[(nx + 1 - mbX) + (ny + 1 - mbY) * 3] = meBothWays(&self.meCtx, f1, f2, xNb, yNb, xNb + i32Of(mv[0]), yNb + i32Of(mv[1]))
         }
       }
     }
+    const sx = @cast<i32>(mbX << self.log2Mb) - mbS / 2
+    const sy = @cast<i32>(mbY << self.log2Mb) - mbS / 2
+    const ecx = clipI(sx + (2 << self.log2Mb), 0, wI - 1)
+    const ecy = clipI(sy + (2 << self.log2Mb), 0, hI - 1)
+    for (var y = clipI(sy, 0, hI - 1); y < ecy; y++) {
+      for (var x = clipI(sx, 0, wI - 1); x < ecx; x++) {
+        var wi = obmcWeight(self.log2Mb, @cast<usize>((x - sx) + ((y - sy) << (self.log2Mb + 1))))
+        if (self.o.mcMode == 1) {
+          const offX = (((x - sx) >> (self.log2Mb - 1)) * 2 - 3) / 2
+          const offY = (((y - sy) >> (self.log2Mb - 1)) * 2 - 3) / 2
+          const nx = @cast<i32>(mbX) + offX
+          const ny = @cast<i32>(mbY) + offY
+          if ((offX != 0 || offY != 0) && nx < @cast<i32>(self.bWidth) && ny < @cast<i32>(self.bHeight)) {
+            const sbad = sbads[@cast<usize>((offX + 1) + (offY + 1) * 3)]
+            const other = blocks[@cast<usize>(nx) + @cast<usize>(ny) * self.bWidth].sbad
+            if (sbad != 0) {
+              const phi = clipI(@cast<i32>((@cast<u64>(ALPHA_MAX) * other / sbad) & 0x7FFFFFFF), 0, ALPHA_MAX)
+              wi = wi * phi / ALPHA_MAX
+            }
+          }
+        }
+        addPixels(&mut pxs[@cast<usize>(x + y * wI)], wi, mvX, mvY, alpha, -x, wI - x - 1, -y, hI - y - 1)
+      }
+    }
+  }
+
+  /// `set_frame_data`.
+  fn setFrameData(self: &mut Self, f1: &VideoFrame, f2: &VideoFrame, alpha: i32, out: &mut VideoFrame) {
+    const pxs = self.px.asMutSlice()
+    for (var p: u32 = 0; p < self.nbPlanes; p++) {
+      const isChroma = p == 1 || p == 2
+      const cw: u32 = isChroma ? @cast<u32>(self.log2CW) : 0
+      const ch: u32 = isChroma ? @cast<u32>(self.log2CH) : 0
+      var dp = match out.planeMut<u8>(p) { .Some(v) => v, .None => { continue }, }
+      for (var y: i32 = 0; y < self.height; y++) {
+        for (var x: i32 = 0; x < self.width; x++) {
+          var pa = &mut pxs[@cast<usize>(x + y * self.width)]
+          var sum: i32 = 0
+          for (var i: usize = 0; i < pa.nb; i++) sum += pa.w[i]
+          if (sum == 0) {
+            for (var i: usize = 0; i < 2; i++) {
+              pa.w[i] = i == 0 ? ALPHA_MAX - alpha : alpha
+              pa.refs[i] = @cast<u8>(i + 1)
+              pa.mx[i] = 0
+              pa.my[i] = 0
+            }
+            pa.nb = 2
+            sum = ALPHA_MAX
+          }
+          var val: i32 = 0
+          for (var i: usize = 0; i < pa.nb; i++) {
+            const from = pa.refs[i] == 1 ? f1 : f2
+            const fx = (x >> cw) + i32Of(pa.mx[i]) / (1i32 << cw)
+            const fy = (y >> ch) + i32Of(pa.my[i]) / (1i32 << ch)
+            val += pa.w[i] * @cast<i32>(from.row(p, @cast<u32>(fy))[@cast<usize>(fx)])
+          }
+          dp.row(@cast<usize>(y >> ch))[@cast<usize>(x >> cw)] = @cast<u8>((val + (sum >> 1)) / sum)
+        }
+      }
+    }
+  }
+
+  fn copyAll(self: &Self, out: &mut VideoFrame, from: &VideoFrame) {
+    for (var p: u32 = 0; p < self.nbPlanes; p++) {
+      const isChroma = p == 1 || p == 2
+      const w = @cast<usize>(ceilShift(out.width, isChroma ? self.log2CW : 0))
+      const h = ceilShift(out.height, isChroma ? self.log2CH : 0)
+      var dp = match out.planeMut<u8>(p) { .Some(v) => v, .None => { continue }, }
+      for (var y: u32 = 0; y < h; y++) copyBytes(dp.row(@cast<usize>(y))[..w], from.row(p, y)[..w])
+    }
+  }
+
+  /// `interpolate`: the picture at `outPts`.
+  fn interpolate(self: &mut Self, env: &Env, link: &Link) -> Result<VideoFrame, Error> {
+    const f1 = match &self.frames[1] { .Some(v) => v.share(), .None => { return .Err(.InvalidArgument) }, }
+    const f2 = match &self.frames[2] { .Some(v) => v.share(), .None => { return .Err(.InvalidArgument) }, }
+    const newest = match &self.frames[3] { .Some(v) => v.share(), .None => { return .Err(.InvalidArgument) }, }
+    var out = try allocLike(env.alloc, link, &newest)
+    out.pts = .Some(self.outPts)
+    out.duration = 1
+    const num = @cast<i64>(ALPHA_MAX) * @cast<i64>(self.outTb.num) * @cast<i64>(self.inTb.den)
+    const den = @cast<i64>(self.outTb.den) * @cast<i64>(self.inTb.num)
+    const at = @cast<u64>(rescale(self.outPts, num, den, .NearInf) |> Option.unwrapOr(NO_PTS))
+    const p1 = f1.pts |> Option.unwrapOr(NO_PTS)
+    const p2 = f2.pts |> Option.unwrapOr(NO_PTS)
+    var alpha: i32 = 0
+    if (p2 > p1) {
+      const far = @cast<i64>(at - @cast<u64>(p1) * @cast<u64>(ALPHA_MAX)) / @cast<i64>(@cast<u64>(p2) - @cast<u64>(p1))
+      alpha = clipI(@cast<i32>(far), 0, ALPHA_MAX)
+    }
+    if (alpha == 0 || alpha == ALPHA_MAX) {
+      self.copyAll(&mut out, alpha != 0 ? &f2 : &f1)
+      return .Ok(move out)
+    }
+    if (self.sceneChanged || self.o.miMode == 0) {
+      self.copyAll(&mut out, alpha > ALPHA_MAX / 2 ? &f2 : &f1)
+      return .Ok(move out)
+    }
+    if (self.o.miMode == 1) {
+      for (var p: u32 = 0; p < self.nbPlanes; p++) {
+        const isChroma = p == 1 || p == 2
+        const w = @cast<usize>(ceilShift(out.width, isChroma ? self.log2CW : 0))
+        const h = ceilShift(out.height, isChroma ? self.log2CH : 0)
+        var dp = match out.planeMut<u8>(p) { .Some(v) => v, .None => { continue }, }
+        for (var y: u32 = 0; y < h; y++) {
+          const r1 = f1.row(p, y)
+          const r2 = f2.row(p, y)
+          var dr = dp.row(@cast<usize>(y))
+          for (var x: usize = 0; x < w; x++) {
+            dr[x] = @cast<u8>((alpha * @cast<i32>(r2[x]) + (ALPHA_MAX - alpha) * @cast<i32>(r1[x]) + 512) >> 10)
+          }
+        }
+      }
+      return .Ok(move out)
+    }
+    const pxs = self.px.asMutSlice()
+    for (var i: usize = 0; i < pxs.len; i++) pxs[i].nb = 0
+    if (self.o.meMode == 0) {
+      self.drawBidirectional(alpha)
+    } else {
+      for (var i: usize = 0; i < self.bCount; i++) {
+        const mbX = i % self.bWidth
+        const mbY = i / self.bWidth
+        if (self.o.vsbmc != 0 && self.subBlocks.asSlice()[i * self.subCount].isSplit) {
+          self.drawParts(i, 0, @cast<i32>(mbX << self.log2Mb), @cast<i32>(mbY << self.log2Mb), self.log2Mb, alpha)
+        }
+        self.drawBilateral(&f1, &f2, mbX, mbY, alpha)
+      }
+    }
+    self.setFrameData(&f1, &f2, alpha, &mut out)
     return .Ok(move out)
   }
 
-  fn inject(self: &mut Self, vf: VideoFrame) {
-    self.frames[0] = take(&mut self.frames[1])
-    self.frames[1] = take(&mut self.frames[2])
-    self.frames[2] = take(&mut self.frames[3])
-    self.frames[3] = .Some(vf)
-    for (var i: usize = 0; i < self.bCount; i++) {
-      const b1 = self.fBlocks[1].asSlice()[i]
-      self.fBlocks[0].asMutSlice()[i] = b1
-      const b2 = self.fBlocks[2].asSlice()[i]
-      self.fBlocks[1].asMutSlice()[i] = b2
-      const b3 = self.fBlocks[3].asSlice()[i]
-      self.fBlocks[2].asMutSlice()[i] = b3
-    }
+  /// Whether another picture lies before `frames[2]`.
+  fn isDue(self: &Self) -> bool {
+    if (!isSome(&self.frames[0])) return false
+    const f2 = match &self.frames[2] { .Some(v) => v, .None => { return false }, }
+    return compareTimes(self.outPts, self.outTb, f2.pts |> Option.unwrapOr(NO_PTS), self.inTb) <= 0
   }
 }
 
 impl Filter for MinterpolateFilter {
   fn formats(self: &mut Self, q: &mut dyn FormatQuery) -> Result<bool, Error> {
-    try q.allow(.Common, .Pixels, MI_FMTS[..])
+    try allowPixels(q, .Common, ME_FMTS[..])
     return .Ok(true)
   }
 
   fn configure(self: &mut Self, env: &Env, i: u32, links: &mut dyn FilterSetup) -> Result<void, Error> {
-    _ = env
-    _ = i
     const inp = *links.input(0)
     const info = try infoOf(inp.pixelFormat)
     self.nbPlanes = countPlanes(info)
@@ -600,83 +693,82 @@ impl Filter for MinterpolateFilter {
     self.log2CH = info.log2ChromaHeight
     self.width = @cast<i32>(inp.width)
     self.height = @cast<i32>(inp.height)
-    var mb = self.o.mbSize
     var lg: u32 = 0
-    while ((1i32 << lg) < mb) lg++
-    mb = 1i32 << lg
+    while ((1i32 << lg) < self.o.mbSize) lg++
+    const mb = 1i32 << lg
     self.o.mbSize = mb
     self.log2Mb = lg
     self.bWidth = @cast<usize>(self.width >> lg)
     self.bHeight = @cast<usize>(self.height >> lg)
     self.bCount = self.bWidth * self.bHeight
+    self.inTb = inp.timeUnit
+    self.outTb = { self.o.fps.den, self.o.fps.num }
+    links.output(0).frameRate = self.o.fps
+    links.output(0).timeUnit = self.outTb
+    if (self.o.miMode != 2) return .Ok()
+    if (self.bWidth < 2 || self.bHeight < 2) {
+      var line = Line.new()
+      line.text("Height or width < ")
+      line.number(@cast<i64>(2 * mb), 0)
+      env.say(line.asBytes())
+      return .Err(.InvalidArgument)
+    }
     self.meCtx.width = self.width
     self.meCtx.height = self.height
     self.meCtx.mbSize = mb
-    self.meCtx.searchParam = self.o.searchParam
-    self.meCtx.xMax = self.width - mb
-    self.meCtx.yMax = self.height - mb
-    for (var k: usize = 0; k < NB_FRAMES; k++) {
+    self.meCtx.xMax = @cast<i32>((self.bWidth - 1) << lg)
+    self.meCtx.yMax = @cast<i32>((self.bHeight - 1) << lg)
+    const none: MiBlock = {}
+    for (var k: usize = 0; k < NB_FRAMES && self.o.meMode == 0; k++) {
       self.fBlocks[k].clear()
-      _ = try (self.fBlocks[k].pushRepeated({ { { 0, 0 }, { 0, 0 } }, 0 }, self.bCount) |> Result.mapErr(|_| Error.OutOfMemory))
+      _ = try (self.fBlocks[k].pushRepeated(none, self.bCount) |> Result.mapErr(|_| Error.OutOfMemory))
     }
     self.intBlocks.clear()
-    _ = try (self.intBlocks.pushRepeated({ { { 0, 0 }, { 0, 0 } }, 0 }, self.bCount) |> Result.mapErr(|_| Error.OutOfMemory))
+    _ = try (self.intBlocks.pushRepeated(none, self.bCount) |> Result.mapErr(|_| Error.OutOfMemory))
     for (var k: usize = 0; k < 3; k++) {
       self.mvTable[k].clear()
       _ = try (self.mvTable[k].pushRepeated({ { 0, 0 }, { 0, 0 } }, self.bCount) |> Result.mapErr(|_| Error.OutOfMemory))
     }
+    self.subBlocks.clear()
+    if (self.o.vsbmc != 0) {
+      self.subCount = 1
+      for (var k: u32 = 0; k < lg; k++) self.subCount = 4 * self.subCount + 1
+      _ = try (self.subBlocks.pushRepeated({ { 0, 0 }, false }, self.bCount * self.subCount) |> Result.mapErr(|_| Error.OutOfMemory))
+    }
     self.px.clear()
-    _ = try (self.px.pushRepeated({ 0, {}, {}, {}, {} }, @cast<usize>(self.width * self.height)) |> Result.mapErr(|_| Error.OutOfMemory))
-    self.inTb = inp.timeUnit
-    self.outTb = { self.o.fps.den, self.o.fps.num }
-    var ol = *links.output(0)
-    ol.frameRate = self.o.fps
-    ol.timeUnit = self.outTb
-    *links.output(0) = ol
-    _ = reduce
+    const count = @cast<usize>(self.width) * @cast<usize>(self.height)
+    _ = try (self.px.pushRepeated({ 0, {}, {}, {}, {} }, count) |> Result.mapErr(|_| Error.OutOfMemory))
     return .Ok()
   }
 
+  /// `filter_frame`, but the pictures up to `frames[2]` are given one after the other: a gap in the times can make them many.
   fn activate(self: &mut Self, env: &Env, pads: &mut dyn Pads) -> Result<void, Error> {
-    if (match &self.frames[1] { .Some(_) => true, .None => false, } && match &self.frames[2] { .Some(_) => true, .None => false, }) {
-      const f2Pts = match &self.frames[2] { .Some(v) => v.pts |> Option.unwrapOr(0), .None => 0, }
-      const p2Out = rescaleTime(f2Pts, self.inTb, self.outTb, Rounding.NearInf) |> Option.unwrapOr(0)
-      if (!self.hasOutPts) {
-        const f1Pts = match &self.frames[1] { .Some(v) => v.pts |> Option.unwrapOr(0), .None => 0, }
-        self.outPts = rescaleTime(f1Pts, self.inTb, self.outTb, Rounding.NearInf) |> Option.unwrapOr(0)
-        self.hasOutPts = true
-      }
-      if (self.outPts < p2Out) {
-        var out = try self.interpolateFrame(env, pads.output(0), self.outPts)
-        self.outPts++
-        return pads.give(0, Frame.Video(move out))
-      }
-    }
-    if let .Some(f) = pads.take(0) {
-      if let .Video(v) = f {
-        self.inject(v)
-        if (match &self.frames[1] { .Some(_) => true, .None => false, } && match &self.frames[2] { .Some(_) => true, .None => false, }) {
-          self.sceneChanged = self.detectScene()
-          self.runMotion()
-        }
+    if (passRefusal(pads, 0, 0)) return .Ok()
+    if (self.isGiving) {
+      if (self.isDue()) {
+        var out = try self.interpolate(env, pads.output(0))
+        self.outPts = @cast<i64>(@cast<u64>(self.outPts) + 1)
+        try pads.give(0, .Video(out))
         pads.again()
         return .Ok()
       }
-      return .Err(.InvalidArgument)
+      self.isGiving = false
+    }
+    if let .Some(f) = pads.take(0) {
+      const v = match f { .Video(x) => x, _ => { return .Err(.InvalidArgument) }, }
+      const pts = match v.pts { .Some(t) => t, .None => { return pads.give(0, .Video(v)) }, }
+      const last = match &self.frames[3] { .Some(x) => x.pts |> Option.unwrapOr(NO_PTS), .None => pts + 1, }
+      if (pts < last) self.outPts = rescaleTime(pts, self.inTb, self.outTb, .NearInf) |> Option.unwrapOr(NO_PTS)
+      if (!isSome(&self.frames[3])) self.inject(v.share())
+      self.inject(v)
+      if (isSome(&self.frames[0])) {
+        self.sceneChanged = self.detectScene()
+        self.isGiving = true
+      }
+      pads.again()
+      return .Ok()
     }
     if let .Some(st) = pads.ended(0) {
-      if (match st.reason { .EndOfFile => true, _ => false, } && !self.eof) {
-        self.eof = true
-        if (match &self.frames[1] { .Some(_) => true, .None => false, } && match &self.frames[2] { .Some(_) => true, .None => false, }) {
-          const f2Pts = match &self.frames[2] { .Some(v) => v.pts |> Option.unwrapOr(0), .None => 0, }
-          const p2Out = rescaleTime(f2Pts, self.inTb, self.outTb, Rounding.NearInf) |> Option.unwrapOr(0)
-          if (self.outPts <= p2Out) {
-            var out = try self.interpolateFrame(env, pads.output(0), self.outPts)
-            self.outPts++
-            try pads.give(0, Frame.Video(move out))
-          }
-        }
-      }
       endInUnit(pads, st)
       return .Ok()
     }
