@@ -1,0 +1,758 @@
+/*
+ * COOK compatible decoder
+ * Copyright (c) 2003 Sascha Sommer
+ * Copyright (c) 2005 Benjamin Larsson
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Verbatim port of libavcodec/cook.c (FFmpeg 9.1): `cook` audio decoder.
+import av_bits { BigEndian, BitReader, Column, Vlc }
+import av_core {
+  AnyDecoder, Buffer, AudioFrame, ChannelLayout, CodecParams, Decoder, DecoderDesc, DecoderOpening,
+  DECODER_SETS_PROPERTIES, Env, Error, FrameSink, noMemory, Packet, Padded
+}
+import av_tx { Transform, TransformKind, TX_FULL_IMDCT }
+import std.collections.vec { Vec }
+import std.math
+import std.mem.allocator { SyncAllocRef }
+import tables {
+  COOK_CCPL_HUFFCOUNTS, COOK_CCPL_HUFFSYMS2, COOK_CCPL_HUFFSYMS3, COOK_CCPL_HUFFSYMS4,
+  COOK_CCPL_HUFFSYMS5, COOK_CCPL_HUFFSYMS6, COOK_CPLBAND, COOK_CPLSCALE2, COOK_CPLSCALE3,
+  COOK_CPLSCALE4, COOK_CPLSCALE5, COOK_CPLSCALE6, COOK_CVH_HUFFCOUNTS, COOK_CVH_HUFFSYMS0,
+  COOK_CVH_HUFFSYMS1, COOK_CVH_HUFFSYMS2, COOK_CVH_HUFFSYMS3, COOK_CVH_HUFFSYMS4,
+  COOK_CVH_HUFFSYMS5, COOK_CVH_HUFFSYMS6, COOK_DITHER_TAB,
+  COOK_ENVELOPE_QUANT_INDEX_HUFFCOUNTS, COOK_ENVELOPE_QUANT_INDEX_HUFFSYMS,
+  COOK_EXPBITS_TAB, COOK_INVRADIX_TAB, COOK_KMAX_TAB, COOK_LFG_SEED_0,
+  COOK_QUANT_CENTROID_TAB, COOK_VD_TAB, COOK_VHVLCSIZE_TAB, COOK_VPR_TAB
+}
+
+const VER_MONO: u32 = 0x1000001
+const VER_STEREO: u32 = 0x1000002
+const VER_JOINT_STEREO: u32 = 0x1000003
+const VER_MC_COOK: u32 = 0x2000000
+const SUBBAND_SIZE: usize = 20
+const MAX_SUBPACKETS: usize = 5
+const QUANT_VLC_BITS: u32 = 9
+const COUPLING_VLC_BITS: u32 = 6
+const M_SQRT2_F: f32 = 1.4142135623730951f32
+const M_PI_F64: f64 = 3.14159265358979323846
+
+fn lfgGet(state: &mut [64]u32, idx: &mut u32) -> u32 {
+  const i = @cast<usize>(*idx)
+  state[i & 63] = state[(i - 24) & 63] + state[(i - 55) & 63]
+  const v = state[i & 63]
+  *idx = (*idx + 1) & 63
+  return v
+}
+
+fn cplScale(bits: u32) -> &'static [f32] {
+  if (bits == 2) return COOK_CPLSCALE2[..]
+  if (bits == 3) return COOK_CPLSCALE3[..]
+  if (bits == 4) return COOK_CPLSCALE4[..]
+  if (bits == 5) return COOK_CPLSCALE5[..]
+  return COOK_CPLSCALE6[..]
+}
+
+fn ccplSyms(bits: u32) -> &'static [u8] {
+  if (bits == 2) return COOK_CCPL_HUFFSYMS2[..]
+  if (bits == 3) return COOK_CCPL_HUFFSYMS3[..]
+  if (bits == 4) return COOK_CCPL_HUFFSYMS4[..]
+  if (bits == 5) return COOK_CCPL_HUFFSYMS5[..]
+  return COOK_CCPL_HUFFSYMS6[..]
+}
+
+fn cvhSyms(idx: usize) -> &'static [u16] {
+  if (idx == 0) return COOK_CVH_HUFFSYMS0[..]
+  if (idx == 1) return COOK_CVH_HUFFSYMS1[..]
+  if (idx == 2) return COOK_CVH_HUFFSYMS2[..]
+  if (idx == 3) return COOK_CVH_HUFFSYMS3[..]
+  if (idx == 4) return COOK_CVH_HUFFSYMS4[..]
+  if (idx == 5) return COOK_CVH_HUFFSYMS5[..]
+  return COOK_CVH_HUFFSYMS6[..]
+}
+
+fn buildCookVlc(a: SyncAllocRef, nbBits: u32, counts: &[16]u8, syms: Column, offset: i32) -> Result<Vlc, Error> {
+  var lens: [600]u8 = {}
+  var num: usize = 0
+  for (var i: usize = 0; i < 16; i++) {
+    const end = num + @cast<usize>(counts[i])
+    if (end > 600) return .Err(.InvalidData)
+    while (num < end) {
+      lens[num] = @cast<u8>(i + 1)
+      num++
+    }
+  }
+  return Vlc.fromLengths(a, nbBits, Column.of(lens[..num]), syms, offset, 0)
+}
+
+fn emptyVlc(a: SyncAllocRef) -> Result<Vlc, Error> {
+  const l: [1]u8 = { 1 }
+  const s: [1]u8 = { 0 }
+  return Vlc.fromLengths(a, 1, Column.of(l[..]), Column.of(s[..]), 0, 0)
+}
+
+owned struct CookSubpacket {
+  chIdx: usize,
+  size: i32,
+  numChannels: u32,
+  cookVersion: u32,
+  subbands: usize,
+  jsSubbandStart: usize,
+  jsVlcBits: u32,
+  samplesPerChannel: u32,
+  log2NumVec: u32,
+  channelMask: u64,
+  cplVlc: Vlc,
+  hasCplVlc: bool,
+  jointStereo: bool,
+  bitsPerSubpacket: i32,
+  bitsPerSubpdiv: u32,
+  totalSubbands: usize,
+  numVecSize: usize,
+  prevBuf1: [1024]f32,
+  prevBuf2: [1024]f32,
+  gain1: [9]i32,
+  gain2: [9]i32,
+  gain3: [9]i32,
+  gain4: [9]i32,
+  g1Swapped: bool,
+  g2Swapped: bool,
+}
+
+fn newSubpacket(a: SyncAllocRef) -> Result<CookSubpacket, Error> {
+  return .Ok({
+    .chIdx = 0, .size = 0, .numChannels = 1, .cookVersion = 0, .subbands = 0,
+    .jsSubbandStart = 0, .jsVlcBits = 0, .samplesPerChannel = 0, .log2NumVec = 5,
+    .channelMask = 0, .cplVlc = try emptyVlc(a), .hasCplVlc = false, .jointStereo = false,
+    .bitsPerSubpacket = 0, .bitsPerSubpdiv = 0, .totalSubbands = 0, .numVecSize = 32,
+    .prevBuf1 = {}, .prevBuf2 = {}, .gain1 = {}, .gain2 = {}, .gain3 = {}, .gain4 = {},
+    .g1Swapped = false, .g2Swapped = false,
+  })
+}
+
+fn readBe16(b: &[u8], off: usize) -> u32 { return (@cast<u32>(b[off]) << 8) | @cast<u32>(b[off + 1]) }
+fn readBe32(b: &[u8], off: usize) -> u32 {
+  return (@cast<u32>(b[off]) << 24) | (@cast<u32>(b[off + 1]) << 16) | (@cast<u32>(b[off + 2]) << 8) | @cast<u32>(b[off + 3])
+}
+
+fn popcount64(xIn: u64) -> u32 {
+  var x = xIn
+  var c: u32 = 0
+  while (x != 0) {
+    c += @cast<u32>(x & 1)
+    x >>= 1
+  }
+  return c
+}
+
+owned struct CookDec {
+  params: CodecParams,
+  lfgState: [64]u32,
+  lfgIdx: u32,
+  samplesPerChannel: u32,
+  discardedPackets: u32,
+  numVectors: usize,
+  gainSizeFactor: usize,
+  pow2Tab: [127]f32,
+  rootPow2Tab: [127]f32,
+  gainTab: [31]f32,
+  mltWindow: Vec<f32>,
+  mdct: Transform<f32>,
+  envVlc: [13]Vlc,
+  sqvhVlc: [7]Vlc,
+  decBytes: Vec<u8>,
+  mdctOut: [2048]f32,
+  decBuf1: [1024]f32,
+  decBuf2: [1024]f32,
+  decBuf0: [1060]f32,
+  numSubpackets: usize,
+  sub: [MAX_SUBPACKETS]CookSubpacket,
+}
+
+fn open(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  const edBytes: &[u8] = match &o.params.extradata {
+    .Some(b) => b.bytes(),
+    .None => { return .Err(.InvalidData) },
+  }
+  if (edBytes.len < 8) return .Err(.InvalidData)
+  const channels = o.params.layout.channels
+  if (channels == 0) return .Err(.InvalidData)
+  if (o.params.blockAlign == 0 || o.params.blockAlign >= 268435455) return .Err(.InvalidArgument)
+  const a = o.alloc
+  var subs: [MAX_SUBPACKETS]CookSubpacket = {
+    try newSubpacket(a), try newSubpacket(a), try newSubpacket(a), try newSubpacket(a), try newSubpacket(a),
+  }
+  var pos: usize = 0
+  var s: usize = 0
+  var chMask: u64 = 0
+  var totalCh: u32 = 0
+  var spc: u32 = 0
+  while (pos < edBytes.len) {
+    const maxS = MAX_SUBPACKETS < @cast<usize>(o.params.blockAlign) ? MAX_SUBPACKETS : @cast<usize>(o.params.blockAlign)
+    if (s >= maxS) return .Err(.PatchWelcome)
+    if (pos + 8 > edBytes.len) break
+    const ver = readBe32(edBytes, pos)
+    const spf = readBe16(edBytes, pos + 4)
+    const sb = @cast<usize>(readBe16(edBytes, pos + 6))
+    pos += 8
+    var jsStart: usize = 0
+    var jsBits: u32 = 0
+    if (pos + 8 <= edBytes.len) {
+      pos += 4 // unused
+      jsStart = @cast<usize>(readBe16(edBytes, pos))
+      jsBits = readBe16(edBytes, pos + 2)
+      pos += 4
+    } else {
+      pos = edBytes.len
+    }
+    if (jsStart >= 51) return .Err(.InvalidData)
+    subs[s].cookVersion = ver
+    subs[s].subbands = sb
+    subs[s].jsSubbandStart = jsStart
+    subs[s].jsVlcBits = jsBits
+    subs[s].samplesPerChannel = spf / channels
+    subs[s].bitsPerSubpacket = @cast<i32>(o.params.blockAlign * 8)
+    subs[s].log2NumVec = 5
+    subs[s].totalSubbands = sb
+    subs[s].numChannels = 1
+    subs[s].jointStereo = false
+    if (ver == VER_MONO) {
+      if (channels != 1) return .Err(.PatchWelcome)
+    } else if (ver == VER_STEREO) {
+      if (channels != 1) {
+        subs[s].bitsPerSubpdiv = 1
+        subs[s].numChannels = 2
+      }
+    } else if (ver == VER_JOINT_STEREO) {
+      if (channels != 2) return .Err(.PatchWelcome)
+      if (edBytes.len >= 16) {
+        subs[s].totalSubbands = sb + jsStart
+        subs[s].jointStereo = true
+        subs[s].numChannels = 2
+      }
+      if (subs[s].samplesPerChannel > 256) subs[s].log2NumVec = 6
+      if (subs[s].samplesPerChannel > 512) subs[s].log2NumVec = 7
+    } else if (ver == VER_MC_COOK) {
+      if (pos + 4 > edBytes.len) return .Err(.InvalidData)
+      const cm = @cast<u64>(readBe32(edBytes, pos))
+      pos += 4
+      chMask |= cm
+      subs[s].channelMask = cm
+      if (popcount64(cm) > 1) {
+        subs[s].totalSubbands = sb + jsStart
+        subs[s].jointStereo = true
+        subs[s].numChannels = 2
+        subs[s].samplesPerChannel = spf >> 1
+        if (subs[s].samplesPerChannel > 256) subs[s].log2NumVec = 6
+        if (subs[s].samplesPerChannel > 512) subs[s].log2NumVec = 7
+      } else {
+        subs[s].samplesPerChannel = spf
+      }
+    } else {
+      return .Err(.PatchWelcome)
+    }
+    if (s > 1 && subs[s].samplesPerChannel != spc) return .Err(.InvalidData)
+    spc = subs[0].samplesPerChannel
+    subs[s].numVecSize = 1usize << subs[s].log2NumVec
+    if (subs[s].totalSubbands > 53 || subs[s].subbands > 50 || subs[s].subbands == 0) return .Err(.PatchWelcome)
+    if (subs[s].jointStereo && subs[s].jsSubbandStart > subs[s].subbands) return .Err(.InvalidData)
+    if (subs[s].jsVlcBits > 6 || subs[s].jsVlcBits < (subs[s].jointStereo ? 2 : 0)) return .Err(.InvalidData)
+    if (totalCh + subs[s].numChannels > channels) return .Err(.InvalidData)
+    totalCh += subs[s].numChannels
+    s++
+  }
+  if (chMask != 0 && popcount64(chMask) != totalCh) return .Err(.InvalidData)
+  if (spc != 256 && spc != 512 && spc != 1024) return .Err(.PatchWelcome)
+  // Build pow2tab, rootpow2tab, gain_table
+  var p2: [127]f32 = {}
+  var rp2: [127]f32 = {}
+  var ev: f32 = @cast<f32>(math.pow(2.0, -63.0))
+  var rv: f32 = @cast<f32>(math.pow(2.0, -32.0))
+  for (var ii: i32 = -63; ii < 64; ii++) {
+    if ((ii & 1) == 0) rv *= 2.0f32
+    const idx = @cast<usize>(63 + ii)
+    p2[idx] = ev
+    rp2[idx] = rv * ((ii & 1) != 0 ? M_SQRT2_F : 1.0f32)
+    ev *= 2.0f32
+  }
+  const gsf = @cast<usize>(spc / 8)
+  var gTab: [31]f32 = {}
+  for (var i: usize = 0; i < 31; i++) {
+    gTab[i] = @cast<f32>(math.pow(@cast<f64>(p2[i + 48]), 1.0 / @cast<f64>(gsf)))
+  }
+  // Sine MLT window scaled by sqrt(2 / spc)
+  var win = Vec<f32>.new(a.asAllocRef())
+  const ws = math.sqrt(2.0 / @cast<f64>(spc))
+  for (var i: usize = 0; i < @cast<usize>(spc); i++) {
+    const val = @cast<f32>(math.sin(M_PI_F64 * (@cast<f64>(i) + 0.5) / @cast<f64>(2 * spc)) * ws)
+    _ = try (win.push(val) |> Result.mapErr(noMemory))
+  }
+  const mdct = try Transform<f32>.new(a, .Mdct, true, @cast<usize>(spc), 1.0 / 32768.0, TX_FULL_IMDCT)
+  // Build VLC tables
+  const envVlc: [13]Vlc = {
+    try buildCookVlc(a, QUANT_VLC_BITS, &COOK_ENVELOPE_QUANT_INDEX_HUFFCOUNTS[0], Column.of(COOK_ENVELOPE_QUANT_INDEX_HUFFSYMS[0][..]), -12),
+    try buildCookVlc(a, QUANT_VLC_BITS, &COOK_ENVELOPE_QUANT_INDEX_HUFFCOUNTS[1], Column.of(COOK_ENVELOPE_QUANT_INDEX_HUFFSYMS[1][..]), -12),
+    try buildCookVlc(a, QUANT_VLC_BITS, &COOK_ENVELOPE_QUANT_INDEX_HUFFCOUNTS[2], Column.of(COOK_ENVELOPE_QUANT_INDEX_HUFFSYMS[2][..]), -12),
+    try buildCookVlc(a, QUANT_VLC_BITS, &COOK_ENVELOPE_QUANT_INDEX_HUFFCOUNTS[3], Column.of(COOK_ENVELOPE_QUANT_INDEX_HUFFSYMS[3][..]), -12),
+    try buildCookVlc(a, QUANT_VLC_BITS, &COOK_ENVELOPE_QUANT_INDEX_HUFFCOUNTS[4], Column.of(COOK_ENVELOPE_QUANT_INDEX_HUFFSYMS[4][..]), -12),
+    try buildCookVlc(a, QUANT_VLC_BITS, &COOK_ENVELOPE_QUANT_INDEX_HUFFCOUNTS[5], Column.of(COOK_ENVELOPE_QUANT_INDEX_HUFFSYMS[5][..]), -12),
+    try buildCookVlc(a, QUANT_VLC_BITS, &COOK_ENVELOPE_QUANT_INDEX_HUFFCOUNTS[6], Column.of(COOK_ENVELOPE_QUANT_INDEX_HUFFSYMS[6][..]), -12),
+    try buildCookVlc(a, QUANT_VLC_BITS, &COOK_ENVELOPE_QUANT_INDEX_HUFFCOUNTS[7], Column.of(COOK_ENVELOPE_QUANT_INDEX_HUFFSYMS[7][..]), -12),
+    try buildCookVlc(a, QUANT_VLC_BITS, &COOK_ENVELOPE_QUANT_INDEX_HUFFCOUNTS[8], Column.of(COOK_ENVELOPE_QUANT_INDEX_HUFFSYMS[8][..]), -12),
+    try buildCookVlc(a, QUANT_VLC_BITS, &COOK_ENVELOPE_QUANT_INDEX_HUFFCOUNTS[9], Column.of(COOK_ENVELOPE_QUANT_INDEX_HUFFSYMS[9][..]), -12),
+    try buildCookVlc(a, QUANT_VLC_BITS, &COOK_ENVELOPE_QUANT_INDEX_HUFFCOUNTS[10], Column.of(COOK_ENVELOPE_QUANT_INDEX_HUFFSYMS[10][..]), -12),
+    try buildCookVlc(a, QUANT_VLC_BITS, &COOK_ENVELOPE_QUANT_INDEX_HUFFCOUNTS[11], Column.of(COOK_ENVELOPE_QUANT_INDEX_HUFFSYMS[11][..]), -12),
+    try buildCookVlc(a, QUANT_VLC_BITS, &COOK_ENVELOPE_QUANT_INDEX_HUFFCOUNTS[12], Column.of(COOK_ENVELOPE_QUANT_INDEX_HUFFSYMS[12][..]), -12),
+  }
+  const sqvhVlc: [7]Vlc = {
+    try buildCookVlc(a, COOK_VHVLCSIZE_TAB[0], &COOK_CVH_HUFFCOUNTS[0], Column.of(cvhSyms(0)), 0),
+    try buildCookVlc(a, COOK_VHVLCSIZE_TAB[1], &COOK_CVH_HUFFCOUNTS[1], Column.of(cvhSyms(1)), 0),
+    try buildCookVlc(a, COOK_VHVLCSIZE_TAB[2], &COOK_CVH_HUFFCOUNTS[2], Column.of(cvhSyms(2)), 0),
+    try buildCookVlc(a, COOK_VHVLCSIZE_TAB[3], &COOK_CVH_HUFFCOUNTS[3], Column.of(cvhSyms(3)), 0),
+    try buildCookVlc(a, COOK_VHVLCSIZE_TAB[4], &COOK_CVH_HUFFCOUNTS[4], Column.of(cvhSyms(4)), 0),
+    try buildCookVlc(a, COOK_VHVLCSIZE_TAB[5], &COOK_CVH_HUFFCOUNTS[5], Column.of(cvhSyms(5)), 0),
+    try buildCookVlc(a, COOK_VHVLCSIZE_TAB[6], &COOK_CVH_HUFFCOUNTS[6], Column.of(cvhSyms(6)), 0),
+  }
+  for (var i: usize = 0; i < s; i++) {
+    if (subs[i].jointStereo) {
+      const ci = @cast<usize>(subs[i].jsVlcBits - 2)
+      subs[i].cplVlc = try buildCookVlc(a, COUPLING_VLC_BITS, &COOK_CCPL_HUFFCOUNTS[ci], Column.of(ccplSyms(subs[i].jsVlcBits)), 0)
+      subs[i].hasCplVlc = true
+    }
+  }
+  var db = Vec<u8>.new(a.asAllocRef())
+  _ = try (db.pushRepeated(0, @cast<usize>(o.params.blockAlign) + 64) |> Result.mapErr(noMemory))
+  var p = o.params.share()
+  p.sampleFormat = .Fltp
+  if (chMask != 0) p.layout = match ChannelLayout.fromMask(chMask) { .Some(l) => l, .None => ChannelLayout.usual(channels), }
+  else p.layout = ChannelLayout.usual(channels)
+  return AnyDecoder.new<CookDec>(a, {
+    .params = p, .lfgState = COOK_LFG_SEED_0, .lfgIdx = 0,
+    .samplesPerChannel = spc, .discardedPackets = 0, .numVectors = 0, .gainSizeFactor = gsf,
+    .pow2Tab = p2, .rootPow2Tab = rp2, .gainTab = gTab, .mltWindow = win, .mdct = mdct,
+    .envVlc = envVlc, .sqvhVlc = sqvhVlc, .decBytes = db,
+    .mdctOut = {}, .decBuf1 = {}, .decBuf2 = {}, .decBuf0 = {},
+    .numSubpackets = s, .sub = subs,
+  })
+}
+
+fn decodeBytes(src: &[u8], dst: &mut [u8], nBytes: usize) {
+  const key: [4]u8 = { 0x37, 0xc5, 0x11, 0xf2 }
+  for (var i: usize = 0; i < nBytes; i++) dst[i] = src[i] ^ key[i & 3]
+  for (var i: usize = nBytes; i < nBytes + 16 && i < dst.len; i++) dst[i] = 0
+}
+
+fn decodeGainInfo(br: &mut BitReader<BigEndian>, gainInfo: &mut [9]i32) {
+  var n: i32 = 0
+  while (br.left() > 0 && br.readBit() != 0) n++
+  var i: usize = 0
+  while (n > 0) {
+    n--
+    const index = @cast<usize>(br.read(3))
+    const gain: i32 = br.readBit() != 0 ? (@cast<i32>(br.read(4)) - 7) : -1
+    while (i <= index && i < 9) {
+      gainInfo[i] = gain
+      i++
+    }
+  }
+  while (i < 9) {
+    gainInfo[i] = 0
+    i++
+  }
+}
+
+fn decodeEnvelope(q: &CookDec, br: &mut BitReader<BigEndian>, totalSb: usize, jsStart: usize, qTab: &mut [102]i32) -> Result<void, Error> {
+  qTab[0] = @cast<i32>(br.read(6)) - 6
+  for (var i: usize = 1; i < totalSb; i++) {
+    var vi = i
+    if (i >= jsStart * 2) vi -= jsStart
+    else {
+      vi /= 2
+      if (vi < 1) vi = 1
+    }
+    if (vi > 13) vi = 13
+    const j = br.readVlc(q.envVlc[vi - 1].table(), q.envVlc[vi - 1].bits(), 2)
+    const v = qTab[i - 1] + j
+    if (v > 63 || v < -63) return .Err(.InvalidData)
+    qTab[i] = v
+  }
+  return .Ok()
+}
+
+fn categorize(spc: i32, bitsPerSub: i32, totalSb: usize, numVecSize: usize, consumed: i32, qTab: &[102]i32, cat: &mut [128]i32, catIdx: &mut [128]i32) {
+  var e1: [102]i32 = {}
+  var e2: [102]i32 = {}
+  var tmp: [256]i32 = {}
+  var idx1 = numVecSize
+  var idx2 = numVecSize
+  var bitsLeft = bitsPerSub - consumed
+  if (bitsLeft > spc) bitsLeft = spc + ((bitsLeft - spc) * 5) / 8
+  var bias: i32 = -32
+  var step: i32 = 32
+  while (step > 0) {
+    var nb: i32 = 0
+    for (var j: usize = 0; j < totalSb; j++) {
+      var ei = (step - qTab[j] + bias) / 2
+      if (ei < 0) ei = 0
+      if (ei > 7) ei = 7
+      nb += COOK_EXPBITS_TAB[@cast<usize>(ei)]
+    }
+    if (nb >= bitsLeft - 32) bias += step
+    step /= 2
+  }
+  var nb: i32 = 0
+  for (var i: usize = 0; i < totalSb; i++) {
+    var ei = (bias - qTab[i]) / 2
+    if (ei < 0) ei = 0
+    if (ei > 7) ei = 7
+    nb += COOK_EXPBITS_TAB[@cast<usize>(ei)]
+    e1[i] = ei
+    e2[i] = ei
+  }
+  var tb1 = nb
+  var tb2 = nb
+  for (var j: usize = 1; j < numVecSize; j++) {
+    if (tb1 + tb2 > 2 * bitsLeft) {
+      var maxV: i32 = -999999
+      var best: i32 = -1
+      for (var i: usize = 0; i < totalSb; i++) {
+        if (e1[i] < 7) {
+          const v = -2 * e1[i] - qTab[i] + bias
+          if (v >= maxV) {
+            maxV = v
+            best = @cast<i32>(i)
+          }
+        }
+      }
+      if (best < 0) break
+      const bu = @cast<usize>(best)
+      tmp[idx1] = best
+      idx1++
+      tb1 -= COOK_EXPBITS_TAB[@cast<usize>(e1[bu])] - COOK_EXPBITS_TAB[@cast<usize>(e1[bu] + 1)]
+      e1[bu]++
+    } else {
+      var minV: i32 = 999999
+      var best: i32 = -1
+      for (var i: usize = 0; i < totalSb; i++) {
+        if (e2[i] > 0) {
+          const v = -2 * e2[i] - qTab[i] + bias
+          if (v < minV) {
+            minV = v
+            best = @cast<i32>(i)
+          }
+        }
+      }
+      if (best < 0) break
+      const bu = @cast<usize>(best)
+      idx2--
+      tmp[idx2] = best
+      tb2 -= COOK_EXPBITS_TAB[@cast<usize>(e2[bu])] - COOK_EXPBITS_TAB[@cast<usize>(e2[bu] - 1)]
+      e2[bu]--
+    }
+  }
+  for (var i: usize = 0; i < totalSb; i++) cat[i] = e2[i]
+  for (var i: usize = 0; i + 1 < numVecSize; i++) catIdx[i] = tmp[idx2 + i]
+}
+
+fn monoDecode(q: &mut CookDec, br: &mut BitReader<BigEndian>, totalSb: usize, jsStart: usize, bitsPerSub: i32, log2Nv: u32, numVecSize: usize, mltBuf: &mut [f32]) -> Result<void, Error> {
+  var qTab: [102]i32 = {}
+  var cat: [128]i32 = {}
+  var catIdx: [128]i32 = {}
+  try decodeEnvelope(q, br, totalSb, jsStart, &mut qTab)
+  q.numVectors = @cast<usize>(br.read(log2Nv))
+  categorize(@cast<i32>(q.samplesPerChannel), bitsPerSub, totalSb, numVecSize, @cast<i32>(br.position()), &qTab, &mut cat, &mut catIdx)
+  for (var i: usize = 0; i < q.numVectors; i++) {
+    const idx = @cast<usize>(catIdx[i])
+    cat[idx]++
+    if (cat[idx] >= 9) cat[idx]--
+  }
+  for (var i: usize = 0; i < totalSb; i++) {
+    if (cat[i] > 7 || cat[i] < 0) return .Err(.InvalidData)
+  }
+  var cIdx: [20]i32 = {}
+  var cSgn: [20]i32 = {}
+  for (var band: usize = 0; band < totalSb; band++) {
+    var index = cat[band]
+    if (index < 7) {
+      const iu = @cast<usize>(index)
+      const vd = @cast<usize>(COOK_VD_TAB[iu])
+      const vpr = @cast<usize>(COOK_VPR_TAB[iu])
+      const invr = COOK_INVRADIX_TAB[iu]
+      const radix = COOK_KMAX_TAB[iu] + 1
+      var overflow = false
+      for (var i: usize = 0; i < vpr; i++) {
+        var vlc = br.readVlc(q.sqvhVlc[iu].table(), q.sqvhVlc[iu].bits(), 3)
+        if (bitsPerSub < @cast<i32>(br.position())) {
+          vlc = 0
+          overflow = true
+        }
+        var j: i32 = @cast<i32>(vd) - 1
+        while (j >= 0) {
+          const tmp = (vlc * invr) / 0x100000
+          cIdx[vd * i + @cast<usize>(j)] = vlc - tmp * radix
+          vlc = tmp
+          j--
+        }
+        for (var k: usize = 0; k < vd; k++) {
+          if (cIdx[i * vd + k] != 0) {
+            if (@cast<i32>(br.position()) < bitsPerSub) {
+              cSgn[i * vd + k] = @cast<i32>(br.readBit())
+            } else {
+              overflow = true
+              cSgn[i * vd + k] = 0
+            }
+          } else {
+            cSgn[i * vd + k] = 0
+          }
+        }
+      }
+      if (overflow) {
+        index = 7
+        for (var j: usize = 0; j < totalSb && band + j < 128; j++) cat[band + j] = 7
+      }
+    }
+    if (index >= 7) {
+      cIdx = {}
+      cSgn = {}
+    }
+    const iu = @cast<usize>(index)
+    const rp = q.rootPow2Tab[@cast<usize>(qTab[band] + 63)]
+    for (var i: usize = 0; i < SUBBAND_SIZE; i++) {
+      var f1: f32 = 0.0f32
+      if (cIdx[i] != 0 && iu < 7) {
+        f1 = COOK_QUANT_CENTROID_TAB[iu][@cast<usize>(cIdx[i])]
+        if (cSgn[i] != 0) f1 = -f1
+      } else {
+        f1 = COOK_DITHER_TAB[iu < 9 ? iu : 8]
+        if (lfgGet(&mut q.lfgState, &mut q.lfgIdx) < 0x80000000u32) f1 = -f1
+      }
+      mltBuf[band * SUBBAND_SIZE + i] = f1 * rp
+    }
+  }
+  return .Ok()
+}
+
+fn imltGain(q: &mut CookDec, inBuf: &mut [f32], prevGain0: i32, nowGain: &[i32], prevBuf: &mut [1024]f32) -> Result<void, Error> {
+  const spc = @cast<usize>(q.samplesPerChannel)
+  try q.mdct.runOver(q.mdctOut[..], inBuf[..], 1)
+  const fc = q.pow2Tab[@cast<usize>(prevGain0 + 63)]
+  const win = q.mltWindow.asSlice()
+  for (var i: usize = 0; i < spc; i++) {
+    q.mdctOut[spc + i] = q.mdctOut[spc + i] * fc * win[i] - prevBuf[i] * win[spc - 1 - i]
+  }
+  const gsf = q.gainSizeFactor
+  for (var i: usize = 0; i < 8; i++) {
+    const g0 = nowGain[i]
+    const g1 = nowGain[i + 1]
+    if (g0 != 0 || g1 != 0) {
+      var fc1 = q.pow2Tab[@cast<usize>(g0 + 63)]
+      if (g0 == g1) {
+        for (var j: usize = 0; j < gsf; j++) q.mdctOut[spc + i * gsf + j] *= fc1
+      } else {
+        const fc2 = q.gainTab[@cast<usize>(15 + (g1 - g0))]
+        for (var j: usize = 0; j < gsf; j++) {
+          q.mdctOut[spc + i * gsf + j] *= fc1
+          fc1 *= fc2
+        }
+      }
+    }
+  }
+  for (var i: usize = 0; i < spc; i++) prevBuf[i] = q.mdctOut[i]
+  return .Ok()
+}
+
+fn clipF32(v: f32) -> f32 {
+  if (v < -1.0f32) return -1.0f32
+  if (v > 1.0f32) return 1.0f32
+  return v
+}
+
+fn writePlanarF32(dst: &mut [u8], first: usize, src: &[f32], n: usize) {
+  var off = first
+  for (var i: usize = 0; i < n; i++) {
+    const bits = @bitcast<u32>(clipF32(src[i]))
+    dst[off] = @cast<u8>(bits & 0xff)
+    dst[off + 1] = @cast<u8>((bits >> 8) & 0xff)
+    dst[off + 2] = @cast<u8>((bits >> 16) & 0xff)
+    dst[off + 3] = @cast<u8>((bits >> 24) & 0xff)
+    off += 4
+  }
+}
+
+impl Decoder for CookDec {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn flush(self: &mut Self) {
+    self.lfgState = COOK_LFG_SEED_0
+    self.lfgIdx = 0
+    self.discardedPackets = 0
+    for (var s: usize = 0; s < self.numSubpackets; s++) {
+      self.sub[s].prevBuf1 = {}
+      self.sub[s].prevBuf2 = {}
+      self.sub[s].gain1 = {}
+      self.sub[s].gain2 = {}
+      self.sub[s].gain3 = {}
+      self.sub[s].gain4 = {}
+      self.sub[s].g1Swapped = false
+      self.sub[s].g2Swapped = false
+    }
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn decode(self: &mut Self, env: &Env, pkt: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const ba = @cast<usize>(self.params.blockAlign)
+    if (data.len() < ba) return .Ok(data.len())
+    const src = data.bytes()
+    // Estimate subpacket sizes
+    self.sub[0].size = @cast<i32>(ba)
+    for (var i: usize = 1; i < self.numSubpackets; i++) {
+      const sz = 2 * @cast<i32>(src[ba - self.numSubpackets + i])
+      self.sub[i].size = sz
+      self.sub[0].size -= sz + 1
+      if (self.sub[0].size < 0) return .Err(.InvalidData)
+    }
+    const emit = self.discardedPackets >= 2
+    const spc = @cast<usize>(self.samplesPerChannel)
+    var af = try AudioFrame.new(env.alloc, .Fltp, self.params.layout, self.params.sampleRate, self.samplesPerChannel)
+    af.pts = pkt.pts
+    af.layout = self.params.layout
+    var offset: usize = 0
+    var chIdx: usize = 0
+    for (var si: usize = 0; si < self.numSubpackets; si++) {
+      const subSize = @cast<usize>(self.sub[si].size)
+      const bitsPerSub = @cast<i32>((subSize * 8) >> self.sub[si].bitsPerSubpdiv)
+      const nBytes = @cast<usize>(bitsPerSub / 8)
+      const totalSb = self.sub[si].totalSubbands
+      const jsStart = self.sub[si].jsSubbandStart
+      const jsBits = self.sub[si].jsVlcBits
+      const subbands = self.sub[si].subbands
+      const log2Nv = self.sub[si].log2NumVec
+      const numVecSize = self.sub[si].numVecSize
+      const joint = self.sub[si].jointStereo
+      const nCh = self.sub[si].numChannels
+      self.decBuf1 = {}
+      var dBuf = try Buffer.zeroed(env.alloc, nBytes + 64)
+      const dbm = match dBuf.bytesMut() { .Some(x) => x, .None => { return .Err(.OutOfMemory) }, }
+      decodeBytes(src[offset..], dbm, nBytes)
+      var pad = match Padded.from(dBuf.bytes(), nBytes) { .Some(pp) => pp, .None => { return .Err(.InvalidData) }, }
+      var br = try BitReader<BigEndian>.ofBits(pad, @cast<u32>(bitsPerSub))
+      if (!self.sub[si].g1Swapped) decodeGainInfo(&mut br, &mut self.sub[si].gain1)
+      else decodeGainInfo(&mut br, &mut self.sub[si].gain2)
+      self.sub[si].g1Swapped = !self.sub[si].g1Swapped
+      if (joint) {
+        self.decBuf0 = {}
+        self.decBuf1 = {}
+        self.decBuf2 = {}
+        var dTab: [20]i32 = {}
+        const vlcFlag = br.readBit() != 0
+        const start = COOK_CPLBAND[jsStart]
+        const end = COOK_CPLBAND[subbands - 1]
+        if (start <= end) {
+          const cnt = @cast<usize>(end - start + 1)
+          for (var i: usize = 0; i < cnt; i++) {
+            const idx = @cast<usize>(start) + i
+            if (vlcFlag) {
+              dTab[idx] = br.readVlc(self.sub[si].cplVlc.table(), self.sub[si].cplVlc.bits(), 3)
+            } else {
+              const v = @cast<i32>(br.read(jsBits))
+              if (v == (1 << jsBits) - 1) return .Err(.InvalidData)
+              dTab[idx] = v
+            }
+          }
+        }
+        var b0 = self.decBuf0
+        try monoDecode(self, &mut br, totalSb, jsStart, bitsPerSub, log2Nv, numVecSize, b0[..])
+        self.decBuf0 = b0
+        for (var i: usize = 0; i < jsStart; i++) {
+          for (var j: usize = 0; j < SUBBAND_SIZE; j++) {
+            self.decBuf1[i * 20 + j] = self.decBuf0[i * 40 + j]
+            self.decBuf2[i * 20 + j] = self.decBuf0[i * 40 + 20 + j]
+          }
+        }
+        const cs = cplScale(jsBits)
+        const maxIdx = (1 << jsBits) - 1
+        for (var i: usize = jsStart; i < subbands; i++) {
+          const ct = @cast<usize>(COOK_CPLBAND[i])
+          const dv = dTab[ct]
+          const f1 = cs[@cast<usize>(dv + 1)]
+          const f2 = cs[@cast<usize>(maxIdx - dv)]
+          for (var j: usize = 0; j < SUBBAND_SIZE; j++) {
+            const tIdx = (jsStart + i) * SUBBAND_SIZE + j
+            self.decBuf1[i * SUBBAND_SIZE + j] = f1 * self.decBuf0[tIdx]
+            self.decBuf2[i * SUBBAND_SIZE + j] = f2 * self.decBuf0[tIdx]
+          }
+        }
+      } else {
+        var b1 = self.decBuf1
+        try monoDecode(self, &mut br, totalSb, jsStart, bitsPerSub, log2Nv, numVecSize, b1[..])
+        self.decBuf1 = b1
+        if (nCh == 2) {
+          var dBuf2 = try Buffer.zeroed(env.alloc, nBytes + 64)
+          const dbm2 = match dBuf2.bytesMut() { .Some(x) => x, .None => { return .Err(.OutOfMemory) }, }
+          decodeBytes(src[offset + subSize / 2..], dbm2, nBytes)
+          var pad2 = match Padded.from(dBuf2.bytes(), nBytes) { .Some(pp) => pp, .None => { return .Err(.InvalidData) }, }
+          var br2 = try BitReader<BigEndian>.ofBits(pad2, @cast<u32>(bitsPerSub))
+          if (!self.sub[si].g2Swapped) decodeGainInfo(&mut br2, &mut self.sub[si].gain3)
+          else decodeGainInfo(&mut br2, &mut self.sub[si].gain4)
+          self.sub[si].g2Swapped = !self.sub[si].g2Swapped
+          var b2 = self.decBuf2
+          try monoDecode(self, &mut br2, totalSb, jsStart, bitsPerSub, log2Nv, numVecSize, b2[..])
+          self.decBuf2 = b2
+        }
+      }
+      // IMLT + overlap + gain for ch 0 (and ch 1 if stereo/js)
+      const g1Prev = self.sub[si].g1Swapped ? self.sub[si].gain1[0] : self.sub[si].gain2[0]
+      var g1Now: [9]i32 = {}
+      for (var gi: usize = 0; gi < 9; gi++) g1Now[gi] = self.sub[si].g1Swapped ? self.sub[si].gain2[gi] : self.sub[si].gain1[gi]
+      var pb1 = self.sub[si].prevBuf1
+      var bi1 = self.decBuf1
+      try imltGain(self, bi1[..], g1Prev, g1Now[..], &mut pb1)
+      self.decBuf1 = bi1
+      self.sub[si].prevBuf1 = pb1
+      if (emit) {
+        const dst = match af.data.bytesMut() { .Some(b) => b, .None => { return .Err(.OutOfMemory) }, }
+        writePlanarF32(dst, chIdx * af.planeSize, self.mdctOut[spc..], spc)
+      }
+      if (nCh == 2) {
+        const g2Prev = joint ? g1Prev : (self.sub[si].g2Swapped ? self.sub[si].gain3[0] : self.sub[si].gain4[0])
+        var g2Now: [9]i32 = {}
+        for (var gi: usize = 0; gi < 9; gi++) g2Now[gi] = joint ? g1Now[gi] : (self.sub[si].g2Swapped ? self.sub[si].gain4[gi] : self.sub[si].gain3[gi])
+        var pb2 = self.sub[si].prevBuf2
+        var bi2 = self.decBuf2
+        try imltGain(self, bi2[..], g2Prev, g2Now[..], &mut pb2)
+        self.decBuf2 = bi2
+        self.sub[si].prevBuf2 = pb2
+        if (emit) {
+          const dst = match af.data.bytesMut() { .Some(b) => b, .None => { return .Err(.OutOfMemory) }, }
+          writePlanarF32(dst, (chIdx + 1) * af.planeSize, self.mdctOut[spc..], spc)
+        }
+      }
+      offset += subSize
+      chIdx += @cast<usize>(nCh)
+    }
+    if (!emit) {
+      self.discardedPackets++
+      return .Ok(ba)
+    }
+    try out.frame(.Audio(af))
+    return .Ok(ba)
+  }
+}
+
+pub const COOK_DECODER: DecoderDesc = {
+  .name = "cook", .codec = .Cook, .license = 0, .flags = DECODER_SETS_PROPERTIES,
+  .options = {}, .filters = "", .open = open,
+}
