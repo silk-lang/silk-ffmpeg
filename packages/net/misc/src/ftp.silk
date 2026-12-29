@@ -1,0 +1,686 @@
+/*
+ * Copyright (c) 2013 Lukasz Marek <lukasz.m.luki@gmail.com>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/ftp.c (FFmpeg 9.1).
+import av_core {
+  AnyInput, AnyOutput, AnyStream, Dictionary, Error, Finish, Input, noMemory, OptionDesc, Output, ProtocolDesc,
+  ProtocolOpening, setOptions, STREAM_READ, STREAM_READ_WRITE, STREAM_WRITE, Urls
+}
+import common {
+  containsIgnoreCase, formatHostPort, isBadControlString, parseIntDec, percentDecode, pushByte, pushBytes,
+  pushDec, splitUrl, writeAll
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+
+const CONTROL_BUFFER_SIZE: usize = 1024
+
+const FTP_OPTIONS: [5]OptionDesc = {
+  {
+    .name = "timeout", .help = "set timeout of socket I/O operations", .kind = .Int, .usual = .Number(-1), .min = -1.0, .max = 2147483647.0, .field = "timeout"
+  },
+  {
+    .name = "ftp-write-seekable", .help = "control seekability of connection during encoding", .kind = .Bool, .usual = .Number(0), .min = 0.0, .max = 1.0, .field = "writeSeekable"
+  },
+  {
+    .name = "ftp-anonymous-password", .help = "password for anonymous login. E-mail address should be used.", .kind = .Text, .field = "anonPass"
+  },
+  {
+    .name = "ftp-user", .help = "user for FTP login. Overridden by whatever is in the URL.", .kind = .Text, .field = "optUser"
+  },
+  {
+    .name = "ftp-password", .help = "password for FTP login. Overridden by whatever is in the URL.", .kind = .Text, .field = "optPass"
+  },
+}
+
+struct FtpOpts {
+  timeout: i64,
+  writeSeekable: bool,
+  anonPass: Option<Vec<u8>>,
+  optUser: Option<Vec<u8>>,
+  optPass: Option<Vec<u8>>,
+}
+
+enum FtpState {
+  Disconnected,
+  Ready,
+  Downloading,
+  Uploading,
+  EndOfFile,
+}
+
+owned struct FtpSession {
+  alloc: SyncAllocRef,
+  control: Option<AnyStream>,
+  data: Option<AnyStream>,
+  ctrlBuf: [CONTROL_BUFFER_SIZE]u8,
+  ctrlPtr: usize,
+  ctrlEnd: usize,
+  hostname: Vec<u8>,
+  user: Vec<u8>,
+  password: Vec<u8>,
+  hasPassword: bool,
+  path: Vec<u8>,
+  features: Vec<u8>,
+  controlPort: i32,
+  dataPort: i32,
+  filesize: i64,
+  position: u64,
+  timeout: i64,
+  writeSeekable: bool,
+  isWrite: bool,
+  isStreamed: bool,
+  state: FtpState,
+}
+
+impl FtpSession {
+  fn readByte(self: &mut Self) -> Result<Option<u8>, Error> {
+    if (self.ctrlPtr >= self.ctrlEnd) {
+      const n = match &mut self.control {
+        .Some(s) => try s.get().read(self.ctrlBuf[..]),
+        .None => { return .Err(.Io(5)) },
+      }
+      if (n == 0) return .Ok(.None)
+      self.ctrlPtr = 0
+      self.ctrlEnd = n
+    }
+    const b = self.ctrlBuf[self.ctrlPtr]
+    self.ctrlPtr++
+    return .Ok(.Some(b))
+  }
+
+  fn readLine(self: &mut Self, out: &mut Vec<u8>) -> Result<bool, Error> {
+    out.clear()
+    while (true) {
+      match try self.readByte() {
+        .None => { return .Ok(false) },
+        .Some(c) => {
+          if (c == '\n') {
+            if (out.asSlice().len > 0 && out.asSlice()[out.asSlice().len - 1] == '\r') _ = out.pop()
+            return .Ok(true)
+          }
+          if (out.asSlice().len < CONTROL_BUFFER_SIZE - 1) try pushByte(out, c)
+        },
+      }
+    }
+    return .Ok(false)
+  }
+
+  fn status(self: &mut Self, expected: &[i32], saveOut: Option<&mut Vec<u8>>) -> Result<i32, Error> {
+    var line = Vec<u8>.new(self.alloc.asAllocRef())
+    var dash: i32 = 0
+    var result: i32 = 0
+    var found = false
+    var save = saveOut
+    if let .Some(dst) = &mut save { (*dst).clear() }
+    while (!found || dash != 0) {
+      if (!try self.readLine(&mut line)) return .Err(.Io(5))
+      const s = line.asSlice()
+      var code: i32 = 0
+      if (s.len >= 3) {
+        code = 0
+        for (var i: usize = 0; i < 3; i++) {
+          if (s[i] < '0' || s[i] > '9') {
+            code = 0
+            break
+          }
+          code = code * 10 + @cast<i32>(s[i] - '0')
+        }
+      }
+      if (!found) {
+        if (code >= 500) {
+          found = true
+          result = code
+        } else {
+          for (var i: usize = 0; i < expected.len; i++) {
+            if (code == expected[i]) {
+              found = true
+              result = code
+              break
+            }
+          }
+        }
+      }
+      if (found) {
+        if let .Some(dst) = &mut save {
+          try pushBytes(*dst, s)
+          try pushBytes(*dst, "\r\n")
+        }
+        if (s.len >= 4) {
+          if (dash == 0 && s[3] == '-') dash = code
+          else if (code == dash && s[3] == ' ') dash = 0
+        }
+      }
+    }
+    return .Ok(result)
+  }
+
+  fn sendCmd(self: &mut Self, cmd: &[u8], expected: &[i32], saveOut: Option<&mut Vec<u8>>) -> Result<i32, Error> {
+    match &mut self.control {
+      .Some(s) => try writeAll(s, cmd),
+      .None => { return .Err(.Io(5)) },
+    }
+    if (expected.len == 0) return .Ok(0)
+    return self.status(expected, saveOut)
+  }
+
+  fn sendCmdPair(self: &mut Self, verb: &[u8], arg: &[u8], expected: &[i32], saveOut: Option<&mut Vec<u8>>) -> Result<i32, Error> {
+    var cmd = Vec<u8>.new(self.alloc.asAllocRef())
+    try pushBytes(&mut cmd, verb)
+    try pushByte(&mut cmd, ' ')
+    try pushBytes(&mut cmd, arg)
+    try pushBytes(&mut cmd, "\r\n")
+    return self.sendCmd(cmd.asSlice(), expected, saveOut)
+  }
+
+  fn closeData(self: &mut Self) {
+    self.data = .None
+    self.state = .Disconnected
+  }
+
+  fn closeBoth(self: &mut Self) {
+    self.control = .None
+    self.closeData()
+    self.ctrlPtr = 0
+    self.ctrlEnd = 0
+  }
+
+  fn auth(self: &mut Self) -> Result<void, Error> {
+    const userSlice = self.user.asSlice()
+    if (isBadControlString(userSlice)) return .Err(.InvalidArgument)
+    var userCmd = Vec<u8>.new(self.alloc.asAllocRef())
+    try pushBytes(&mut userCmd, "USER ")
+    try pushBytes(&mut userCmd, userSlice)
+    try pushBytes(&mut userCmd, "\r\n")
+    const uCodes: [2]i32 = { 331, 230 }
+    var code = try self.sendCmd(userCmd.asSlice(), uCodes[..], .None)
+    if (code == 331) {
+      if (!self.hasPassword) return .Err(.Io(5))
+      const passSlice = self.password.asSlice()
+      if (isBadControlString(passSlice)) return .Err(.InvalidArgument)
+      var passCmd = Vec<u8>.new(self.alloc.asAllocRef())
+      try pushBytes(&mut passCmd, "PASS ")
+      try pushBytes(&mut passCmd, passSlice)
+      try pushBytes(&mut passCmd, "\r\n")
+      const pCodes: [1]i32 = { 230 }
+      code = try self.sendCmd(passCmd.asSlice(), pCodes[..], .None)
+    }
+    if (code != 230) return .Err(.Io(5))
+    return .Ok()
+  }
+
+  fn setBinary(self: &mut Self) -> Result<void, Error> {
+    const codes: [1]i32 = { 200 }
+    if (try self.sendCmd("TYPE I\r\n", codes[..], .None) != 200) return .Err(.Io(5))
+    return .Ok()
+  }
+
+  fn fetchFeatures(self: &mut Self) {
+    const fCodes: [1]i32 = { 211 }
+    var feat = Vec<u8>.new(self.alloc.asAllocRef())
+    match self.sendCmd("FEAT\r\n", fCodes[..], .Some(&mut feat)) {
+      .Ok(code) => {
+        if (code == 211) {
+          self.features = feat
+          if (containsIgnoreCase(self.features.asSlice(), "UTF8")) {
+            const oCodes: [3]i32 = { 200, 202, 451 }
+            _ = self.sendCmd("OPTS UTF8 ON\r\n", oCodes[..], .None)
+          }
+        }
+      },
+      _ => {},
+    }
+  }
+
+  fn connectControl(self: &mut Self, others: &dyn Urls) -> Result<void, Error> {
+    if let .Some(_) = &self.control { return .Ok() }
+    const url = try formatHostPort(self.alloc, "tcp", self.hostname.asSlice(), self.controlPort)
+    var opts = Dictionary.new()
+    if (self.timeout != -1) {
+      var tbuf = Vec<u8>.new(self.alloc.asAllocRef())
+      if (self.timeout < 0) {
+        try pushByte(&mut tbuf, '-')
+        try pushDec(&mut tbuf, @cast<u64>(-self.timeout))
+      } else {
+        try pushDec(&mut tbuf, @cast<u64>(self.timeout))
+      }
+      try opts.set(self.alloc, "timeout", tbuf.asSlice(), 0)
+    }
+    self.control = .Some(try others.openStreamWith(url.asSlice(), &mut opts, STREAM_READ_WRITE))
+    self.ctrlPtr = 0
+    self.ctrlEnd = 0
+    const cCodes: [1]i32 = { 220 }
+    const c = try self.status(cCodes[..], .None)
+    if (c != 220) return .Err(.Io(5))
+    try self.auth()
+    try self.setBinary()
+    self.fetchFeatures()
+    return .Ok()
+  }
+
+  fn currentDir(self: &mut Self) -> Result<Vec<u8>, Error> {
+    var res = Vec<u8>.new(self.alloc.asAllocRef())
+    const codes: [1]i32 = { 257 }
+    if (try self.sendCmd("PWD\r\n", codes[..], .Some(&mut res)) != 257) return .Err(.Io(5))
+    const s = res.asSlice()
+    var q0: usize = s.len
+    var q1: usize = s.len
+    for (var i: usize = 0; i < s.len; i++) {
+      if (s[i] == '"') {
+        if (q0 == s.len) { q0 = i + 1 } else {
+          q1 = i
+          break
+        }
+      }
+    }
+    if (q1 == s.len || q0 > q1) return .Err(.Io(5))
+    var out = Vec<u8>.new(self.alloc.asAllocRef())
+    try pushBytes(&mut out, s[q0..q1])
+    return .Ok(out)
+  }
+
+  fn restart(self: &mut Self, pos: u64) -> Result<void, Error> {
+    var cmd = Vec<u8>.new(self.alloc.asAllocRef())
+    try pushBytes(&mut cmd, "REST ")
+    try pushDec(&mut cmd, pos)
+    try pushBytes(&mut cmd, "\r\n")
+    const codes: [1]i32 = { 350 }
+    if (try self.sendCmd(cmd.asSlice(), codes[..], .None) != 350) return .Err(.Io(5))
+    return .Ok()
+  }
+
+  fn queryFileSize(self: &mut Self) {
+    var res = Vec<u8>.new(self.alloc.asAllocRef())
+    const codes: [1]i32 = { 213 }
+    const pathSlice = self.path.asSlice()
+    var cmd = Vec<u8>.new(self.alloc.asAllocRef())
+    self.filesize = -1
+    if let .Ok(_) = pushBytes(&mut cmd, "SIZE ") {
+      if let .Ok(_) = pushBytes(&mut cmd, pathSlice) {
+        if let .Ok(_) = pushBytes(&mut cmd, "\r\n") {
+          match self.sendCmd(cmd.asSlice(), codes[..], .Some(&mut res)) {
+            .Ok(code) => {
+              if (code == 213) {
+                const s = res.asSlice()
+                if (s.len > 4) self.filesize = parseIntDec(s[4..])
+              }
+            },
+            _ => {},
+          }
+        }
+      }
+    }
+  }
+
+  fn enterEpsv(self: &mut Self) -> Result<i32, Error> {
+    var res = Vec<u8>.new(self.alloc.asAllocRef())
+    const codes: [1]i32 = { 229 }
+    if (try self.sendCmd("EPSV\r\n", codes[..], .Some(&mut res)) != 229) return .Err(.PatchWelcome)
+    const s = res.asSlice()
+    var p0: usize = s.len
+    var p1: usize = s.len
+    for (var i: usize = 0; i < s.len; i++) {
+      if (s[i] == '(') { p0 = i + 1 } else if (s[i] == ')') {
+        p1 = i
+        break
+      }
+    }
+    if (p0 >= s.len || p1 >= s.len || p1 < p0 + 5) return .Err(.PatchWelcome)
+    const body = s[p0..p1]
+    if (body[0] != '|' || body[1] != '|' || body[2] != '|' || body[body.len - 1] != '|') return .Err(.PatchWelcome)
+    const port = @cast<i32>(parseIntDec(body[3..body.len - 1]))
+    if (port <= 0 || port > 65535) return .Err(.PatchWelcome)
+    return .Ok(port)
+  }
+
+  fn enterPasv(self: &mut Self) -> Result<i32, Error> {
+    var res = Vec<u8>.new(self.alloc.asAllocRef())
+    const codes: [1]i32 = { 227 }
+    if (try self.sendCmd("PASV\r\n", codes[..], .Some(&mut res)) != 227) return .Err(.Io(5))
+    const s = res.asSlice()
+    var p0: usize = s.len
+    var p1: usize = s.len
+    for (var i: usize = 0; i < s.len; i++) {
+      if (s[i] == '(') { p0 = i + 1 } else if (s[i] == ')') {
+        p1 = i
+        break
+      }
+    }
+    if (p0 >= s.len || p1 >= s.len || p1 <= p0) return .Err(.Io(5))
+    const body = s[p0..p1]
+    var parts: [6]i32 = {}
+    var idx: usize = 0
+    var cur: i32 = 0
+    var have = false
+    for (var i: usize = 0; i <= body.len; i++) {
+      if (i < body.len && body[i] >= '0' && body[i] <= '9') {
+        cur = cur * 10 + @cast<i32>(body[i] - '0')
+        have = true
+      } else if (i == body.len || body[i] == ',') {
+        if (!have || idx >= 6) return .Err(.Io(5))
+        parts[idx] = cur
+        idx++
+        cur = 0
+        have = false
+      }
+    }
+    if (idx != 6) return .Err(.Io(5))
+    const port = parts[4] * 256 + parts[5]
+    if (port <= 0 || port > 65535) return .Err(.Io(5))
+    return .Ok(port)
+  }
+
+  fn connectData(self: &mut Self, others: &dyn Urls) -> Result<void, Error> {
+    if let .Some(_) = &self.data {
+      self.state = .Ready
+      return .Ok()
+    }
+    const port = match self.enterEpsv() {
+      .Ok(p) => p,
+      .Err(_) => try self.enterPasv(),
+    }
+    self.dataPort = port
+    const url = try formatHostPort(self.alloc, "tcp", self.hostname.asSlice(), port)
+    var opts = Dictionary.new()
+    if (self.timeout != -1) {
+      var tbuf = Vec<u8>.new(self.alloc.asAllocRef())
+      if (self.timeout < 0) {
+        try pushByte(&mut tbuf, '-')
+        try pushDec(&mut tbuf, @cast<u64>(-self.timeout))
+      } else {
+        try pushDec(&mut tbuf, @cast<u64>(self.timeout))
+      }
+      try opts.set(self.alloc, "timeout", tbuf.asSlice(), 0)
+    }
+    const flags = self.isWrite ? STREAM_WRITE : STREAM_READ
+    self.data = .Some(try others.openStreamWith(url.asSlice(), &mut opts, flags))
+    if (self.position > 0) try self.restart(self.position)
+    self.state = .Ready
+    return .Ok()
+  }
+
+  fn abortTransfer(self: &mut Self, others: &dyn Urls) -> Result<void, Error> {
+    const empty: [0]i32 = {}
+    match self.sendCmd("ABOR\r\n", empty[..], .None) {
+      .Err(_) => {
+        self.closeBoth()
+        try self.connectControl(others)
+      },
+      .Ok(_) => {
+        self.closeData()
+        const codes: [2]i32 = { 225, 226 }
+        match self.status(codes[..], .None) {
+          .Ok(c) => {
+            if (c < 225) {
+              self.control = .None
+              try self.connectControl(others)
+            }
+          },
+          .Err(_) => {
+            self.control = .None
+            try self.connectControl(others)
+          },
+        }
+      },
+    }
+    return .Ok()
+  }
+
+  fn startRetr(self: &mut Self) -> Result<void, Error> {
+    const codes: [2]i32 = { 150, 125 }
+    const pathSlice = self.path.asSlice()
+    var cmd = Vec<u8>.new(self.alloc.asAllocRef())
+    try pushBytes(&mut cmd, "RETR ")
+    try pushBytes(&mut cmd, pathSlice)
+    try pushBytes(&mut cmd, "\r\n")
+    const code = try self.sendCmd(cmd.asSlice(), codes[..], .None)
+    if (code != 125 && code != 150) return .Err(.Io(5))
+    self.state = .Downloading
+    return .Ok()
+  }
+
+  fn startStor(self: &mut Self) -> Result<void, Error> {
+    const codes: [2]i32 = { 150, 125 }
+    const pathSlice = self.path.asSlice()
+    var cmd = Vec<u8>.new(self.alloc.asAllocRef())
+    try pushBytes(&mut cmd, "STOR ")
+    try pushBytes(&mut cmd, pathSlice)
+    try pushBytes(&mut cmd, "\r\n")
+    const code = try self.sendCmd(cmd.asSlice(), codes[..], .None)
+    if (code != 125 && code != 150) return .Err(.Io(5))
+    self.state = .Uploading
+    return .Ok()
+  }
+}
+
+fn appendPathComponent(a: SyncAllocRef, base: &[u8], comp: &[u8]) -> Result<Vec<u8>, Error> {
+  var out = Vec<u8>.new(a.asAllocRef())
+  if (base.len == 0) {
+    try pushBytes(&mut out, comp)
+    return .Ok(out)
+  }
+  try pushBytes(&mut out, base)
+  if (comp.len == 0) return .Ok(out)
+  const baseSlash = base[base.len - 1] == '/'
+  const compSlash = comp[0] == '/'
+  if (!baseSlash && !compSlash) try pushByte(&mut out, '/')
+  if (baseSlash && compSlash) try pushBytes(&mut out, comp[1..])
+  else try pushBytes(&mut out, comp)
+  return .Ok(out)
+}
+
+fn openFtpSession(o: &mut ProtocolOpening, isWrite: bool) -> Result<FtpSession, Error> {
+  var opts: FtpOpts = {
+    .timeout = -1, .writeSeekable = false, .anonPass = .None, .optUser = .None, .optPass = .None
+  }
+  try setOptions(o.alloc, &mut opts, FTP_OPTIONS[..], o.options)
+  const u = try splitUrl(o.alloc, o.name)
+  var user = Vec<u8>.new(o.alloc.asAllocRef())
+  var pass = Vec<u8>.new(o.alloc.asAllocRef())
+  var hasPass = false
+  if (u.auth.len() == 0) {
+    if let .Some(ou) = &opts.optUser {
+      try pushBytes(&mut user, ou.asSlice())
+      if let .Some(op) = &opts.optPass {
+        try pushBytes(&mut pass, op.asSlice())
+        hasPass = true
+      }
+    } else {
+      try pushBytes(&mut user, "anonymous")
+      if let .Some(ap) = &opts.anonPass {
+        try pushBytes(&mut pass, ap.asSlice())
+      } else {
+        try pushBytes(&mut pass, "nopassword")
+      }
+      hasPass = true
+    }
+  } else {
+    const auth = u.auth.asSlice()
+    var colon = auth.len
+    for (var i: usize = 0; i < auth.len; i++) {
+      if (auth[i] == ':') {
+        colon = i
+        break
+      }
+    }
+    if (colon < auth.len) {
+      user = try percentDecode(o.alloc, auth[..colon])
+      pass = try percentDecode(o.alloc, auth[colon + 1..])
+      hasPass = true
+    } else {
+      user = try percentDecode(o.alloc, auth)
+      if let .Some(op) = &opts.optPass {
+        try pushBytes(&mut pass, op.asSlice())
+        hasPass = true
+      }
+    }
+  }
+  const cport = (u.port > 0 && u.port <= 65535) ? u.port : 21
+  var sess: FtpSession = {
+    .alloc = o.alloc,
+    .control = .None,
+    .data = .None,
+    .ctrlBuf = {},
+    .ctrlPtr = 0,
+    .ctrlEnd = 0,
+    .hostname = u.host,
+    .user = user,
+    .password = pass,
+    .hasPassword = hasPass,
+    .path = Vec<u8>.new(o.alloc.asAllocRef()),
+    .features = Vec<u8>.new(o.alloc.asAllocRef()),
+    .controlPort = cport,
+    .dataPort = -1,
+    .filesize = -1,
+    .position = 0,
+    .timeout = opts.timeout,
+    .writeSeekable = opts.writeSeekable,
+    .isWrite = isWrite,
+    .isStreamed = false,
+    .state = .Disconnected,
+  }
+  try sess.connectControl(o.others)
+  const cwd = try sess.currentDir()
+  sess.path = try appendPathComponent(o.alloc, cwd.asSlice(), u.path.asSlice())
+  if (isBadControlString(sess.path.asSlice())) return .Err(.InvalidArgument)
+  match sess.restart(0) {
+    .Err(_) => { sess.isStreamed = true },
+    .Ok(_) => {
+      sess.queryFileSize()
+      if (isWrite && !sess.writeSeekable) sess.isStreamed = true
+    },
+  }
+  if (!isWrite) try sess.connectData(o.others)
+  return .Ok(sess)
+}
+
+const PROBE_CACHE_MAX: usize = 65536
+
+owned struct FtpInput {
+  sess: FtpSession,
+  probeBuf: Vec<u8>,
+}
+
+impl Input for FtpInput {
+  fn size(self: &mut Self) -> Option<u64> { return .None }
+
+  fn readAt(self: &mut Self, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+    if (out.len == 0) return .Ok(0)
+    const cached = self.probeBuf.asSlice()
+    if (offset < @cast<u64>(cached.len)) {
+      const start = @cast<usize>(offset)
+      const avail = cached.len - start
+      const take = avail < out.len ? avail : out.len
+      for (var i: usize = 0; i < take; i++) out[i] = cached[start + i]
+      return .Ok(take)
+    }
+    if (offset != self.sess.position) return .Err(.NotSeekable)
+    if let .EndOfFile = self.sess.state { return .Ok(0) }
+    if let .Disconnected = self.sess.state { return .Err(.Io(5)) }
+    if let .Ready = self.sess.state { try self.sess.startRetr() }
+    if let .Downloading = self.sess.state {
+      const n = match &mut self.sess.data {
+        .Some(d) => try d.get().read(out),
+        .None => { return .Err(.Io(5)) },
+      }
+      if (n == 0) {
+        const codes: [5]i32 = { 226, 250, 425, 426, 451 }
+        const st = try self.sess.status(codes[..], .None)
+        self.sess.closeData()
+        if (st == 226) {
+          self.sess.state = .EndOfFile
+          return .Ok(0)
+        }
+        return .Err(.Io(5))
+      }
+      if (self.sess.position < @cast<u64>(PROBE_CACHE_MAX) && self.probeBuf.asSlice().len == @cast<usize>(self.sess.position)) {
+        const room = PROBE_CACHE_MAX - self.probeBuf.asSlice().len
+        const keep = n < room ? n : room
+        if (keep > 0) try pushBytes(&mut self.probeBuf, out[..keep])
+      }
+      self.sess.position += @cast<u64>(n)
+      if (@cast<i64>(self.sess.position) > self.sess.filesize && self.sess.filesize >= 0) {
+        self.sess.filesize = @cast<i64>(self.sess.position)
+      }
+      return .Ok(n)
+    }
+    return .Err(.Io(5))
+  }
+}
+
+owned struct FtpOutput {
+  sess: FtpSession,
+}
+
+impl Output for FtpOutput {
+  fn create(self: &mut Self) -> Result<void, Error> { return .Ok() }
+
+  fn write(self: &mut Self, bytes: &[u8]) -> Result<void, Error> {
+    if (bytes.len == 0) return .Ok()
+    if let .Ready = self.sess.state { try self.sess.startStor() }
+    if let .Uploading = self.sess.state {
+      match &mut self.sess.data {
+        .Some(d) => {
+          try writeAll(d, bytes)
+          self.sess.position += @cast<u64>(bytes.len)
+          return .Ok()
+        },
+        .None => { return .Err(.Io(5)) },
+      }
+    }
+    return .Err(.Io(5))
+  }
+
+  fn rewrite(self: &mut Self, _: u64, _: &[u8]) -> Result<void, Error> { return .Err(.NotSeekable) }
+  fn isSeekable(self: &Self) -> bool { return false }
+  fn readBack(self: &mut Self, _: u64, _: &mut [u8]) -> Result<usize, Error> { return .Err(.NotSeekable) }
+}
+
+impl Finish for FtpOutput {
+  fn finish(self: &mut Self) -> Result<void, Error> {
+    if let .Uploading = self.sess.state {
+      self.sess.closeData()
+      const codes: [2]i32 = { 226, 250 }
+      const st = try self.sess.status(codes[..], .None)
+      self.sess.closeBoth()
+      if (st != 226 && st != 250) return .Err(.Io(5))
+      return .Ok()
+    }
+    self.sess.closeBoth()
+    return .Ok()
+  }
+}
+
+fn openFtp(o: &mut ProtocolOpening) -> Result<AnyInput, Error> {
+  return AnyInput.new<FtpInput>(o.alloc, {
+    .sess = try openFtpSession(o, false), .probeBuf = Vec<u8>.new(o.alloc.asAllocRef())
+  })
+}
+
+fn createFtp(o: &mut ProtocolOpening) -> Result<AnyOutput, Error> {
+  var sess = try openFtpSession(o, true)
+  try sess.connectData(o.others)
+  return AnyOutput.new<FtpOutput>(o.alloc, { .sess = sess })
+}
+
+pub const FTP_PROTOCOL: ProtocolDesc = {
+  .name = "ftp", .license = 0, .flags = 0, .options = FTP_OPTIONS[..],
+  .mayOpen = "tcp", .open = .Some(openFtp), .create = .Some(createFtp),
+}
