@@ -159,3 +159,9 @@ silk fmt "$here/../../packages/codecs/msmpeg4_wmv12/src/tables.silk"
 
 python3 -I "$here/amr.py" "$1" "$here/../../packages/codecs/amr_speech/src"
 silk fmt "$here"/../../packages/codecs/amr_speech/src/{amrnb_tables,amrwb_tables}.silk
+
+(cd "$here/../.." && python3 -I tools/tables/snow.py "$1")
+silk fmt "$here/../../packages/codecs/snow/src/tables.silk"
+
+python3 -I "$here/lossless_audio.py" "$1" "$here/../../packages/codecs/lossless_audio_other/src/tables.silk"
+silk fmt "$here/../../packages/codecs/lossless_audio_other/src/tables.silk"
