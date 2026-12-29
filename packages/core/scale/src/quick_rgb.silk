@@ -25,12 +25,13 @@
 
 // Port of the conversions of libswscale/yuv2rgb.c (FFmpeg 9.1): from YUV with half of the chroma to RGB, by tables alone and with a pattern in
 // place of rounding.
-import av_core { bitsPerPixel, PixelFormat }
+import av_core { bitsPerPixel, highHalves, I16x8, load, loadHalf, PixelFormat, store, storeHalf, U64x2, U8x16 }
 import dither { DITHER_2X2_4, DITHER_2X2_8, DITHER_4X4_16, DITHER_8X8_220, DITHER_8X8_32, DITHER_8X8_73 }
 import formats { hasAlpha, infoOf }
 import image { Image, ImageMut }
 import view { numbersMut }
-import yuv_to_rgb { RgbTables }
+import std.simd.vector { SIMD_LSHR }
+import yuv_to_rgb { ColorSlopes, RgbTables, Slope }
 
 /// `ff_yuv2rgb_get_func_ptr`: whether there is a function for the format of the output.
 pub fn isQuick(to: PixelFormat) -> bool {
@@ -101,13 +102,112 @@ fn patternAt(x: usize, width: usize) -> usize {
   return width & 6
 }
 
+/// How many pixels the vectors take in one go: each color of them, and then the pixels.
+const PIECE: usize = 256
+
+/// One color of `out.len` pixels, a multiple of 16: what `RgbTables` has at the places that begin at `byU` and `byV` for each pair, as arithmetic.
+[[gnu::noinline]]
+fn colorRow(out: &mut [u8], y: &[u8], u: &[u8], v: &[u8], s: &ColorSlopes, byU: &Slope, byV: &Slope) {
+  const uHigh = I16x8.splat(byU.high)
+  const uLow = I16x8.splat(byU.low)
+  const vHigh = I16x8.splat(byV.high)
+  const vLow = I16x8.splat(byV.low)
+  const at = I16x8.splat(byU.at + byV.at)
+  const high = I16x8.splat(s.luma.high)
+  const low = I16x8.splat(s.luma.low)
+  const base = I16x8.splat(@cast<i16>(s.base >> 16))
+  // The lower halves of `place * low` and `base` add up to more than 65535 where the first is above this. Both sides are 32768 too small.
+  const sign = I16x8.splat(-32768)
+  const most = I16x8.splat(@cast<i16>(65535 - (s.base & 0xFFFF) - 32768))
+  for (var x: usize = 0; out.len - x >= 16; x += 16) {
+    const cu = loadHalf<u8>(u, x / 2).widenLow<u16>().bitcast<i16>()
+    const cv = loadHalf<u8>(v, x / 2).widenLow<u16>().bitcast<i16>()
+    const from = at.add(cu.multiply(uHigh)).add(cu.multiplyHigh(uLow)).add(cv.multiply(vHigh)).add(cv.multiplyHigh(vLow))
+    const luma = load<u8>(y, x)
+    const p = from.interleaveLow(from).add(luma.widenLow<u16>().bitcast<i16>())
+    const q = from.interleaveHigh(from).add(luma.widenHigh<u16>().bitcast<i16>())
+    // `clip((base + place * by) >> 16)`.
+    const a = p.multiplyHigh(low).add(p.multiply(high)).add(base).subtract(p.multiply(low).add(sign).greaterMask(most))
+    const b = q.multiplyHigh(low).add(q.multiply(high)).add(base).subtract(q.multiply(low).add(sign).greaterMask(most))
+    store<u8>(a.narrowSaturate<u8>(b), out, x)
+  }
+}
+
+/// Red, green and blue of `n` pixels from `x` on, which is even.
+fn colorRows(out: &mut [3][PIECE]u8, t: &RgbTables, s: &Rows, x: usize, n: usize) {
+  const none: Slope = {}
+  const k = &t.slopes
+  const y = s.y[x..][..n]
+  const u = s.u[x / 2..][..n / 2]
+  const v = s.v[x / 2..][..n / 2]
+  colorRow(out[0][..n], y, u, v, k, &none, &k.rv)
+  colorRow(out[1][..n], y, u, v, k, &k.gu, &k.gv)
+  colorRow(out[2][..n], y, u, v, k, &k.bu, &none)
+}
+
+/// Pixels of 4 bytes from those of 4 rows.
+[[gnu::noinline]]
+fn joinFours(d: &mut [u32], a: &[u8], b: &[u8], c: &[u8], e: &[u8]) {
+  for (var x: usize = 0; a.len - x >= 16; x += 16) {
+    const va = load<u8>(a, x)
+    const vb = load<u8>(b, x)
+    const vc = load<u8>(c, x)
+    const ve = load<u8>(e, x)
+    const p = va.interleaveLow(vb).bitcast<u16>()
+    const q = va.interleaveHigh(vb).bitcast<u16>()
+    const r = vc.interleaveLow(ve).bitcast<u16>()
+    const w = vc.interleaveHigh(ve).bitcast<u16>()
+    store<u32>(p.interleaveLow(r).bitcast<u32>(), d, x)
+    store<u32>(p.interleaveHigh(r).bitcast<u32>(), d, x + 4)
+    store<u32>(q.interleaveLow(w).bitcast<u32>(), d, x + 8)
+    store<u32>(q.interleaveHigh(w).bitcast<u32>(), d, x + 12)
+  }
+}
+
+/// Pixels of 3 bytes from those of 3 rows. It writes 2 bytes behind them.
+[[gnu::noinline]]
+fn joinThrees(d: &mut [u8], a: &[u8], b: &[u8], c: &[u8]) {
+  const zero = U8x16.splat(0)
+  const first = U64x2.splat(0xFFFFFF)
+  const second = U64x2.splat(0xFFFFFF000000)
+  const eight = U64x2.splat(8)
+  for (var x: usize = 0; a.len - x >= 16; x += 16) {
+    const va = load<u8>(a, x)
+    const vb = load<u8>(b, x)
+    const vc = load<u8>(c, x)
+    const p = va.interleaveLow(vb).bitcast<u16>()
+    const q = va.interleaveHigh(vb).bitcast<u16>()
+    const r = vc.interleaveLow(zero).bitcast<u16>()
+    const w = vc.interleaveHigh(zero).bitcast<u16>()
+    const fours: [4]U64x2 = {
+      p.interleaveLow(r).bitcast<u64>(), p.interleaveHigh(r).bitcast<u64>(), q.interleaveLow(w).bitcast<u64>(), q.interleaveHigh(w).bitcast<u64>()
+    }
+    const to = d[3 * x..][..50]
+    for (var k: usize = 0; k < 4; k++) {
+      var down: U64x2 = {}
+      unsafe { @simd(SIMD_LSHR, &mut down.data, &fours[k].data, &eight.data) }
+      const both = fours[k].bitAnd(first).bitOr(down.bitAnd(second)).bitcast<u8>()
+      storeHalf<u8>(both, to, 12 * k)
+      storeHalf<u8>(highHalves<u8>(both, both), to, 12 * k + 6)
+    }
+  }
+}
+
 fn paintBytes(t: &RgbTables, d: &mut [u8], s: &Rows, width: usize, isBlueFirst: bool, times: usize) {
   const b = t.bytes.asSlice()
   const red: usize = isBlueFirst ? 2 : 0
   if (times == 1) {
     const blue = 2 - red
     const pairs = width / 2
-    for (var i: usize = 0; i < pairs; i++) {
+    var done: usize = 0
+    var colors: [3][PIECE]u8 = {}
+    while (width - done >= 17) {
+      const n = width - done > PIECE ? PIECE : width - done - 1 & ~15usize
+      colorRows(&mut colors, t, s, done, n)
+      joinThrees(d[3 * done..], colors[red][..n], colors[1][..n], colors[blue][..n])
+      done += n
+    }
+    for (var i = done / 2; i < pairs; i++) {
       const p = t.at(s.u[i], s.v[i])
       const y0: i32 = s.y[2 * i]
       const y1: i32 = s.y[2 * i + 1]
@@ -155,7 +255,22 @@ fn paintWords(t: &RgbTables, d: &mut [u32], s: &Rows, width: usize, shift: u32) 
   const b = t.words.asSlice()
   const pairs = width / 2
   if (s.a.len == 0) {
-    for (var i: usize = 0; i < pairs; i++) {
+    var done: usize = 0
+    var colors: [3][PIECE]u8 = {}
+    var opaque: [PIECE]u8 = {}
+    for (var x: usize = 0; x < PIECE; x++) opaque[x] = 255
+    const k = &t.slopes
+    while (width - done >= 16) {
+      const n = width - done > PIECE ? PIECE : width - done & ~15usize
+      colorRows(&mut colors, t, s, done, n)
+      var bytes: [4]&[u8] = { opaque[..n], opaque[..n], opaque[..n], opaque[..n] }
+      bytes[k.red] = colors[0][..n]
+      bytes[k.green] = colors[1][..n]
+      bytes[k.blue] = colors[2][..n]
+      joinFours(d[done..][..n], bytes[0], bytes[1], bytes[2], bytes[3])
+      done += n
+    }
+    for (var i = done / 2; i < pairs; i++) {
       const p = t.at(s.u[i], s.v[i])
       const y0: i32 = s.y[2 * i]
       const y1: i32 = s.y[2 * i + 1]
