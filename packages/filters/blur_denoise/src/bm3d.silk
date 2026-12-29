@@ -1,0 +1,538 @@
+/*
+ * Copyright (c) 2015-2016 mawen1250
+ * Copyright (c) 2018 Paul B Mahol
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+// Port of libavfilter/vf_bm3d.c (FFmpeg 9.1).
+//! `bm3d`: block-matching 3D denoiser using `av_tx` float DCT.
+import av_core {
+  AnyFilter, Env, Error, FILTER_OWN_TIMELINE, FilterCreation, FilterDesc, FilterSetup, FormatQuery, Frame, Filter,
+  noMemory, OptionDesc, MediaKind, Pads, setDefaults, setGiven, VideoFrame
+}
+import av_graph {
+  FrameSync, newPicture, ONE_VIDEO, passEnd, passRefusal, passWish, pixelsWith, SyncOptions, TWO_VIDEOS
+}
+import av_tx { Transform, TX_IN_PLACE }
+import common {
+  clipI32, copyPlane, dimsOf, isPlanarInt, maxI32, minI32, optBool, optConst, optFlt, optInt, PlaneDims, readU16Le, writeU16Le
+}
+import std.collections.vec { Vec }
+import std.math
+import std.mem.ops { take }
+
+const MODE_BASIC: i32 = 0
+const MODE_FINAL: i32 = 1
+
+struct Options {
+  sigma: f32, blockSize: i32, blockStep: i32, groupSize: i32, bmRange: i32, bmStep: i32,
+  thMse: f32, hardThreshold: f32, mode: i32, hasRef: bool, planes: i32,
+}
+
+const OPTIONS: [13]OptionDesc = {
+  optFlt("sigma", "set denoising strength", 1.0, 0.0, 99999.9, "sigma", false),
+  optInt("block", "set size of local patch", 16, 8.0, 64.0, "blockSize", false),
+  optInt("bstep", "set sliding step for processing blocks", 4, 1.0, 64.0, "blockStep", false),
+  optInt("group", "set maximal number of similar blocks", 1, 1.0, 256.0, "groupSize", false),
+  optInt("range", "set block matching range", 9, 1.0, 2147483647.0, "bmRange", false),
+  optInt("mstep", "set step for block matching", 1, 1.0, 64.0, "bmStep", false),
+  optFlt("thmse", "set threshold of mean square error for block matching", 0.0, 0.0, 2147483647.0, "thMse", false),
+  optFlt("hdthr", "set hard threshold for 3D transfer domain", 2.7, 0.0, 2147483647.0, "hardThreshold", false),
+  {
+    .name = "estim", .help = "set filtering estimation mode", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 1.0, .unit = "mode", .field = "mode"
+  },
+  optConst("mode", "basic", 0, "basic estimate"),
+  optConst("mode", "final", 1, "final estimate"),
+  optBool("ref", "have reference stream", 0, "hasRef", false),
+  optInt("planes", "set planes to filter", 7, 0.0, 15.0, "planes", false),
+}
+
+struct Pos { x: i32, y: i32 }
+struct PosPair { score: f64, x: i32, y: i32 }
+
+owned struct Bm3d {
+  opts: Options,
+  dims: PlaneDims,
+  sync: Option<FrameSync>,
+  dctf: Option<Transform<f32>>,
+  dcti: Option<Transform<f32>>,
+  gdctf: Option<Transform<f32>>,
+  gdcti: Option<Transform<f32>>,
+  buf: Vec<f32>,
+  bufZ: Vec<f32>,
+  bufH: Vec<f32>,
+  bufV: Vec<f32>,
+  bufT: Vec<f32>,
+  bufS: Vec<f32>,
+  rbuf: Vec<f32>,
+  rbufZ: Vec<f32>,
+  rbufH: Vec<f32>,
+  rbufV: Vec<f32>,
+  num: Vec<f32>,
+  den: Vec<f32>,
+  matches: [256]PosPair,
+  nbMatches: usize,
+  searchPos: Vec<Pos>,
+}
+
+const SQRT2: f64 = 1.41421356237309504880
+
+fn searchBoundary(pos: i32, bound: i32, rngIn: i32, step: i32) -> i32 {
+  const rng = rngIn / step * step
+  if (pos == bound) return bound
+  if (pos > bound) {
+    var b = pos - rng
+    while (b < bound) b += step
+    return b
+  }
+  var b = pos + rng
+  while (b > bound) b -= step
+  return b
+}
+
+fn open(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
+  var opts: Options = { 1.0, 16, 4, 1, 9, 1, 0.0, 2.7, MODE_BASIC, false, 7 }
+  try setDefaults<Options>(c.alloc, &mut opts, OPTIONS[..])
+  try setGiven<Options>(c.alloc, &mut opts, OPTIONS[..], c.options)
+  if (opts.mode == MODE_BASIC) {
+    if (opts.thMse == 0.0f32) opts.thMse = 400.0f32 + opts.sigma * 80.0f32
+  } else {
+    opts.hasRef = true
+    if (opts.thMse == 0.0f32) opts.thMse = 200.0f32 + opts.sigma * 10.0f32
+  }
+  if (opts.blockStep > opts.blockSize) opts.blockStep = opts.blockSize
+  if (opts.bmStep > opts.bmRange) opts.bmStep = opts.bmRange
+  _ = try (c.inputs.push(.Video) |> Result.mapErr(noMemory))
+  if (opts.hasRef) {
+    _ = try (c.inputs.push(.Video) |> Result.mapErr(noMemory))
+  }
+  const a = c.alloc.asAllocRef()
+  return AnyFilter.active<Bm3d>(c.alloc, {
+    opts, { 0, {}, {}, 8, 1, 255, false, 0, 0 }, .None, .None, .None, .None, .None,
+    Vec<f32>.new(a), Vec<f32>.new(a), Vec<f32>.new(a), Vec<f32>.new(a), Vec<f32>.new(a), Vec<f32>.new(a),
+    Vec<f32>.new(a), Vec<f32>.new(a), Vec<f32>.new(a), Vec<f32>.new(a),
+    Vec<f32>.new(a), Vec<f32>.new(a), {}, 0, Vec<Pos>.new(a),
+  })
+}
+
+impl Bm3d {
+  fn matchBlocks(self: &mut Self, refFrame: &VideoFrame, plane: u32, y: i32, x: i32) {
+    if (self.opts.groupSize == 1 || self.opts.thMse <= 0.0f32) {
+      self.matches[0] = { 1.0, x, y }
+      self.nbMatches = 1
+      return
+    }
+    const p = @cast<usize>(plane)
+    const w = @cast<i32>(self.dims.w[p])
+    const h = @cast<i32>(self.dims.h[p])
+    const bs = self.opts.blockSize
+    const step = self.opts.bmStep
+    const rng = minI32(self.opts.bmRange, maxI32(w, h)) / step * step
+    const l = searchBoundary(x, 0, rng, step)
+    const r = searchBoundary(x, w - bs, rng, step)
+    const t = searchBoundary(y, 0, rng, step)
+    const b = searchBoundary(y, h - bs, rng, step)
+    var nbPos: usize = 0
+    const sp = self.searchPos.asMutSlice()
+    var j = t
+    while (j <= b) {
+      var i = l
+      while (i <= r) {
+        if (!(j == y && i == x)) {
+          sp[nbPos] = { i, j }
+          nbPos++
+        }
+        i += step
+      }
+      j += step
+    }
+    self.matches[0] = { 0.0, x, y }
+    var idx: usize = 1
+    const gMax = @cast<usize>(self.opts.groupSize)
+    const maxV = @cast<f64>(self.dims.maxVal)
+    const mse2sse = @cast<f64>(self.opts.groupSize) * @cast<f64>(bs) * @cast<f64>(bs) * @cast<f64>(self.opts.bmRange) * @cast<f64>(self.opts.bmRange) / (maxV * maxV)
+    const distMul = 1.0 / mse2sse
+    const thSse = @cast<f64>(self.opts.thMse) * mse2sse
+    const is16 = self.dims.depth > 8
+    const refPl = match refFrame.plane<u8>(plane) {
+      .Some(pl) => pl, .None => {
+        self.nbMatches = 1
+        return
+      },
+    }
+
+    for (var k: usize = 0; k < nbPos; k++) {
+      const pos = sp[k]
+      var dist: f64 = 0.0
+      for (var by: i32 = 0; by < bs; by++) {
+        const rp = refPl.row(@cast<usize>(y + by))
+        const pp = refPl.row(@cast<usize>(pos.y + by))
+        for (var bx: i32 = 0; bx < bs; bx++) {
+          const v1 = is16 ? @cast<f64>(readU16Le(rp, @cast<usize>(x + bx))) : @cast<f64>(rp[@cast<usize>(x + bx)])
+          const v2 = is16 ? @cast<f64>(readU16Le(pp, @cast<usize>(pos.x + bx))) : @cast<f64>(pp[@cast<usize>(pos.x + bx)])
+          const d = v1 - v2
+          dist += d * d
+        }
+      }
+      if (dist <= thSse && dist != 0.0) {
+        const sc = dist * distMul
+        if (idx >= gMax && sc >= self.matches[idx - 1].score) continue
+        if (idx >= gMax) idx = gMax - 1
+        self.matches[idx] = { sc, pos.x, pos.y }
+        idx++
+        // Insertion-sort last element into ascending score order.
+        var s = idx - 1
+        while (s > 0 && self.matches[s].score < self.matches[s - 1].score) {
+          const tmp = self.matches[s]
+          self.matches[s] = self.matches[s - 1]
+          self.matches[s - 1] = tmp
+          s--
+        }
+      }
+    }
+    self.nbMatches = idx
+  }
+
+  fn filterBlock(self: &mut Self, srcFrame: &VideoFrame, refFrame: &VideoFrame, plane: u32, y: i32, x: i32) -> Result<void, Error> {
+    const bs = @cast<usize>(self.opts.blockSize)
+    const gs = @cast<usize>(self.opts.groupSize)
+    const nb = self.nbMatches
+    const bLine = bs * bs
+    const w = self.dims.w[@cast<usize>(plane)]
+    const is16 = self.dims.depth > 8
+    const srcPl = match srcFrame.plane<u8>(plane) { .Some(pl) => pl, .None => { return .Ok() }, }
+    const refPl = match refFrame.plane<u8>(plane) { .Some(pl) => pl, .None => { return .Ok() }, }
+    const buf = self.buf.asMutSlice()
+    const bufZ = self.bufZ.asMutSlice()
+    const bufH = self.bufH.asMutSlice()
+    const bufV = self.bufV.asMutSlice()
+    const bufT = self.bufT.asMutSlice()
+    const bufS = self.bufS.asMutSlice()
+    const rbuf = self.rbuf.asMutSlice()
+    const rbufZ = self.rbufZ.asMutSlice()
+    const rbufH = self.rbufH.asMutSlice()
+    const rbufV = self.rbufV.asMutSlice()
+    const num = self.num.asMutSlice()
+    const den = self.den.asMutSlice()
+    const dctf = match &mut self.dctf { .Some(t) => t, .None => { return .Err(.InvalidArgument) }, }
+    const dcti = match &mut self.dcti { .Some(t) => t, .None => { return .Err(.InvalidArgument) }, }
+
+    for (var k: usize = 0; k < nb; k++) {
+      const my = @cast<usize>(self.matches[k].y)
+      const mx = @cast<usize>(self.matches[k].x)
+      for (var i: usize = 0; i < bs; i++) {
+        const sr = srcPl.row(my + i)
+        for (var j: usize = 0; j < bs; j++) bufH[i * bs + j] = is16 ? @cast<f32>(readU16Le(sr, mx + j)) : @cast<f32>(sr[mx + j])
+        for (var j: usize = 0; j < bs; j++) bufS[j] = bufH[i * bs + j]
+        try dctf.runOver(bufT[..bs + 2], bufS[..bs], 1)
+        for (var j: usize = 0; j < bs; j++) bufV[j * bs + i] = bufT[j]
+      }
+      for (var i: usize = 0; i < bs; i++) {
+        for (var j: usize = 0; j < bs; j++) bufS[j] = bufV[i * bs + j]
+        try dctf.runOver(bufT[..bs + 2], bufS[..bs], 1)
+        for (var j: usize = 0; j < bs; j++) buf[k * bLine + i * bs + j] = bufT[j]
+      }
+      if (self.opts.mode == MODE_FINAL) {
+        for (var i: usize = 0; i < bs; i++) {
+          const rr = refPl.row(my + i)
+          for (var j: usize = 0; j < bs; j++) rbufH[i * bs + j] = is16 ? @cast<f32>(readU16Le(rr, mx + j)) : @cast<f32>(rr[mx + j])
+          for (var j: usize = 0; j < bs; j++) bufS[j] = rbufH[i * bs + j]
+          try dctf.runOver(bufT[..bs + 2], bufS[..bs], 1)
+          for (var j: usize = 0; j < bs; j++) rbufV[j * bs + i] = bufT[j]
+        }
+        for (var i: usize = 0; i < bs; i++) {
+          for (var j: usize = 0; j < bs; j++) bufS[j] = rbufV[i * bs + j]
+          try dctf.runOver(bufT[..bs + 2], bufS[..bs], 1)
+          for (var j: usize = 0; j < bs; j++) rbuf[k * bLine + i * bs + j] = bufT[j]
+        }
+      }
+    }
+
+    for (var i: usize = 0; i < bs; i++) {
+      for (var j: usize = 0; j < bs; j++) {
+        const zOff = (i * bs + j) * (gs + 2)
+        for (var k: usize = 0; k < nb; k++) {
+          bufZ[zOff + k] = buf[k * bLine + i * bs + j]
+          if (self.opts.mode == MODE_FINAL) rbufZ[zOff + k] = rbuf[k * bLine + i * bs + j]
+        }
+        if (gs > 1) {
+          if let .Some(gt) = &mut self.gdctf {
+            for (var k: usize = 0; k < gs; k++) bufS[k] = bufZ[zOff + k]
+            try gt.runOver(bufT[..gs + 2], bufS[..gs], 1)
+            for (var k: usize = 0; k < gs; k++) bufZ[zOff + k] = bufT[k]
+            if (self.opts.mode == MODE_FINAL) {
+              for (var k: usize = 0; k < gs; k++) bufS[k] = rbufZ[zOff + k]
+              try gt.runOver(bufT[..gs + 2], bufS[..gs], 1)
+              for (var k: usize = 0; k < gs; k++) rbufZ[zOff + k] = bufT[k]
+            }
+          }
+        }
+      }
+    }
+
+    var weight: f32 = 1.0f32
+    if (self.opts.mode == MODE_BASIC) {
+      const base = self.opts.hardThreshold * self.opts.sigma * @cast<f32>(SQRT2) * 4.0f32 * @cast<f32>(bs * bs) * @cast<f32>(1i32 << @cast<u32>(self.dims.depth - 8)) / 255.0f32
+      const thr: [4]f32 = {
+        base, base * @cast<f32>(SQRT2), base * 2.0f32, base * @cast<f32>(math.sqrt(8.0))
+      }
+      var retained: i32 = 0
+      for (var i: usize = 0; i < bs; i++) {
+        for (var j: usize = 0; j < bs; j++) {
+          const zOff = (i * bs + j) * (gs + 2)
+          for (var k: usize = 0; k < nb; k++) {
+            const idx = (j == 0 ? 1usize : 0usize) + (i == 0 ? 1usize : 0usize) + (k == 0 ? 1usize : 0usize)
+            const val = bufZ[zOff + k]
+            if (val > thr[idx] || val < -thr[idx]) { retained++ } else { bufZ[zOff + k] = 0.0f32 }
+          }
+        }
+      }
+      weight = retained < 1 ? 1.0f32 : 1.0f32 / @cast<f32>(retained)
+    } else {
+      const sig2 = self.opts.sigma * self.opts.sigma
+      var l2: f32 = 0.0f32
+      for (var i: usize = 0; i < bs; i++) {
+        for (var j: usize = 0; j < bs; j++) {
+          const zOff = (i * bs + j) * (gs + 2)
+          for (var k: usize = 0; k < nb; k++) {
+            const rs = rbufZ[zOff + k] * rbufZ[zOff + k]
+            var wc = rs / (rs + sig2)
+            if (wc != wc) wc = 1.0f32
+            bufZ[zOff + k] *= wc
+            l2 += wc * wc
+          }
+        }
+      }
+      if (l2 < 1e-15f32) l2 = 1e-15f32
+      weight = 1.0f32 / l2
+    }
+
+    for (var i: usize = 0; i < bs; i++) {
+      for (var j: usize = 0; j < bs; j++) {
+        const zOff = (i * bs + j) * (gs + 2)
+        if (gs > 1) if let .Some(gi) = &mut self.gdcti {
+          for (var k: usize = 0; k < gs; k++) bufS[k] = bufZ[zOff + k]
+          bufS[gs] = 0.0f32
+          bufS[gs + 1] = 0.0f32
+          try gi.runOver(bufT[..gs], bufS[..gs + 2], 1)
+          for (var k: usize = 0; k < gs; k++) bufZ[zOff + k] = bufT[k]
+        }
+        for (var k: usize = 0; k < nb; k++) buf[k * bLine + i * bs + j] = bufZ[zOff + k]
+      }
+    }
+
+    const basePix = @cast<usize>(y) * w + @cast<usize>(x)
+    for (var k: usize = 0; k < nb; k++) {
+      for (var i: usize = 0; i < bs; i++) {
+        for (var j: usize = 0; j < bs; j++) bufS[j] = buf[k * bLine + i * bs + j]
+        bufS[bs] = 0.0f32
+        bufS[bs + 1] = 0.0f32
+        try dcti.runOver(bufT[..bs], bufS[..bs + 2], 1)
+        for (var j: usize = 0; j < bs; j++) bufH[j * bs + i] = bufT[j]
+      }
+      for (var i: usize = 0; i < bs; i++) {
+        for (var j: usize = 0; j < bs; j++) bufS[j] = bufH[i * bs + j]
+        bufS[bs] = 0.0f32
+        bufS[bs + 1] = 0.0f32
+        try dcti.runOver(bufT[..bs], bufS[..bs + 2], 1)
+        const off = basePix + i * w
+        for (var j: usize = 0; j < bs; j++) {
+          num[off + j] += bufT[j] * weight
+          den[off + j] += weight
+        }
+      }
+    }
+    return .Ok()
+  }
+
+  fn runFrame(self: &mut Self, env: &Env, src: &VideoFrame, ref: &VideoFrame, out: &mut VideoFrame) -> Result<void, Error> {
+    const bs = self.opts.blockSize
+    const step = self.opts.blockStep
+    const is16 = self.dims.depth > 8
+    const maxV = self.dims.maxVal
+    for (var p: usize = 0; p < self.dims.count; p++) {
+      const w = self.dims.w[p]
+      const h = self.dims.h[p]
+      if ((self.opts.planes & (1i32 << @cast<u32>(p))) == 0) {
+        copyPlane(out, src, @cast<u32>(p), w * self.dims.bpc, h)
+        continue
+      }
+      const n = w * h
+      {
+        const num = self.num.asMutSlice()
+        const den = self.den.asMutSlice()
+        for (var k: usize = 0; k < n; k++) {
+          num[k] = 0.0f32
+          den[k] = 0.0f32
+        }
+      }
+      const bottom = maxI32(0, @cast<i32>(h) - bs)
+      const right = maxI32(0, @cast<i32>(w) - bs)
+      var y: i32 = 0
+      while (y < bottom + step) {
+        const cy = y > bottom ? bottom : y
+        var x: i32 = 0
+        while (x < right + step) {
+          const cx = x > right ? right : x
+          self.matchBlocks(ref, @cast<u32>(p), cy, cx)
+          try self.filterBlock(src, ref, @cast<u32>(p), cy, cx)
+          x += step
+        }
+        y += step
+      }
+      const num = self.num.asSlice()
+      const den = self.den.asSlice()
+      var dst = match out.planeMut<u8>(@cast<u32>(p)) { .Some(pl) => pl, .None => { continue }, }
+      for (var iy: usize = 0; iy < h; iy++) {
+        const dr = dst.row(iy)
+        for (var ix: usize = 0; ix < w; ix++) {
+          const val = clipI32(@cast<i32>(math.roundEven(@cast<f64>(num[iy * w + ix] / den[iy * w + ix]))), 0, maxV)
+          if (is16) { writeU16Le(dr, ix, @cast<u16>(val)) } else { dr[ix] = @cast<u8>(val) }
+        }
+      }
+    }
+    return .Ok()
+  }
+}
+
+impl Filter for Bm3d {
+  fn formats(self: &mut Self, q: &mut dyn FormatQuery) -> Result<bool, Error> {
+    try q.allow(.Common, .Pixels, pixelsWith(isPlanarInt).asSlice())
+    return .Ok(true)
+  }
+  fn configure(self: &mut Self, env: &Env, i: u32, links: &mut dyn FilterSetup) -> Result<void, Error> {
+    const inp = links.input(0)
+    const inW = inp.width
+    const inH = inp.height
+    const inFmt = inp.pixelFormat
+    const inUnit = inp.timeUnit
+    self.dims = dimsOf(inFmt, inW, inH)
+    if (self.opts.hasRef) {
+      const r = links.input(1)
+      if (r.width != inW || r.height != inH) return .Err(.InvalidArgument)
+      const rUnit = r.timeUnit
+      const syncOpts: SyncOptions = { 0, false, true, 0 }
+      const sync = try FrameSync.forTwo(env.alloc, inUnit, rUnit, { 0, 0 }, &syncOpts)
+      links.output(0).timeUnit = sync.unit()
+      self.sync = .Some(sync)
+    }
+    for (var p: usize = 0; p < self.dims.count; p++) {
+      if ((self.opts.planes & (1i32 << @cast<u32>(p))) == 0) continue
+      if (@cast<i32>(self.dims.w[p]) < self.opts.blockSize || @cast<i32>(self.dims.h[p]) < self.opts.blockSize) return .Err(.InvalidArgument)
+    }
+    const bs = @cast<usize>(self.opts.blockSize)
+    const gs = @cast<usize>(self.opts.groupSize)
+    self.dctf = .Some(try Transform<f32>.new(env.alloc, .Dct, false, bs, 1.0, 0))
+    self.dcti = .Some(try Transform<f32>.new(env.alloc, .Dct, true, bs / 2, 0.5 / @cast<f64>(bs), 0))
+    if (gs > 1) {
+      self.gdctf = .Some(try Transform<f32>.new(env.alloc, .Dct, false, gs, 1.0, 0))
+      self.gdcti = .Some(try Transform<f32>.new(env.alloc, .Dct, true, gs / 2, 0.5 / @cast<f64>(gs), 0))
+    }
+    self.buf.clear()
+    self.bufZ.clear()
+    self.bufH.clear()
+    self.bufV.clear()
+    self.bufT.clear()
+    _ = try (self.buf.pushRepeated(0.0f32, bs * bs * gs) |> Result.mapErr(noMemory))
+    _ = try (self.bufZ.pushRepeated(0.0f32, bs * bs * (gs + 2)) |> Result.mapErr(noMemory))
+    _ = try (self.bufH.pushRepeated(0.0f32, bs * bs) |> Result.mapErr(noMemory))
+    _ = try (self.bufV.pushRepeated(0.0f32, bs * bs) |> Result.mapErr(noMemory))
+    const maxTx = (bs > gs ? bs : gs) + 2
+    self.bufS.clear()
+    _ = try (self.bufT.pushRepeated(0.0f32, maxTx) |> Result.mapErr(noMemory))
+    _ = try (self.bufS.pushRepeated(0.0f32, maxTx) |> Result.mapErr(noMemory))
+    if (self.opts.mode == MODE_FINAL) {
+      self.rbuf.clear()
+      self.rbufZ.clear()
+      self.rbufH.clear()
+      self.rbufV.clear()
+      _ = try (self.rbuf.pushRepeated(0.0f32, bs * bs * gs) |> Result.mapErr(noMemory))
+      _ = try (self.rbufZ.pushRepeated(0.0f32, bs * bs * (gs + 2)) |> Result.mapErr(noMemory))
+      _ = try (self.rbufH.pushRepeated(0.0f32, bs * bs) |> Result.mapErr(noMemory))
+      _ = try (self.rbufV.pushRepeated(0.0f32, bs * bs) |> Result.mapErr(noMemory))
+    }
+    const nPx = @cast<usize>(inW) * @cast<usize>(inH)
+    self.num.clear()
+    self.den.clear()
+    _ = try (self.num.pushRepeated(0.0f32, nPx) |> Result.mapErr(noMemory))
+    _ = try (self.den.pushRepeated(0.0f32, nPx) |> Result.mapErr(noMemory))
+    const nx = minI32(2 * self.opts.bmRange / self.opts.bmStep, @cast<i32>(inW) / self.opts.bmStep) + 1
+    const ny = minI32(2 * self.opts.bmRange / self.opts.bmStep, @cast<i32>(inH) / self.opts.bmStep) + 1
+    self.searchPos.clear()
+    _ = try (self.searchPos.pushRepeated({ 0, 0 }, @cast<usize>(nx) * @cast<usize>(ny)) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+  fn activate(self: &mut Self, env: &Env, pads: &mut dyn Pads) -> Result<void, Error> {
+    if (!self.opts.hasRef) {
+      if (passRefusal(pads, 0, 0)) return .Ok()
+      if let .Some(f) = pads.take(0) {
+        const v = match f { .Video(v) => v, _ => { return .Err(.InvalidArgument) }, }
+        var out = try newPicture(env.alloc, pads.output(0))
+        out.takeProperties(&v)
+        try self.runFrame(env, &v, &v, &mut out)
+        return pads.give(0, .Video(out))
+      }
+      if (passEnd(pads, 0, 0)) return .Ok()
+      _ = passWish(pads, 0, 0)
+      return .Ok()
+    }
+    var sync = match take(&mut self.sync) { .Some(s) => s, .None => { return .Err(.InvalidArgument) }, }
+    if (!sync.advance(pads)) {
+      self.sync = .Some(sync)
+      return .Ok()
+    }
+    const mv = match sync.takeFrame(0) {
+      .Some(f) => match f {
+        .Video(v) => v, _ => {
+          self.sync = .Some(sync)
+          return .Err(.InvalidArgument)
+        },
+      },
+      .None => {
+        self.sync = .Some(sync)
+        return .Err(.InvalidArgument)
+      },
+    }
+    const rv = match sync.get(1) {
+      .Some(f) => match f {
+        .Video(v) => v.share(), _ => {
+          sync.done()
+          self.sync = .Some(sync)
+          return .Err(.InvalidArgument)
+        },
+      },
+      .None => mv.share(),
+    }
+    var out = try newPicture(env.alloc, pads.output(0))
+    out.takeProperties(&mv)
+    out.pts = sync.outTime(pads.output(0).timeUnit)
+    sync.done()
+    const rr = self.runFrame(env, &mv, &rv, &mut out)
+    self.sync = .Some(sync)
+    try rr
+    return pads.give(0, .Video(out))
+  }
+}
+
+const NO_INPUTS: [0]MediaKind = {}
+pub const BM3D_FILTER: FilterDesc = {
+  .name = "bm3d", .license = 0, .flags = FILTER_OWN_TIMELINE, .inputs = NO_INPUTS[..], .outputs = ONE_VIDEO[..],
+  .options = OPTIONS[..], .inOrder = {}, .open = open,
+}
