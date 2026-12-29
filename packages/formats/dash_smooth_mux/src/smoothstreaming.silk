@@ -1,0 +1,480 @@
+/*
+ * Live smooth streaming fragmenter
+ * Copyright (c) 2012 Martin Storsjo
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/smoothstreamingenc.c (FFmpeg 9.1).
+//! `smoothstreaming`: Smooth Streaming (`ismv`) fragmented MP4 muxer + `Manifest` XML writer.
+import av_core {
+  AnyMuxer, CodecId, Container, Dictionary, Env, Error, Linked, MediaKind, Muxer, MUXER_NO_FILE, MuxerDesc,
+  MuxerOpening, OptionDesc, Packet, WriteBuffer, Writer, Rational, PACKET_KEY, rescaleTime, Rounding, setOptions, Stream
+}
+import common {
+  copyVec, joinDirFile, MemOutput, openChild, pickChildMuxer, pushBytes, pushDecimal, pushHex, pushUnsigned,
+  writeFileBytes
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { take }
+
+struct IsmOpts {
+  windowSize: i32,
+  extraWindowSize: i32,
+  lookaheadCount: i32,
+  minFragDuration: i64,
+  removeAtExit: bool,
+}
+
+const OPTIONS: [5]OptionDesc = {
+  {
+    .name = "window_size", .field = "windowSize", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 2147483647.0
+  },
+  {
+    .name = "extra_window_size", .field = "extraWindowSize", .kind = .Int, .usual = .Number(5), .min = 0.0, .max = 2147483647.0
+  },
+  {
+    .name = "lookahead_count", .field = "lookaheadCount", .kind = .Int, .usual = .Number(2), .min = 0.0, .max = 2147483647.0
+  },
+  {
+    .name = "min_frag_duration", .field = "minFragDuration", .kind = .Int64, .usual = .Number(5000000), .min = 0.0, .max = 2147483647.0
+  },
+  { .name = "remove_at_exit", .field = "removeAtExit", .kind = .Bool, .usual = .Number(0) },
+}
+
+pub const SMOOTHSTREAMING_MUXER: MuxerDesc = {
+  .name = "smoothstreaming",
+  .extensions = "",
+  .license = 0,
+  .flags = MUXER_NO_FILE,
+  .videoCodec = .H264,
+  .audioCodec = .Aac,
+  .subtitleCodec = .None,
+  .options = OPTIONS[..],
+  .open = open,
+}
+
+struct FragRec {
+  n: u32,
+  startTime: u64,
+  duration: u64,
+}
+
+owned struct IsmStream {
+  dirname: Vec<u8>,
+  fourcc: &'static [u8],
+  privateHex: Vec<u8>,
+  isVideo: bool,
+  bitrate: i64,
+  width: u32,
+  height: u32,
+  sampleRate: u32,
+  channels: u32,
+  audioTag: i32,
+  packetSize: i32,
+  child: AnyMuxer,
+  childFile: Container,
+  mem: MemOutput,
+  wb: WriteBuffer,
+  fragments: Vec<FragRec>,
+  fragIdx: u32,
+  hasStart: bool,
+  startDts: i64,
+  lastDts: i64,
+  fragStartUs: i64,
+  initSkip: usize,
+  parentUnit: Rational,
+  childUnit: Rational,
+  headerWritten: bool,
+}
+
+owned struct SmoothStreamingMuxer {
+  alloc: SyncAllocRef,
+  o: IsmOpts,
+  linked: Linked,
+  isBitexact: bool,
+  compliance: i32,
+  maxDelay: i64,
+  now: Option<i64>,
+  seed: u64,
+  streams: Vec<IsmStream>,
+  baseDir: Vec<u8>,
+  hasVideo: bool,
+  hasAudio: bool,
+}
+
+fn open(m: &mut MuxerOpening) -> Result<AnyMuxer, Error> {
+  var o: IsmOpts = { 0, 5, 2, 5000000, false }
+  try setOptions(m.alloc, &mut o, OPTIONS[..], m.options)
+  if (o.removeAtExit) return .Err(.PatchWelcome)
+  const a = m.alloc.asAllocRef()
+  return AnyMuxer.new<SmoothStreamingMuxer>(m.alloc, {
+    .alloc = m.alloc, .o = o, .linked = m.linked, .isBitexact = m.isBitexact,
+    .compliance = m.compliance, .maxDelay = m.maxDelay, .now = m.now, .seed = m.seed,
+    .streams = Vec<IsmStream>.new(a), .baseDir = Vec<u8>.new(a), .hasVideo = false, .hasAudio = false,
+  })
+}
+
+fn readBe32(b: &[u8], o: usize) -> u32 {
+  return (@cast<u32>(b[o]) << 24) | (@cast<u32>(b[o + 1]) << 16) | (@cast<u32>(b[o + 2]) << 8) | @cast<u32>(b[o + 3])
+}
+
+fn findMoofEnd(buf: &[u8], from: usize) -> usize {
+  var p = from
+  while (p + 8 <= buf.len) {
+    const sz = @cast<usize>(readBe32(buf, p))
+    if (sz < 8 || p + sz > buf.len) break
+    const isMoof = buf[p + 4] == 'm' && buf[p + 5] == 'o' && buf[p + 6] == 'o' && buf[p + 7] == 'f'
+    if (isMoof) return p
+    p += sz
+  }
+  return buf.len
+}
+
+fn fourccFor(codec: CodecId) -> &'static [u8] {
+  return match codec {
+    .H264 => "H264",
+    .Vc1 => "WVC1",
+    .Aac => "AACL",
+    .Wmav2 => "WMA2",
+    .Wmapro => "WMAP",
+    _ => "H264",
+  }
+}
+
+fn buildPrivateHex(a: SyncAllocRef, st: &Stream) -> Result<Vec<u8>, Error> {
+  var hex = Vec<u8>.new(a.asAllocRef())
+  const ex = (match &st.params.extradata { .Some(b) => b.bytes(), .None => "", })
+  if (st.params.codec == CodecId.H264 && ex.len >= 7 && ex[0] == 1) {
+    // Convert AVCC SPS/PPS into Annex-B hex matching ff_avc_write_annexb_extradata
+    var annex = Vec<u8>.new(a.asAllocRef())
+    const nbSps = @cast<usize>(ex[5] & 0x1F)
+    var p: usize = 6
+    for (var i: usize = 0; i < nbSps && p + 2 <= ex.len; i++) {
+      const sz = (@cast<usize>(ex[p]) << 8) | @cast<usize>(ex[p + 1])
+      p += 2
+      if (p + sz <= ex.len) {
+        try pushBytes(&mut annex, "\x00\x00\x00\x01")
+        try pushBytes(&mut annex, ex[p..p + sz])
+      }
+      p += sz
+    }
+    if (p < ex.len) {
+      const nbPps = @cast<usize>(ex[p])
+      p++
+      for (var i: usize = 0; i < nbPps && p + 2 <= ex.len; i++) {
+        const sz = (@cast<usize>(ex[p]) << 8) | @cast<usize>(ex[p + 1])
+        p += 2
+        if (p + sz <= ex.len) {
+          try pushBytes(&mut annex, "\x00\x00\x00\x01")
+          try pushBytes(&mut annex, ex[p..p + sz])
+        }
+        p += sz
+      }
+    }
+    try pushHex(&mut hex, annex.asSlice(), false)
+  } else if (ex.len > 0) {
+    try pushHex(&mut hex, ex, false)
+  }
+  return .Ok(hex)
+}
+
+impl SmoothStreamingMuxer {
+  fn writeManifest(self: &Self, env: &Env, isFinal: bool) -> Result<void, Error> {
+    var xml = Vec<u8>.new(self.alloc.asAllocRef())
+    try pushBytes(&mut xml, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n")
+    var duration: u64 = 0
+    var vChunks: usize = 0
+    var aChunks: usize = 0
+    var vCount: usize = 0
+    var aCount: usize = 0
+    for (var i: usize = 0; i < self.streams.len(); i++) {
+      const st = &self.streams.asSlice()[i]
+      if (st.fragments.len() > 0) {
+        const last = st.fragments.asSlice()[st.fragments.len() - 1]
+        const endT = last.startTime + last.duration
+        if (endT > duration) duration = endT
+      }
+      if (st.isVideo) {
+        vChunks = st.fragments.len()
+        vCount++
+      } else {
+        aChunks = st.fragments.len()
+        aCount++
+      }
+    }
+    if (!isFinal) {
+      duration = 0
+      vChunks = 0
+      aChunks = 0
+    }
+    if (self.o.windowSize > 0) {
+      const ws = @cast<usize>(self.o.windowSize)
+      if (vChunks > ws) vChunks = ws
+      if (aChunks > ws) aChunks = ws
+    }
+    try pushBytes(&mut xml, "<SmoothStreamingMedia MajorVersion=\"2\" MinorVersion=\"0\" Duration=\"")
+    try pushUnsigned(&mut xml, duration)
+    try pushBytes(&mut xml, "\"")
+    if (!isFinal) {
+      try pushBytes(&mut xml, " IsLive=\"true\" LookAheadFragmentCount=\"")
+      try pushDecimal(&mut xml, @cast<i64>(self.o.lookaheadCount))
+      try pushBytes(&mut xml, "\" DVRWindowLength=\"0\"")
+    }
+    try pushBytes(&mut xml, ">\n")
+    if (self.hasVideo) {
+      try pushBytes(&mut xml, "<StreamIndex Type=\"video\" QualityLevels=\"")
+      try pushUnsigned(&mut xml, @cast<u64>(vCount))
+      try pushBytes(&mut xml, "\" Chunks=\"")
+      try pushUnsigned(&mut xml, @cast<u64>(vChunks))
+      try pushBytes(&mut xml, "\" Url=\"QualityLevels({bitrate})/Fragments(video={start time})\">\n")
+      var lastIdx: usize = 0
+      var qIdx: i64 = 0
+      for (var i: usize = 0; i < self.streams.len(); i++) {
+        const st = &self.streams.asSlice()[i]
+        if (!st.isVideo) continue
+        lastIdx = i
+        try pushBytes(&mut xml, "<QualityLevel Index=\"")
+        try pushDecimal(&mut xml, qIdx)
+        try pushBytes(&mut xml, "\" Bitrate=\"")
+        try pushDecimal(&mut xml, st.bitrate)
+        try pushBytes(&mut xml, "\" FourCC=\"")
+        try pushBytes(&mut xml, st.fourcc)
+        try pushBytes(&mut xml, "\" MaxWidth=\"")
+        try pushUnsigned(&mut xml, @cast<u64>(st.width))
+        try pushBytes(&mut xml, "\" MaxHeight=\"")
+        try pushUnsigned(&mut xml, @cast<u64>(st.height))
+        try pushBytes(&mut xml, "\" CodecPrivateData=\"")
+        try pushBytes(&mut xml, st.privateHex.asSlice())
+        try pushBytes(&mut xml, "\" />\n")
+        qIdx++
+      }
+      const fs = self.streams.asSlice()[lastIdx].fragments.asSlice()
+      var start: usize = 0
+      if (self.o.windowSize > 0 && fs.len > @cast<usize>(self.o.windowSize)) start = fs.len - @cast<usize>(self.o.windowSize)
+      for (var k = start; k < fs.len; k++) {
+        try pushBytes(&mut xml, "<c n=\"")
+        try pushUnsigned(&mut xml, @cast<u64>(fs[k].n))
+        try pushBytes(&mut xml, "\" d=\"")
+        try pushUnsigned(&mut xml, fs[k].duration)
+        try pushBytes(&mut xml, "\" />\n")
+      }
+      try pushBytes(&mut xml, "</StreamIndex>\n")
+    }
+    if (self.hasAudio) {
+      try pushBytes(&mut xml, "<StreamIndex Type=\"audio\" QualityLevels=\"")
+      try pushUnsigned(&mut xml, @cast<u64>(aCount))
+      try pushBytes(&mut xml, "\" Chunks=\"")
+      try pushUnsigned(&mut xml, @cast<u64>(aChunks))
+      try pushBytes(&mut xml, "\" Url=\"QualityLevels({bitrate})/Fragments(audio={start time})\">\n")
+      var lastIdx: usize = 0
+      var qIdx: i64 = 0
+      for (var i: usize = 0; i < self.streams.len(); i++) {
+        const st = &self.streams.asSlice()[i]
+        if (st.isVideo) continue
+        lastIdx = i
+        try pushBytes(&mut xml, "<QualityLevel Index=\"")
+        try pushDecimal(&mut xml, qIdx)
+        try pushBytes(&mut xml, "\" Bitrate=\"")
+        try pushDecimal(&mut xml, st.bitrate)
+        try pushBytes(&mut xml, "\" FourCC=\"")
+        try pushBytes(&mut xml, st.fourcc)
+        try pushBytes(&mut xml, "\" SamplingRate=\"")
+        try pushUnsigned(&mut xml, @cast<u64>(st.sampleRate))
+        try pushBytes(&mut xml, "\" Channels=\"")
+        try pushUnsigned(&mut xml, @cast<u64>(st.channels))
+        try pushBytes(&mut xml, "\" BitsPerSample=\"16\" PacketSize=\"")
+        try pushDecimal(&mut xml, @cast<i64>(st.packetSize))
+        try pushBytes(&mut xml, "\" AudioTag=\"")
+        try pushDecimal(&mut xml, @cast<i64>(st.audioTag))
+        try pushBytes(&mut xml, "\" CodecPrivateData=\"")
+        try pushBytes(&mut xml, st.privateHex.asSlice())
+        try pushBytes(&mut xml, "\" />\n")
+        qIdx++
+      }
+      const fs = self.streams.asSlice()[lastIdx].fragments.asSlice()
+      var start: usize = 0
+      if (self.o.windowSize > 0 && fs.len > @cast<usize>(self.o.windowSize)) start = fs.len - @cast<usize>(self.o.windowSize)
+      for (var k = start; k < fs.len; k++) {
+        try pushBytes(&mut xml, "<c n=\"")
+        try pushUnsigned(&mut xml, @cast<u64>(fs[k].n))
+        try pushBytes(&mut xml, "\" d=\"")
+        try pushUnsigned(&mut xml, fs[k].duration)
+        try pushBytes(&mut xml, "\" />\n")
+      }
+      try pushBytes(&mut xml, "</StreamIndex>\n")
+    }
+    try pushBytes(&mut xml, "</SmoothStreamingMedia>\n")
+    const path = try joinDirFile(self.alloc.asAllocRef(), self.baseDir.asSlice(), "Manifest")
+    return writeFileBytes(env, path.asSlice(), xml.asSlice())
+  }
+
+  fn flushStream(self: &mut Self, env: &Env, idx: usize, endDts: i64) -> Result<void, Error> {
+    var st = &mut self.streams.asMutSlice()[idx]
+    if (!st.headerWritten) return .Ok()
+    const before = st.mem.buf.len()
+    var w = Writer.new(&mut st.wb, &mut st.mem)
+    try st.child.get().end(env, &st.childFile, &mut w)
+    w.flush()
+    // Slice out all moof+mdat bytes starting at initSkip (skipping ftyp+moov)
+    const buf = st.mem.buf.asSlice()
+    const startOff = st.initSkip < buf.len ? findMoofEnd(buf, st.initSkip) : buf.len
+    if (startOff < buf.len) {
+      const startTime = rescaleTime(st.startDts, st.parentUnit, { 1, 10000000 }, Rounding.NearInf) |> Option.unwrapOr(0)
+      const endTime = rescaleTime(endDts, st.parentUnit, { 1, 10000000 }, Rounding.NearInf) |> Option.unwrapOr(startTime)
+      const dur = endTime > startTime ? @cast<u64>(endTime - startTime) : 0
+      var fname = Vec<u8>.new(self.alloc.asAllocRef())
+      try pushBytes(&mut fname, "Fragments(")
+      try pushBytes(&mut fname, st.isVideo ? "video" : "audio")
+      try pushBytes(&mut fname, "=")
+      try pushUnsigned(&mut fname, @cast<u64>(startTime > 0 ? startTime : 0))
+      try pushBytes(&mut fname, ")")
+      const fpath = try joinDirFile(self.alloc.asAllocRef(), st.dirname.asSlice(), fname.asSlice())
+      try writeFileBytes(env, fpath.asSlice(), buf[startOff..])
+      _ = try (st.fragments.push({
+        .n = st.fragIdx, .startTime = @cast<u64>(startTime > 0 ? startTime : 0), .duration = dur
+      }) |> Result.mapErr(|_| Error.OutOfMemory))
+      st.fragIdx++
+    }
+    _ = before
+    st.mem.buf.clear()
+    st.mem.pos = 0
+    st.initSkip = 0
+    st.headerWritten = false
+    return .Ok()
+  }
+}
+
+impl Muxer for SmoothStreamingMuxer {
+  fn begin(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    _ = out
+    self.baseDir = try copyVec(self.alloc.asAllocRef(), file.name.asSlice())
+    const ismvDesc = try pickChildMuxer(self.linked, "ismv", "out.ismv")
+    for (var i: usize = 0; i < file.streams.len(); i++) {
+      const src = &file.streams.asSlice()[i]
+      const isVideo = match src.params.kind { .Video => true, _ => false, }
+      if (isVideo) self.hasVideo = true
+      else self.hasAudio = true
+      var dname = Vec<u8>.new(self.alloc.asAllocRef())
+      try pushBytes(&mut dname, self.baseDir.asSlice())
+      if (self.baseDir.len() > 0 && self.baseDir.asSlice()[self.baseDir.len() - 1] != '/') try pushBytes(&mut dname, "/")
+      try pushBytes(&mut dname, "QualityLevels(")
+      if (src.params.bitRate > 0) try pushDecimal(&mut dname, src.params.bitRate)
+      else {
+        try pushBytes(&mut dname, "Tmp_")
+        try pushUnsigned(&mut dname, @cast<u64>(i))
+      }
+      try pushBytes(&mut dname, ")")
+      var cf = Container.new(self.alloc)
+      try pushBytes(&mut cf.name, "out.ismv")
+      var cst = Stream.new(src.params.share(), src.timeUnit)
+      cst.id = src.id
+      cst.sampleAspect = src.sampleAspect
+      cst.averageRate = src.averageRate
+      cst.realRate = src.realRate
+      _ = try cf.add(cst)
+      var opts = Dictionary.new()
+      try opts.set(self.alloc, "movflags", "frag_keyframe+empty_moov", 0)
+      var cm = try openChild(self.alloc, ismvDesc, &mut cf, &mut opts, self.isBitexact, self.compliance, self.maxDelay, self.now, self.seed, self.linked)
+      var mem: MemOutput = { .buf = Vec<u8>.new(self.alloc.asAllocRef()), .pos = 0 }
+      var wb = WriteBuffer.new(self.alloc.asAllocRef())
+      var w = Writer.new(&mut wb, &mut mem)
+      try cm.get().begin(env, &cf, &mut w)
+      w.flush()
+      const cu = cf.streams.asSlice()[0].timeUnit
+      const initSkip = mem.buf.len()
+      const phex = try buildPrivateHex(self.alloc, src)
+      const aTag = src.params.codec == CodecId.Aac ? 255 : 0
+      const pktSz = src.params.codec == CodecId.Aac ? 4 : 0
+      _ = try (self.streams.push({
+        .dirname = move dname, .fourcc = fourccFor(src.params.codec), .privateHex = move phex,
+        .isVideo = isVideo, .bitrate = src.params.bitRate, .width = src.params.width, .height = src.params.height,
+        .sampleRate = src.params.sampleRate, .channels = src.params.layout.channels,
+        .audioTag = aTag, .packetSize = pktSz,
+        .child = move cm, .childFile = move cf, .mem = move mem, .wb = move wb,
+        .fragments = Vec<FragRec>.new(self.alloc.asAllocRef()), .fragIdx = 0,
+        .hasStart = false, .startDts = 0, .lastDts = 0, .fragStartUs = 0, .initSkip = initSkip,
+        .parentUnit = src.timeUnit, .childUnit = cu, .headerWritten = true,
+      }) |> Result.mapErr(|_| Error.OutOfMemory))
+    }
+    return .Ok()
+  }
+
+  fn packet(self: &mut Self, env: &Env, file: &Container, pkt: &Packet, out: &mut Writer) -> Result<void, Error> {
+    _ = file
+    _ = out
+    const si = @cast<usize>(pkt.stream)
+    if (si >= self.streams.len()) return .Err(.InvalidArgument)
+    const dts = pkt.dts |> Option.unwrapOr(pkt.pts |> Option.unwrapOr(0))
+    const pUnit = self.streams.asSlice()[si].parentUnit
+    const dtsUs = rescaleTime(dts, pUnit, { 1, 1000000 }, Rounding.NearInf) |> Option.unwrapOr(0)
+    if (self.streams.asSlice()[si].hasStart && ((pkt.flags & PACKET_KEY) != 0) && (dtsUs - self.streams.asSlice()[si].fragStartUs) >= self.o.minFragDuration) {
+      try self.flushStream(env, si, dts)
+      // Re-open child muxer for next fragment
+      const ismvDesc = try pickChildMuxer(self.linked, "ismv", "out.ismv")
+      var st = &mut self.streams.asMutSlice()[si]
+      var cf = Container.new(self.alloc)
+      try pushBytes(&mut cf.name, "out.ismv")
+      const src0 = &st.childFile.streams.asSlice()[0]
+      var cst = Stream.new(src0.params.share(), st.parentUnit)
+      cst.id = src0.id
+      _ = try cf.add(cst)
+      var opts = Dictionary.new()
+      try opts.set(self.alloc, "movflags", "frag_keyframe+empty_moov", 0)
+      var cm = try openChild(self.alloc, ismvDesc, &mut cf, &mut opts, self.isBitexact, self.compliance, self.maxDelay, self.now, self.seed, self.linked)
+      var w = Writer.new(&mut st.wb, &mut st.mem)
+      try cm.get().begin(env, &cf, &mut w)
+      w.flush()
+      st.initSkip = st.mem.buf.len()
+      st.child = move cm
+      st.childFile = move cf
+      st.headerWritten = true
+      st.hasStart = false
+    }
+    var st = &mut self.streams.asMutSlice()[si]
+    if (!st.hasStart) {
+      st.startDts = dts
+      st.fragStartUs = dtsUs
+      st.hasStart = true
+    }
+    st.lastDts = dts + pkt.duration
+    var p = pkt.share()
+    p.stream = 0
+    if (st.parentUnit.num != st.childUnit.num || st.parentUnit.den != st.childUnit.den) {
+      if let .Some(pts) = p.pts { p.pts = rescaleTime(pts, st.parentUnit, st.childUnit, Rounding.NearInf) }
+      if let .Some(d) = p.dts { p.dts = rescaleTime(d, st.parentUnit, st.childUnit, Rounding.NearInf) }
+      if (p.duration > 0) p.duration = rescaleTime(p.duration, st.parentUnit, st.childUnit, Rounding.NearInf) |> Option.unwrapOr(p.duration)
+    }
+    var w = Writer.new(&mut st.wb, &mut st.mem)
+    try st.child.get().packet(env, &st.childFile, &p, &mut w)
+    w.flush()
+    return .Ok()
+  }
+
+  fn end(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    _ = file
+    _ = out
+    for (var i: usize = 0; i < self.streams.len(); i++) {
+      if (self.streams.asSlice()[i].hasStart) {
+        const endDts = self.streams.asSlice()[i].lastDts
+        try self.flushStream(env, i, endDts)
+      }
+    }
+    return self.writeManifest(env, true)
+  }
+}

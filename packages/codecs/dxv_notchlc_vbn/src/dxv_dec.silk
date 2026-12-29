@@ -1,0 +1,896 @@
+/*
+ * Resolume DXV decoder
+ * Copyright (C) 2015 Vittorio Giovara <vittorio.giovara@gmail.com>
+ * Copyright (C) 2018 Paul B Mahol
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/dxv.c (FFmpeg 9.1).
+//! Resolume DXV video decoder (`DXT1`, `DXT5`/`DXT4`, `YCG6`, `YG10`, legacy RAW/LZF).
+import av_core {
+  AnyDecoder, CodecParams, ColorSpace, Decoder, DecoderDesc, DecoderOpening, Env, Error, FrameSink, noMemory, Packet,
+  Padded, PixelFormat, tag, VideoFrame
+}
+import dxtex { decompressDxt1, decompressDxt4, decompressRgtc1Gray, lzfUncompress, rl16, rl32, wl16, wl32 }
+import std.collections.vec { Vec }
+
+const DXV_FMT_DXT1: u32 = 0x44585431u32
+const DXV_FMT_DXT5: u32 = 0x44585435u32
+const DXV_FMT_YCG6: u32 = 0x59434736u32
+const DXV_FMT_YG10: u32 = 0x59473130u32
+
+struct OpEntry { next: i32, val1: u8, val2: u8 }
+
+fn align16(v: usize) -> usize { return (v + 15) & ~15usize }
+fn align4(v: usize) -> usize { return (v + 3) & ~3usize }
+
+fn clz32(x: u32) -> i32 {
+  if (x == 0) return 32
+  var n: i32 = 0
+  var v = x
+  if ((v & 0xFFFF0000u32) == 0) {
+    n += 16
+    v <<= 16
+  }
+  if ((v & 0xFF000000u32) == 0) {
+    n += 8
+    v <<= 8
+  }
+  if ((v & 0xF0000000u32) == 0) {
+    n += 4
+    v <<= 4
+  }
+  if ((v & 0xC0000000u32) == 0) {
+    n += 2
+    v <<= 2
+  }
+  if ((v & 0x80000000u32) == 0) {
+    n += 1
+  }
+  return n
+}
+
+fn fillLtable(src: &[u8], pos: &mut usize, table: &mut [256]u32) -> Result<usize, Error> {
+  if (*pos > src.len || src.len - *pos < 4) return .Err(.InvalidData)
+  var half: u32 = 512
+  var bits: u32 = 1023
+  var left: u32 = 1024
+  var counter: usize = 0
+  var rshift: i32 = 10
+  var lshift: i32 = 30
+  var mask: u32 = rl32(src, *pos) >> 2
+  *pos += 4
+  while (left > 0) {
+    if (counter >= 256) return .Err(.InvalidData)
+    const val = bits & mask
+    if (val > left) return .Err(.InvalidData)
+    left -= val
+    mask >>= @cast<u32>(rshift)
+    lshift -= rshift
+    table[counter] = val
+    counter++
+    if (lshift < 16) {
+      if (*pos > src.len || src.len - *pos < 2) return .Err(.InvalidData)
+      const inp = @cast<u32>(rl16(src, *pos))
+      *pos += 2
+      mask = mask + (inp << @cast<u32>(lshift))
+      lshift += 16
+    }
+    if (left < half) {
+      half >>= 1
+      bits >>= 1
+      rshift--
+    }
+  }
+  while (counter > 0 && table[counter - 1] == 0) counter--
+  if (counter == 0) return .Err(.InvalidData)
+  for (var i = counter; i < 256; i++) table[i] = 0
+  if (lshift >= 16) *pos -= 2
+  return .Ok(counter)
+}
+
+fn fillOptable(t0: &[256]u32, t1: &mut [1024]OpEntry, nb: usize) -> Result<void, Error> {
+  var t2: [256]u32 = {}
+  t2[0] = t0[0]
+  for (var i: usize = 0; i + 1 < nb; i++) t2[i + 1] = t0[i + 1] + t2[i]
+  var k: usize = 0
+  while (k < 256 && t2[k] == 0) k++
+  var x: usize = 0
+  var j: u32 = 2
+  for (var i: usize = 0; i < 1024; i++) {
+    while (k < 256 && j > t2[k]) k++
+    t1[x].val1 = @cast<u8>(k)
+    x = (x + 1024 - 383) & 0x3FF
+    j++
+  }
+  for (var i: usize = 0; i < nb; i++) t2[i] = t0[i]
+  for (var i: usize = 0; i < 1024; i++) {
+    const v0 = @cast<usize>(t1[i].val1)
+    const v1 = t2[v0]
+    t2[v0]++
+    const shift = 31 - clz32(v1)
+    if (shift > 10 || shift < 0) return .Err(.InvalidData)
+    const v2 = @cast<u32>(10 - shift)
+    t1[i].val2 = @cast<u8>(v2)
+    t1[i].next = @cast<i32>((v1 << v2) - 1024u32)
+  }
+  return .Ok()
+}
+
+fn decompressOpcodes(src: &[u8], pos: &mut usize, dst: &mut [u8], opSize: usize) -> Result<usize, Error> {
+  const start = *pos
+  if (*pos >= src.len) return .Err(.InvalidData)
+  const flag = src[*pos]
+  if ((flag & 3) == 0) {
+    *pos += 1
+    if (*pos > src.len || src.len - *pos < opSize) return .Err(.InvalidData)
+    for (var i: usize = 0; i < opSize; i++) dst[i] = src[*pos + i]
+    *pos += opSize
+  } else if ((flag & 3) == 1) {
+    *pos += 1
+    if (*pos >= src.len) return .Err(.InvalidData)
+    const v = src[*pos]
+    *pos += 1
+    for (var i: usize = 0; i < opSize; i++) dst[i] = v
+  } else {
+    var lt: [256]u32 = {}
+    const nb = try fillLtable(src, pos, &mut lt)
+    var ot: [1024]OpEntry = {}
+    try fillOptable(&lt, &mut ot, nb)
+    if (*pos > src.len || src.len - *pos < 4) return .Err(.InvalidData)
+    const sizeBits = @cast<i64>(rl32(src, *pos))
+    *pos += 4
+    const base = *pos
+    const byteLen = @cast<i64>((sizeBits + 7) >> 3)
+    if (byteLen < 4) return .Err(.InvalidData)
+    const endOff = @cast<usize>(byteLen - 4)
+    if (endOff == 0 || src.len - base < endOff) return .Err(.InvalidData)
+    var off = endOff
+    var next = rl32(src, base + off)
+    var rshift = @cast<u32>((((sizeBits & 0xFF) - 1) & 7) + 15)
+    var lshift: u32 = 32 - rshift
+    var idx = @cast<usize>((next >> rshift) & 0x3FF)
+    for (var i: usize = 0; i < opSize; i++) {
+      dst[i] = ot[idx].val1
+      const val = @cast<u32>(ot[idx].val2)
+      const sum = val + lshift
+      const xv = @cast<i32>(((next << lshift) >> 1) >> (31 - val))
+      const newOff = @cast<i64>(off) - @cast<i64>(sum >> 3)
+      lshift = sum & 7
+      const nextIdx = xv + ot[idx].next
+      if (nextIdx < 0 || nextIdx >= 1024) return .Err(.InvalidData)
+      idx = @cast<usize>(nextIdx)
+      if (newOff < 0 || @cast<usize>(newOff) > endOff) return .Err(.InvalidData)
+      off = @cast<usize>(newOff)
+      if ((base + off) > src.len || src.len - (base + off) < 4) return .Err(.InvalidData)
+      next = rl32(src, base + off)
+    }
+    *pos = base + endOff
+  }
+  return .Ok(*pos - start)
+}
+
+fn h24(v: u32) -> usize { return @cast<usize>((0x9E3779B1u32 * v) >> 24) }
+
+fn decompCgo(
+  src: &[u8], pos: &mut usize, tex: &mut [u8], texSize: usize,
+  opData: &[u8], oi: &mut usize, opSize: usize,
+  dstOff: &mut usize, state: &mut i32,
+  tab0: &mut [256]i32, tab1: &mut [256]i32, extraOff: usize,
+) -> Result<void, Error> {
+  const d = *dstOff
+  if (d + 8 > texSize) return .Err(.InvalidData)
+  const stride = 8 + extraOff
+  var runCopy = false
+  if (*state <= 0) {
+    if (*oi >= opSize) return .Err(.InvalidData)
+    const op = opData[*oi]
+    *oi += 1
+    if (op == 0) {
+      if (*pos >= src.len) return .Err(.InvalidData)
+      var v = @cast<i32>(src[*pos])
+      *pos += 1
+      if (v == 255) {
+        while (true) {
+          if (*pos > src.len || src.len - *pos < 2) return .Err(.InvalidData)
+          const w = @cast<i32>(rl16(src, *pos))
+          *pos += 2
+          v += w
+          if (w != 0xFFFF) break
+        }
+      }
+      if (d < stride) return .Err(.InvalidData)
+      *state = v + 4
+      runCopy = true
+    } else if (op == 1) {
+      if (d < stride) return .Err(.InvalidData)
+      const _tv1 = rl32(tex, d - stride)
+      wl32(tex, d, _tv1)
+      const _tv2 = rl32(tex, d - stride + 4)
+      wl32(tex, d + 4, _tv2)
+    } else if (op == 2) {
+      if (*pos > src.len || src.len - *pos < 2) return .Err(.InvalidData)
+      const vv = stride * (@cast<usize>(rl16(src, *pos)) + 1)
+      *pos += 2
+      if (vv == 0 || vv > d) return .Err(.InvalidData)
+      const tp = d - vv
+      const v0 = rl32(tex, tp)
+      wl32(tex, d, v0)
+      const _tv3 = rl32(tex, tp + 4)
+      wl32(tex, d + 4, _tv3)
+      tab0[h24(v0 & 0xFFFF)] = @cast<i32>(d)
+      tab1[h24(rl32(tex, d + 2) & 0xFFFFFF)] = @cast<i32>(d + 2)
+    } else if (op == 3) {
+      if (*pos > src.len || src.len - *pos < 8) return .Err(.InvalidData)
+      wl32(tex, d, rl32(src, *pos))
+      wl32(tex, d + 4, rl32(src, *pos + 4))
+      *pos += 8
+      tab0[h24(@cast<u32>(rl16(tex, d)))] = @cast<i32>(d)
+      tab1[h24(rl32(tex, d + 2) & 0xFFFFFF)] = @cast<i32>(d + 2)
+    } else if (op == 4) {
+      if (*pos > src.len || src.len - *pos < 6) return .Err(.InvalidData)
+      const tp3 = tab1[@cast<usize>(src[*pos])]
+      *pos += 1
+      if (tp3 < 0) return .Err(.InvalidData)
+      const t3 = @cast<usize>(tp3)
+      wl16(tex, d, rl16(src, *pos))
+      *pos += 2
+      const _tv4 = rl16(tex, t3)
+      wl16(tex, d + 2, _tv4)
+      tex[d + 4] = tex[t3 + 2]
+      wl16(tex, d + 5, rl16(src, *pos))
+      *pos += 2
+      tex[d + 7] = src[*pos]
+      *pos += 1
+      tab0[h24(@cast<u32>(rl16(tex, d)))] = @cast<i32>(d)
+    } else if (op == 5) {
+      if (*pos > src.len || src.len - *pos < 6) return .Err(.InvalidData)
+      const tp3 = tab1[@cast<usize>(src[*pos])]
+      *pos += 1
+      if (tp3 < 0) return .Err(.InvalidData)
+      const t3 = @cast<usize>(tp3)
+      wl16(tex, d, rl16(src, *pos))
+      wl16(tex, d + 2, rl16(src, *pos + 2))
+      tex[d + 4] = src[*pos + 4]
+      *pos += 5
+      const _tv5 = rl16(tex, t3)
+      wl16(tex, d + 5, _tv5)
+      tex[d + 7] = tex[t3 + 2]
+      tab0[h24(@cast<u32>(rl16(tex, d)))] = @cast<i32>(d)
+      tab1[h24(rl32(tex, d + 2) & 0xFFFFFF)] = @cast<i32>(d + 2)
+    } else if (op == 6) {
+      if (*pos > src.len || src.len - *pos < 4) return .Err(.InvalidData)
+      const tp0 = tab1[@cast<usize>(src[*pos])]
+      const tp1 = tab1[@cast<usize>(src[*pos + 1])]
+      *pos += 2
+      if (tp0 < 0 || tp1 < 0) return .Err(.InvalidData)
+      const t0 = @cast<usize>(tp0)
+      const t1 = @cast<usize>(tp1)
+      wl16(tex, d, rl16(src, *pos))
+      *pos += 2
+      const _tv6 = rl16(tex, t0)
+      wl16(tex, d + 2, _tv6)
+      tex[d + 4] = tex[t0 + 2]
+      const _tv7 = rl16(tex, t1)
+      wl16(tex, d + 5, _tv7)
+      tex[d + 7] = tex[t1 + 2]
+      tab0[h24(@cast<u32>(rl16(tex, d)))] = @cast<i32>(d)
+    } else if (op == 7) {
+      if (*pos > src.len || src.len - *pos < 4) return .Err(.InvalidData)
+      const vv = stride * (@cast<usize>(rl16(src, *pos)) + 1)
+      *pos += 2
+      if (vv == 0 || vv > d) return .Err(.InvalidData)
+      const t0 = d - vv
+      wl16(tex, d, rl16(src, *pos))
+      *pos += 2
+      const _tv8 = rl16(tex, t0 + 2)
+      wl16(tex, d + 2, _tv8)
+      const _tv9 = rl32(tex, t0 + 4)
+      wl32(tex, d + 4, _tv9)
+      tab0[h24(@cast<u32>(rl16(tex, d)))] = @cast<i32>(d)
+      tab1[h24(rl32(tex, d + 2) & 0xFFFFFF)] = @cast<i32>(d + 2)
+    } else if (op == 8) {
+      if (*pos > src.len || src.len - *pos < 7) return .Err(.InvalidData)
+      const tp1 = tab0[@cast<usize>(src[*pos])]
+      *pos += 1
+      if (tp1 < 0) return .Err(.InvalidData)
+      const _tv10 = rl16(tex, @cast<usize>(tp1))
+      wl16(tex, d, _tv10)
+      wl16(tex, d + 2, rl16(src, *pos))
+      wl32(tex, d + 4, rl32(src, *pos + 2))
+      *pos += 6
+      tab1[h24(rl32(tex, d + 2) & 0xFFFFFF)] = @cast<i32>(d + 2)
+    } else if (op == 9) {
+      if (*pos > src.len || src.len - *pos < 5) return .Err(.InvalidData)
+      const tp1 = tab0[@cast<usize>(src[*pos])]
+      const tp3 = tab1[@cast<usize>(src[*pos + 1])]
+      *pos += 2
+      if (tp1 < 0 || tp3 < 0) return .Err(.InvalidData)
+      const t3 = @cast<usize>(tp3)
+      const _tv11 = rl16(tex, @cast<usize>(tp1))
+      wl16(tex, d, _tv11)
+      const _tv12 = rl16(tex, t3)
+      wl16(tex, d + 2, _tv12)
+      tex[d + 4] = tex[t3 + 2]
+      wl16(tex, d + 5, rl16(src, *pos))
+      tex[d + 7] = src[*pos + 2]
+      *pos += 3
+      tab1[h24(rl32(tex, d + 2) & 0xFFFFFF)] = @cast<i32>(d + 2)
+    } else if (op == 10) {
+      if (*pos > src.len || src.len - *pos < 5) return .Err(.InvalidData)
+      const tp1 = tab0[@cast<usize>(src[*pos])]
+      const tp3 = tab1[@cast<usize>(src[*pos + 1])]
+      *pos += 2
+      if (tp1 < 0 || tp3 < 0) return .Err(.InvalidData)
+      const t3 = @cast<usize>(tp3)
+      const _tv13 = rl16(tex, @cast<usize>(tp1))
+      wl16(tex, d, _tv13)
+      wl16(tex, d + 2, rl16(src, *pos))
+      tex[d + 4] = src[*pos + 2]
+      *pos += 3
+      const _tv14 = rl16(tex, t3)
+      wl16(tex, d + 5, _tv14)
+      tex[d + 7] = tex[t3 + 2]
+      tab1[h24(rl32(tex, d + 2) & 0xFFFFFF)] = @cast<i32>(d + 2)
+    } else if (op == 11) {
+      if (*pos > src.len || src.len - *pos < 3) return .Err(.InvalidData)
+      const tp0 = tab0[@cast<usize>(src[*pos])]
+      const tp3 = tab1[@cast<usize>(src[*pos + 1])]
+      const tp1 = tab1[@cast<usize>(src[*pos + 2])]
+      *pos += 3
+      if (tp0 < 0 || tp3 < 0 || tp1 < 0) return .Err(.InvalidData)
+      const t3 = @cast<usize>(tp3)
+      const t1 = @cast<usize>(tp1)
+      const _tv15 = rl16(tex, @cast<usize>(tp0))
+      wl16(tex, d, _tv15)
+      const _tv16 = rl16(tex, t3)
+      wl16(tex, d + 2, _tv16)
+      tex[d + 4] = tex[t3 + 2]
+      const _tv17 = rl16(tex, t1)
+      wl16(tex, d + 5, _tv17)
+      tex[d + 7] = tex[t1 + 2]
+    } else if (op == 12) {
+      if (*pos > src.len || src.len - *pos < 3) return .Err(.InvalidData)
+      const tp1 = tab0[@cast<usize>(src[*pos])]
+      *pos += 1
+      if (tp1 < 0) return .Err(.InvalidData)
+      const vv = stride * (@cast<usize>(rl16(src, *pos)) + 1)
+      *pos += 2
+      if (vv == 0 || vv > d) return .Err(.InvalidData)
+      const t0 = d - vv
+      const _tv18 = rl16(tex, @cast<usize>(tp1))
+      wl16(tex, d, _tv18)
+      const _tv19 = rl16(tex, t0 + 2)
+      wl16(tex, d + 2, _tv19)
+      const _tv20 = rl32(tex, t0 + 4)
+      wl32(tex, d + 4, _tv20)
+      tab1[h24(rl32(tex, d + 2) & 0xFFFFFF)] = @cast<i32>(d + 2)
+    } else if (op == 13) {
+      if (d < stride || src.len - *pos < 6) return .Err(.InvalidData)
+      const _tv21 = rl16(tex, d - stride)
+      wl16(tex, d, _tv21)
+      wl16(tex, d + 2, rl16(src, *pos))
+      wl32(tex, d + 4, rl32(src, *pos + 2))
+      *pos += 6
+      tab1[h24(rl32(tex, d + 2) & 0xFFFFFF)] = @cast<i32>(d + 2)
+    } else if (op == 14) {
+      if (d < stride || src.len - *pos < 4) return .Err(.InvalidData)
+      const tp3 = tab1[@cast<usize>(src[*pos])]
+      *pos += 1
+      if (tp3 < 0) return .Err(.InvalidData)
+      const t3 = @cast<usize>(tp3)
+      const _tv22 = rl16(tex, d - stride)
+      wl16(tex, d, _tv22)
+      const _tv23 = rl16(tex, t3)
+      wl16(tex, d + 2, _tv23)
+      tex[d + 4] = tex[t3 + 2]
+      wl16(tex, d + 5, rl16(src, *pos))
+      tex[d + 7] = src[*pos + 2]
+      *pos += 3
+      tab1[h24(rl32(tex, d + 2) & 0xFFFFFF)] = @cast<i32>(d + 2)
+    } else if (op == 15) {
+      if (d < stride || src.len - *pos < 4) return .Err(.InvalidData)
+      const tp3 = tab1[@cast<usize>(src[*pos])]
+      *pos += 1
+      if (tp3 < 0) return .Err(.InvalidData)
+      const t3 = @cast<usize>(tp3)
+      const _tv24 = rl16(tex, d - stride)
+      wl16(tex, d, _tv24)
+      wl16(tex, d + 2, rl16(src, *pos))
+      tex[d + 4] = src[*pos + 2]
+      *pos += 3
+      const _tv25 = rl16(tex, t3)
+      wl16(tex, d + 5, _tv25)
+      tex[d + 7] = tex[t3 + 2]
+      tab1[h24(rl32(tex, d + 2) & 0xFFFFFF)] = @cast<i32>(d + 2)
+    } else if (op == 16) {
+      if (d < stride || src.len - *pos < 2) return .Err(.InvalidData)
+      const tp3 = tab1[@cast<usize>(src[*pos])]
+      const tp1 = tab1[@cast<usize>(src[*pos + 1])]
+      *pos += 2
+      if (tp3 < 0 || tp1 < 0) return .Err(.InvalidData)
+      const t3 = @cast<usize>(tp3)
+      const t1 = @cast<usize>(tp1)
+      const _tv26 = rl16(tex, d - stride)
+      wl16(tex, d, _tv26)
+      const _tv27 = rl16(tex, t3)
+      wl16(tex, d + 2, _tv27)
+      tex[d + 4] = tex[t3 + 2]
+      const _tv28 = rl16(tex, t1)
+      wl16(tex, d + 5, _tv28)
+      tex[d + 7] = tex[t1 + 2]
+    } else if (op == 17) {
+      if (d < stride || src.len - *pos < 2) return .Err(.InvalidData)
+      const vv = stride * (@cast<usize>(rl16(src, *pos)) + 1)
+      *pos += 2
+      if (vv == 0 || vv > d) return .Err(.InvalidData)
+      const _tv29 = rl16(tex, d - stride)
+      wl16(tex, d, _tv29)
+      const _tv30 = rl16(tex, d - vv + 2)
+      wl16(tex, d + 2, _tv30)
+      const _tv31 = rl32(tex, d - vv + 4)
+      wl32(tex, d + 4, _tv31)
+      tab1[h24(rl32(tex, d + 2) & 0xFFFFFF)] = @cast<i32>(d + 2)
+    }
+  } else {
+    runCopy = true
+  }
+  if (runCopy) {
+    if (d < stride) return .Err(.InvalidData)
+    const _tv32 = rl32(tex, d - stride)
+    wl32(tex, d, _tv32)
+    const _tv33 = rl32(tex, d - stride + 4)
+    wl32(tex, d + 4, _tv33)
+    *state -= 1
+  }
+  *dstOff = d + 8
+  return .Ok()
+}
+
+fn copy32(tex: &mut [u8], dst: usize, src: usize) {
+  const v = rl32(tex, src)
+  wl32(tex, dst, v)
+}
+fn copy16(tex: &mut [u8], dst: usize, src: usize) {
+  const v = rl16(tex, src)
+  wl16(tex, dst, v)
+}
+fn initTab(t: &mut [256]i32) {
+  for (var i: usize = 0; i < 256; i++) t[i] = -1
+}
+
+fn decompYo(src: &[u8], pos: &mut usize, tex: &mut [u8], texSize: usize, opBuf: &mut [u8], maxOp: usize) -> Result<void, Error> {
+  if (*pos > src.len || src.len - *pos < 8) return .Err(.InvalidData)
+  const opOff = @cast<usize>(rl32(src, *pos))
+  const opSize = @cast<usize>(rl32(src, *pos + 4))
+  *pos += 8
+  const dataStart = *pos
+  if (opOff < 8 || dataStart > src.len || opOff - 8 > src.len - dataStart || opSize > maxOp) return .Err(.InvalidData)
+  var opPos = dataStart + (opOff - 8)
+  const skip = try decompressOpcodes(src, &mut opPos, opBuf, opSize)
+  var tab0: [256]i32 = {}
+  var tab1: [256]i32 = {}
+  initTab(&mut tab0)
+  initTab(&mut tab1)
+  if (src.len - dataStart < 8 || texSize < 8) return .Err(.InvalidData)
+  var cur = dataStart
+  wl32(tex, 0, rl32(src, cur))
+  wl32(tex, 4, rl32(src, cur + 4))
+  cur += 8
+  tab0[h24(@cast<u32>(rl16(tex, 0)))] = 0
+  tab1[h24(rl32(tex, 2) & 0xFFFFFF)] = 2
+  var dstOff: usize = 8
+  var oi: usize = 0
+  var st: i32 = 0
+  while (dstOff < texSize) {
+    try decompCgo(src, &mut cur, tex, texSize, opBuf, &mut oi, opSize, &mut dstOff, &mut st, &mut tab0, &mut tab1, 0)
+  }
+  *pos = dataStart + opOff + skip - 8
+  return .Ok()
+}
+
+fn decompCocg(src: &[u8], pos: &mut usize, tex: &mut [u8], texSize: usize, op0: &mut [u8], op1: &mut [u8], max0: usize, max1: usize) -> Result<void, Error> {
+  if (*pos > src.len || src.len - *pos < 12) return .Err(.InvalidData)
+  const opOff = @cast<usize>(rl32(src, *pos))
+  const opSz0 = @cast<usize>(rl32(src, *pos + 4))
+  const opSz1 = @cast<usize>(rl32(src, *pos + 8))
+  *pos += 12
+  const dataStart = *pos
+  if (opOff < 12 || dataStart > src.len || opOff - 12 > src.len - dataStart || opSz0 > max0 || opSz1 > max1) return .Err(.InvalidData)
+  var opPos = dataStart + (opOff - 12)
+  const sk0 = try decompressOpcodes(src, &mut opPos, op0, opSz0)
+  const sk1 = try decompressOpcodes(src, &mut opPos, op1, opSz1)
+  var t0: [256]i32 = {}
+  var t1: [256]i32 = {}
+  var t2: [256]i32 = {}
+  var t3: [256]i32 = {}
+  initTab(&mut t0)
+  initTab(&mut t1)
+  initTab(&mut t2)
+  initTab(&mut t3)
+  if (src.len - dataStart < 16 || texSize < 16) return .Err(.InvalidData)
+  var cur = dataStart
+  for (var i: usize = 0; i < 4; i++) wl32(tex, i * 4, rl32(src, cur + i * 4))
+  cur += 16
+  t0[h24(@cast<u32>(rl16(tex, 0)))] = 0
+  t1[h24(rl32(tex, 2) & 0xFFFFFF)] = 2
+  t2[h24(@cast<u32>(rl16(tex, 8)))] = 8
+  t3[h24(rl32(tex, 10) & 0xFFFFFF)] = 10
+  var dstOff: usize = 16
+  var oi0: usize = 0
+  var oi1: usize = 0
+  var st0: i32 = 0
+  var st1: i32 = 0
+  while (dstOff + 10 < texSize) {
+    try decompCgo(src, &mut cur, tex, texSize, op0, &mut oi0, opSz0, &mut dstOff, &mut st0, &mut t0, &mut t1, 8)
+    try decompCgo(src, &mut cur, tex, texSize, op1, &mut oi1, opSz1, &mut dstOff, &mut st1, &mut t2, &mut t3, 8)
+  }
+  *pos = dataStart - 12 + opOff + sk0 + sk1
+  return .Ok()
+}
+
+fn checkpoint(src: &[u8], pos: &mut usize, val: &mut u32, st: &mut i32, idx: &mut usize, curPos: usize, x: usize) -> Result<u32, Error> {
+  if (*st == 0) {
+    if (*pos > src.len || src.len - *pos < 4) return .Err(.InvalidData)
+    *val = rl32(src, *pos)
+    *pos += 4
+    *st = 16
+  }
+  const op = *val & 3
+  *val >>= 2
+  *st -= 1
+  if (op == 1) {
+    *idx = x
+  } else if (op == 2) {
+    if (*pos >= src.len) return .Err(.InvalidData)
+    *idx = (@cast<usize>(src[*pos]) + 2) * x
+    *pos += 1
+    if (*idx > curPos) return .Err(.InvalidData)
+  } else if (op == 3) {
+    if (*pos > src.len || src.len - *pos < 2) return .Err(.InvalidData)
+    *idx = (@cast<usize>(rl16(src, *pos)) + 0x102) * x
+    *pos += 2
+    if (*idx > curPos) return .Err(.InvalidData)
+  }
+  return .Ok(op)
+}
+
+fn decompDxt1(src: &[u8], pos: &mut usize, tex: &mut [u8], texSize: usize) -> Result<void, Error> {
+  if (src.len - *pos < 8 || texSize < 8) return .Err(.InvalidData)
+  wl32(tex, 0, rl32(src, *pos))
+  wl32(tex, 4, rl32(src, *pos + 4))
+  *pos += 8
+  var cp: usize = 2
+  var val: u32 = 0
+  var st: i32 = 0
+  var idx: usize = 0
+  const lim = texSize / 4
+  while (cp + 2 <= lim) {
+    const op = try checkpoint(src, pos, &mut val, &mut st, &mut idx, cp, 2)
+    if (op != 0) {
+      copy32(tex, cp * 4, (cp - idx) * 4)
+      cp++
+      copy32(tex, cp * 4, (cp - idx) * 4)
+      cp++
+    } else {
+      for (var k: usize = 0; k < 2; k++) {
+        const op2 = try checkpoint(src, pos, &mut val, &mut st, &mut idx, cp, 2)
+        var w: u32 = 0
+        if (op2 != 0) {
+          w = rl32(tex, (cp - idx) * 4)
+        } else {
+          if (*pos > src.len || src.len - *pos < 4) return .Err(.InvalidData)
+          w = rl32(src, *pos)
+          *pos += 4
+        }
+        wl32(tex, cp * 4, w)
+        cp++
+      }
+    }
+  }
+  return .Ok()
+}
+
+fn decompDxt5(src: &[u8], pos: &mut usize, tex: &mut [u8], texSize: usize) -> Result<void, Error> {
+  if (src.len - *pos < 16 || texSize < 16) return .Err(.InvalidData)
+  for (var k: usize = 0; k < 4; k++) wl32(tex, k * 4, rl32(src, *pos + k * 4))
+  *pos += 16
+  var cp: usize = 4
+  var val: u32 = 0
+  var st: i32 = 0
+  var idx: usize = 0
+  var run: i32 = 0
+  const lim = texSize / 4
+  while (cp + 2 <= lim) {
+    var skipTail = false
+    if (run > 0) {
+      run--
+      copy32(tex, cp * 4, (cp - 4) * 4)
+      cp++
+      copy32(tex, cp * 4, (cp - 4) * 4)
+      cp++
+    } else {
+      if (*pos > src.len || src.len - *pos < 1) return .Err(.InvalidData)
+      if (st == 0) {
+        if (*pos > src.len || src.len - *pos < 4) return .Err(.InvalidData)
+        val = rl32(src, *pos)
+        *pos += 4
+        st = 16
+      }
+      const op = val & 3
+      val >>= 2
+      st--
+      if (op == 0) {
+        if (*pos >= src.len) return .Err(.InvalidData)
+        var chk = @cast<i32>(src[*pos]) + 1
+        *pos += 1
+        if (chk == 256) {
+          while (true) {
+            if (*pos > src.len || src.len - *pos < 2) return .Err(.InvalidData)
+            const pr = @cast<i32>(rl16(src, *pos))
+            *pos += 2
+            chk += pr
+            if (pr != 0xFFFF) break
+          }
+        }
+        while (chk > 0 && cp + 4 <= lim) {
+          for (var k: usize = 0; k < 4; k++) {
+            copy32(tex, cp * 4, (cp - 4) * 4)
+            cp++
+          }
+          chk--
+        }
+        skipTail = true
+      } else if (op == 1) {
+        if (*pos >= src.len) return .Err(.InvalidData)
+        run = @cast<i32>(src[*pos])
+        *pos += 1
+        if (run == 255) {
+          while (true) {
+            if (*pos > src.len || src.len - *pos < 2) return .Err(.InvalidData)
+            const pr = @cast<i32>(rl16(src, *pos))
+            *pos += 2
+            run += pr
+            if (pr != 0xFFFF) break
+          }
+        }
+        copy32(tex, cp * 4, (cp - 4) * 4)
+        cp++
+        copy32(tex, cp * 4, (cp - 4) * 4)
+        cp++
+      } else if (op == 2) {
+        if (*pos > src.len || src.len - *pos < 2) return .Err(.InvalidData)
+        idx = 8 + 4 * @cast<usize>(rl16(src, *pos))
+        *pos += 2
+        if (idx > cp || (cp - idx) + 2 > lim) return .Err(.InvalidData)
+        copy32(tex, cp * 4, (cp - idx) * 4)
+        cp++
+        copy32(tex, cp * 4, (cp - idx) * 4)
+        cp++
+      } else {
+        if (*pos > src.len || src.len - *pos < 8) return .Err(.InvalidData)
+        wl32(tex, cp * 4, rl32(src, *pos))
+        wl32(tex, (cp + 1) * 4, rl32(src, *pos + 4))
+        *pos += 8
+        cp += 2
+      }
+    }
+    if (skipTail) continue
+    const op = try checkpoint(src, pos, &mut val, &mut st, &mut idx, cp, 4)
+    if (cp + 2 > lim) return .Err(.InvalidData)
+    if (op != 0) {
+      if (idx > cp || (cp - idx) + 2 > lim) return .Err(.InvalidData)
+      copy32(tex, cp * 4, (cp - idx) * 4)
+      cp++
+      copy32(tex, cp * 4, (cp - idx) * 4)
+      cp++
+    } else {
+      for (var k: usize = 0; k < 2; k++) {
+        const op2 = try checkpoint(src, pos, &mut val, &mut st, &mut idx, cp, 4)
+        var w: u32 = 0
+        if (op2 != 0) {
+          if (idx > cp) return .Err(.InvalidData)
+          w = rl32(tex, (cp - idx) * 4)
+        } else {
+          if (*pos > src.len || src.len - *pos < 4) return .Err(.InvalidData)
+          w = rl32(src, *pos)
+          *pos += 4
+        }
+        wl32(tex, cp * 4, w)
+        cp++
+      }
+    }
+  }
+  return .Ok()
+}
+
+owned struct DxvDecoder {
+  params: CodecParams,
+  tex: Vec<u8>,
+  ctex: Vec<u8>,
+  op0: Vec<u8>,
+  op1: Vec<u8>,
+  op2: Vec<u8>,
+  op3: Vec<u8>,
+}
+
+impl Decoder for DxvDecoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn decode(self: &mut Self, env: &Env, pkt: &Packet, padded: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const data = padded.bytes()
+    if (data.len < 4) return .Err(.InvalidData)
+    const w = @cast<usize>(self.params.width)
+    const h = @cast<usize>(self.params.height)
+    const cw = align16(w)
+    const ch = align4(h)
+    if (w == 0 || h == 0 || ch / 2 / 4 < 1) return .Err(.InvalidData)
+
+    var fmtTag = rl32(data, 0)
+    var pos: usize = 4
+    var oldType: u32 = 0
+    var size: usize = 0
+    var compMode: i32 = 0
+    var pixFmt: PixelFormat = .Rgba
+    var space: ColorSpace = .Rgb
+    var texRatio: usize = 8
+    var isDxt4 = false
+
+    if (fmtTag == DXV_FMT_DXT1) {
+      compMode = 1
+      texRatio = 8
+    } else if (fmtTag == DXV_FMT_DXT5) {
+      compMode = 2
+      texRatio = 16
+      isDxt4 = true
+    } else if (fmtTag == DXV_FMT_YCG6) {
+      compMode = 3
+      texRatio = 8
+      pixFmt = .Yuv420p
+      space = .Ycgco
+    } else if (fmtTag == DXV_FMT_YG10) {
+      compMode = 4
+      texRatio = 16
+      pixFmt = .Yuva420p
+      space = .Ycgco
+    } else {
+      size = @cast<usize>(fmtTag & 0x00FFFFFF)
+      oldType = fmtTag >> 24
+      const verMajor = @cast<i32>(oldType & 0x0F) - 1
+      compMode = (oldType & 0x80) != 0 ? 0 : 5
+      if ((oldType & 0x40) != 0) {
+        fmtTag = DXV_FMT_DXT5
+        texRatio = 16
+        isDxt4 = true
+      } else if ((oldType & 0x20) != 0 || verMajor == 1) {
+        fmtTag = DXV_FMT_DXT1
+        texRatio = 8
+      } else {
+        return .Err(.InvalidData)
+      }
+    }
+
+    if (oldType == 0) {
+      if (pos > data.len || data.len - pos < 8) return .Err(.InvalidData)
+      if (data[pos + 2] != 0) compMode = 0
+      pos += 4
+      size = @cast<usize>(rl32(data, pos))
+      pos += 4
+    }
+    if (size != data.len - pos) return .Err(.InvalidData)
+
+    const texSize = (cw / 4) * (ch / 4) * texRatio
+    self.tex.clear()
+    _ = try (self.tex.pushRepeated(0u8, texSize + 64) |> Result.mapErr(noMemory))
+    const ctexSize = (cw / 2 / 4) * (ch / 2 / 4) * 16
+    const opSz0 = cw * ch / 16
+    const opSz1 = cw * ch / 32
+    if (pixFmt != .Rgba) {
+      self.ctex.clear()
+      self.op0.clear()
+      self.op1.clear()
+      self.op2.clear()
+      self.op3.clear()
+      _ = try (self.ctex.pushRepeated(0u8, ctexSize + 64) |> Result.mapErr(noMemory))
+      _ = try (self.op0.pushRepeated(0u8, opSz0) |> Result.mapErr(noMemory))
+      _ = try (self.op1.pushRepeated(0u8, opSz1) |> Result.mapErr(noMemory))
+      _ = try (self.op2.pushRepeated(0u8, opSz1) |> Result.mapErr(noMemory))
+      _ = try (self.op3.pushRepeated(0u8, opSz0) |> Result.mapErr(noMemory))
+    }
+
+    if (compMode == 0) {
+      if (pos > data.len || data.len - pos < texSize) return .Err(.InvalidData)
+      for (var i: usize = 0; i < texSize; i++) self.tex.asMutSlice()[i] = data[pos + i]
+    } else if (compMode == 1) {
+      try decompDxt1(data, &mut pos, self.tex.asMutSlice(), texSize)
+    } else if (compMode == 2) {
+      try decompDxt5(data, &mut pos, self.tex.asMutSlice(), texSize)
+    } else if (compMode == 3) {
+      try decompYo(data, &mut pos, self.tex.asMutSlice(), texSize, self.op0.asMutSlice(), opSz0)
+      try decompCocg(data, &mut pos, self.ctex.asMutSlice(), ctexSize, self.op1.asMutSlice(), self.op2.asMutSlice(), opSz1, opSz1)
+    } else if (compMode == 4) {
+      try decompCocg(data, &mut pos, self.tex.asMutSlice(), texSize, self.op0.asMutSlice(), self.op3.asMutSlice(), opSz0, opSz0)
+      try decompCocg(data, &mut pos, self.ctex.asMutSlice(), ctexSize, self.op1.asMutSlice(), self.op2.asMutSlice(), opSz1, opSz1)
+    } else {
+      _ = try lzfUncompress(data[pos..], &mut self.tex)
+      if (self.tex.len() < texSize + 64) {
+        _ = try (self.tex.pushRepeated(0u8, texSize + 64 - self.tex.len()) |> Result.mapErr(noMemory))
+      }
+    }
+
+    self.params.pixelFormat = pixFmt
+    self.params.color.space = space
+    var frame = try VideoFrame.new(env.alloc, pixFmt, @cast<u32>(cw), @cast<u32>(ch))
+    frame.width = @cast<u32>(w)
+    frame.height = @cast<u32>(h)
+    frame.color.space = space
+    frame.isKey = true
+    frame.kind = .I
+    frame.pts = pkt.pts
+    frame.dts = pkt.dts
+    frame.duration = pkt.duration
+
+    if (fmtTag == DXV_FMT_YG10) {
+      if let .Some(p3) = frame.planeMut<u8>(3) {
+        var pl = p3
+        decompressRgtc1Gray(self.tex.asSlice(), 8, 16, &mut pl, cw, ch)
+      }
+    }
+    if (fmtTag == DXV_FMT_YCG6 || fmtTag == DXV_FMT_YG10) {
+      if let .Some(p2) = frame.planeMut<u8>(2) {
+        var pl = p2
+        decompressRgtc1Gray(self.ctex.asSlice(), 0, 16, &mut pl, cw / 2, ch / 2)
+      }
+      if let .Some(p1) = frame.planeMut<u8>(1) {
+        var pl = p1
+        decompressRgtc1Gray(self.ctex.asSlice(), 8, 16, &mut pl, cw / 2, ch / 2)
+      }
+      if let .Some(p0) = frame.planeMut<u8>(0) {
+        var pl = p0
+        decompressRgtc1Gray(self.tex.asSlice(), 0, texRatio, &mut pl, cw, ch)
+      }
+    } else if (isDxt4) {
+      if let .Some(p0) = frame.planeMut<u8>(0) {
+        var pl = p0
+        decompressDxt4(self.tex.asSlice(), &mut pl, cw, ch)
+      }
+    } else {
+      if let .Some(p0) = frame.planeMut<u8>(0) {
+        var pl = p0
+        decompressDxt1(self.tex.asSlice(), &mut pl, cw, ch)
+      }
+    }
+
+    try out.frame(.Video(frame))
+    return .Ok(data.len)
+  }
+  fn drain(self: &mut Self, _: &Env, _: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn flush(self: &mut Self) {}
+}
+
+fn openDxvDec(c: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  return AnyDecoder.new<DxvDecoder>(c.alloc, {
+    c.params.share(),
+    Vec<u8>.new(c.alloc.asAllocRef()), Vec<u8>.new(c.alloc.asAllocRef()),
+    Vec<u8>.new(c.alloc.asAllocRef()), Vec<u8>.new(c.alloc.asAllocRef()),
+    Vec<u8>.new(c.alloc.asAllocRef()), Vec<u8>.new(c.alloc.asAllocRef()),
+  })
+}
+
+pub const DXV_DECODER: DecoderDesc = {
+  .name = "dxv", .codec = .Dxv, .license = 0, .flags = 0, .options = {}, .filters = "", .open = openDxvDec,
+}

@@ -1,0 +1,324 @@
+/*
+ * Vidvox Hap decoder
+ * Copyright (C) 2015 Vittorio Giovara <vittorio.giovara@gmail.com>
+ * Copyright (C) 2015 Tom Butterworth <bangnoise@gmail.com>
+ *
+ * HapQA and HAPAlphaOnly added by Jokyo Images
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/hap.{h,c} and libavcodec/hapdec.c (FFmpeg 9.1), reusing av_bits Snappy.
+//! Vidvox Hap (`hap`) decoder (`Hap1`, `Hap5`, `HapY`, `HapA`, `HapM`).
+import av_bits { ByteReader, snappyLength, unpackSnappy }
+import av_core {
+  AnyDecoder, CodecParams, copyBytes, Decoder, DecoderDesc, DecoderOpening, Padded, Env, Error, FrameSink, noMemory, Packet,
+  PixelFormat, tag, VideoFrame
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import texturedsp { decompressTexture, readLe24, readLe32, TexBlockKind, TEXTURE_BLOCK_H, TEXTURE_BLOCK_W }
+
+const HAP_FMT_RGBDXT1: u8 = 0x0B
+const HAP_FMT_RGBADXT5: u8 = 0x0E
+const HAP_FMT_YCOCGDXT5: u8 = 0x0F
+const HAP_FMT_RGTC1: u8 = 0x01
+
+const HAP_COMP_NONE: u8 = 0xA0
+const HAP_COMP_SNAPPY: u8 = 0xB0
+const HAP_COMP_COMPLEX: u8 = 0xC0
+
+const HAP_ST_DECODE_INSTRUCTIONS: u8 = 0x01
+const HAP_ST_COMPRESSOR_TABLE: u8 = 0x02
+const HAP_ST_SIZE_TABLE: u8 = 0x03
+const HAP_ST_OFFSET_TABLE: u8 = 0x04
+
+struct HapChunk {
+  compressor: u8,
+  compressedOffset: usize,
+  compressedSize: usize,
+  uncompressedOffset: usize,
+  uncompressedSize: usize,
+}
+
+struct SectionHdr {
+  size: usize,
+  kind: u8,
+  nextPos: usize,
+}
+
+fn parseSectionHeader(data: &[u8], pos: usize) -> Result<SectionHdr, Error> {
+  if (data.len - pos < 4) return .Err(.InvalidData)
+  var sz = @cast<usize>(readLe24(data, pos))
+  const kind = data[pos + 3]
+  var next = pos + 4
+  if (sz == 0) {
+    if (data.len - next < 4) return .Err(.InvalidData)
+    sz = @cast<usize>(readLe32(data, next))
+    next += 4
+  }
+  if (sz > data.len - next) return .Err(.InvalidData)
+  return .Ok({ sz, kind, next })
+}
+
+fn setChunkCount(chunks: &mut Vec<HapChunk>, count: usize, firstInFrame: bool) -> Result<void, Error> {
+  if (firstInFrame) {
+    chunks.clear()
+    _ = try (chunks.pushRepeated({ 0, 0, 0, 0, 0 }, count) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+  if (chunks.len() != count) return .Err(.InvalidData)
+  return .Ok()
+}
+
+fn parseDecodeInstructions(data: &[u8], startPos: usize, totalSize: usize, chunks: &mut Vec<HapChunk>) -> Result<usize, Error> {
+  var pos = startPos
+  var rem = totalSize
+  var isFirst = true
+  var hadOffsets = false
+  var hadCompressors = false
+  var hadSizes = false
+  while (rem > 0) {
+    const sh = try parseSectionHeader(data, pos)
+    const hdrBytes = sh.nextPos - pos
+    if (hdrBytes + sh.size > rem) return .Err(.InvalidData)
+    pos = sh.nextPos
+    rem -= hdrBytes
+    if (sh.kind == HAP_ST_COMPRESSOR_TABLE) {
+      try setChunkCount(chunks, sh.size, isFirst)
+      for (var i: usize = 0; i < sh.size; i++) {
+        chunks.asMutSlice()[i].compressor = data[pos + i] << 4
+      }
+      hadCompressors = true
+      isFirst = false
+    } else if (sh.kind == HAP_ST_SIZE_TABLE) {
+      const cnt = sh.size / 4
+      try setChunkCount(chunks, cnt, isFirst)
+      for (var i: usize = 0; i < cnt; i++) {
+        chunks.asMutSlice()[i].compressedSize = @cast<usize>(readLe32(data, pos + i * 4))
+      }
+      hadSizes = true
+      isFirst = false
+    } else if (sh.kind == HAP_ST_OFFSET_TABLE) {
+      const cnt = sh.size / 4
+      try setChunkCount(chunks, cnt, isFirst)
+      for (var i: usize = 0; i < cnt; i++) {
+        chunks.asMutSlice()[i].compressedOffset = @cast<usize>(readLe32(data, pos + i * 4))
+      }
+      hadOffsets = true
+      isFirst = false
+    }
+    pos += sh.size
+    rem -= sh.size
+  }
+  if (!hadSizes || !hadCompressors) return .Err(.InvalidData)
+  if (!hadOffsets) {
+    var running: usize = 0
+    const cs = chunks.asMutSlice()
+    for (var i: usize = 0; i < cs.len; i++) {
+      cs[i].compressedOffset = running
+      if (cs[i].compressedSize > 0xFFFFFFFFusize - running) return .Err(.InvalidData)
+      running += cs[i].compressedSize
+    }
+  }
+  return .Ok(pos)
+}
+
+owned struct HapDecoder {
+  params: CodecParams,
+  texCount: usize,
+  pixFmt: PixelFormat,
+  texKind0: TexBlockKind,
+  texRatio0: usize,
+  rawRatio0: usize,
+  texKind1: TexBlockKind,
+  texRatio1: usize,
+  rawRatio1: usize,
+  chunks: Vec<HapChunk>,
+  texBuf: Vec<u8>,
+}
+
+impl Decoder for HapDecoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn decode(self: &mut Self, env: &Env, pkt: &Packet, padded: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const data = padded.bytes()
+    const w = @cast<usize>(self.params.width)
+    const h = @cast<usize>(self.params.height)
+    const cw = (w + 3) & ~3usize
+    const ch = (h + 3) & ~3usize
+    var startSec: usize = 0
+
+    if (self.texCount == 2) {
+      const sh = try parseSectionHeader(data, 0)
+      if ((sh.kind & 0x0F) != 0x0D) return .Err(.InvalidData)
+      startSec = sh.nextPos
+    }
+
+    var frame = try VideoFrame.new(env.alloc, self.pixFmt, @cast<u32>(cw), @cast<u32>(ch))
+    frame.width = @cast<u32>(w)
+    frame.height = @cast<u32>(h)
+    frame.pts = pkt.pts
+    frame.duration = pkt.duration
+    frame.isKey = true
+    frame.kind = .I
+
+    const codecTag = self.params.tag
+    for (var t: usize = 0; t < self.texCount; t++) {
+      const sh = try parseSectionHeader(data, startSec)
+      const fmtNib = sh.kind & 0x0F
+      if (
+        (codecTag == tag("Hap1") && fmtNib != HAP_FMT_RGBDXT1) ||
+        (codecTag == tag("Hap5") && fmtNib != HAP_FMT_RGBADXT5) ||
+        (codecTag == tag("HapY") && fmtNib != HAP_FMT_YCOCGDXT5) ||
+        (codecTag == tag("HapA") && fmtNib != HAP_FMT_RGTC1) ||
+        (codecTag == tag("HapM") && fmtNib != HAP_FMT_RGTC1 && fmtNib != HAP_FMT_YCOCGDXT5)
+      ) {
+        return .Err(.InvalidData)
+      }
+
+      const comp = sh.kind & 0xF0
+      var dataStart = sh.nextPos
+      if (comp == HAP_COMP_NONE || comp == HAP_COMP_SNAPPY) {
+        try setChunkCount(&mut self.chunks, 1, true)
+        self.chunks.asMutSlice()[0] = { comp, 0, sh.size, 0, 0 }
+      } else if (comp == HAP_COMP_COMPLEX) {
+        const di = try parseSectionHeader(data, dataStart)
+        if (di.kind != HAP_ST_DECODE_INSTRUCTIONS) return .Err(.InvalidData)
+        dataStart = try parseDecodeInstructions(data, di.nextPos, di.size, &mut self.chunks)
+      } else {
+        return .Err(.InvalidData)
+      }
+
+      const avail = data.len - dataStart
+      var texSize: usize = 0
+      {
+        const cs = self.chunks.asMutSlice()
+        for (var i: usize = 0; i < cs.len; i++) {
+          if (cs[i].compressedOffset > avail || cs[i].compressedSize > avail - cs[i].compressedOffset) return .Err(.InvalidData)
+          cs[i].uncompressedOffset = texSize
+          var uSize: usize = 0
+          if (cs[i].compressor == HAP_COMP_SNAPPY) {
+            const br = ByteReader.new(data[dataStart + cs[i].compressedOffset..dataStart + cs[i].compressedOffset + cs[i].compressedSize])
+            uSize = try snappyLength(&br)
+          } else if (cs[i].compressor == HAP_COMP_NONE) {
+            uSize = cs[i].compressedSize
+          } else {
+            return .Err(.InvalidData)
+          }
+          if (uSize > 0x7FFFFFFFusize - texSize) return .Err(.InvalidData)
+          cs[i].uncompressedSize = uSize
+          texSize += uSize
+        }
+      }
+
+      const tk = t == 0 ? self.texKind0 : self.texKind1
+      const tr = t == 0 ? self.texRatio0 : self.texRatio1
+      const rr = t == 0 ? self.rawRatio0 : self.rawRatio1
+      const needTex = (cw / TEXTURE_BLOCK_W) * (ch / TEXTURE_BLOCK_H) * tr
+      if (texSize != needTex) return .Err(.InvalidData)
+      startSec = sh.nextPos + sh.size
+
+      var canInPlace = true
+      {
+        var runOff: usize = 0
+        const cs = self.chunks.asSlice()
+        for (var i: usize = 0; i < cs.len; i++) {
+          if (cs[i].compressedOffset != runOff || cs[i].compressor != HAP_COMP_NONE) {
+            canInPlace = false
+            break
+          }
+          runOff += cs[i].compressedSize
+        }
+      }
+
+      var pl0 = match frame.planeMut<u8>(0) { .Some(v) => v, .None => { return .Err(.InvalidData) }, }
+      if (canInPlace) {
+        const take = sh.size < avail ? sh.size : avail
+        if (take < needTex) return .Err(.InvalidData)
+        decompressTexture(tk, data[dataStart..dataStart + needTex], tr, &mut pl0, rr, cw, ch)
+      } else {
+        self.texBuf.clear()
+        _ = try (self.texBuf.pushRepeated(0u8, texSize) |> Result.mapErr(noMemory))
+        const cs = self.chunks.asSlice()
+        const dstTex = self.texBuf.asMutSlice()
+        for (var i: usize = 0; i < cs.len; i++) {
+          const src = data[dataStart + cs[i].compressedOffset..dataStart + cs[i].compressedOffset + cs[i].compressedSize]
+          if (cs[i].compressor == HAP_COMP_SNAPPY) {
+            var br = ByteReader.new(src)
+            _ = try unpackSnappy(&mut br, dstTex[cs[i].uncompressedOffset..])
+          } else {
+            copyBytes(dstTex[cs[i].uncompressedOffset..cs[i].uncompressedOffset + cs[i].compressedSize], src)
+          }
+        }
+        decompressTexture(tk, self.texBuf.asSlice(), tr, &mut pl0, rr, cw, ch)
+      }
+    }
+
+    try out.frame(.Video(frame))
+    return .Ok(data.len)
+  }
+  fn drain(self: &mut Self, _: &Env, _: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn flush(self: &mut Self) {}
+}
+
+fn openHap(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  const p = o.params.share()
+  if (p.width == 0 || p.height == 0 || p.width > 32768 || p.height > 32768) return .Err(.InvalidArgument)
+  var texCount: usize = 1
+  var pixFmt: PixelFormat = .Rgb0
+  var tk0: TexBlockKind = .Dxt1
+  var tr0: usize = 8
+  var rr0: usize = 16
+  var tk1: TexBlockKind = .Rgtc1uAlpha
+  var tr1: usize = 8
+  var rr1: usize = 16
+  if (p.tag == tag("Hap1")) {
+    tk0 = .Dxt1
+    tr0 = 8
+    pixFmt = .Rgb0
+  } else if (p.tag == tag("Hap5")) {
+    tk0 = .Dxt5
+    tr0 = 16
+    pixFmt = .Rgba
+  } else if (p.tag == tag("HapY")) {
+    tk0 = .Dxt5ys
+    tr0 = 16
+    pixFmt = .Rgb0
+  } else if (p.tag == tag("HapA")) {
+    tk0 = .Rgtc1uGray
+    tr0 = 8
+    rr0 = 4
+    pixFmt = .Gray
+  } else if (p.tag == tag("HapM")) {
+    texCount = 2
+    tk0 = .Dxt5ys
+    tr0 = 16
+    tk1 = .Rgtc1uAlpha
+    tr1 = 8
+    pixFmt = .Rgba
+  } else {
+    return .Err(.PatchWelcome)
+  }
+  return AnyDecoder.new<HapDecoder>(o.alloc, {
+    p, texCount, pixFmt, tk0, tr0, rr0, tk1, tr1, rr1,
+    Vec<HapChunk>.new(o.alloc.asAllocRef()), Vec<u8>.new(o.alloc.asAllocRef()),
+  })
+}
+
+pub const HAP_DECODER: DecoderDesc = {
+  .name = "hap", .codec = .Hap, .license = 0, .flags = 0, .options = {}, .filters = "", .open = openHap,
+}

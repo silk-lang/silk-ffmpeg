@@ -1,0 +1,554 @@
+/*
+ * DV decoder
+ * Copyright (c) 2002 Fabrice Bellard
+ * Copyright (c) 2004 Roman Shaposhnik
+ *
+ * 50 Mbps (DVCPRO50) support
+ * Copyright (c) 2006 Daniel Maas <dmaas@maasdigital.com>
+ *
+ * 100 Mbps (DVCPRO HD) support
+ * Initial code by Daniel Maas <dmaas@maasdigital.com> (funded by BBC R&D)
+ * Final code by Roman Shaposhnik
+ *
+ * Many thanks to Dan Dennedy <dan@dennedy.org> for providing wealth
+ * of DV technical info.
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/dvdec.c (FFmpeg 9.1).
+//! `dvvideo` decoder: DV25 (4:1:1 / 4:2:0 / PAL 4:1:1), DV50 (4:2:2), and DV100 (720p/1080i).
+import av_core {
+  AnyDecoder, clipU8, CodecParams, Decoder, DecoderDesc, DecoderOpening, Env, Error, FrameSink,
+  Packet, Padded, PixelFormat, PlaneLayout, Rational, setPictureProperties, VideoFrame
+}
+import av_dsp { idctDsp8, IdctDsp, simpleIdct248Put, ZIGZAG }
+import av_headers { dvProfileFor, DvProfile }
+import dv_common {
+  calcMbXy, DV_MAX_BPM, DV_MAX_WORK_CHUNKS, DV_VIDEO_CONTROL, initDynamicTables, isHd, WorkChunk,
+  workPoolSize
+}
+import dv_tables {
+  DV_IWEIGHT_1080_C, DV_IWEIGHT_1080_Y, DV_IWEIGHT_248, DV_IWEIGHT_720_C, DV_IWEIGHT_720_Y,
+  DV_IWEIGHT_88, DV_QUANT_OFFSET, DV_QUANT_SHIFTS, DV_RL_VLC, DV_RL_VLC_ROOT_BITS,
+  DV_ZIGZAG248_DIRECT, DV100_QSTEP_DEC
+}
+
+const DV_IWEIGHT_BITS: u32 = 14
+const DV_QUANT_AREAS: [4]usize = { 6, 21, 43, 64 }
+const SL25_TAG: u32 = 0x35324C53 // "SL25" LE
+pub const DVVIDEO_DECODER: DecoderDesc = {
+  .name = "dvvideo", .codec = .Dvvideo, .license = 0, .flags = 0, .options = {}, .filters = {},
+  .open = openDvDec,
+}
+
+struct BlockInfo {
+  factorOffset: usize,
+  useScan248: bool,
+  useIdct248: bool,
+  pos: i32,
+  partialBitCount: i32,
+  partialBitBuffer: u32,
+}
+
+struct BitsIn<'a> {
+  buf: &'a [u8],
+  index: i32,
+  sizeInBits: i32,
+}
+
+fn bitsInInit<'a>(buf: &'a [u8], sizeInBits: i32) -> BitsIn<'a> {
+  return { .buf = buf, .index = 0, .sizeInBits = sizeInBits }
+}
+
+fn bitsLeft(gb: &BitsIn) -> i32 {
+  return gb.sizeInBits - gb.index
+}
+
+fn peekU32(buf: &[u8], bitIdx: i32) -> u32 {
+  if (bitIdx < 0) return 0
+  const byteIdx: usize = @cast<usize>(bitIdx >> 3)
+  const shift: u32 = @cast<u32>(bitIdx & 7)
+  var v: u64 = 0
+  for (var k: usize = 0; k < 5; k++) {
+    const b: u64 = (byteIdx + k < buf.len) ? @cast<u64>(buf[byteIdx + k]) : 0
+    v = (v << 8) | b
+  }
+  return @cast<u32>((v >> (8 - shift)) & 0xFFFFFFFF)
+}
+
+fn getBits(gb: &mut BitsIn, n: u32) -> u32 {
+  if (n == 0) return 0
+  const v = peekU32(gb.buf, gb.index) >> (32 - n)
+  gb.index += @cast<i32>(n)
+  return v
+}
+
+fn getSbits(gb: &mut BitsIn, n: u32) -> i32 {
+  const u = @cast<i32>(getBits(gb, n))
+  const s = 32 - n
+  return (u << s) >> s
+}
+
+struct BitsOut {
+  cache: u64,
+  bitLeft: u32,
+  pos: usize,
+  count: i32,
+}
+
+fn bitsOutInit() -> BitsOut {
+  return { .cache = 0, .bitLeft = 32, .pos = 0, .count = 0 }
+}
+
+fn putBits(pb: &mut BitsOut, dst: &mut [u8], n: u32, value: u32) {
+  if (n == 0) return
+  const mask: u64 = n == 32 ? 0xFFFFFFFF : ((1u64 << n) - 1)
+  const v: u64 = @cast<u64>(value) & mask
+  pb.count += @cast<i32>(n)
+  if (n < pb.bitLeft) {
+    pb.cache = (pb.cache << n) | v
+    pb.bitLeft -= n
+  } else {
+    var val = (pb.cache << pb.bitLeft) | (v >> (n - pb.bitLeft))
+    if (pb.pos + 4 <= dst.len) {
+      dst[pb.pos] = @cast<u8>((val >> 24) & 0xFF)
+      dst[pb.pos + 1] = @cast<u8>((val >> 16) & 0xFF)
+      dst[pb.pos + 2] = @cast<u8>((val >> 8) & 0xFF)
+      dst[pb.pos + 3] = @cast<u8>(val & 0xFF)
+    }
+    pb.pos += 4
+    pb.bitLeft = 32 - (n - pb.bitLeft)
+    pb.cache = v
+  }
+}
+
+fn flushPutBits(pb: &mut BitsOut, dst: &mut [u8]) {
+  if (pb.bitLeft < 32) {
+    const val = (pb.cache << pb.bitLeft) & 0xFFFFFFFF
+    var rem = 32 - pb.bitLeft
+    var sh: u32 = 24
+    while (rem > 0) {
+      if (pb.pos < dst.len) dst[pb.pos] = @cast<u8>((val >> sh) & 0xFF)
+      pb.pos++
+      if (rem >= 8) rem -= 8
+      else rem = 0
+      if (sh >= 8) sh -= 8
+    }
+  }
+  pb.bitLeft = 32
+  pb.cache = 0
+}
+
+fn bitCopy(pb: &mut BitsOut, dst: &mut [u8], gb: &mut BitsIn) {
+  var rem = bitsLeft(gb)
+  while (rem >= 25) {
+    putBits(pb, dst, 25, getBits(gb, 25))
+    rem -= 25
+  }
+  if (rem > 0) putBits(pb, dst, @cast<u32>(rem), getBits(gb, @cast<u32>(rem)))
+}
+
+owned struct DvDecoder {
+  params: CodecParams,
+  sys: Option<&'static DvProfile>,
+  dvZigzag: [2][64]u8,
+  workChunks: [DV_MAX_WORK_CHUNKS]WorkChunk,
+  idctFactor: [2 * 4 * 16 * 64]u32,
+  idsp: IdctDsp<u8>,
+  lowres: u32,
+  conceal: u32,
+}
+
+fn openDvDec(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  var params = o.params.share()
+  params.color.location = .Topleft
+  const lr = o.settings.lowres <= 3 ? o.settings.lowres : 0
+  const idsp = idctDsp8(.Auto, lr)
+  var zz: [2][64]u8 = {}
+  for (var i: usize = 0; i < 64; i++) zz[0][i] = idsp.permutation[ZIGZAG[i]]
+  if (lr != 0) {
+    for (var i: usize = 0; i < 64; i++) {
+      const j = @cast<usize>(DV_ZIGZAG248_DIRECT[i])
+      zz[1][i] = idsp.permutation[(j & 7) + (j & 8) * 4 + (j & 48) / 2]
+    }
+  } else {
+    zz[1] = DV_ZIGZAG248_DIRECT
+  }
+  return AnyDecoder.new<DvDecoder>(o.alloc, {
+    .params = params, .sys = .None, .dvZigzag = zz,
+    .workChunks = {}, .idctFactor = {}, .idsp = idsp,
+    .lowres = lr, .conceal = o.settings.conceal,
+  })
+}
+
+impl DvDecoder {
+  fn initWeightTables(self: &mut Self, d: &DvProfile) {
+    var f1: usize = 0
+    var f2: usize = isHd(d) ? 4096 : 2816
+    if (isHd(d)) {
+      const iw1 = d.height == 720 ? &DV_IWEIGHT_720_Y : &DV_IWEIGHT_1080_Y
+      const iw2 = d.height == 720 ? &DV_IWEIGHT_720_C : &DV_IWEIGHT_1080_C
+      for (var c: u32 = 0; c < 4; c++) {
+        for (var s: usize = 0; s < 16; s++) {
+          const mul: u32 = @cast<u32>(DV100_QSTEP_DEC[s]) << (c + 9)
+          for (var i: usize = 0; i < 64; i++) {
+            self.idctFactor[f1] = mul * @cast<u32>(iw1[i])
+            self.idctFactor[f2] = mul * @cast<u32>(iw2[i])
+            f1++
+            f2++
+          }
+        }
+      }
+    } else {
+      for (var j: usize = 0; j < 2; j++) {
+        const iw = j == 0 ? &DV_IWEIGHT_88 : &DV_IWEIGHT_248
+        for (var s: usize = 0; s < 22; s++) {
+          var i: usize = 0
+          for (var c: usize = 0; c < 4; c++) {
+            const sh: u32 = @cast<u32>(DV_QUANT_SHIFTS[s][c]) + 1
+            while (i < DV_QUANT_AREAS[c]) {
+              const v = @cast<u32>(iw[i]) << sh
+              self.idctFactor[f1] = v
+              self.idctFactor[f2] = v << 1
+              f1++
+              f2++
+              i++
+            }
+          }
+        }
+      }
+    }
+  }
+
+  fn decodeAc(self: &Self, gb: &mut BitsIn, mb: &mut BlockInfo, block: &mut [64]i16) {
+    const lastIndex = gb.sizeInBits
+    var reIdx = gb.index
+    var reCache = peekU32(gb.buf, reIdx)
+    var pos = mb.pos
+    if (mb.partialBitCount > 0) {
+      const pbc: u32 = @cast<u32>(mb.partialBitCount)
+      reCache = (reCache >> pbc) | mb.partialBitBuffer
+      reIdx -= mb.partialBitCount
+      mb.partialBitCount = 0
+    }
+    const scanIdx: usize = mb.useScan248 ? 1 : 0
+    while (true) {
+      var idx: usize = @cast<usize>(reCache >> (32 - DV_RL_VLC_ROOT_BITS))
+      var vlcLen: i32 = @cast<i32>(DV_RL_VLC[idx].len)
+      if (vlcLen < 0) {
+        const subBits: u32 = @cast<u32>(-vlcLen)
+        const base: usize = @cast<usize>(DV_RL_VLC[idx].level)
+        idx = @cast<usize>((reCache << DV_RL_VLC_ROOT_BITS) >> (32 - subBits)) + base
+        vlcLen = @cast<i32>(DV_RL_VLC_ROOT_BITS) - vlcLen
+      }
+      var level: i32 = @cast<i32>(DV_RL_VLC[idx].level)
+      const run: i32 = @cast<i32>(DV_RL_VLC[idx].run)
+      if (reIdx + vlcLen > lastIndex) {
+        const rem = lastIndex - reIdx
+        if (rem > 0 && rem < 32) {
+          mb.partialBitCount = rem
+          mb.partialBitBuffer = reCache & ~(0xFFFFFFFFu32 >> @cast<u32>(rem))
+        } else {
+          mb.partialBitCount = 0
+          mb.partialBitBuffer = 0
+        }
+        reIdx = lastIndex
+        break
+      }
+      reIdx += vlcLen
+      pos += run
+      if (pos >= 64) break
+      const fac = self.idctFactor[mb.factorOffset + @cast<usize>(pos)]
+      const scaled: i32 = @cast<i32>((@cast<u32>(level) * fac + (1u32 << (DV_IWEIGHT_BITS - 1))) >> DV_IWEIGHT_BITS)
+      block[self.dvZigzag[scanIdx][@cast<usize>(pos)]] = @cast<i16>(scaled)
+      reCache = peekU32(gb.buf, reIdx)
+    }
+    gb.index = reIdx
+    mb.pos = pos
+  }
+
+  fn idctPutOne(self: &Self, mb: &BlockInfo, buf: &mut [u8], at: usize, stride: isize, block: &mut [64]i16) {
+    if (mb.useIdct248) simpleIdct248Put(buf, at, stride, block)
+    else self.idsp.put(buf, at, stride, block)
+  }
+
+  fn putBlock8x4(block: &[64]i16, blkOff: usize, buf: &mut [u8], atIn: usize, stride: isize) {
+    var bOff = blkOff
+    var at = @cast<isize>(atIn)
+    for (var i: usize = 0; i < 4; i++) {
+      const ro = @cast<usize>(at)
+      for (var j: usize = 0; j < 8; j++) buf[ro + j] = clipU8(@cast<i32>(block[bOff + j]))
+      bOff += 8
+      at += stride
+    }
+  }
+
+  fn decodeVideoSegment(self: &Self, d: &DvProfile, pkt: &[u8], chunk: &WorkChunk, frameBuf: &mut [u8], planes: &[4]PlaneLayout) {
+    const bpm: usize = @cast<usize>(d.blocks)
+    const hd = isHd(d)
+    const log2Bs: u32 = 3 - self.lowres
+    const bs: usize = 1usize << log2Bs
+    var mbData: [5 * DV_MAX_BPM]BlockInfo = {}
+    var sblock: [5 * DV_MAX_BPM][64]i16 = {}
+    var mbBuf: [80 + 64]u8 = {}
+    var vsBuf: [5 * 80 + 64]u8 = {}
+    var isField: [5]bool = {}
+    var vsDamaged = false
+    var mbDamaged: [5]bool = {}
+    var retried = false
+    var sta: u8 = 0
+
+    while (true) {
+      for (var b: usize = 0; b < 5 * DV_MAX_BPM; b++) sblock[b] = {}
+      var bufOff: usize = @cast<usize>(chunk.bufOffset) * 80
+      var vsPb = bitsOutInit()
+      for (var mbIdx: usize = 0; mbIdx < 5; mbIdx++) {
+        if (bufOff + 4 > pkt.len) break
+        const qByte = pkt[bufOff + 3]
+        const quant: usize = @cast<usize>(qByte & 0x0F)
+        if (self.conceal != 0) {
+          const st = qByte >> 4
+          if (st == 0x0E) vsDamaged = true
+          if (mbIdx == 0) sta = st
+          else if (sta != st) vsDamaged = true
+        }
+        bufOff += 4
+        var pb = bitsOutInit()
+        isField[mbIdx] = false
+        for (var j: usize = 0; j < bpm; j++) {
+          const mIdx = mbIdx * bpm + j
+          const lastBits: i32 = @cast<i32>(d.blockBits[j])
+          const szBytes: usize = @cast<usize>(lastBits >> 3)
+          if (bufOff + szBytes > pkt.len) break
+          var gb = bitsInInit(pkt[bufOff..bufOff + szBytes], lastBits)
+          const dcRaw = getSbits(&mut gb, 9)
+          const dctMode = getBits(&mut gb, 1)
+          const class1: usize = @cast<usize>(getBits(&mut gb, 2))
+          if (hd) {
+            mbData[mIdx].useIdct248 = false
+            mbData[mIdx].useScan248 = false
+            mbData[mIdx].factorOffset = (j >= 4 ? (4 * 16 * 64) : 0) + class1 * 16 * 64 + quant * 64
+            if (j == 0 && dctMode != 0) isField[mbIdx] = true
+          } else {
+            mbData[mIdx].useIdct248 = dctMode != 0 && log2Bs == 3
+            mbData[mIdx].useScan248 = dctMode != 0
+            const c3: usize = class1 == 3 ? (2 * 22 * 64) : 0
+            const dm: usize = dctMode != 0 ? (22 * 64) : 0
+            mbData[mIdx].factorOffset = c3 + dm + (quant + @cast<usize>(DV_QUANT_OFFSET[class1])) * 64
+          }
+          sblock[mIdx][0] = @cast<i16>(dcRaw * 4 + 1024)
+          bufOff += szBytes
+          mbData[mIdx].pos = 0
+          mbData[mIdx].partialBitCount = 0
+          mbData[mIdx].partialBitBuffer = 0
+          self.decodeAc(&mut gb, &mut mbData[mIdx], &mut sblock[mIdx])
+          if (mbData[mIdx].pos >= 64) bitCopy(&mut pb, &mut mbBuf, &mut gb)
+          if (mbData[mIdx].pos >= 64 && mbData[mIdx].pos < 127) {
+            vsDamaged = true
+            mbDamaged[mbIdx] = true
+          }
+        }
+        if (mbDamaged[mbIdx]) continue
+        const p2Bits = pb.count
+        putBits(&mut pb, &mut mbBuf, 32, 0)
+        flushPutBits(&mut pb, &mut mbBuf)
+        var gb2 = bitsInInit(mbBuf[..], p2Bits)
+        var finishedAll = true
+        for (var j: usize = 0; j < bpm; j++) {
+          const mIdx = mbIdx * bpm + j
+          if (mbData[mIdx].pos < 64 && bitsLeft(&gb2) > 0) {
+            self.decodeAc(&mut gb2, &mut mbData[mIdx], &mut sblock[mIdx])
+            if (mbData[mIdx].pos < 64) {
+              finishedAll = false
+              break
+            }
+            if (mbData[mIdx].pos < 127) {
+              vsDamaged = true
+              mbDamaged[mbIdx] = true
+            }
+          }
+        }
+        if (finishedAll) bitCopy(&mut vsPb, &mut vsBuf, &mut gb2)
+      }
+      const p3Bits = vsPb.count
+      putBits(&mut vsPb, &mut vsBuf, 32, 0)
+      flushPutBits(&mut vsPb, &mut vsBuf)
+      var gb3 = bitsInInit(vsBuf[..], p3Bits)
+      for (var mbIdx: usize = 0; mbIdx < 5; mbIdx++) {
+        for (var j: usize = 0; j < bpm; j++) {
+          const mIdx = mbIdx * bpm + j
+          if (mbData[mIdx].pos < 64 && bitsLeft(&gb3) > 0 && !vsDamaged) {
+            self.decodeAc(&mut gb3, &mut mbData[mIdx], &mut sblock[mIdx])
+          }
+          if (mbData[mIdx].pos >= 64 && mbData[mIdx].pos < 127) vsDamaged = true
+        }
+      }
+      if (vsDamaged && !retried) {
+        retried = true
+        continue
+      }
+      break
+    }
+
+    // Place blocks via IDCT
+    for (var mbIdx: usize = 0; mbIdx < 5; mbIdx++) {
+      const xy = calcMbXy(d, pkt, chunk, mbIdx)
+      const mbX: isize = @cast<isize>(xy.x)
+      const mbY: isize = @cast<isize>(xy.y)
+      const fm: u32 = isField[mbIdx] ? 1 : 0
+      const baseM = mbIdx * bpm
+      const yStride0 = planes[0].stride
+      const yStep: isize = (d.format == PixelFormat.Yuv420p || (d.format == PixelFormat.Yuv411p && xy.x >= 704 / 8) || (d.height >= 720 && xy.y != 134))
+      ? (yStride0 << ((1 - fm) * log2Bs))
+      : @cast<isize>(2usize << log2Bs)
+      const yAt = @cast<usize>(@cast<isize>(planes[0].first) + ((mbY * yStride0 + mbX) << log2Bs))
+      if (xy.y == 134 && isField[mbIdx]) {
+        self.idsp.idct(&mut sblock[baseM + 0])
+        self.idsp.idct(&mut sblock[baseM + 1])
+        self.idsp.idct(&mut sblock[baseM + 2])
+        self.idsp.idct(&mut sblock[baseM + 3])
+        Self.putBlock8x4(&sblock[baseM + 0], 0, frameBuf, yAt, yStride0 << 1)
+        Self.putBlock8x4(&sblock[baseM + 0], 32, frameBuf, yAt + 16, yStride0 << 1)
+        Self.putBlock8x4(&sblock[baseM + 1], 0, frameBuf, yAt + 8, yStride0 << 1)
+        Self.putBlock8x4(&sblock[baseM + 1], 32, frameBuf, yAt + 24, yStride0 << 1)
+        Self.putBlock8x4(&sblock[baseM + 2], 0, frameBuf, @cast<usize>(@cast<isize>(yAt) + yStride0), yStride0 << 1)
+        Self.putBlock8x4(&sblock[baseM + 2], 32, frameBuf, @cast<usize>(@cast<isize>(yAt) + 16 + yStride0), yStride0 << 1)
+        Self.putBlock8x4(&sblock[baseM + 3], 0, frameBuf, @cast<usize>(@cast<isize>(yAt) + 8 + yStride0), yStride0 << 1)
+        Self.putBlock8x4(&sblock[baseM + 3], 32, frameBuf, @cast<usize>(@cast<isize>(yAt) + 24 + yStride0), yStride0 << 1)
+      } else {
+        const ls = yStride0 << fm
+        self.idctPutOne(&mbData[baseM + 0], frameBuf, yAt, ls, &mut sblock[baseM + 0])
+        if (d.kind == 4) {
+          self.idctPutOne(&mbData[baseM + 2], frameBuf, yAt + bs, ls, &mut sblock[baseM + 2])
+        } else {
+          self.idctPutOne(&mbData[baseM + 1], frameBuf, yAt + bs, ls, &mut sblock[baseM + 1])
+          self.idctPutOne(&mbData[baseM + 2], frameBuf, @cast<usize>(@cast<isize>(yAt) + yStep), ls, &mut sblock[baseM + 2])
+          self.idctPutOne(&mbData[baseM + 3], frameBuf, @cast<usize>(@cast<isize>(yAt) + @cast<isize>(bs) + yStep), ls, &mut sblock[baseM + 3])
+        }
+      }
+
+      var curM = baseM + 4
+      const cShiftY: u32 = d.format == PixelFormat.Yuv420p ? 1 : 0
+      const cShiftX: u32 = d.format == PixelFormat.Yuv411p ? 2 : 1
+      const cStride = planes[1].stride
+      const cOff = ((mbY >> cShiftY) * cStride + (mbX >> cShiftX)) << log2Bs
+      for (var cp: usize = 0; cp < 2; cp++) {
+        const planeIdx: usize = cp == 0 ? 2 : 1 // DV stores Cr (plane 2) then Cb (plane 1)
+        const cAt = @cast<usize>(@cast<isize>(planes[planeIdx].first) + cOff)
+        const pStride = planes[planeIdx].stride
+        if (d.format == PixelFormat.Yuv411p && xy.x >= 704 / 8) {
+          var pixels: [64]u8 = {}
+          self.idctPutOne(&mbData[curM], &mut pixels, 0, 8, &mut sblock[curM])
+          const half = bs >> 1
+          const cw = half > 0 ? half : 1
+          for (var yy: usize = 0; yy < bs; yy++) {
+            const dst0 = @cast<usize>(@cast<isize>(cAt) + @cast<isize>(yy) * pStride)
+            const dst1 = @cast<usize>(@cast<isize>(dst0) + (pStride << log2Bs))
+            for (var xx: usize = 0; xx < cw; xx++) {
+              frameBuf[dst0 + xx] = pixels[yy * 8 + xx]
+              frameBuf[dst1 + xx] = pixels[yy * 8 + half + xx]
+            }
+          }
+          curM++
+        } else if (xy.y == 134 && isField[mbIdx]) {
+          self.idsp.idct(&mut sblock[curM + 0])
+          self.idsp.idct(&mut sblock[curM + 1])
+          Self.putBlock8x4(&sblock[curM + 0], 0, frameBuf, cAt, pStride << 1)
+          Self.putBlock8x4(&sblock[curM + 0], 32, frameBuf, cAt + 8, pStride << 1)
+          Self.putBlock8x4(&sblock[curM + 1], 0, frameBuf, @cast<usize>(@cast<isize>(cAt) + pStride), pStride << 1)
+          Self.putBlock8x4(&sblock[curM + 1], 32, frameBuf, @cast<usize>(@cast<isize>(cAt) + 8 + pStride), pStride << 1)
+          curM += 2
+        } else {
+          const cYStep: isize = xy.y == 134 ? @cast<isize>(bs) : (pStride << ((1 - fm) * log2Bs))
+          const ls = pStride << fm
+          self.idctPutOne(&mbData[curM], frameBuf, cAt, ls, &mut sblock[curM])
+          curM++
+          if (bpm == 8) {
+            self.idctPutOne(&mbData[curM], frameBuf, @cast<usize>(@cast<isize>(cAt) + cYStep), ls, &mut sblock[curM])
+            curM++
+          }
+        }
+      }
+    }
+  }
+}
+
+impl Decoder for DvDecoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn flush(self: &mut Self) {}
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const buf = data.bytes()
+    const sys = match dvProfileFor(self.params.tag == SL25_TAG && self.params.width == 720 && self.params.height == 576, self.sys, buf) {
+      .Some(p) => p,
+      .None => { return .Err(.InvalidData) },
+    }
+    if (buf.len < @cast<usize>(sys.frameSize)) return .Err(.InvalidData)
+    const changed = match self.sys {
+      .Some(prev) => prev.width != sys.width || prev.height != sys.height || prev.format != sys.format || prev.kind != sys.kind || prev.dsf != sys.dsf,
+      .None => true,
+    }
+    if (changed) {
+      initDynamicTables(&mut self.workChunks, sys)
+      self.initWeightTables(sys)
+      self.sys = .Some(sys)
+    }
+    self.params.pixelFormat = sys.format
+    self.params.width = sys.width
+    self.params.height = sys.height
+    self.params.color.location = .Topleft
+    self.params.frameRate = .Some({ sys.timeUnit.den, sys.timeUnit.num })
+    self.params.bitRate = @cast<i64>(sys.frameSize) * 8 * @cast<i64>(sys.timeUnit.den) / @cast<i64>(sys.timeUnit.num)
+    const vscOff: usize = 80 * 5 + 48 + 5
+    if (buf.len > vscOff + 3 && buf[vscOff] == DV_VIDEO_CONTROL) {
+      const apt = buf[4] & 0x07
+      const is16_9 = (buf[vscOff + 2] & 0x07) == 0x02 || (apt == 0 && (buf[vscOff + 2] & 0x07) == 0x07)
+      self.params.sampleAspect = .Some(sys.aspects[is16_9 ? 1 : 0])
+    }
+    const fw = sys.width >> self.lowres
+    const fh = sys.height >> self.lowres
+    var frame = try VideoFrame.new(env.alloc, sys.format, fw, fh)
+    try setPictureProperties(&mut frame, env.alloc, &self.params, .Some(packet))
+    frame.kind = .I
+    frame.isKey = true
+    const noSar: Rational = { 0, 1 }
+    frame.sampleAspect = match self.params.sampleAspect { .Some(r) => r, .None => noSar, }
+    frame.color.location = .Topleft
+    if (buf.len > vscOff + 3 && buf[vscOff] == DV_VIDEO_CONTROL) {
+      if (sys.height == 720) {
+        frame.isInterlaced = false
+        frame.isTopFieldFirst = false
+      } else if (sys.height == 1080) {
+        frame.isInterlaced = true
+        frame.isTopFieldFirst = (buf[vscOff + 3] & 0x40) == 0x40
+      } else {
+        frame.isInterlaced = (buf[vscOff + 3] & 0x10) == 0x10
+        frame.isTopFieldFirst = (buf[vscOff + 3] & 0x40) == 0
+      }
+    }
+    const pls = frame.planes
+    const nChunks = workPoolSize(sys)
+    if let .Some(fb) = frame.data.bytesMut() {
+      for (var i: usize = 0; i < nChunks; i++) {
+        self.decodeVideoSegment(sys, buf, &self.workChunks[i], fb, &pls)
+      }
+    }
+    try out.frame(.Video(frame))
+    return .Ok(@cast<usize>(sys.frameSize))
+  }
+}

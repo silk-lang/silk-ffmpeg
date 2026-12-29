@@ -1,0 +1,452 @@
+/*
+ * Copyright (c) 2024 Christian R. Helmrich
+ * Copyright (c) 2024 Christian Lehmann
+ * Copyright (c) 2024 Christian Stoffers
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavfilter/vf_xpsnr.c (FFmpeg 9.1).
+//! `xpsnr`: calculate extended perceptually weighted PSNR between two video streams.
+import av_core {
+  AnyFilter, Env, Error, Filter, FilterCreation, FilterDesc, FilterSetup, FormatQuery,
+  noMemory, OptionDesc, Pads, PixelFormat, pixelInfo, setOptions
+}
+import av_draw { rgbaPlaces }
+import av_graph { FrameSync, ONE_VIDEO, SyncOptions, TWO_VIDEOS }
+import common { absI32, allowPixels, ceilRshift, readU16Le, setMetaCompFixed }
+import std.collections.vec { Vec }
+import std.math
+import std.mem { take }
+
+struct XpsnrOpts {
+  statsFile: Option<Vec<u8>>,
+}
+
+const OPTIONS: [2]OptionDesc = {
+  {
+    .name = "stats_file", .field = "statsFile", .help = "Set file where to store per-frame XPSNR information", .kind = .Text
+  },
+  {
+    .name = "f", .field = "statsFile", .help = "Set file where to store per-frame XPSNR information", .kind = .Text
+  },
+}
+
+const FORMATS: [33]PixelFormat = {
+  .Gray, .Gray10le, .Gray12le, .Gray14le, .Gray16le,
+  .Yuv420p, .Yuv422p, .Yuv444p, .Yuv440p, .Yuv411p, .Yuv410p,
+  .Yuvj411p, .Yuvj420p, .Yuvj422p, .Yuvj440p, .Yuvj444p,
+  .Gbrp,
+  .Yuv420p9le, .Yuv422p9le, .Yuv444p9le, .Gbrp9le,
+  .Yuv420p10le, .Yuv422p10le, .Yuv444p10le, .Gbrp10le,
+  .Yuv420p12le, .Yuv422p12le, .Yuv444p12le, .Gbrp12le,
+  .Yuv420p14le, .Yuv422p14le, .Yuv444p14le, .Gbrp14le,
+}
+
+pub const XPSNR_FILTER: FilterDesc = {
+  .name = "xpsnr", .license = 0, .flags = 0, .inputs = TWO_VIDEOS[..], .outputs = ONE_VIDEO[..],
+  .options = OPTIONS[..], .inOrder = {}, .open = open,
+}
+
+owned struct Xpsnr {
+  depth: u32,
+  bpp: usize,
+  numComps: usize,
+  isRgb: bool,
+  rgbaMap: [4]u8,
+  comps: [4]u8,
+  frameRate: u32,
+  maxErr64: u64,
+  pw: [4]usize,
+  ph: [4]usize,
+  sseLuma: Vec<f64>,
+  weights: Vec<f64>,
+  orgM1: Vec<i16>,
+  orgM2: Vec<i16>,
+  bufOrg: [3]Vec<i16>,
+  bufRec: [3]Vec<i16>,
+  sync: Option<FrameSync>,
+}
+
+fn open(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
+  var o: XpsnrOpts = { .statsFile = .None }
+  try setOptions(c.alloc, &mut o, OPTIONS[..], c.options)
+  if let .Some(sf) = &o.statsFile {
+    if (sf.len() > 0) return .Err(.PatchWelcome)
+  }
+  const ar = c.alloc.asAllocRef()
+  return AnyFilter.active<Xpsnr>(c.alloc, {
+    .depth = 8, .bpp = 1, .numComps = 0, .isRgb = false, .rgbaMap = {}, .comps = {},
+    .frameRate = 0, .maxErr64 = 0, .pw = {}, .ph = {},
+    .sseLuma = Vec<f64>.new(ar), .weights = Vec<f64>.new(ar),
+    .orgM1 = Vec<i16>.new(ar), .orgM2 = Vec<i16>.new(ar),
+    .bufOrg = { Vec<i16>.new(ar), Vec<i16>.new(ar), Vec<i16>.new(ar) },
+    .bufRec = { Vec<i16>.new(ar), Vec<i16>.new(ar), Vec<i16>.new(ar) },
+    .sync = .None,
+  })
+}
+
+fn sse16Slice(a: &[i16], oa: usize, sa: usize, b: &[i16], ob: usize, sb: usize, w: usize, h: usize) -> u64 {
+  var sse: u64 = 0
+  for (var y: usize = 0; y < h; y++) {
+    const ra = oa + y * sa
+    const rb = ob + y * sb
+    for (var x: usize = 0; x < w; x++) {
+      const d = @cast<i64>(a[ra + x]) - @cast<i64>(b[rb + x])
+      sse += @cast<u64>(d * d)
+    }
+  }
+  return sse
+}
+
+fn highds(xAct: usize, yAct: usize, wAct: usize, hAct: usize, m0: &[i16], base: usize, o: usize) -> u64 {
+  var sa: u64 = 0
+  var y = yAct
+  while (y < hAct) {
+    var x = xAct
+    while (x < wAct) {
+      const p = base + y * o + x
+      const f = 12 * (@cast<i32>(m0[p]) + @cast<i32>(m0[p + 1]) + @cast<i32>(m0[p + o]) + @cast<i32>(m0[p + o + 1]))
+      - 3 * (@cast<i32>(m0[p - o]) + @cast<i32>(m0[p - o + 1]) + @cast<i32>(m0[p + 2 * o]) + @cast<i32>(m0[p + 2 * o + 1]))
+      - 3 * (@cast<i32>(m0[p - 1]) + @cast<i32>(m0[p + 2]) + @cast<i32>(m0[p + o - 1]) + @cast<i32>(m0[p + o + 2]))
+      - 2 * (@cast<i32>(m0[p - o - 1]) + @cast<i32>(m0[p - o + 2]) + @cast<i32>(m0[p + 2 * o - 1]) + @cast<i32>(m0[p + 2 * o + 2]))
+      - (@cast<i32>(m0[p - 2 * o - 1]) + @cast<i32>(m0[p - 2 * o]) + @cast<i32>(m0[p - 2 * o + 1]) + @cast<i32>(m0[p - 2 * o + 2])
+        + @cast<i32>(m0[p + 3 * o - 1]) + @cast<i32>(m0[p + 3 * o]) + @cast<i32>(m0[p + 3 * o + 1]) + @cast<i32>(m0[p + 3 * o + 2])
+        + @cast<i32>(m0[p - o - 2]) + @cast<i32>(m0[p - 2]) + @cast<i32>(m0[p + o - 2]) + @cast<i32>(m0[p + 2 * o - 2])
+        + @cast<i32>(m0[p - o + 3]) + @cast<i32>(m0[p + 3]) + @cast<i32>(m0[p + o + 3]) + @cast<i32>(m0[p + 2 * o + 3]))
+      sa += @cast<u64>(absI32(f))
+      x += 2
+    }
+    y += 2
+  }
+  return sa
+}
+
+fn calcSseAndWeight(
+  w0: usize, h0: usize, bitDepth: u32, fr: u32,
+  m0: &[i16], m1: &mut [i16], m2: &mut [i16], rec: &[i16], o: usize,
+  ox: usize, oy: usize, bw: usize, bh: usize, msAct: &mut f64
+) -> f64 {
+  const base = oy * o + ox
+  const bVal: usize = (w0 * h0 > 2048 * 1152) ? 2 : 1
+  const xAct: usize = ox > 0 ? 0 : bVal
+  const yAct: usize = oy > 0 ? 0 : bVal
+  const wAct: usize = ox + bw < w0 ? bw : (bw > bVal ? bw - bVal : 0)
+  const hAct: usize = oy + bh < h0 ? bh : (bh > bVal ? bh - bVal : 0)
+  const sse = @cast<f64>(sse16Slice(m0, base, o, rec, base, o, bw, bh))
+  if (wAct <= xAct || hAct <= yAct) return sse
+  var saAct: u64 = 0
+  if (bVal > 1) {
+    saAct = highds(xAct, yAct, wAct, hAct, m0, base, o)
+  } else {
+    for (var y = yAct; y < hAct; y++) {
+      for (var x = xAct; x < wAct; x++) {
+        const p = base + y * o + x
+        const f = 12 * @cast<i32>(m0[p])
+        - 2 * (@cast<i32>(m0[p - 1]) + @cast<i32>(m0[p + 1]) + @cast<i32>(m0[p - o]) + @cast<i32>(m0[p + o]))
+        - (@cast<i32>(m0[p - o - 1]) + @cast<i32>(m0[p - o + 1]) + @cast<i32>(m0[p + o - 1]) + @cast<i32>(m0[p + o + 1]))
+        saAct += @cast<u64>(absI32(f))
+      }
+    }
+  }
+  var act = @cast<f64>(saAct) / (@cast<f64>(wAct - xAct) * @cast<f64>(hAct - yAct))
+  var taAct: u64 = 0
+  if (bVal > 1) {
+    if (fr < 32) {
+      var y: usize = 0
+      while (y < bh) {
+        var x: usize = 0
+        while (x < bw) {
+          const p = base + y * o + x
+          const t = @cast<i32>(m0[p]) + @cast<i32>(m0[p + 1]) + @cast<i32>(m0[p + o]) + @cast<i32>(m0[p + o + 1])
+          - (@cast<i32>(m1[p]) + @cast<i32>(m1[p + 1]) + @cast<i32>(m1[p + o]) + @cast<i32>(m1[p + o + 1]))
+          taAct += @cast<u64>(absI32(t))
+          m1[p] = m0[p]
+          m1[p + 1] = m0[p + 1]
+          m1[p + o] = m0[p + o]
+          m1[p + o + 1] = m0[p + o + 1]
+          x += 2
+        }
+        y += 2
+      }
+      taAct *= 2
+    } else {
+      var y: usize = 0
+      while (y < bh) {
+        var x: usize = 0
+        while (x < bw) {
+          const p = base + y * o + x
+          const t = @cast<i32>(m0[p]) + @cast<i32>(m0[p + 1]) + @cast<i32>(m0[p + o]) + @cast<i32>(m0[p + o + 1])
+          - 2 * (@cast<i32>(m1[p]) + @cast<i32>(m1[p + 1]) + @cast<i32>(m1[p + o]) + @cast<i32>(m1[p + o + 1]))
+          + @cast<i32>(m2[p]) + @cast<i32>(m2[p + 1]) + @cast<i32>(m2[p + o]) + @cast<i32>(m2[p + o + 1])
+          taAct += @cast<u64>(absI32(t))
+          m2[p] = m1[p]
+          m2[p + 1] = m1[p + 1]
+          m2[p + o] = m1[p + o]
+          m2[p + o + 1] = m1[p + o + 1]
+          m1[p] = m0[p]
+          m1[p + 1] = m0[p + 1]
+          m1[p + o] = m0[p + o]
+          m1[p + o + 1] = m0[p + o + 1]
+          x += 2
+        }
+        y += 2
+      }
+      taAct *= 2
+    }
+  } else {
+    if (fr < 32) {
+      for (var y: usize = 0; y < bh; y++) {
+        for (var x: usize = 0; x < bw; x++) {
+          const p = base + y * o + x
+          const t = @cast<i32>(m0[p]) - @cast<i32>(m1[p])
+          taAct += 2 * @cast<u64>(absI32(t))
+          m1[p] = m0[p]
+        }
+      }
+    } else {
+      for (var y: usize = 0; y < bh; y++) {
+        for (var x: usize = 0; x < bw; x++) {
+          const p = base + y * o + x
+          const t = @cast<i32>(m0[p]) - 2 * @cast<i32>(m1[p]) + @cast<i32>(m2[p])
+          taAct += 2 * @cast<u64>(absI32(t))
+          m2[p] = m1[p]
+          m1[p] = m0[p]
+        }
+      }
+    }
+  }
+  act += @cast<f64>(taAct) / (@cast<f64>(bw) * @cast<f64>(bh))
+  const lo = @cast<f64>(1u32 << (bitDepth - 6))
+  if (act < lo) act = lo
+  *msAct = act * act
+  return sse
+}
+
+fn getAvgXpsnr(sqrtWsse: f64, w: usize, h: usize, maxErr64: u64) -> f64 {
+  if (sqrtWsse >= 1.0) {
+    const num64 = @cast<f64>(@cast<u64>(w) * @cast<u64>(h) * maxErr64)
+    return 10.0 * math.log10(num64 / (sqrtWsse * sqrtWsse))
+  }
+  return 1.0 / 0.0
+}
+
+impl Xpsnr {
+  fn step(self: &mut Self, env: &Env, sync: &mut FrameSync, pads: &mut dyn Pads) -> Result<void, Error> {
+    if (!sync.advance(pads)) return .Ok()
+    const mOpt = sync.takeFrame(0)
+    const mf = match mOpt {
+      .Some(x) => x,
+      .None => {
+        sync.done()
+        return .Ok()
+      },
+    }
+    var master = match mf {
+      .Video(v) => v,
+      _ => {
+        sync.done()
+        return .Ok()
+      },
+    }
+    const rOpt = sync.get(1)
+    if let .Some(rfAny) = rOpt {
+      if let .Video(refF) = rfAny {
+        const mb = master.data.bytes()
+        const rb = refF.data.bytes()
+        const mp = master.planes
+        const rp = refF.planes
+        for (var c: usize = 0; c < self.numComps; c++) {
+          const wc = self.pw[c]
+          const hc = self.ph[c]
+          const org = self.bufOrg[c].asMutSlice()
+          const rec = self.bufRec[c].asMutSlice()
+          for (var y: usize = 0; y < hc; y++) {
+            const om = @cast<usize>(@cast<isize>(mp[c].first) + @cast<isize>(y) * mp[c].stride)
+            const or_ = @cast<usize>(@cast<isize>(rp[c].first) + @cast<isize>(y) * rp[c].stride)
+            for (var x: usize = 0; x < wc; x++) {
+              org[y * wc + x] = self.bpp == 1 ? @cast<i16>(mb[om + x]) : @cast<i16>(readU16Le(mb, om + x * 2))
+              rec[y * wc + x] = self.bpp == 1 ? @cast<i16>(rb[or_ + x]) : @cast<i16>(readU16Le(rb, or_ + x * 2))
+            }
+          }
+        }
+        const w = self.pw[0]
+        const h = self.ph[0]
+        const rRatio = @cast<f64>(w * h) / (3840.0 * 2160.0)
+        var b = 4 * @cast<i32>(32.0 * math.sqrt(rRatio) + 0.5)
+        if (b < 1) b = 1
+        const bu = @cast<usize>(b)
+        const wBlk = (w + bu - 1) / bu
+        const denomR = rRatio > 0.00001 ? rRatio : 0.00001
+        const avgAct = math.sqrt(16.0 * @cast<f64>(1u64 << (2 * self.depth - 9)) / math.sqrt(denomR))
+        var wsse64: [3]u64 = {}
+        if (bu >= 4) {
+          var idxBlk: usize = 0
+          const sseArr = self.sseLuma.asMutSlice()
+          const wArr = self.weights.asMutSlice()
+          var y: usize = 0
+          while (y < h) {
+            const bh = y + bu > h ? h - y : bu
+            var x: usize = 0
+            while (x < w) {
+              const bw = x + bu > w ? w - x : bu
+              var msAct: f64 = 1.0
+              sseArr[idxBlk] = calcSseAndWeight(
+                w, h, self.depth, self.frameRate,
+                self.bufOrg[0].asSlice(), self.orgM1.asMutSlice(), self.orgM2.asMutSlice(),
+                self.bufRec[0].asSlice(), w, x, y, bw, bh, &mut msAct
+              )
+              wArr[idxBlk] = 1.0 / math.sqrt(msAct)
+              if (w * h <= 640 * 480) {
+                var mp_prev: f64 = 0.0
+                if (x == 0) mp_prev = idxBlk > 1 ? wArr[idxBlk - 2] : 0.0
+                else mp_prev = x > bu ? (wArr[idxBlk - 2] > wArr[idxBlk] ? wArr[idxBlk - 2] : wArr[idxBlk]) : wArr[idxBlk]
+                if (idxBlk > wBlk && wArr[idxBlk - 1 - wBlk] > mp_prev) mp_prev = wArr[idxBlk - 1 - wBlk]
+                if (idxBlk > 0 && wArr[idxBlk - 1] > mp_prev) wArr[idxBlk - 1] = mp_prev
+                if (x + bu >= w && y + bu >= h && idxBlk > wBlk) {
+                  const m2 = wArr[idxBlk - 1] > wArr[idxBlk - wBlk] ? wArr[idxBlk - 1] : wArr[idxBlk - wBlk]
+                  if (wArr[idxBlk] > m2) wArr[idxBlk] = m2
+                }
+              }
+              idxBlk++
+              x += bu
+            }
+            y += bu
+          }
+          var wsLuma: f64 = 0.0
+          for (var i: usize = 0; i < idxBlk; i++) wsLuma += sseArr[i] * wArr[i]
+          wsse64[0] = wsLuma <= 0.0 ? 0 : @cast<u64>(wsLuma * avgAct + 0.5)
+        }
+        for (var c: usize = 0; c < self.numComps; c++) {
+          const wc = self.pw[c]
+          const hc = self.ph[c]
+          if (bu < 4) {
+            wsse64[c] = sse16Slice(self.bufOrg[c].asSlice(), 0, wc, self.bufRec[c].asSlice(), 0, wc, wc, hc)
+          } else if (c > 0) {
+            const bx = (bu * wc) / w
+            const by = (bu * hc) / h
+            var wsChroma: f64 = 0.0
+            var idxBlk: usize = 0
+            const wArr = self.weights.asSlice()
+            var y: usize = 0
+            while (y < hc) {
+              const bh = y + by > hc ? hc - y : by
+              var x: usize = 0
+              while (x < wc) {
+                const bw = x + bx > wc ? wc - x : bx
+                wsChroma += @cast<f64>(sse16Slice(self.bufOrg[c].asSlice(), y * wc + x, wc, self.bufRec[c].asSlice(), y * wc + x, wc, bw, bh)) * wArr[idxBlk]
+                idxBlk++
+                x += bx
+              }
+              y += by
+            }
+            wsse64[c] = wsChroma <= 0.0 ? 0 : @cast<u64>(wsChroma * avgAct + 0.5)
+          }
+        }
+        for (var j: usize = 0; j < self.numComps; j++) {
+          const c = self.isRgb ? @cast<usize>(self.rgbaMap[j]) : j
+          const cur = getAvgXpsnr(math.sqrt(@cast<f64>(wsse64[c])), self.pw[c], self.ph[c], self.maxErr64)
+          try setMetaCompFixed(&mut master.metadata, env.alloc, "lavfi.xpsnr.xpsnr.", self.comps[j], @cast<f64>(@cast<f32>(cur)), 6)
+        }
+      }
+    }
+    sync.done()
+    master.pts = sync.outTime(pads.output(0).timeUnit)
+    return pads.give(0, .Video(master))
+  }
+}
+
+impl Filter for Xpsnr {
+  fn formats(self: &mut Self, q: &mut dyn FormatQuery) -> Result<bool, Error> {
+    try allowPixels(q, .Common, FORMATS[..])
+    return .Ok(true)
+  }
+  fn configure(self: &mut Self, env: &Env, idx: u32, links: &mut dyn FilterSetup) -> Result<void, Error> {
+    const main = *links.input(0)
+    const refL = *links.input(1)
+    if (main.width != refL.width || main.height != refL.height) return .Err(.InvalidArgument)
+    if (main.pixelFormat != refL.pixelFormat) return .Err(.InvalidArgument)
+    const info = match pixelInfo(refL.pixelFormat) { .Some(p) => p, .None => { return .Err(.InvalidArgument) }, }
+    self.depth = info.components[0].depth
+    self.bpp = self.depth <= 8 ? 1 : 2
+    const maxD = @cast<u64>((1u32 << self.depth) - 1)
+    self.maxErr64 = maxD * maxD
+    self.frameRate = refL.frameRate.den != 0 ? @cast<u32>(refL.frameRate.num / refL.frameRate.den)
+    : (main.frameRate.den != 0 ? @cast<u32>(main.frameRate.num / main.frameRate.den) : 0)
+    self.numComps = @cast<usize>(info.componentCount) > 3 ? 3 : @cast<usize>(info.componentCount)
+    match rgbaPlaces(refL.pixelFormat) {
+      .Some(m) => {
+        self.isRgb = true
+        self.rgbaMap = m
+      },
+      .None => { self.isRgb = false },
+    }
+    self.comps[0] = self.isRgb ? 'r' : 'y'
+    self.comps[1] = self.isRgb ? 'g' : 'u'
+    self.comps[2] = self.isRgb ? 'b' : 'v'
+    self.comps[3] = 'a'
+    self.pw = {
+      @cast<usize>(refL.width), @cast<usize>(ceilRshift(refL.width, info.log2ChromaWidth)), @cast<usize>(ceilRshift(refL.width, info.log2ChromaWidth)), @cast<usize>(refL.width)
+    }
+    self.ph = {
+      @cast<usize>(refL.height), @cast<usize>(ceilRshift(refL.height, info.log2ChromaHeight)), @cast<usize>(ceilRshift(refL.height, info.log2ChromaHeight)), @cast<usize>(refL.height)
+    }
+    const w = self.pw[0]
+    const h = self.ph[0]
+    var b = 4 * @cast<i32>(32.0 * math.sqrt(@cast<f64>(w * h) / (3840.0 * 2160.0)) + 0.5)
+    if (b < 1) b = 1
+    const bu = @cast<usize>(b)
+    const nb = ((w + bu - 1) / bu) * ((h + bu - 1) / bu)
+    self.sseLuma.clear()
+    self.weights.clear()
+    self.orgM1.clear()
+    self.orgM2.clear()
+    for (var i: usize = 0; i < nb; i++) {
+      _ = try (self.sseLuma.push(0.0) |> Result.mapErr(noMemory))
+      _ = try (self.weights.push(0.0) |> Result.mapErr(noMemory))
+    }
+    for (var i: usize = 0; i < w * h; i++) {
+      _ = try (self.orgM1.push(0) |> Result.mapErr(noMemory))
+      _ = try (self.orgM2.push(0) |> Result.mapErr(noMemory))
+    }
+    for (var c: usize = 0; c < self.numComps; c++) {
+      self.bufOrg[c].clear()
+      self.bufRec[c].clear()
+      const sz = self.pw[c] * self.ph[c]
+      for (var i: usize = 0; i < sz; i++) {
+        _ = try (self.bufOrg[c].push(0) |> Result.mapErr(noMemory))
+        _ = try (self.bufRec[c].push(0) |> Result.mapErr(noMemory))
+      }
+    }
+    var out = links.output(0)
+    out.width = main.width
+    out.height = main.height
+    out.sampleAspect = main.sampleAspect
+    out.frameRate = main.frameRate
+    const syncOpts: SyncOptions = { 0, false, true, 0 }
+    const sync = try FrameSync.forTwo(env.alloc, main.timeUnit, refL.timeUnit, { 0, 0 }, &syncOpts)
+    out.timeUnit = sync.unit()
+    self.sync = .Some(sync)
+    return .Ok()
+  }
+  fn activate(self: &mut Self, env: &Env, pads: &mut dyn Pads) -> Result<void, Error> {
+    var sync = match take(&mut self.sync) { .Some(s) => s, .None => { return .Err(.InvalidArgument) }, }
+    const r = self.step(env, &mut sync, pads)
+    self.sync = .Some(sync)
+    return r
+  }
+}

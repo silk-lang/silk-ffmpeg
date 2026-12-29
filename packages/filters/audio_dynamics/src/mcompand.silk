@@ -1,0 +1,315 @@
+/*
+ * COpyright (c) 2002 Daniel Pouzzner
+ * Copyright (c) 1999 Chris Bagwell
+ * Copyright (c) 1999 Nick Bailey
+ * Copyright (c) 2007 Rob Sykes <robs@users.sourceforge.net>
+ * Copyright (c) 2013 Paul B Mahol
+ * Copyright (c) 2014 Andrew Kelley
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavfilter/af_mcompand.c (FFmpeg 9.1).
+//! `mcompand` multiband audio compander filter.
+import av_core {
+  AnyFilter, Env, Error, FilterCreation, FilterDesc, FilterSetup, FormatQuery, Frame, FrameFilter, noMemory, OptionDesc, Pads,
+  setOptions
+}
+import av_graph { ONE_AUDIO }
+import common { absD, M_PI, optStr, optVec, parseF64, soundLike, splitDelims }
+import compand { buildCompandTablePair, CompandSegment, evalCompandVol }
+import std.collections.vec { Vec }
+import std.math
+import std.mem.allocator { SyncAllocRef }
+
+const DEFAULT_ARGS: &'static [u8] = "0.005,0.1 6 -47/-40,-34/-34,-17/-33 100 | 0.003,0.05 6 -47/-40,-34/-34,-17/-33 400 | 0.000625,0.0125 6 -47/-40,-34/-34,-15/-33 1600 | 0.0001,0.025 6 -47/-40,-34/-34,-31/-31,-0/-30 6400 | 0,0.025 6 -38/-31,-28/-28,-0/-25 22000"
+
+owned struct MCompandOpts { args: Option<Vec<u8>> }
+const OPTIONS: [1]OptionDesc = {
+  optStr("args", "set parameters for each band", DEFAULT_ARGS, false),
+}
+
+struct PrevXo { inV: f64, outLo: f64, outHi: f64 }
+owned struct CompBand {
+  segs: Vec<CompandSegment>,
+  inMinLin: f64,
+  outMinLin: f64,
+  curveDb: f64,
+  gainDb: f64,
+  attackRate: Vec<f64>,
+  decayRate: Vec<f64>,
+  volume: Vec<f64>,
+  delay: f64,
+  topFreq: f64,
+  xoCoefs: [15]f64,
+  xoPrev: Vec<PrevXo>,
+  xoPos: usize,
+  delayBuf: Vec<f64>,
+  delaySize: usize,
+  delayPtr: usize,
+  delayCnt: usize,
+}
+
+fn sqQuad(x: &[f64], xOff: usize, y: &mut [15]f64, yOff: usize) {
+  y[yOff] = x[xOff] * x[xOff]
+  y[yOff + 1] = 2.0 * x[xOff] * x[xOff + 1]
+  y[yOff + 2] = 2.0 * x[xOff] * x[xOff + 2] + x[xOff + 1] * x[xOff + 1]
+  y[yOff + 3] = 2.0 * x[xOff + 1] * x[xOff + 2]
+  y[yOff + 4] = x[xOff + 2] * x[xOff + 2]
+}
+
+fn setupXo(b: &mut CompBand, sr: f64, nch: usize, alloc: SyncAllocRef) -> Result<void, Error> {
+  const w0 = 2.0 * M_PI * b.topFreq / sr
+  if (w0 > M_PI) return .Err(.InvalidArgument)
+  const q = math.sqrt(0.5)
+  const cw = math.cos(w0)
+  const alpha = math.sin(w0) / (2.0 * q)
+  var x: [9]f64 = {
+    (1.0 - cw) / 2.0, 1.0 - cw, (1.0 - cw) / 2.0,
+    (1.0 + cw) / 2.0, -(1.0 + cw), (1.0 + cw) / 2.0,
+    1.0 + alpha, -2.0 * cw, 1.0 - alpha,
+  }
+  const norm = x[6]
+  for (var i: usize = 0; i < 9; i++) x[i] /= norm
+  sqQuad(x[..], 0, &mut b.xoCoefs, 0)
+  sqQuad(x[..], 3, &mut b.xoCoefs, 5)
+  sqQuad(x[..], 6, &mut b.xoCoefs, 10)
+  b.xoPrev = Vec<PrevXo>.new(alloc.asAllocRef())
+  _ = try (b.xoPrev.pushRepeated({ 0.0, 0.0, 0.0 }, nch * 8) |> Result.mapErr(noMemory))
+  b.xoPos = 0
+  return .Ok()
+}
+
+fn runCrossover(b: &mut CompBand, ch: usize, inp: &[f64], outLo: &mut [f64], outHi: &mut [f64], len: usize) {
+  const c = &b.xoCoefs
+  const base = ch * 8
+  const prev = b.xoPrev.asMutSlice()
+  for (var n: usize = 0; n < len; n++) {
+    b.xoPos = b.xoPos > 0 ? b.xoPos - 1 : 3
+    const p = b.xoPos
+    const x = inp[n]
+    var lo = c[0] * x
+    var hi = c[5] * x
+    for (var j: usize = 1; j <= 4; j++) {
+      lo += c[j] * prev[base + p + j].inV - c[10 + j] * prev[base + p + j].outLo
+      hi += c[5 + j] * prev[base + p + j].inV - c[10 + j] * prev[base + p + j].outHi
+    }
+    outLo[n] = lo
+    outHi[n] = hi
+    prev[base + p] = { x, lo, hi }
+    prev[base + p + 4] = { x, lo, hi }
+  }
+}
+
+owned struct MCompand {
+  opts: MCompandOpts,
+  bands: Vec<CompBand>,
+  delayBufSize: usize,
+  buf1: Vec<f64>,
+  buf2: Vec<f64>,
+  buf3: Vec<f64>,
+}
+
+impl FrameFilter for MCompand {
+  fn formats(self: &mut Self, q: &mut dyn FormatQuery) -> Result<bool, Error> {
+    const fmts: [1]i32 = { 9 }
+    try q.allow(.Common, .Samples, fmts[..])
+    return .Ok(true)
+  }
+  fn configure(self: &mut Self, env: &Env, _: u32, links: &mut dyn FilterSetup) -> Result<void, Error> {
+    const l = links.input(0)
+    const sr = @cast<f64>(l.sampleRate)
+    const nch = @cast<usize>(l.layout.channels)
+    const argsVec = try optVec(env.alloc, &self.opts.args, DEFAULT_ARGS)
+    const args = argsVec.asSlice()
+    self.bands.clear()
+    var maxDelay: usize = 0
+    var pos: usize = 0
+    while (true) {
+      const bandStr = match splitDelims(args, &mut pos, '|', '|') { .Some(v) => v, .None => { break }, }
+      var bp: usize = 0
+      const adStr = match splitDelims(bandStr, &mut bp, ' ', ' ') { .Some(v) => v, .None => { return .Err(.InvalidArgument) }, }
+      var adCnt: usize = 0
+      var tmpP: usize = 0
+      while (true) {
+        if let .Some(_) = splitDelims(adStr, &mut tmpP, ',', ',') { adCnt++ } else { break }
+      }
+      if (adCnt == 0 || (adCnt & 1) != 0) return .Err(.InvalidArgument)
+
+      var atk = Vec<f64>.new(env.alloc.asAllocRef())
+      var dec = Vec<f64>.new(env.alloc.asAllocRef())
+      var vol = Vec<f64>.new(env.alloc.asAllocRef())
+      _ = try (atk.pushRepeated(0.0, nch) |> Result.mapErr(noMemory))
+      _ = try (dec.pushRepeated(0.0, nch) |> Result.mapErr(noMemory))
+      _ = try (vol.pushRepeated(0.0, nch) |> Result.mapErr(noMemory))
+
+      var ap: usize = 0
+      var k: usize = 0
+      const pairs = (adCnt / 2) < nch ? (adCnt / 2) : nch
+      while (k < pairs) {
+        const at = match splitDelims(adStr, &mut ap, ',', ',') { .Some(v) => v, .None => { return .Err(.InvalidArgument) }, }
+        const dt = match splitDelims(adStr, &mut ap, ',', ',') { .Some(v) => v, .None => { return .Err(.InvalidArgument) }, }
+        var av = match parseF64(at) { .Some(v) => v, .None => { return .Err(.InvalidArgument) }, }
+        var dv = match parseF64(dt) { .Some(v) => v, .None => { return .Err(.InvalidArgument) }, }
+        av = av > 1.0 / sr ? 1.0 - math.exp(-1.0 / (sr * av)) : 1.0
+        dv = dv > 1.0 / sr ? 1.0 - math.exp(-1.0 / (sr * dv)) : 1.0
+        atk.asMutSlice()[k] = av
+        dec.asMutSlice()[k] = dv
+        k++
+      }
+      const aLast = atk.asSlice()[k - 1]
+      const dLast = dec.asSlice()[k - 1]
+      for (var ch = k; ch < nch; ch++) {
+        atk.asMutSlice()[ch] = aLast
+        dec.asMutSlice()[ch] = dLast
+      }
+
+      const curveTok = match splitDelims(bandStr, &mut bp, ' ', ' ') { .Some(v) => v, .None => { return .Err(.InvalidArgument) }, }
+      const curveDb = match parseF64(curveTok) { .Some(v) => v, .None => { return .Err(.InvalidArgument) }, }
+      const ptsTok = match splitDelims(bandStr, &mut bp, ' ', ' ') { .Some(v) => v, .None => { return .Err(.InvalidArgument) }, }
+      const freqTok = match splitDelims(bandStr, &mut bp, ' ', ' ') { .Some(v) => v, .None => { return .Err(.InvalidArgument) }, }
+      const topFreq = match parseF64(freqTok) { .Some(v) => v, .None => { return .Err(.InvalidArgument) }, }
+      if (topFreq < 0.0 || topFreq >= sr / 2.0) return .Err(.InvalidArgument)
+
+      var delaySec: f64 = 0.0
+      var delaySz: usize = 0
+      var gainDb: f64 = 0.0
+      if let .Some(dTok) = splitDelims(bandStr, &mut bp, ' ', ' ') {
+        if let .Some(dv) = parseF64(dTok) {
+          delaySec = dv
+          delaySz = @cast<usize>(delaySec * sr)
+          if (delaySz > maxDelay) maxDelay = delaySz
+        }
+        if let .Some(ivTok) = splitDelims(bandStr, &mut bp, ' ', ' ') {
+          if let .Some(iv) = parseF64(ivTok) {
+            const ivLin = math.pow(10.0, iv / 20.0)
+            for (var c: usize = 0; c < nch; c++) vol.asMutSlice()[c] = ivLin
+          }
+          if let .Some(gTok) = splitDelims(bandStr, &mut bp, ' ', ' ') {
+            if let .Some(gv) = parseF64(gTok) { gainDb = gv }
+          }
+        }
+      }
+
+      var segs = Vec<CompandSegment>.new(env.alloc.asAllocRef())
+      const pair = try buildCompandTablePair(&mut segs, ptsTok, ',', ',', curveDb, 0.0)
+      var band: CompBand = {
+        segs, pair.inMin, pair.outMin, curveDb, gainDb,
+        atk, dec, vol, delaySec, topFreq, {}, Vec<PrevXo>.new(env.alloc.asAllocRef()), 0,
+        Vec<f64>.new(env.alloc.asAllocRef()), 0, 0, 0,
+      }
+      if (topFreq != 0.0) try setupXo(&mut band, sr, nch, env.alloc)
+      _ = try (self.bands.push(band) |> Result.mapErr(noMemory))
+    }
+    self.delayBufSize = maxDelay
+    if (maxDelay > 0) {
+      for (var i: usize = 0; i < self.bands.len(); i++) {
+        _ = try (self.bands.asMutSlice()[i].delayBuf.pushRepeated(0.0, maxDelay * nch) |> Result.mapErr(noMemory))
+      }
+    }
+    return .Ok()
+  }
+  fn frame(self: &mut Self, env: &Env, _: u32, f: Frame, pads: &mut dyn Pads) -> Result<void, Error> {
+    var s = match f { .Audio(x) => x, _ => { return .Err(.InvalidArgument) }, }
+    const nch = @cast<usize>(s.layout.channels)
+    const ns = @cast<usize>(s.samples)
+    var out = try soundLike(env.alloc, pads.output(0), s.samples, &s)
+    if (self.buf1.len() < ns) {
+      self.buf1.clear()
+      self.buf2.clear()
+      self.buf3.clear()
+      _ = try (self.buf1.pushRepeated(0.0, ns) |> Result.mapErr(noMemory))
+      _ = try (self.buf2.pushRepeated(0.0, ns) |> Result.mapErr(noMemory))
+      _ = try (self.buf3.pushRepeated(0.0, ns) |> Result.mapErr(noMemory))
+    }
+    const nb = self.bands.len()
+    const bands = self.bands.asMutSlice()
+    const dbs = self.delayBufSize
+    for (var ch: usize = 0; ch < nch; ch++) {
+      var src: &[f64] = {}
+      if let .Some(_p) = s.samplePlanes<f64>() { src = _p.row(ch) }
+      if let .Some(_dp) = out.samplePlanesMut<f64>() {
+        var _dp2 = _dp
+        const dst = _dp2.row(ch)
+        for (var i: usize = 0; i < ns; i++) dst[i] = 0.0
+        // Use b1=carry(high), b2=low, b3=band_out; copy src into b1 for band 0.
+        const b1 = self.buf1.asMutSlice()
+        const b2 = self.buf2.asMutSlice()
+        const b3 = self.buf3.asMutSlice()
+        for (var i: usize = 0; i < ns; i++) b1[i] = src[i]
+        for (var bi: usize = 0; bi < nb; bi++) {
+          const b = &mut bands[bi]
+          if (b.topFreq != 0.0) {
+            // Run crossover from b1 into b2 (low) and b3 (high), swap high back to b1 after companding b2.
+            runCrossover(b, ch, b1[..ns], b2[..ns], b3[..ns], ns)
+            for (var i: usize = 0; i < ns; i++) b1[i] = b3[i]
+          } else {
+            for (var i: usize = 0; i < ns; i++) b2[i] = b1[i]
+          }
+          const atk = b.attackRate.asSlice()[ch]
+          const dec = b.decayRate.asSlice()[ch]
+          var vol = b.volume.asSlice()[ch]
+          const segs = b.segs.asSlice()
+          var dPtr = b.delayPtr
+          var dCnt = b.delayCnt
+          const dSize = b.delaySize
+          for (var i: usize = 0; i < ns; i++) {
+            const x = b2[i]
+            const delta = absD(x) - vol
+            vol += delta * (delta > 0.0 ? atk : dec)
+            const g = evalCompandVol(segs, b.inMinLin, b.outMinLin, vol, false)
+            if (dbs == 0) {
+              dst[i] += x * g
+            } else {
+              const db = b.delayBuf.asMutSlice()
+              if (dCnt >= dSize) {
+                const idx = ch * dbs + ((dPtr + dbs - dSize) % dbs)
+                db[idx] *= g
+              }
+              if (dCnt >= dbs) {
+                dst[i] += db[ch * dbs + dPtr]
+              } else {
+                dCnt++
+              }
+              db[ch * dbs + dPtr] = x
+              dPtr = dPtr + 1 >= dbs ? 0 : dPtr + 1
+            }
+          }
+          b.volume.asMutSlice()[ch] = vol
+          b.delayPtr = dPtr
+          b.delayCnt = dCnt
+        }
+      }
+    }
+    return pads.give(0, .Audio(out))
+  }
+  fn finish(self: &mut Self, _: &Env, _: &mut dyn Pads) -> Result<void, Error> { return .Ok() }
+}
+
+fn openMCompand(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
+  var opts: MCompandOpts = { .None }
+  try setOptions<MCompandOpts>(c.alloc, &mut opts, OPTIONS[..], c.options)
+  return AnyFilter.new<MCompand>(c.alloc, {
+    opts, Vec<CompBand>.new(c.alloc.asAllocRef()), 0,
+    Vec<f64>.new(c.alloc.asAllocRef()), Vec<f64>.new(c.alloc.asAllocRef()), Vec<f64>.new(c.alloc.asAllocRef()),
+  })
+}
+
+pub const MCOMPAND_FILTER: FilterDesc = {
+  .name = "mcompand", .license = 0, .flags = 0, .options = OPTIONS[..],
+  .inputs = ONE_AUDIO[..], .outputs = ONE_AUDIO[..], .open = openMCompand,
+}
