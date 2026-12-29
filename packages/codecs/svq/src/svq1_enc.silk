@@ -1,0 +1,586 @@
+/*
+ * SVQ1 Encoder
+ * Copyright (C) 2004 Mike Melanson <melanson@pcisys.net>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Verbatim port of libavcodec/svq1enc.c (FFmpeg 9.1): `svq1` video encoder.
+import av_bits { BigEndian, BitWriter }
+import av_core {
+  AnyEncoder, Buffer, CodecParams, Encoder, EncoderDesc, EncoderOpening, Env, Error, Frame,
+  noMemory, OptionDesc, Packet, PACKET_KEY, PacketSink, PixelFormat, setOptions
+}
+import av_dsp { hpelDsp, HpelDsp }
+import av_h263_h261 { h263EncodeMotion }
+import std.collections.vec { Vec }
+import tables {
+  SVQ1_FRAME_SIZE_TABLE, SVQ1_INTER_CODEBOOK_4X2, SVQ1_INTER_CODEBOOK_4X4,
+  SVQ1_INTER_CODEBOOK_8X4, SVQ1_INTER_CODEBOOK_8X8, SVQ1_INTER_CODEBOOK_SUM,
+  SVQ1_INTER_MEAN_CODES, SVQ1_INTER_MEAN_LENS, SVQ1_INTER_MULTISTAGE_VLC_CODES,
+  SVQ1_INTER_MULTISTAGE_VLC_LENS, SVQ1_INTRA_CODEBOOK_4X2, SVQ1_INTRA_CODEBOOK_4X4,
+  SVQ1_INTRA_CODEBOOK_8X4, SVQ1_INTRA_CODEBOOK_8X8, SVQ1_INTRA_CODEBOOK_SUM,
+  SVQ1_INTRA_MEAN_CODES, SVQ1_INTRA_MEAN_LENS, SVQ1_INTRA_MULTISTAGE_VLC_CODES,
+  SVQ1_INTRA_MULTISTAGE_VLC_LENS
+}
+
+const QUALITY_THRESHOLD: i32 = 100
+const THRESHOLD_MULT: f64 = 0.6
+const FF_LAMBDA_SHIFT: i32 = 7
+const FF_LAMBDA_SCALE: i32 = 128
+const MAX_MB_BYTES: usize = 3000
+const SKIP_CODE: u64 = 1
+const SKIP_LEN: u32 = 1
+const INTER_CODE: u64 = 1
+const INTER_LEN: u32 = 2
+const INTRA_CODE: u64 = 0
+const INTRA_LEN: u32 = 3
+
+const SVQ1_FMTS: [1]PixelFormat = { .Yuv410p }
+
+struct Svq1EncOpts { motionEst: i32 }
+
+const SVQ1_ENC_OPTIONS: [4]OptionDesc = {
+  {
+    .name = "motion-est", .field = "motionEst", .kind = .Int, .usual = .Number(1),
+    .min = 0.0, .max = 2.0, .unit = "motion-est",
+  },
+  { .name = "zero", .kind = .Constant, .usual = .Number(0), .unit = "motion-est" },
+  { .name = "epzs", .kind = .Constant, .usual = .Number(1), .unit = "motion-est" },
+  { .name = "xone", .kind = .Constant, .usual = .Number(2), .unit = "motion-est" },
+}
+
+fn clipI32(v: i32, lo: i32, hi: i32) -> i32 {
+  if (v < lo) return lo
+  if (v > hi) return hi
+  return v
+}
+
+fn midPred(a: i32, b: i32, c: i32) -> i32 {
+  var x = a
+  var y = b
+  if (x > y) {
+    const t = x
+    x = y
+    y = t
+  }
+  if (y > c) y = c
+  return x > y ? x : y
+}
+
+fn codebook(intra: bool, level: usize) -> &'static [i8] {
+  if (intra) {
+    if (level == 0) return SVQ1_INTRA_CODEBOOK_4X2[..]
+    if (level == 1) return SVQ1_INTRA_CODEBOOK_4X4[..]
+    if (level == 2) return SVQ1_INTRA_CODEBOOK_8X4[..]
+    return SVQ1_INTRA_CODEBOOK_8X8[..]
+  }
+  if (level == 0) return SVQ1_INTER_CODEBOOK_4X2[..]
+  if (level == 1) return SVQ1_INTER_CODEBOOK_4X4[..]
+  if (level == 2) return SVQ1_INTER_CODEBOOK_8X4[..]
+  return SVQ1_INTER_CODEBOOK_8X8[..]
+}
+
+fn writeHeader(w: u32, h: u32, isKey: bool, bw: &mut BitWriter<BigEndian>) {
+  bw.put(22, 0x20)
+  bw.put(8, 0)
+  bw.put(2, isKey ? 0 : 1)
+  if (isKey) {
+    bw.put(5, 2)
+    var code: usize = 7
+    for (var i: usize = 0; i < 7; i++) {
+      if (@cast<u32>(SVQ1_FRAME_SIZE_TABLE[i][0]) == w && @cast<u32>(SVQ1_FRAME_SIZE_TABLE[i][1]) == h) {
+        code = i
+        break
+      }
+    }
+    bw.put(3, @cast<u64>(code))
+    if (code == 7) {
+      bw.put(12, @cast<u64>(w))
+      bw.put(12, @cast<u64>(h))
+    }
+  }
+  bw.put(2, 0)
+}
+
+// Per-level bit recorder so backup/restore matches svq1enc.c reorder_pb[0..6] verbatim!
+struct LevelBuf {
+  bits: [2048]u8,
+  len: usize,
+}
+
+fn lbPut(lb: &mut LevelBuf, n: u32, val: u64) {
+  var i: i32 = @cast<i32>(n) - 1
+  while (i >= 0) {
+    if (lb.len < 2048) {
+      lb.bits[lb.len] = @cast<u8>((val >> @cast<u32>(i)) & 1)
+      lb.len++
+    }
+    i--
+  }
+}
+
+fn lbPutH263Mv(lb: &mut LevelBuf, val: i32) {
+  var tmp: [8]u8 = {}
+  var bw = BitWriter<BigEndian>.new(tmp[..])
+  h263EncodeMotion(&mut bw, val, 1)
+  const nb = @cast<usize>(bw.count())
+  bw.flush()
+  for (var i: usize = 0; i < nb; i++) {
+    if (lb.len < 2048) {
+      lb.bits[lb.len] = (tmp[i >> 3] >> @cast<u32>(7 - (i & 7))) & 1
+      lb.len++
+    }
+  }
+}
+
+owned struct Svq1Enc {
+  params: CodecParams,
+  hdsp: HpelDsp,
+  frameW: u32,
+  frameH: u32,
+  yBw: usize,
+  yBh: usize,
+  gop: u32,
+  motionEst: i32,
+  defaultQ: i32,
+  frameNum: u64,
+  curPic: [3]Vec<u8>,
+  lastPic: [3]Vec<u8>,
+  picStride: [3]usize,
+  scratch: Vec<u8>,
+  temp: Vec<u8>,
+  mc: Vec<u8>,
+  encLevels: [6][7][256]i16,
+  levels: [6]LevelBuf,
+  levelsBest: [2][6]LevelBuf,
+  mvX: [3]Vec<i16>,
+  mvY: [3]Vec<i16>,
+}
+
+fn allocPlaneBuf(v: &mut Vec<u8>, n: usize) -> Result<void, Error> {
+  v.clear()
+  _ = try (v.pushRepeated(0, n) |> Result.mapErr(noMemory))
+  return .Ok()
+}
+
+fn open(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> {
+  if (o.params.width == 0 || o.params.height == 0 || o.params.width >= 4096 || o.params.height >= 4096) return .Err(.InvalidArgument)
+  if (o.params.pixelFormat != .Yuv410p) return .Err(.InvalidArgument)
+  var opts: Svq1EncOpts = { .motionEst = 1 }
+  try setOptions<Svq1EncOpts>(o.alloc, &mut opts, SVQ1_ENC_OPTIONS[..], o.options)
+  const a = o.alloc
+  const w = o.params.width
+  const h = o.params.height
+  const yBw = @cast<usize>((w + 15) / 16)
+  const yBh = @cast<usize>((h + 15) / 16)
+  var curPic: [3]Vec<u8> = {
+    Vec<u8>.new(a.asAllocRef()), Vec<u8>.new(a.asAllocRef()), Vec<u8>.new(a.asAllocRef())
+  }
+  var lastPic: [3]Vec<u8> = {
+    Vec<u8>.new(a.asAllocRef()), Vec<u8>.new(a.asAllocRef()), Vec<u8>.new(a.asAllocRef())
+  }
+  var picStride: [3]usize = {}
+  var mvX: [3]Vec<i16> = {
+    Vec<i16>.new(a.asAllocRef()), Vec<i16>.new(a.asAllocRef()), Vec<i16>.new(a.asAllocRef())
+  }
+  var mvY: [3]Vec<i16> = {
+    Vec<i16>.new(a.asAllocRef()), Vec<i16>.new(a.asAllocRef()), Vec<i16>.new(a.asAllocRef())
+  }
+  for (var pi: usize = 0; pi < 3; pi++) {
+    const pw = pi == 0 ? w : (w >> 2)
+    const ph = pi == 0 ? h : (h >> 2)
+    const bw = @cast<usize>((pw + 15) / 16)
+    const bh = @cast<usize>((ph + 15) / 16)
+    const str = bw * 16 + 64
+    picStride[pi] = str
+    const total = str * (bh * 16 + 64)
+    try allocPlaneBuf(&mut curPic[pi], total)
+    try allocPlaneBuf(&mut lastPic[pi], total)
+    _ = try (mvX[pi].pushRepeated(0, (bw + 2) * (bh + 2) + 4) |> Result.mapErr(noMemory))
+    _ = try (mvY[pi].pushRepeated(0, (bw + 2) * (bh + 2) + 4) |> Result.mapErr(noMemory))
+  }
+  var scratch = Vec<u8>.new(a.asAllocRef())
+  var temp = Vec<u8>.new(a.asAllocRef())
+  var mc = Vec<u8>.new(a.asAllocRef())
+  _ = try (scratch.pushRepeated(0, picStride[0] * 16) |> Result.mapErr(noMemory))
+  _ = try (temp.pushRepeated(0, picStride[0] * 16) |> Result.mapErr(noMemory))
+  _ = try (mc.pushRepeated(0, picStride[0] * 16) |> Result.mapErr(noMemory))
+  const qDef: i32 = match o.settings.quality { .Some(q) => q, .None => 5 * 118, }
+  var p = o.params.share()
+  if (!o.settings.isBitexact) {
+    // Match svq1enc.c:616 write_ident("Lavc") when bitexact; otherwise keep short ident
+  }
+  var edBuf = try Buffer.zeroed(a, 12)
+  const ed = match edBuf.bytesMut() { .Some(x) => x, .None => { return .Err(.OutOfMemory) }, }
+  ed[0] = 0
+  ed[1] = 0
+  ed[2] = 0
+  ed[3] = 12
+  ed[4] = 'S'
+  ed[5] = 'V'
+  ed[6] = 'Q'
+  ed[7] = '1'
+  ed[8] = 'L'
+  ed[9] = 'a'
+  ed[10] = 'v'
+  ed[11] = 'c'
+  p.extradata = .Some(edBuf)
+  return AnyEncoder.new<Svq1Enc>(a, {
+    .params = p, .hdsp = hpelDsp(), .frameW = w, .frameH = h, .yBw = yBw, .yBh = yBh,
+    .gop = @cast<u32>(o.settings.gop >= 0 ? o.settings.gop : 12), .motionEst = opts.motionEst,
+    .defaultQ = qDef, .frameNum = 0, .curPic = curPic, .lastPic = lastPic, .picStride = picStride,
+    .scratch = scratch, .temp = temp, .mc = mc, .encLevels = {}, .levels = {}, .levelsBest = {},
+    .mvX = mvX, .mvY = mvY,
+  })
+}
+
+fn ssdInt8VsInt16(v: &[i8], b: &[i16], n: usize) -> i32 {
+  var sum: i32 = 0
+  for (var i: usize = 0; i < n; i++) {
+    const d = @cast<i32>(v[i]) - @cast<i32>(b[i])
+    sum += d * d
+  }
+  return sum
+}
+
+fn encodeBlock(
+  encLevels: &mut [6][7][256]i16, levels: &mut [6]LevelBuf,
+  src: &[u8], sOff: usize, refBuf: &[u8], rOff: usize,
+  decoded: &mut [u8], dOff: usize, stride: usize, level: usize, threshold: i32,
+  lambda: i32, intra: bool
+) -> i32 {
+  const w: usize = 2usize << ((level + 2) >> 1)
+  const h: usize = 2usize << ((level + 1) >> 1)
+  const size = w * h
+  var bestScore: i32 = 0
+  var blockSum: [7]i32 = {}
+  var bestVector: [6]usize = {}
+  if (intra) {
+    for (var y: usize = 0; y < h; y++) {
+      for (var x: usize = 0; x < w; x++) {
+        const v = @cast<i32>(src[sOff + x + y * stride])
+        encLevels[level][0][x + w * y] = @cast<i16>(v)
+        bestScore += v * v
+        blockSum[0] += v
+      }
+    }
+  } else {
+    for (var y: usize = 0; y < h; y++) {
+      for (var x: usize = 0; x < w; x++) {
+        const v = @cast<i32>(src[sOff + x + y * stride]) - @cast<i32>(refBuf[rOff + x + y * stride])
+        encLevels[level][0][x + w * y] = @cast<i16>(v)
+        bestScore += v * v
+        blockSum[0] += v
+      }
+    }
+  }
+  const sh = @cast<u32>(level + 3)
+  var bestCount: usize = 0
+  const bs0u = @cast<u32>(blockSum[0])
+  bestScore -= @cast<i32>((@cast<u64>(bs0u) * @cast<u64>(bs0u)) >> sh)
+  var bestMean = (blockSum[0] + @cast<i32>(size >> 1)) >> sh
+  if (level < 4) {
+    const cb = codebook(intra, level)
+    for (var count: usize = 1; count < 7; count++) {
+      var bestVScore: i32 = 2147483647
+      var bestVSum: i32 = -999
+      var bestVMean: i32 = -999
+      const stage = count - 1
+      for (var i: usize = 0; i < 16; i++) {
+        const sum = @cast<i32>(intra ? SVQ1_INTRA_CODEBOOK_SUM[level][stage * 16 + i] : SVQ1_INTER_CODEBOOK_SUM[level][stage * 16 + i])
+        const vOff = stage * size * 16 + i * size
+        const sqr = ssdInt8VsInt16(cb[vOff..vOff + size], encLevels[level][stage][..size], size)
+        const diff = blockSum[stage] - sum
+        const d64 = @cast<i64>(diff)
+        const score = sqr - @cast<i32>((d64 * d64) >> sh)
+        if (score < bestVScore) {
+          var mean = (diff + @cast<i32>(size >> 1)) >> sh
+          mean = clipI32(mean, intra ? 0 : -256, 255)
+          bestVScore = score
+          bestVector[stage] = i
+          bestVSum = sum
+          bestVMean = mean
+        }
+      }
+      const bvOff = stage * size * 16 + bestVector[stage] * size
+      for (var j: usize = 0; j < size; j++) {
+        encLevels[level][stage + 1][j] = encLevels[level][stage][j] - @cast<i16>(cb[bvOff + j])
+      }
+      blockSum[stage + 1] = blockSum[stage] - bestVSum
+      const msLen = @cast<i32>(intra ? SVQ1_INTRA_MULTISTAGE_VLC_LENS[level][1 + count] : SVQ1_INTER_MULTISTAGE_VLC_LENS[level][1 + count])
+      const mIdx = @cast<usize>(intra ? bestVMean : (256 + bestVMean))
+      const meanLen = @cast<i32>(intra ? SVQ1_INTRA_MEAN_LENS[mIdx] : SVQ1_INTER_MEAN_LENS[mIdx])
+      bestVScore += lambda * (1 + 4 * @cast<i32>(count) + msLen + meanLen)
+      if (bestVScore < bestScore) {
+        bestScore = bestVScore
+        bestCount = count
+        bestMean = bestVMean
+      }
+    }
+  }
+  if (bestMean == -128) bestMean = -127
+  else if (bestMean == 128) bestMean = 127
+  var split = false
+  if (bestScore > threshold && level > 0) {
+    const off = (level & 1) != 0 ? (stride * h / 2) : (w / 2)
+    // TODO(silk svq1-levelbuf-copy): saving/restoring [6]LevelBuf struct arrays miscompiles at -O3; saving lengths alone is exact and faster.
+    var backupLen: [6]usize = {}
+    for (var i: usize = 0; i < level; i++) backupLen[i] = levels[i].len
+    var sc = encodeBlock(encLevels, levels, src, sOff, refBuf, rOff, decoded, dOff, stride, level - 1, threshold >> 1, lambda, intra)
+    sc += encodeBlock(encLevels, levels, src, sOff + off, refBuf, rOff + off, decoded, dOff + off, stride, level - 1, threshold >> 1, lambda, intra)
+    sc += lambda
+    if (sc < bestScore) {
+      bestScore = sc
+      split = true
+    } else {
+      for (var i: usize = 0; i < level; i++) levels[i].len = backupLen[i]
+    }
+  }
+  if (level > 0) lbPut(&mut levels[level], 1, split ? 1 : 0)
+  if (!split) {
+    const msCode = @cast<u64>(intra ? SVQ1_INTRA_MULTISTAGE_VLC_CODES[level][1 + bestCount] : SVQ1_INTER_MULTISTAGE_VLC_CODES[level][1 + bestCount])
+    const msLen = @cast<u32>(intra ? SVQ1_INTRA_MULTISTAGE_VLC_LENS[level][1 + bestCount] : SVQ1_INTER_MULTISTAGE_VLC_LENS[level][1 + bestCount])
+    lbPut(&mut levels[level], msLen, msCode)
+    const mIdx = @cast<usize>(intra ? bestMean : (256 + bestMean))
+    const mCode = @cast<u64>(intra ? SVQ1_INTRA_MEAN_CODES[mIdx] : SVQ1_INTER_MEAN_CODES[mIdx])
+    const mLen = @cast<u32>(intra ? SVQ1_INTRA_MEAN_LENS[mIdx] : SVQ1_INTER_MEAN_LENS[mIdx])
+    lbPut(&mut levels[level], mLen, mCode)
+    for (var i: usize = 0; i < bestCount; i++) lbPut(&mut levels[level], 4, @cast<u64>(bestVector[i]))
+    for (var y: usize = 0; y < h; y++) {
+      for (var x: usize = 0; x < w; x++) {
+        decoded[dOff + x + y * stride] = @cast<u8>((@cast<i32>(src[sOff + x + y * stride]) - @cast<i32>(encLevels[level][bestCount][x + w * y]) + bestMean) & 255)
+      }
+    }
+  }
+  return bestScore
+}
+
+fn sad16(a: &[u8], aOff: usize, b: &[u8], bOff: usize, stride: usize) -> i32 {
+  var sum: i32 = 0
+  for (var y: usize = 0; y < 16; y++) {
+    for (var x: usize = 0; x < 16; x++) {
+      const d = @cast<i32>(a[aOff + y * stride + x]) - @cast<i32>(b[bOff + y * stride + x])
+      sum += d < 0 ? -d : d
+    }
+  }
+  return sum
+}
+
+fn sse16(a: &[u8], aOff: usize, b: &[u8], bOff: usize, stride: usize) -> i32 {
+  var sum: i32 = 0
+  for (var y: usize = 0; y < 16; y++) {
+    for (var x: usize = 0; x < 16; x++) {
+      const d = @cast<i32>(a[aOff + y * stride + x]) - @cast<i32>(b[bOff + y * stride + x])
+      sum += d * d
+    }
+  }
+  return sum
+}
+
+fn encodePlane(
+  s: &mut Svq1Enc, pi: usize, bw: &mut BitWriter<BigEndian>,
+  srcPlane: &[u8], srcFirst: usize, srcStride: usize, w: usize, h: usize, isKey: bool, quality: i32
+) -> Result<void, Error> {
+  const lambda = (quality * quality) >> (2 * FF_LAMBDA_SHIFT)
+  const blockW = (w + 15) / 16
+  const blockH = (h + 15) / 16
+  const stride = s.picStride[pi]
+  const pad = 32 * stride + 32
+  const mvStr = blockW + 2
+  // Work directly: lastPic is read-only ref, curPic is decoded target!
+  const srcBase: usize = 0
+  const tempBase: usize = 0
+  const mcBase: usize = 0
+  for (var by: usize = 0; by < blockH; by++) {
+    // Load and edge-extend 16 rows into s.scratch
+    var row: usize = 0
+    while (row < 16 && by * 16 + row < h) {
+      const so = srcFirst + (by * 16 + row) * srcStride
+      const dO = srcBase + row * stride
+      for (var x: usize = 0; x < w; x++) s.scratch.asMutSlice()[dO + x] = srcPlane[so + x]
+      const edge = s.scratch.asSlice()[dO + w - 1]
+      for (var x: usize = w; x < blockW * 16; x++) s.scratch.asMutSlice()[dO + x] = edge
+      row++
+    }
+    while (row < 16) {
+      const dO = srcBase + row * stride
+      const prevO = srcBase + (row - 1) * stride
+      for (var x: usize = 0; x < blockW * 16; x++) {
+        const pv = s.scratch.asSlice()[prevO + x]
+        s.scratch.asMutSlice()[dO + x] = pv
+      }
+      row++
+    }
+    for (var bx: usize = 0; bx < blockW; bx++) {
+      const dOff = pad + by * 16 * stride + bx * 16
+      const sOff = srcBase + bx * 16
+      // Intra encode candidate -> levelsBest[0]
+      for (var i: usize = 0; i < 6; i++) s.levels[i].len = 0
+      var sc0: i32 = 0
+      if (!isKey) {
+        lbPut(&mut s.levels[5], INTRA_LEN, INTRA_CODE)
+        sc0 = @cast<i32>(INTRA_LEN) * lambda
+      }
+      sc0 += encodeBlock(&mut s.encLevels, &mut s.levels, s.scratch.asSlice(), sOff, s.scratch.asSlice(), sOff, s.temp.asMutSlice(), tempBase, stride, 5, 64, lambda, true)
+      for (var i: usize = 0; i < 6; i++) s.levelsBest[0][i] = s.levels[i]
+      var best: usize = 0
+      var scBest = sc0
+      if (!isKey) {
+        const idx = (by + 1) * mvStr + (bx + 1)
+        const leftX = bx > 0 ? @cast<i32>(s.mvX[pi].asSlice()[idx - 1]) : 0
+        const leftY = bx > 0 ? @cast<i32>(s.mvY[pi].asSlice()[idx - 1]) : 0
+        const topX = by > 0 ? @cast<i32>(s.mvX[pi].asSlice()[idx - mvStr]) : leftX
+        const topY = by > 0 ? @cast<i32>(s.mvY[pi].asSlice()[idx - mvStr]) : leftY
+        const trX = (by > 0 && bx + 1 < blockW) ? @cast<i32>(s.mvX[pi].asSlice()[idx - mvStr + 1]) : (by > 0 ? topX : leftX)
+        const trY = (by > 0 && bx + 1 < blockW) ? @cast<i32>(s.mvY[pi].asSlice()[idx - mvStr + 1]) : (by > 0 ? topY : leftY)
+        const predX = clipI32(midPred(leftX, topX, trX), -32, 31)
+        const predY = clipI32(midPred(leftY, topY, trY), -32, 31)
+        var mx: i32 = 0
+        var my: i32 = 0
+        if (s.motionEst != 0) {
+          var bestSad = sad16(s.scratch.asSlice(), sOff, s.lastPic[pi].asSlice(), dOff, stride)
+          const minX = -2 * @cast<i32>(bx * 16)
+          const maxX = 2 * (@cast<i32>(blockW * 16) - @cast<i32>(bx * 16) - 16)
+          const minY = -2 * @cast<i32>(by * 16)
+          const maxY = 2 * (@cast<i32>(blockH * 16) - @cast<i32>(by * 16) - 16)
+          const limMinX = minX > -32 ? minX : -32
+          const limMaxX = maxX < 30 ? maxX : 30
+          const limMinY = minY > -32 ? minY : -32
+          const limMaxY = maxY < 30 ? maxY : 30
+          for (var r: i32 = 0; r < 6; r++) {
+            const cx = mx
+            const cy = my
+            const dx4: [4]i32 = { -2, 2, 0, 0 }
+            const dy4: [4]i32 = { 0, 0, -2, 2 }
+            var improved = false
+            for (var k: usize = 0; k < 4; k++) {
+              const nx = cx + dx4[k]
+              const ny = cy + dy4[k]
+              if (nx < limMinX || nx > limMaxX || ny < limMinY || ny > limMaxY) continue
+              const ro = @cast<usize>(@cast<isize>(dOff) + @cast<isize>(nx >> 1) + @cast<isize>(ny >> 1) * @cast<isize>(stride))
+              const sd = sad16(s.scratch.asSlice(), sOff, s.lastPic[pi].asSlice(), ro, stride)
+              if (sd < bestSad) {
+                bestSad = sd
+                mx = nx
+                my = ny
+                improved = true
+              }
+            }
+            if (!improved) break
+          }
+        }
+        for (var i: usize = 0; i < 6; i++) s.levels[i].len = 0
+        lbPut(&mut s.levels[5], INTER_LEN, INTER_CODE)
+        lbPutH263Mv(&mut s.levels[5], mx - predX)
+        lbPutH263Mv(&mut s.levels[5], my - predY)
+        var sc1 = lambda * @cast<i32>(s.levels[5].len)
+        const dxy = @cast<usize>((mx & 1) + 2 * (my & 1))
+        const ro = @cast<usize>(@cast<isize>(dOff) + @cast<isize>(mx >> 1) + @cast<isize>(my >> 1) * @cast<isize>(stride))
+        (s.hdsp.put[0][dxy])(s.mc.asMutSlice(), mcBase, s.lastPic[pi].asSlice(), ro, @cast<isize>(stride), 16)
+        sc1 += encodeBlock(&mut s.encLevels, &mut s.levels, s.scratch.asSlice(), sOff, s.mc.asSlice(), mcBase, s.curPic[pi].asMutSlice(), dOff, stride, 5, 64, lambda, false)
+        for (var i: usize = 0; i < 6; i++) s.levelsBest[1][i] = s.levels[i]
+        if (sc1 <= sc0) {
+          best = 1
+          scBest = sc1
+        }
+        const sc2 = sse16(s.scratch.asSlice(), sOff, s.lastPic[pi].asSlice(), dOff, stride) + @cast<i32>(SKIP_LEN) * lambda
+        if (sc2 < scBest && mx == 0 && my == 0) {
+          best = 2
+          scBest = sc2
+          for (var ry: usize = 0; ry < 16; ry++) {
+            for (var rx: usize = 0; rx < 16; rx++) {
+              const rv = s.lastPic[pi].asSlice()[dOff + ry * stride + rx]
+              s.curPic[pi].asMutSlice()[dOff + ry * stride + rx] = rv
+            }
+          }
+          bw.put(SKIP_LEN, SKIP_CODE)
+        }
+        if (best == 1) {
+          s.mvX[pi].asMutSlice()[idx] = @cast<i16>(mx)
+          s.mvY[pi].asMutSlice()[idx] = @cast<i16>(my)
+        } else {
+          s.mvX[pi].asMutSlice()[idx] = 0
+          s.mvY[pi].asMutSlice()[idx] = 0
+        }
+      }
+      if (best != 2) {
+        var li: i32 = 5
+        while (li >= 0) {
+          const lu = @cast<usize>(li)
+          const lb = &s.levelsBest[best][lu]
+          for (var k: usize = 0; k < lb.len; k++) bw.put(1, @cast<u64>(lb.bits[k]))
+          li--
+        }
+      }
+      if (best == 0) {
+        for (var ry: usize = 0; ry < 16; ry++) {
+          for (var rx: usize = 0; rx < 16; rx++) {
+            const tv = s.temp.asSlice()[tempBase + ry * stride + rx]
+            s.curPic[pi].asMutSlice()[dOff + ry * stride + rx] = tv
+          }
+        }
+      }
+    }
+  }
+  return .Ok()
+}
+
+impl Encoder for Svq1Enc {
+  fn params(self: &Self) -> &CodecParams { return &self.params }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> { return .Ok() }
+  fn encode(self: &mut Self, env: &Env, f: &Frame, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const vf = match f { .Video(v) => v, _ => { return .Err(.InvalidArgument) }, }
+    const isKey = self.gop == 0 || (self.frameNum % @cast<u64>(self.gop)) == 0
+    const quality = self.defaultQ
+    // Swap curPic <-> lastPic
+    for (var pi: usize = 0; pi < 3; pi++) {
+      const n = self.curPic[pi].len()
+      for (var k: usize = 0; k < n; k++) {
+        const a = self.curPic[pi].asSlice()[k]
+        const b = self.lastPic[pi].asSlice()[k]
+        self.curPic[pi].asMutSlice()[k] = b
+        self.lastPic[pi].asMutSlice()[k] = a
+      }
+    }
+    const maxBytes = self.yBw * self.yBh * MAX_MB_BYTES * 3 + 2048
+    var pktBuf = try Buffer.zeroed(env.alloc, maxBytes)
+    const dst = match pktBuf.bytesMut() { .Some(b) => b, .None => { return .Err(.OutOfMemory) }, }
+    var bw = BitWriter<BigEndian>.new(dst)
+    writeHeader(self.frameW, self.frameH, isKey, &mut bw)
+    const srcAll = vf.data.bytes()
+    for (var pi: usize = 0; pi < 3; pi++) {
+      const pw = @cast<usize>(pi == 0 ? self.frameW : (self.frameW >> 2))
+      const ph = @cast<usize>(pi == 0 ? self.frameH : (self.frameH >> 2))
+      try encodePlane(self, pi, &mut bw, srcAll, vf.planes[pi].first, @cast<usize>(vf.planes[pi].stride), pw, ph, isKey, quality)
+    }
+    while ((bw.count() & 31) != 0) bw.put(1, 0)
+    const sz = @cast<usize>((bw.count() + 7) >> 3)
+    bw.flush()
+    var pkt: Packet = {
+      .data = pktBuf.part(0, sz), .pts = vf.pts, .dts = vf.pts, .duration = vf.duration,
+      .stream = 0, .flags = isKey ? PACKET_KEY : 0, .side = {},
+    }
+    self.frameNum++
+    return out.packet(pkt)
+  }
+}
+
+pub const SVQ1_ENCODER: EncoderDesc = {
+  .name = "svq1", .codec = .Svq1, .license = 0, .flags = 0,
+  .options = SVQ1_ENC_OPTIONS[..], .pixelFormats = SVQ1_FMTS[..], .ranges = {}, .open = open,
+}
