@@ -16,6 +16,9 @@ writeFileSync(
   html.replace(
     '</head>',
     `<link rel="icon" href="/mark.svg">
+<link rel="stylesheet" href="/timeline.css">
+<link rel="stylesheet" href="/crop.css">
+<link rel="stylesheet" href="/editor.css">
 <meta name="robots" content="noindex,nofollow">
 <script type="module" src="/site.js"></script></head>`,
   ),

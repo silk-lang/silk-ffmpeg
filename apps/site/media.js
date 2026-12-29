@@ -1,3 +1,5 @@
+import { clipDuration, sourceTime } from './timing.js'
+
 // Media and undo history live only in this tab. Object URLs belong to the
 // source file, so splitting and duplicating a scene never copy media data.
 export const context = new AudioContext({ sampleRate: 48000 })
@@ -23,17 +25,25 @@ const once = (element, event) =>
 
 export function waveform(buffer) {
   if (!buffer) return null
-  const data = buffer.getChannelData(0)
-  const peaks = new Float32Array(1800)
-  const stride = Math.max(1, Math.floor(data.length / 4000000))
-  for (let i = 0; i < data.length; i += stride) {
-    const bin = Math.floor((i / data.length) * peaks.length)
-    peaks[bin] = Math.max(peaks[bin], Math.abs(data[i]))
+  // Keep one peak per 2 ms across every channel. A quiet left channel or a
+  // short transient between display pixels must not hide an edit point.
+  const bins = Math.min(buffer.length, Math.ceil(buffer.duration * 500))
+  const peaks = new Float32Array(bins)
+  let max = 0.001
+  for (let channel = 0; channel < buffer.numberOfChannels; channel++) {
+    const data = buffer.getChannelData(channel)
+    let sample = 0
+    for (let i = 0; i < bins; i++) {
+      const stop = Math.floor(((i + 1) * data.length) / bins)
+      let level = peaks[i]
+      for (; sample < stop; sample++) level = Math.max(level, Math.abs(data[sample]))
+      max = Math.max(max, level)
+      peaks[i] = level
+    }
   }
-  const peak = Math.max(0.001, ...peaks)
-  return peaks.map((v) => v / peak)
+  for (let i = 0; i < bins; i++) peaks[i] /= max
+  return peaks
 }
-
 export async function readFile(file, audio) {
   const asset = { file, name: file.name, thumbs: [] }
   if (!audio) {
@@ -103,18 +113,21 @@ export function schedule(ctx, destination, clips, position, origin) {
   const sources = []
   for (const clip of clips) {
     if (!clip.asset.buffer || clip.muted || !clip.volume) continue
-    const { start, end, at, pan, volume } = clip
+    const { at, pan, volume, speed } = clip
     const from = Math.max(0, position - at)
-    const duration = end - start
-    if (from >= duration || start + from >= clip.asset.buffer.duration) continue
+    const duration = clipDuration(clip)
+    const offset = sourceTime(clip, at + from)
+    if (from >= duration || offset >= clip.asset.buffer.duration) continue
     const source = ctx.createBufferSource()
     source.buffer = clip.asset.buffer
+    source.playbackRate.value = speed
     const gain = ctx.createGain(),
       stereo = ctx.createStereoPanner()
     stereo.pan.value = pan / 100
     const t = origin + Math.max(0, at - position)
-    const fadeIn = Math.min(clip.fadeIn, duration / 2),
-      fadeOut = Math.min(clip.fadeOut, duration / 2)
+    const factor = duration / Math.max(duration, clip.fadeIn + clip.fadeOut)
+    const fadeIn = clip.fadeIn * factor,
+      fadeOut = clip.fadeOut * factor
     const level = volume / 100
     gain.gain.setValueAtTime(
       level * Math.min(1, fadeIn ? from / fadeIn : 1, fadeOut ? (duration - from) / fadeOut : 1),
@@ -126,7 +139,8 @@ export function schedule(ctx, destination, clips, position, origin) {
       gain.gain.linearRampToValueAtTime(0, t + duration - from)
     }
     source.connect(gain).connect(stereo).connect(destination)
-    source.start(t, start + from, duration - from)
+    source.start(t, offset)
+    source.stop(t + duration - from)
     sources.push(source)
   }
   return sources

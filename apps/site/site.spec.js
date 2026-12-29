@@ -150,3 +150,195 @@ test('mobile preview, portrait cropping, navigation and playback', async ({ page
     expect(await page.evaluate(() => document.body.scrollWidth <= innerWidth)).toBe(true)
   }
 })
+
+test('delete via keyboard or clip menu, restore with undo, reuse sources', async ({ page }) => {
+  const clips = page.locator('.scene')
+  await clips.nth(1).click()
+  await page.keyboard.press('Backspace')
+  await expect(clips).toHaveCount(2)
+  await expect(page.locator('.asset')).toHaveCount(3)
+  await page.click('.notice button')
+  await expect(clips).toHaveCount(3)
+  await clips.nth(1).click({ button: 'right' })
+  await page.click('.clip-menu button:last-child')
+  await expect(page.locator('.scene span')).toHaveText(['dolomites.mp4', 'sunset.mp4'])
+  await page.click('[aria-label="Add lake.mp4 to timeline"]')
+  await expect(page.locator('.scene span')).toHaveText(['dolomites.mp4', 'sunset.mp4', 'lake.mp4'])
+  await page.click('.selected .more')
+  await page.click('.clip-menu button:last-child')
+  await page.keyboard.press('Control+z')
+  await expect(clips).toHaveCount(3)
+  await page.fill('#start', '2')
+  await page.keyboard.press('Backspace')
+  await expect(clips).toHaveCount(3)
+})
+
+test('waveform samples stay aligned during trim, after release and undo', async ({ page }) => {
+  const first = page.locator('.scene').first()
+  const other = page.locator('.scene').nth(1)
+  const width = async (el) => (await el.boundingBox()).width
+  const samples = () =>
+    first
+      .locator('canvas')
+      .evaluate((c) => Array.from(c.getContext('2d').getImageData(0, 0, 105, c.height).data))
+  const before = await samples()
+  expect(before.some((x) => x !== 0)).toBe(true)
+  const initial = await width(first)
+  const neighbor = await width(other)
+  const edge = await first.locator('.end').boundingBox()
+  await page.mouse.move(edge.x + edge.width / 2, edge.y + 6)
+  await page.mouse.down()
+  await page.mouse.move(edge.x + edge.width / 2 - 95, edge.y + 6, { steps: 6 })
+  await expect(page.locator('.trim-tip')).toBeVisible()
+  expect(await samples()).toEqual(before)
+  await page.mouse.up()
+  expect(await width(first)).toBeCloseTo(initial - 95, 0)
+  expect(await samples()).toEqual(before)
+  expect(await width(other)).toEqual(neighbor)
+  await page.keyboard.press('Control+z')
+  expect(await width(first)).toEqual(initial)
+  await page.keyboard.press('o')
+  expect(Number(await page.inputValue('#end'))).toBeCloseTo(2.4)
+  expect(await width(other)).toEqual(neighbor)
+  await page.click('#fit-timeline')
+  expect(await width(other)).toBeGreaterThan(neighbor)
+})
+
+test('crop, cancel, position and restore keep the source and canvas independent', async ({ page }) => {
+  await page.click('#crop')
+  const area = await page.locator('.crop-box').boundingBox()
+  await page.mouse.move(area.x + 30, area.y + 30)
+  await page.mouse.down()
+  await page.mouse.move(area.x + area.width * 0.7, area.y + area.height * 0.8, { steps: 4 })
+  await page.mouse.up()
+  expect((await page.locator('.crop-box').boundingBox()).width).toBeLessThan(area.width * 0.8)
+  await setNumber(page, '#crop-width', 320)
+  await setNumber(page, '#crop-height', 180)
+  await page.check('#crop-fit')
+  await page.click('#crop-apply')
+  await expect(page.locator('#ratio')).toHaveValue('custom')
+  await expect(page.locator('#crop')).toHaveAttribute('aria-pressed', 'true')
+  await setNumber(page, '#scale-value', 75)
+  await setNumber(page, '#x', 16)
+  await setNumber(page, '#y', -8)
+  await page.click('#crop')
+  await expect(page.locator('#crop-width')).toHaveValue('320')
+  await expect(page.locator('#crop-height')).toHaveValue('180')
+  await page.click('#crop-reset')
+  await page.click('#crop-cancel')
+  await expect(page.locator('#x')).toHaveValue('16')
+  const canvas = await page.locator('#preview').boundingBox()
+  const x = canvas.x + canvas.width / 2,
+    y = canvas.y + canvas.height / 2
+  await page.mouse.move(x, y)
+  await page.mouse.down()
+  await page.mouse.move(x + canvas.width / 4, y, { steps: 4 })
+  await page.mouse.up()
+  expect(Number(await page.inputValue('#x'))).toBeCloseTo(96, 0)
+  await page.click('#undo')
+  await expect(page.locator('#x')).toHaveValue('16')
+  await page.click('#crop')
+  await page.click('#crop-reset')
+  await page.click('#crop-apply')
+  await expect(page.locator('#crop')).toHaveAttribute('aria-pressed', 'false')
+  await expect(page.locator('#ratio')).toHaveValue('custom')
+})
+
+test('fades, overlap and custom dimensions survive export', async ({ page }) => {
+  await page.click('#delete')
+  await setNumber(page, '#end', 1.5)
+  await page.click('#fade-tab')
+  await setNumber(page, '#videoIn-value', 0.5)
+  await page.locator('.join').click()
+  await setNumber(page, '#dissolve-value', 0.5)
+  await expect(page.locator('.overlap')).toBeVisible()
+  await page.click('#clip-tab')
+  await setNumber(page, '#end', 1.5)
+  await page.click('#fade-tab')
+  await page.fill('#videoOut-value', '0.5')
+  await page.click('#audition')
+  await expect(page.locator('.needle')).toHaveAttribute('aria-valuemax', '2.5')
+  await expect(page.locator('#play')).toHaveAttribute('title', 'Pause')
+  await expect(page.locator('#play')).toHaveAttribute('title', 'Play')
+  await page.selectOption('#ratio', 'custom')
+  await setNumber(page, '#width', 384)
+  await setNumber(page, '#height', 216)
+  await page.click('button.primary')
+  const { streams, format, file } = await exportFile(page, 'mp4')
+  expect(Number(format.duration)).toBeCloseTo(2.5, 1)
+  expect([streams[0].width, streams[0].height]).toEqual([384, 216])
+  const colors = execFileSync('ffmpeg', [
+    '-loglevel',
+    'error',
+    '-i',
+    file,
+    '-vf',
+    'scale=1:1',
+    '-pix_fmt',
+    'rgb24',
+    '-f',
+    'rawvideo',
+    '-',
+  ])
+  const sample = (i) => Array.from(colors.subarray(i * 3, i * 3 + 3))
+  expect(Math.max(...sample(0))).toBeLessThan(10)
+  expect(Math.max(...sample(74))).toBeLessThan(25)
+  const [r, g, b] = sample(24)
+  expect(b).toBeGreaterThan(r)
+  const [rr, gg, bb] = sample(52)
+  expect(rr).toBeGreaterThan(bb)
+  const mid = sample(37)
+  expect(Math.abs(mid[0] - (r + rr) / 2)).toBeLessThan(20)
+  expect(Math.abs(mid[1] - (g + gg) / 2)).toBeLessThan(20)
+  expect(Math.abs(mid[2] - (b + bb) / 2)).toBeLessThan(20)
+})
+
+test('speed preserves source-based cuts and retimes only the selected scene, including its audio', async ({
+  page,
+}) => {
+  await page.setInputFiles('#picker', {
+    name: 'speed.mp4',
+    mimeType: 'video/mp4',
+    buffer: readFileSync('public/lake.mp4'),
+  })
+  await expect(page.locator('.scene')).toHaveCount(1)
+  await setNumber(page, '#end', 4)
+  const width = async () => (await page.locator('.scene').first().boundingBox()).width
+  const original = await width()
+  await page.selectOption('#speed-preset', '2')
+  await expect(page.locator('#speed')).toHaveValue('2')
+  expect(await width()).toBeCloseTo(original / 2, 0)
+  await page.click('time')
+  await setNumber(page, '#position', 1)
+  await page.click('button.primary')
+  await page.click('#split')
+  await expect(page.locator('#start')).toHaveValue('2')
+  await expect(page.locator('#pitch')).toBeChecked()
+  await setNumber(page, '#speed', 1.6)
+  await expect(page.locator('.needle')).toHaveAttribute('aria-valuemax', '2.25')
+  await page.click('#play')
+  await expect
+    .poll(async () => Number(await page.locator('.needle').getAttribute('aria-valuenow')), { timeout: 20000 })
+    .toBeGreaterThan(1.01)
+  if ((await page.getAttribute('#play', 'title')) === 'Pause') await page.click('#play')
+  const { format, streams, file } = await exportFile(page, 'mp4', 'tiny')
+  expect(streams.map((s) => s.codec_name)).toEqual(['h264', 'aac'])
+  expect(Number(format.duration)).toBeCloseTo(2.25, 1)
+  expect(Number(streams[0].duration)).toBeCloseTo(2.25, 1)
+  const audio = execFileSync('ffmpeg', [
+    '-loglevel',
+    'error',
+    '-i',
+    file,
+    '-vn',
+    '-ac',
+    '1',
+    '-ar',
+    '8000',
+    '-f',
+    's16le',
+    '-',
+  ])
+  for (const pos of [0.5, 1.8])
+    expect(audio.subarray(pos * 16000, pos * 16000 + 1200).some((x) => x > 0)).toBe(true)
+})

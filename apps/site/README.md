@@ -16,13 +16,16 @@ Open http://localhost:4173. Rebuild after changes and restart the development se
 
 ## Editing
 
-- Video scenes play end to end. Drag to reorder, drag the handles to trim or split at the playhead. Set a canvas ratio, then zoom and drag the preview to frame the crop. Export renders the sequence to one file.
+- Drag a filmstrip to reorder scenes. Scrub the waveform or ruler, then drag a handle to trim. Trim fields show seconds in the source file. A trim leaves pixels per second unchanged. **Fit timeline** resets the view. Select a clip and use **Delete** to remove it from the timeline. The library keeps the source. Click **+** to add another copy.
+- **Crop** works on the original frame. Drag to make a selection, move or resize the rectangle, or enter source pixels. Apply the crop to the selected clip or also resize the project canvas. Fit and Fill preserve proportions. Drag the preview to position the image or enter offsets in canvas pixels from the center.
+- Select **Fades** for a fade from or to black. Click the button between scenes to adjust their crossfade. Each crossfade overlaps picture and sound, shortening the project by the overlap. Click **Preview fade** to play the transition closest to the playhead.
+- **Speed** accepts 0.25× to 8× on individual video and audio clips. Changing speed keeps the trim points and retimes the filmstrip and waveform. **Keep pitch** uses the Silk WebAssembly `atempo` filter on the trimmed audio in a worker before playback or export. The first playback can take longer. Clear the checkbox to let pitch follow speed.
 - Audio clips can overlap. Shift a clip by dragging it or editing its start position. Set pan, volume and fades independently. Record requests microphone access when clicked. **Use mix in video** renders a copy of the mix at the start of the video. Use it again to update the soundtrack after changing the mix.
-- Space toggles playback. Arrow keys seek, and Shift increases the step to one second. Ctrl/Cmd+Z undoes edits. Add Shift to redo.
+- Space toggles playback. Arrow keys step by 1/30 second, and Shift increases the step to one second. Use S to split, I or O to trim at the playhead, and Backspace or Delete to remove a clip. Press ? for the shortcut list. Ctrl/Cmd+Z undoes edits. Add Shift to redo.
 
 ## Processing and privacy
 
-[media.js](media.js) schedules the same Web Audio graph for playback and offline rendering. [render.js](render.js) shares the crop, rotation, flip and scale across preview, stills and export. Video frames are sampled against a single output clock across scene boundaries.
+[media.js](media.js) schedules the same Web Audio graph for playback and offline rendering. [render.js](render.js) shares the crop, rotation, flip and scale across preview, stills and export. [timing.js](timing.js) maps timeline seconds to positions within each source. [transitions.js](transitions.js) shares layer order, overlap and opacity across preview, snapshots and video export. Video frames are sampled against a single output clock across scene boundaries.
 
 [process.js](process.js) uses Mediabunny and WebCodecs to read and encode video in a worker. Cancelling terminates that worker. The port’s [WebAssembly command line](../web) encodes AAC for MP4, MOV and M4A, combines video with sound and encodes FLAC. WebM and MKV use VP9 with Opus. GIFs use gifenc. Codec support depends on the browser.
 
