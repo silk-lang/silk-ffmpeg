@@ -3,8 +3,8 @@
 
 Writes small WAV files, ordinary ones and odd ones, and what the reference FFmpeg makes of them: NAME.decoded and NAME.copied are the
 framecrc text without and with "-c copy", and "index" has a line with NAME and the exit codes of both. "written" has lines with NAME, an
-encoder and the MD5 sum of the WAV file that comes out. The files are the same on every
-run. The tests in tests/conformance and apps/web read them, so nobody needs FFmpeg or Python to run a test.
+encoder and the MD5 sum of the WAV file that comes out. "commands" has lines with the MD5 sum of the output and a command line that needs no
+file. The files are the same on every run. The tests in tests/conformance and apps/web read them, so nobody needs FFmpeg or Python to run a test.
 """
 
 import hashlib, math, os, random, struct, subprocess, sys
@@ -145,3 +145,14 @@ with open(f"{out}/written", "w") as written:
             )
             written.write(f"{name} {codec} {hashlib.md5(open(path, 'rb').read()).hexdigest()}\n")
             os.remove(path)
+# What no case of FATE shows, one line for each. C must give the same on every run.
+COMMANDS = [
+    # `pad` in the memory of the picture in front of it: the bar covers the last row of a height that is odd.
+    "-f lavfi -i testsrc2=s=64x48:d=0.1 -vf scale=61:45,pad=72:60:3:3 -bitexact -f framecrc -",
+    # The encoder takes one place for chroma, so another one needs the scaler. The packets have `Quality stats`.
+    "-f lavfi -i testsrc2=s=64x48:d=0.1,format=yuv420p,setparams=chroma_location=center -c:v mpeg4 -threads 1 -bitexact -f framecrc -",
+]
+with open(f"{out}/commands", "w") as commands:
+    for c in COMMANDS:
+        r = subprocess.run([reference, "-nostdin", "-v", "error", *c.split()], stdout=subprocess.PIPE, check=True)
+        commands.write(f"{hashlib.md5(r.stdout).hexdigest()} {c}\n")
