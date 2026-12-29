@@ -1,0 +1,996 @@
+/*
+ * Bluetooth low-complexity, subband codec (SBC)
+ *
+ * Copyright (C) 2017  Aurelien Jacobs <aurel@gnuage.org>
+ * Copyright (C) 2012-2013  Intel Corporation
+ * Copyright (C) 2008-2010  Nokia Corporation
+ * Copyright (C) 2004-2010  Marcel Holtmann <marcel@holtmann.org>
+ * Copyright (C) 2004-2005  Henryk Ploetz <henryk@ploetzli.ch>
+ * Copyright (C) 2005-2006  Brad Midgley <bmidgley@xmission.com>
+ * Copyright (C) 2005-2008  Brad Midgley <bmidgley@xmission.com>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/sbc.c, sbcdsp.c, sbcdec.c, sbcenc.c, sbc_parser.c (FFmpeg 9.1):
+// `sbc` decoder, encoder (including mSBC), and parser.
+import av_codec { Joiner }
+import av_core {
+  AnyDecoder, AnyEncoder, AnyParser, AudioFrame, ChannelLayout, clip, clipI16, CodecId,
+  CodecParams, Decoder, DecoderDesc, DecoderOpening, Encoder, ENCODER_SMALL_LAST_FRAME, EncoderDesc, EncoderOpening, Env,
+  Error, Frame, FrameSink, OptionDesc, Packet, PacketSink, Padded, Parsed, Parser, ParserDesc,
+  ParserState, SampleFormat, setOptions, setSoundProperties
+}
+import av_hash { crc }
+import sbc_tables {
+  SBC_ANALYSIS4_EVEN, SBC_ANALYSIS4_ODD, SBC_ANALYSIS8_EVEN, SBC_ANALYSIS8_ODD,
+  SBC_OFFSET4, SBC_OFFSET8, SBC_PROTO_4_40M0, SBC_PROTO_4_40M1, SBC_PROTO_8_80M0,
+  SBC_PROTO_8_80M1, SYNMATRIX4, SYNMATRIX8
+}
+import std.mem.allocator { SyncAllocRef }
+
+const SBC_SYNCWORD: u8 = 0x9C
+const MSBC_SYNCWORD: u8 = 0xAD
+const MSBC_BLOCKS: usize = 15
+
+const MODE_MONO: u8 = 0
+const MODE_DUAL_CHANNEL: u8 = 1
+const MODE_STEREO: u8 = 2
+const MODE_JOINT_STEREO: u8 = 3
+
+const AM_LOUDNESS: u8 = 0
+const AM_SNR: u8 = 1
+
+const SCALE_OUT_BITS: u32 = 15
+const SBCDEC_FIXED_EXTRA_BITS: u32 = 2
+const SBC_X_BUFFER_SIZE: usize = 328
+const SAMPLE_RATES: [4]u32 = { 16000, 32000, 44100, 48000 }
+
+fn sbcCrc8(data: &[u8], bitLen: usize) -> u8 {
+  const byteLen = bitLen >> 3
+  const rem = bitLen & 7
+  var c = @cast<u8>(crc(.N8Ebu, 0x0F, data[..byteLen]))
+  if (rem != 0) {
+    var bits = data[byteLen]
+    for (var i: usize = 0; i < rem; i++) {
+      const mask = @cast<i8>(bits ^ c)
+      c = @cast<u8>((@cast<u32>(c) << 1) ^ (@cast<u32>(mask >> 7) & @cast<u32>(0x1D)))
+      bits = @cast<u8>(@cast<u32>(bits) << 1)
+    }
+  }
+  return c
+}
+
+struct SbcBw<'a> {
+  dst: &'a mut [u8],
+  pos: usize,
+  bitBuf: u32,
+  bitsIn: u32,
+}
+impl<'a> SbcBw<'a> {
+  fn new(dst: &'a mut [u8]) -> Self { return { .dst = dst, .pos = 0, .bitBuf = 0, .bitsIn = 0 } }
+  fn put(self: &mut Self, n: u32, val: u32) {
+    if (n == 0) return
+    const masked = val & ((@cast<u32>(1) << n) - @cast<u32>(1))
+    self.bitBuf = (self.bitBuf << n) | masked
+    self.bitsIn += n
+    while (self.bitsIn >= 8) {
+      self.bitsIn -= 8
+      if (self.pos < self.dst.len) {
+        self.dst[self.pos] = @cast<u8>((self.bitBuf >> self.bitsIn) & 255)
+        self.pos++
+      }
+    }
+  }
+  fn flush(self: &mut Self) {
+    if (self.bitsIn > 0 && self.pos < self.dst.len) {
+      self.dst[self.pos] = @cast<u8>((self.bitBuf << (8 - self.bitsIn)) & 255)
+      self.pos++
+      self.bitsIn = 0
+    }
+  }
+}
+
+struct SbcFrame {
+  freq: u8,
+  blocks: usize,
+  mode: u8,
+  channels: usize,
+  allocation: u8,
+  subbands: usize,
+  bitpool: i32,
+  joint: u32,
+  scaleFactor: [2][8]u32,
+  sbSample: [16][2][8]i32,
+}
+
+fn newSbcFrame() -> SbcFrame {
+  return {
+    .freq = 0, .blocks = 0, .mode = 0, .channels = 0, .allocation = 0,
+    .subbands = 0, .bitpool = 0, .joint = 0, .scaleFactor = {}, .sbSample = {},
+  }
+}
+
+fn calcBits(f: &SbcFrame, bits: &mut [2][8]i32) {
+  const sbN = f.subbands
+  const sf = @cast<usize>(f.freq)
+  var bitneed: [2][8]i32 = {}
+  if (f.mode == MODE_MONO || f.mode == MODE_DUAL_CHANNEL) {
+    for (var ch: usize = 0; ch < f.channels; ch++) {
+      var maxBn: i32 = 0
+      if (f.allocation == AM_SNR) {
+        for (var sb: usize = 0; sb < sbN; sb++) {
+          bitneed[ch][sb] = @cast<i32>(f.scaleFactor[ch][sb])
+          if (bitneed[ch][sb] > maxBn) maxBn = bitneed[ch][sb]
+        }
+      } else {
+        for (var sb: usize = 0; sb < sbN; sb++) {
+          const sfi = @cast<i32>(f.scaleFactor[ch][sb])
+          if (sfi == 0) bitneed[ch][sb] = -5
+          else {
+            const loud = sfi - (sbN == 4 ? SBC_OFFSET4[sf][sb] : SBC_OFFSET8[sf][sb])
+            bitneed[ch][sb] = loud > 0 ? (loud / 2) : loud
+          }
+          if (bitneed[ch][sb] > maxBn) maxBn = bitneed[ch][sb]
+        }
+      }
+      var bitcount: i32 = 0
+      var slicecount: i32 = 0
+      var bitslice: i32 = maxBn + 1
+      while (true) {
+        bitslice--
+        bitcount += slicecount
+        slicecount = 0
+        for (var sb: usize = 0; sb < sbN; sb++) {
+          const bn = bitneed[ch][sb]
+          if (bn > bitslice + 1 && bn < bitslice + 16) slicecount++
+          else if (bn == bitslice + 1) slicecount += 2
+        }
+        if (bitcount + slicecount >= f.bitpool) break
+      }
+      if (bitcount + slicecount == f.bitpool) {
+        bitcount += slicecount
+        bitslice--
+      }
+      for (var sb: usize = 0; sb < sbN; sb++) {
+        if (bitneed[ch][sb] < bitslice + 2) bits[ch][sb] = 0
+        else {
+          var b = bitneed[ch][sb] - bitslice
+          if (b > 16) b = 16
+          bits[ch][sb] = b
+        }
+      }
+      for (var sb: usize = 0; bitcount < f.bitpool && sb < sbN; sb++) {
+        if (bits[ch][sb] >= 2 && bits[ch][sb] < 16) {
+          bits[ch][sb]++
+          bitcount++
+        } else if (bitneed[ch][sb] == bitslice + 1 && f.bitpool > bitcount + 1) {
+          bits[ch][sb] = 2
+          bitcount += 2
+        }
+      }
+      for (var sb: usize = 0; bitcount < f.bitpool && sb < sbN; sb++) {
+        if (bits[ch][sb] < 16) {
+          bits[ch][sb]++
+          bitcount++
+        }
+      }
+    }
+  } else {
+    var maxBn: i32 = 0
+    if (f.allocation == AM_SNR) {
+      for (var ch: usize = 0; ch < 2; ch++) {
+        for (var sb: usize = 0; sb < sbN; sb++) {
+          bitneed[ch][sb] = @cast<i32>(f.scaleFactor[ch][sb])
+          if (bitneed[ch][sb] > maxBn) maxBn = bitneed[ch][sb]
+        }
+      }
+    } else {
+      for (var ch: usize = 0; ch < 2; ch++) {
+        for (var sb: usize = 0; sb < sbN; sb++) {
+          const sfi = @cast<i32>(f.scaleFactor[ch][sb])
+          if (sfi == 0) bitneed[ch][sb] = -5
+          else {
+            const loud = sfi - (sbN == 4 ? SBC_OFFSET4[sf][sb] : SBC_OFFSET8[sf][sb])
+            bitneed[ch][sb] = loud > 0 ? (loud / 2) : loud
+          }
+          if (bitneed[ch][sb] > maxBn) maxBn = bitneed[ch][sb]
+        }
+      }
+    }
+    var bitcount: i32 = 0
+    var slicecount: i32 = 0
+    var bitslice: i32 = maxBn + 1
+    while (true) {
+      bitslice--
+      bitcount += slicecount
+      slicecount = 0
+      for (var ch: usize = 0; ch < 2; ch++) {
+        for (var sb: usize = 0; sb < sbN; sb++) {
+          const bn = bitneed[ch][sb]
+          if (bn > bitslice + 1 && bn < bitslice + 16) slicecount++
+          else if (bn == bitslice + 1) slicecount += 2
+        }
+      }
+      if (bitcount + slicecount >= f.bitpool) break
+    }
+    if (bitcount + slicecount == f.bitpool) {
+      bitcount += slicecount
+      bitslice--
+    }
+    for (var ch: usize = 0; ch < 2; ch++) {
+      for (var sb: usize = 0; sb < sbN; sb++) {
+        if (bitneed[ch][sb] < bitslice + 2) bits[ch][sb] = 0
+        else {
+          var b = bitneed[ch][sb] - bitslice
+          if (b > 16) b = 16
+          bits[ch][sb] = b
+        }
+      }
+    }
+    var ch: usize = 0
+    var sb: usize = 0
+    while (bitcount < f.bitpool) {
+      if (bits[ch][sb] >= 2 && bits[ch][sb] < 16) {
+        bits[ch][sb]++
+        bitcount++
+      } else if (bitneed[ch][sb] == bitslice + 1 && f.bitpool > bitcount + 1) {
+        bits[ch][sb] = 2
+        bitcount += 2
+      }
+      if (ch == 1) {
+        ch = 0
+        sb++
+        if (sb >= sbN) break
+      } else ch = 1
+    }
+    ch = 0
+    sb = 0
+    while (bitcount < f.bitpool) {
+      if (bits[ch][sb] < 16) {
+        bits[ch][sb]++
+        bitcount++
+      }
+      if (ch == 1) {
+        ch = 0
+        sb++
+        if (sb >= sbN) break
+      } else ch = 1
+    }
+  }
+}
+
+fn unpackFrame(data: &[u8], f: &mut SbcFrame) -> i32 {
+  const len = data.len
+  if (len < 4) return -1
+  if (data[0] == MSBC_SYNCWORD) {
+    if (data[1] != 0 || data[2] != 0) return -2
+    f.freq = 0
+    f.blocks = MSBC_BLOCKS
+    f.allocation = AM_LOUDNESS
+    f.mode = MODE_MONO
+    f.channels = 1
+    f.subbands = 8
+    f.bitpool = 26
+  } else if (data[0] == SBC_SYNCWORD) {
+    f.freq = (data[1] >> 6) & 3
+    f.blocks = 4 * @cast<usize>((data[1] >> 4) & 3) + 4
+    f.mode = (data[1] >> 2) & 3
+    f.channels = f.mode == MODE_MONO ? 1 : 2
+    f.allocation = (data[1] >> 1) & 1
+    f.subbands = (data[1] & 1) != 0 ? 8 : 4
+    f.bitpool = @cast<i32>(data[2])
+    if ((f.mode == MODE_MONO || f.mode == MODE_DUAL_CHANNEL) && f.bitpool > @cast<i32>(16 * f.subbands)) return -4
+    if ((f.mode == MODE_STEREO || f.mode == MODE_JOINT_STEREO) && f.bitpool > @cast<i32>(32 * f.subbands)) return -4
+  } else return -2
+
+  var crcHeader: [11]u8 = {}
+  crcHeader[0] = data[1]
+  crcHeader[1] = data[2]
+  var consumed: usize = 32
+  var crcPos: usize = 16
+  if (f.mode == MODE_JOINT_STEREO) {
+    if (len * 8 < consumed + f.subbands) return -1
+    f.joint = 0
+    for (var sb: usize = 0; sb < f.subbands - 1; sb++) {
+      f.joint |= @cast<u32>((data[4] >> @cast<u32>(7 - sb)) & 1) << @cast<u32>(sb)
+    }
+    crcHeader[crcPos / 8] = f.subbands == 4 ? (data[4] & 0xF0) : data[4]
+    consumed += f.subbands
+    crcPos += f.subbands
+  }
+  if (len * 8 < consumed + 4 * f.subbands * f.channels) return -1
+  for (var ch: usize = 0; ch < f.channels; ch++) {
+    for (var sb: usize = 0; sb < f.subbands; sb++) {
+      const val = (data[consumed >> 3] >> @cast<u32>(4 - (consumed & 7))) & 0x0F
+      f.scaleFactor[ch][sb] = @cast<u32>(val)
+      crcHeader[crcPos >> 3] |= @cast<u8>(val << @cast<u32>(4 - (crcPos & 7)))
+      consumed += 4
+      crcPos += 4
+    }
+  }
+  if (data[3] != sbcCrc8(crcHeader[..], crcPos)) return -3
+
+  var bits: [2][8]i32 = {}
+  calcBits(f, &mut bits)
+  var levels: [2][8]u32 = {}
+  for (var ch: usize = 0; ch < f.channels; ch++) {
+    for (var sb: usize = 0; sb < f.subbands; sb++) {
+      levels[ch][sb] = (@cast<u32>(1) << @cast<u32>(bits[ch][sb])) - @cast<u32>(1)
+    }
+  }
+  for (var blk: usize = 0; blk < f.blocks; blk++) {
+    for (var ch: usize = 0; ch < f.channels; ch++) {
+      for (var sb: usize = 0; sb < f.subbands; sb++) {
+        if (levels[ch][sb] == 0) {
+          f.sbSample[blk][ch][sb] = 0
+          continue
+        }
+        const sh = f.scaleFactor[ch][sb] + @cast<u32>(1) + SBCDEC_FIXED_EXTRA_BITS
+        var sample: u32 = 0
+        const nb = @cast<usize>(bits[ch][sb])
+        for (var b: usize = 0; b < nb; b++) {
+          if (consumed >= len * 8) return -1
+          if (((data[consumed >> 3] >> @cast<u32>(7 - (consumed & 7))) & 1) != 0) {
+            sample |= @cast<u32>(1) << @cast<u32>(nb - b - 1)
+          }
+          consumed++
+        }
+        const num = ((@cast<u64>(sample) << 1) | @cast<u64>(1)) << @cast<u32>(sh)
+        f.sbSample[blk][ch][sb] = @cast<i32>(num / @cast<u64>(levels[ch][sb])) - @cast<i32>(@cast<u32>(1) << sh)
+      }
+    }
+  }
+  if (f.mode == MODE_JOINT_STEREO) {
+    for (var blk: usize = 0; blk < f.blocks; blk++) {
+      for (var sb: usize = 0; sb < f.subbands; sb++) {
+        if ((f.joint & (@cast<u32>(1) << @cast<u32>(sb))) != 0) {
+          const t = f.sbSample[blk][0][sb] + f.sbSample[blk][1][sb]
+          f.sbSample[blk][1][sb] = f.sbSample[blk][0][sb] - f.sbSample[blk][1][sb]
+          f.sbSample[blk][0][sb] = t
+        }
+      }
+    }
+  }
+  if ((consumed & 7) != 0) consumed += 8 - (consumed & 7)
+  return @cast<i32>(consumed >> 3)
+}
+
+fn writeI16Le(dst: &mut [u8], off: usize, v: i16) {
+  const u = @cast<u16>(v)
+  dst[off] = @cast<u8>(u & 255)
+  dst[off + 1] = @cast<u8>((u >> 8) & 255)
+}
+
+fn readI16Le(src: &[u8], off: usize) -> i16 {
+  const u: u16 = @cast<u16>(src[off]) | (@cast<u16>(src[off + 1]) << 8)
+  return @cast<i16>(u)
+}
+
+struct SbcDecState {
+  v: [2][170]i32,
+  offset: [2][16]i32,
+}
+
+fn initDecState() -> SbcDecState {
+  var st: SbcDecState = { .v = {}, .offset = {} }
+  for (var ch: usize = 0; ch < 2; ch++) {
+    for (var i: usize = 0; i < 16; i++) st.offset[ch][i] = @cast<i32>(10 * i + 10)
+  }
+  return st
+}
+
+fn synthFour(st: &mut SbcDecState, f: &SbcFrame, ch: usize, blk: usize, out: &mut [u8]) {
+  for (var i: usize = 0; i < 8; i++) {
+    st.offset[ch][i]--
+    if (st.offset[ch][i] < 0) {
+      st.offset[ch][i] = 79
+      for (var m: usize = 0; m < 9; m++) st.v[ch][80 + m] = st.v[ch][m]
+    }
+    const oi = @cast<usize>(st.offset[ch][i])
+    const s0 = @cast<u32>(SYNMATRIX4[i][0]) * @cast<u32>(f.sbSample[blk][ch][0])
+    const s1 = @cast<u32>(SYNMATRIX4[i][1]) * @cast<u32>(f.sbSample[blk][ch][1])
+    const s2 = @cast<u32>(SYNMATRIX4[i][2]) * @cast<u32>(f.sbSample[blk][ch][2])
+    const s3 = @cast<u32>(SYNMATRIX4[i][3]) * @cast<u32>(f.sbSample[blk][ch][3])
+    st.v[ch][oi] = @cast<i32>(s0 + s1 + s2 + s3) >> 15
+  }
+  for (var i: usize = 0; i < 4; i++) {
+    const idx = i * 5
+    const k = (i + 4) & 15
+    const oi = @cast<usize>(st.offset[ch][i])
+    const ok = @cast<usize>(st.offset[ch][k])
+    var sum: u32 = 0
+    for (var t: usize = 0; t < 5; t++) {
+      sum += @cast<u32>(st.v[ch][oi + t * 2]) * @cast<u32>(SBC_PROTO_4_40M0[idx + t])
+      sum += @cast<u32>(st.v[ch][ok + t * 2 + 1]) * @cast<u32>(SBC_PROTO_4_40M1[idx + t])
+    }
+    writeI16Le(out, blk * 8 + i * 2, clipI16(@cast<i32>(sum) >> 15))
+  }
+}
+
+fn synthEight(st: &mut SbcDecState, f: &SbcFrame, ch: usize, blk: usize, out: &mut [u8]) {
+  for (var i: usize = 0; i < 16; i++) {
+    st.offset[ch][i]--
+    if (st.offset[ch][i] < 0) {
+      st.offset[ch][i] = 159
+      for (var m: usize = 0; m < 9; m++) st.v[ch][160 + m] = st.v[ch][m]
+    }
+    const oi = @cast<usize>(st.offset[ch][i])
+    var sum: u32 = 0
+    for (var sb: usize = 0; sb < 8; sb++) {
+      sum += @cast<u32>(SYNMATRIX8[i][sb]) * @cast<u32>(f.sbSample[blk][ch][sb])
+    }
+    st.v[ch][oi] = @cast<i32>(sum) >> 15
+  }
+  for (var i: usize = 0; i < 8; i++) {
+    const idx = i * 5
+    const k = (i + 8) & 15
+    const oi = @cast<usize>(st.offset[ch][i])
+    const ok = @cast<usize>(st.offset[ch][k])
+    var sum: u32 = 0
+    for (var t: usize = 0; t < 5; t++) {
+      sum += @cast<u32>(st.v[ch][oi + t * 2]) * @cast<u32>(SBC_PROTO_8_80M0[idx + t])
+      sum += @cast<u32>(st.v[ch][ok + t * 2 + 1]) * @cast<u32>(SBC_PROTO_8_80M1[idx + t])
+    }
+    writeI16Le(out, blk * 16 + i * 2, clipI16(@cast<i32>(sum) >> 15))
+  }
+}
+
+const MONO: ChannelLayout = { .order = .Native, .channels = 1, .mask = 4 }
+const STEREO: ChannelLayout = { .order = .Native, .channels = 2, .mask = 3 }
+
+owned struct SbcDec {
+  params: CodecParams,
+  frame: SbcFrame,
+  dsp: SbcDecState,
+}
+
+fn openDec(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  var p = o.params.share()
+  p.sampleFormat = SampleFormat.S16p
+  return AnyDecoder.new<SbcDec>(o.alloc, { .params = p, .frame = newSbcFrame(), .dsp = initDecState() })
+}
+
+impl Decoder for SbcDec {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn decode(self: &mut Self, env: &Env, pkt: &Packet, data: Padded, outSink: &mut dyn FrameSink) -> Result<usize, Error> {
+    const bytes = data.bytes()
+    const fl = unpackFrame(bytes, &mut self.frame)
+    if (fl <= 0) return .Err(.InvalidData)
+    const chN = self.frame.channels
+    const layout: ChannelLayout = chN == 1 ? { .order = .Unspecified, .channels = 1 } : { .order = .Unspecified, .channels = 2 }
+    const rate = SAMPLE_RATES[@cast<usize>(self.frame.freq)]
+    self.params.layout = layout
+    self.params.sampleRate = rate
+    self.params.sampleFormat = SampleFormat.S16p
+    var frame = try AudioFrame.new(env.alloc, SampleFormat.S16p, layout, rate, @cast<u32>(self.frame.blocks * self.frame.subbands))
+    try setSoundProperties(&mut frame, env.alloc, &self.params, .Some(pkt))
+    for (var ch: usize = 0; ch < chN; ch++) {
+      const out = match frame.planeMut(@cast<u32>(ch)) { .Some(b) => b, .None => { return .Err(.OutOfMemory) }, }
+      for (var blk: usize = 0; blk < self.frame.blocks; blk++) {
+        if (self.frame.subbands == 4) synthFour(&mut self.dsp, &self.frame, ch, blk, out)
+        else synthEight(&mut self.dsp, &self.frame, ch, blk, out)
+      }
+    }
+    try outSink.frame(.Audio(frame))
+    return .Ok(@cast<usize>(fl))
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn flush(self: &mut Self) { self.dsp = initDecState() }
+}
+
+// ---- Encoder ----
+fn sbcAnalyzeSimd(inp: &[i16], inOff: usize, out: &mut [i32], consts: &[i32], sbN: usize) {
+  var t1: [8]i32 = {}
+  for (var i: usize = 0; i < sbN; i++) t1[i] = 1 << 15
+  var hop: usize = 0
+  while (hop < 10 * sbN) {
+    for (var i: usize = 0; i < 2 * sbN; i++) {
+      t1[i >> 1] += @cast<i32>(inp[inOff + hop + i]) * consts[hop + i]
+    }
+    hop += 2 * sbN
+  }
+  var t2: [8]i32 = {}
+  for (var i: usize = 0; i < sbN; i++) t2[i] = @cast<i32>(@cast<i16>(t1[i] >> 16))
+  for (var i: usize = 0; i < sbN; i++) t1[i] = 0
+  for (var i: usize = 0; i < sbN / 2; i++) {
+    for (var j: usize = 0; j < 2 * sbN; j++) {
+      t1[j >> 1] += t2[i * 2 + (j & 1)] * consts[10 * sbN + i * 2 * sbN + j]
+    }
+  }
+  for (var i: usize = 0; i < sbN; i++) out[i] = t1[i] >> 0
+}
+
+fn processInput4s(pos0: usize, pcm: &[u8], xBuf: &mut [2][328]i16, nSamples0: usize, nCh: usize) -> usize {
+  var pos = pos0
+  var nSamples = nSamples0
+  if (pos < nSamples) {
+    for (var c: usize = 0; c < nCh; c++) {
+      for (var m: usize = 0; m < 36; m++) xBuf[c][SBC_X_BUFFER_SIZE - 40 + m] = xBuf[c][pos + m]
+    }
+    pos = SBC_X_BUFFER_SIZE - 40
+  }
+  var off: usize = 0
+  while (nSamples >= 8) {
+    pos -= 8
+    for (var c: usize = 0; c < nCh; c++) {
+      xBuf[c][pos + 0] = readI16Le(pcm, off + 14 * nCh + 2 * c)
+      xBuf[c][pos + 1] = readI16Le(pcm, off + 6 * nCh + 2 * c)
+      xBuf[c][pos + 2] = readI16Le(pcm, off + 12 * nCh + 2 * c)
+      xBuf[c][pos + 3] = readI16Le(pcm, off + 8 * nCh + 2 * c)
+      xBuf[c][pos + 4] = readI16Le(pcm, off + 0 * nCh + 2 * c)
+      xBuf[c][pos + 5] = readI16Le(pcm, off + 4 * nCh + 2 * c)
+      xBuf[c][pos + 6] = readI16Le(pcm, off + 2 * nCh + 2 * c)
+      xBuf[c][pos + 7] = readI16Le(pcm, off + 10 * nCh + 2 * c)
+    }
+    nSamples -= 8
+    off += 16 * nCh
+  }
+  return pos
+}
+
+fn processInput8s(pos0: usize, pcm: &[u8], xBuf: &mut [2][328]i16, nSamples0: usize, nCh: usize) -> usize {
+  var pos = pos0
+  var nSamples = nSamples0
+  if (pos < nSamples) {
+    for (var c: usize = 0; c < nCh; c++) {
+      for (var m: usize = 0; m < 72; m++) xBuf[c][SBC_X_BUFFER_SIZE - 72 + m] = xBuf[c][pos + m]
+    }
+    pos = SBC_X_BUFFER_SIZE - 72
+  }
+  var off: usize = 0
+  if ((pos & 15) == 8) {
+    pos -= 8
+    nSamples -= 8
+    for (var c: usize = 0; c < nCh; c++) {
+      xBuf[c][pos + 0] = readI16Le(pcm, off + 14 * nCh + 2 * c)
+      xBuf[c][pos + 2] = readI16Le(pcm, off + 12 * nCh + 2 * c)
+      xBuf[c][pos + 3] = readI16Le(pcm, off + 0 * nCh + 2 * c)
+      xBuf[c][pos + 4] = readI16Le(pcm, off + 10 * nCh + 2 * c)
+      xBuf[c][pos + 5] = readI16Le(pcm, off + 2 * nCh + 2 * c)
+      xBuf[c][pos + 6] = readI16Le(pcm, off + 8 * nCh + 2 * c)
+      xBuf[c][pos + 7] = readI16Le(pcm, off + 4 * nCh + 2 * c)
+      xBuf[c][pos + 8] = readI16Le(pcm, off + 6 * nCh + 2 * c)
+    }
+    off += 16 * nCh
+  }
+  while (nSamples >= 16) {
+    pos -= 16
+    for (var c: usize = 0; c < nCh; c++) {
+      xBuf[c][pos + 0] = readI16Le(pcm, off + 30 * nCh + 2 * c)
+      xBuf[c][pos + 1] = readI16Le(pcm, off + 14 * nCh + 2 * c)
+      xBuf[c][pos + 2] = readI16Le(pcm, off + 28 * nCh + 2 * c)
+      xBuf[c][pos + 3] = readI16Le(pcm, off + 16 * nCh + 2 * c)
+      xBuf[c][pos + 4] = readI16Le(pcm, off + 26 * nCh + 2 * c)
+      xBuf[c][pos + 5] = readI16Le(pcm, off + 18 * nCh + 2 * c)
+      xBuf[c][pos + 6] = readI16Le(pcm, off + 24 * nCh + 2 * c)
+      xBuf[c][pos + 7] = readI16Le(pcm, off + 20 * nCh + 2 * c)
+      xBuf[c][pos + 8] = readI16Le(pcm, off + 22 * nCh + 2 * c)
+      xBuf[c][pos + 9] = readI16Le(pcm, off + 6 * nCh + 2 * c)
+      xBuf[c][pos + 10] = readI16Le(pcm, off + 12 * nCh + 2 * c)
+      xBuf[c][pos + 11] = readI16Le(pcm, off + 0 * nCh + 2 * c)
+      xBuf[c][pos + 12] = readI16Le(pcm, off + 10 * nCh + 2 * c)
+      xBuf[c][pos + 13] = readI16Le(pcm, off + 2 * nCh + 2 * c)
+      xBuf[c][pos + 14] = readI16Le(pcm, off + 8 * nCh + 2 * c)
+      xBuf[c][pos + 15] = readI16Le(pcm, off + 4 * nCh + 2 * c)
+    }
+    nSamples -= 16
+    off += 32 * nCh
+  }
+  if (nSamples == 8) {
+    pos -= 8
+    for (var c: usize = 0; c < nCh; c++) {
+      xBuf[c][pos - 7] = readI16Le(pcm, off + 14 * nCh + 2 * c)
+      xBuf[c][pos + 1] = readI16Le(pcm, off + 6 * nCh + 2 * c)
+      xBuf[c][pos + 2] = readI16Le(pcm, off + 12 * nCh + 2 * c)
+      xBuf[c][pos + 3] = readI16Le(pcm, off + 0 * nCh + 2 * c)
+      xBuf[c][pos + 4] = readI16Le(pcm, off + 10 * nCh + 2 * c)
+      xBuf[c][pos + 5] = readI16Le(pcm, off + 2 * nCh + 2 * c)
+      xBuf[c][pos + 6] = readI16Le(pcm, off + 8 * nCh + 2 * c)
+      xBuf[c][pos + 7] = readI16Le(pcm, off + 4 * nCh + 2 * c)
+    }
+  }
+  return pos
+}
+
+fn clz32(x: u32) -> u32 {
+  var v = x
+  var n: u32 = 0
+  if (v == 0) return 32
+  if ((v & @cast<u32>(0xFFFF0000)) == 0) {
+    n += 16
+    v <<= 16
+  }
+  if ((v & @cast<u32>(0xFF000000)) == 0) {
+    n += 8
+    v <<= 8
+  }
+  if ((v & @cast<u32>(0xF0000000)) == 0) {
+    n += 4
+    v <<= 4
+  }
+  if ((v & @cast<u32>(0xC0000000)) == 0) {
+    n += 2
+    v <<= 2
+  }
+  if ((v & @cast<u32>(0x80000000)) == 0) { n += 1 }
+  return n
+}
+
+fn calcScalefactors(f: &mut SbcFrame) {
+  for (var ch: usize = 0; ch < f.channels; ch++) {
+    for (var sb: usize = 0; sb < f.subbands; sb++) {
+      var x: u32 = @cast<u32>(1) << SCALE_OUT_BITS
+      for (var blk: usize = 0; blk < f.blocks; blk++) {
+        const s = f.sbSample[blk][ch][sb]
+        const mag = @cast<u32>(s < 0 ? -s : s)
+        if (mag != 0) x |= mag - @cast<u32>(1)
+      }
+      f.scaleFactor[ch][sb] = (@cast<u32>(31) - SCALE_OUT_BITS) - clz32(x)
+    }
+  }
+}
+
+fn calcScalefactorsJ(f: &mut SbcFrame) -> u32 {
+  var joint: u32 = 0
+  const last = f.subbands - 1
+  var x: u32 = @cast<u32>(1) << SCALE_OUT_BITS
+  var y: u32 = @cast<u32>(1) << SCALE_OUT_BITS
+  for (var blk: usize = 0; blk < f.blocks; blk++) {
+    const t0 = f.sbSample[blk][0][last]
+    const t1 = f.sbSample[blk][1][last]
+    const a0 = @cast<u32>(t0 < 0 ? -t0 : t0)
+    const a1 = @cast<u32>(t1 < 0 ? -t1 : t1)
+    if (a0 != 0) x |= a0 - @cast<u32>(1)
+    if (a1 != 0) y |= a1 - @cast<u32>(1)
+  }
+  f.scaleFactor[0][last] = (@cast<u32>(31) - SCALE_OUT_BITS) - clz32(x)
+  f.scaleFactor[1][last] = (@cast<u32>(31) - SCALE_OUT_BITS) - clz32(y)
+
+  var sb: isize = @cast<isize>(last) - 1
+  while (sb >= 0) {
+    const si = @cast<usize>(sb)
+    var sbJ: [16][2]i32 = {}
+    x = @cast<u32>(1) << SCALE_OUT_BITS
+    y = @cast<u32>(1) << SCALE_OUT_BITS
+    for (var blk: usize = 0; blk < f.blocks; blk++) {
+      const t0 = f.sbSample[blk][0][si]
+      const t1 = f.sbSample[blk][1][si]
+      sbJ[blk][0] = (t0 >> 1) + (t1 >> 1)
+      sbJ[blk][1] = (t0 >> 1) - (t1 >> 1)
+      const a0 = @cast<u32>(t0 < 0 ? -t0 : t0)
+      const a1 = @cast<u32>(t1 < 0 ? -t1 : t1)
+      if (a0 != 0) x |= a0 - @cast<u32>(1)
+      if (a1 != 0) y |= a1 - @cast<u32>(1)
+    }
+    f.scaleFactor[0][si] = (@cast<u32>(31) - SCALE_OUT_BITS) - clz32(x)
+    f.scaleFactor[1][si] = (@cast<u32>(31) - SCALE_OUT_BITS) - clz32(y)
+    x = @cast<u32>(1) << SCALE_OUT_BITS
+    y = @cast<u32>(1) << SCALE_OUT_BITS
+    for (var blk: usize = 0; blk < f.blocks; blk++) {
+      const a0 = @cast<u32>(sbJ[blk][0] < 0 ? -sbJ[blk][0] : sbJ[blk][0])
+      const a1 = @cast<u32>(sbJ[blk][1] < 0 ? -sbJ[blk][1] : sbJ[blk][1])
+      if (a0 != 0) x |= a0 - @cast<u32>(1)
+      if (a1 != 0) y |= a1 - @cast<u32>(1)
+    }
+    const sx = (@cast<u32>(31) - SCALE_OUT_BITS) - clz32(x)
+    const sy = (@cast<u32>(31) - SCALE_OUT_BITS) - clz32(y)
+    if (f.scaleFactor[0][si] + f.scaleFactor[1][si] > sx + sy) {
+      joint |= @cast<u32>(1) << @cast<u32>(f.subbands - 1 - si)
+      f.scaleFactor[0][si] = sx
+      f.scaleFactor[1][si] = sy
+      for (var blk: usize = 0; blk < f.blocks; blk++) {
+        f.sbSample[blk][0][si] = sbJ[blk][0]
+        f.sbSample[blk][1][si] = sbJ[blk][1]
+      }
+    }
+    sb--
+  }
+  return joint
+}
+
+owned struct SbcEncOptions {
+  sbcDelay: i64,
+  msbc: bool,
+}
+
+const ENC_OPTIONS: [2]OptionDesc = {
+  {
+    .name = "sbc_delay", .field = "sbcDelay", .kind = .Duration, .usual = .Number(13000), .min = 1000.0, .max = 13000.0
+  },
+  { .name = "msbc", .field = "msbc", .kind = .Bool },
+}
+
+owned struct SbcEnc {
+  params: CodecParams,
+  msbc: bool,
+  frame: SbcFrame,
+  codesize: usize,
+  xBuf: [2][328]i16,
+  position: usize,
+  increment: usize,
+  oddBlock: bool,
+}
+
+fn openEnc(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> {
+  var opts: SbcEncOptions = { .sbcDelay = 13000, .msbc = false }
+  try setOptions<SbcEncOptions>(o.alloc, &mut opts, ENC_OPTIONS[..], o.options)
+  if (o.params.sampleFormat != SampleFormat.S16) return .Err(.InvalidArgument)
+  const sr = o.params.sampleRate
+  const ch = @cast<usize>(o.params.layout.channels)
+  if (ch != 1 && ch != 2) return .Err(.InvalidArgument)
+  var freq: usize = 4
+  for (var i: usize = 0; i < 4; i++) {
+    if (sr == SAMPLE_RATES[i]) freq = i
+  }
+  if (freq == 4) return .Err(.InvalidArgument)
+  var p = o.params.share()
+  const isMsbc = opts.msbc || (match p.profile { .Some(v) => v == 1, .None => false, })
+  var f = newSbcFrame()
+  f.freq = @cast<u8>(freq)
+  f.channels = ch
+  if (isMsbc) {
+    if (ch != 1 || sr != 16000) return .Err(.InvalidArgument)
+    f.mode = MODE_MONO
+    f.subbands = 8
+    f.blocks = MSBC_BLOCKS
+    f.allocation = AM_LOUDNESS
+    f.bitpool = 26
+    p.frameSize = @cast<u32>(8 * MSBC_BLOCKS)
+  } else {
+    const q = match o.settings.quality { .Some(v) => v, .None => 0, }
+    if (q > 255 * 118) return .Err(.InvalidArgument)
+    const br = p.bitRate > 0 ? p.bitRate : (ch == 1 ? @cast<i64>(128000) : @cast<i64>(256000))
+    if (ch == 1) {
+      f.mode = MODE_MONO
+      f.subbands = (opts.sbcDelay <= 3000 || br > 270000) ? 4 : 8
+    } else {
+      f.mode = (br < 180000 || br > 420000) ? MODE_JOINT_STEREO : MODE_STEREO
+      f.subbands = (opts.sbcDelay <= 4000 || br > 420000) ? 4 : 8
+    }
+    const rawBlk = @cast<i32>((opts.sbcDelay * @cast<i64>(sr) + 2) / (@cast<i64>(1000000) * @cast<i64>(f.subbands))) - 10
+    f.blocks = @cast<usize>(clip<i32>(rawBlk, 4, 16) & ~3)
+    f.allocation = AM_LOUDNESS
+    const d: i64 = @cast<i64>(f.blocks) * (f.mode == MODE_DUAL_CHANNEL ? @cast<i64>(2) : @cast<i64>(1))
+    const jBit: i64 = f.mode == MODE_JOINT_STEREO ? @cast<i64>(f.subbands) : @cast<i64>(0)
+    var bp: i64 = ((br * @cast<i64>(f.subbands) * @cast<i64>(f.blocks)) / @cast<i64>(sr) -
+      4 * @cast<i64>(f.subbands) * @cast<i64>(ch) - jBit - 32 + d / 2) / d
+    if (q > 0) bp = @cast<i64>(q / 118)
+    const maxBp = @cast<i64>(f.subbands) << @cast<u32>(4 + ((f.mode == MODE_STEREO || f.mode == MODE_JOINT_STEREO) ? 1 : 0))
+    if (bp > maxBp || bp < 2) return .Err(.PatchWelcome)
+    f.bitpool = @cast<i32>(bp)
+    p.frameSize = @cast<u32>(f.subbands * f.blocks)
+  }
+  const inc: usize = isMsbc ? 1 : 4
+  const e: SbcEnc = {
+    .params = p,
+    .msbc = isMsbc,
+    .codesize = f.subbands * f.blocks * ch * 2,
+    .xBuf = {},
+    .position = (SBC_X_BUFFER_SIZE - f.subbands * 9) & ~7,
+    .increment = inc,
+    .oddBlock = true,
+    .frame = f,
+  }
+  return AnyEncoder.new<SbcEnc>(o.alloc, e)
+}
+
+impl Encoder for SbcEnc {
+  fn params(self: &Self) -> &CodecParams { return &self.params }
+  fn encode(self: &mut Self, env: &Env, f: &Frame, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const fr = match f { .Audio(a) => a, _ => { return .Err(.InvalidArgument) }, }
+    const ch = self.frame.channels
+    const sbN = self.frame.subbands
+    const nBlk = self.frame.blocks
+    const src = fr.plane(0)
+    if (@cast<usize>(fr.samples) * ch * 2 < self.codesize) return .Ok()
+
+    if (sbN == 8) self.position = processInput8s(self.position, src, &mut self.xBuf, sbN * nBlk, ch)
+    else self.position = processInput4s(self.position, src, &mut self.xBuf, sbN * nBlk, ch)
+
+    for (var c: usize = 0; c < ch; c++) {
+      var xPos = self.position - sbN * self.increment + nBlk * sbN
+      var blk: usize = 0
+      while (blk < nBlk) {
+        if (sbN == 4) {
+          sbcAnalyzeSimd(self.xBuf[c][..], xPos + 12, self.frame.sbSample[blk + 0][c][..], SBC_ANALYSIS4_ODD[..], 4)
+          sbcAnalyzeSimd(self.xBuf[c][..], xPos + 8, self.frame.sbSample[blk + 1][c][..], SBC_ANALYSIS4_EVEN[..], 4)
+          sbcAnalyzeSimd(self.xBuf[c][..], xPos + 4, self.frame.sbSample[blk + 2][c][..], SBC_ANALYSIS4_ODD[..], 4)
+          sbcAnalyzeSimd(self.xBuf[c][..], xPos + 0, self.frame.sbSample[blk + 3][c][..], SBC_ANALYSIS4_EVEN[..], 4)
+        } else if (self.increment == 1) {
+          const tbl: &[i32] = self.oddBlock ? SBC_ANALYSIS8_ODD[..] : SBC_ANALYSIS8_EVEN[..]
+          sbcAnalyzeSimd(self.xBuf[c][..], xPos, self.frame.sbSample[blk][c][..], tbl, 8)
+          self.oddBlock = !self.oddBlock
+        } else {
+          sbcAnalyzeSimd(self.xBuf[c][..], xPos + 24, self.frame.sbSample[blk + 0][c][..], SBC_ANALYSIS8_ODD[..], 8)
+          sbcAnalyzeSimd(self.xBuf[c][..], xPos + 16, self.frame.sbSample[blk + 1][c][..], SBC_ANALYSIS8_EVEN[..], 8)
+          sbcAnalyzeSimd(self.xBuf[c][..], xPos + 8, self.frame.sbSample[blk + 2][c][..], SBC_ANALYSIS8_ODD[..], 8)
+          sbcAnalyzeSimd(self.xBuf[c][..], xPos + 0, self.frame.sbSample[blk + 3][c][..], SBC_ANALYSIS8_EVEN[..], 8)
+        }
+        xPos -= sbN * self.increment
+        blk += self.increment
+      }
+    }
+
+    var joint: u32 = 0
+    if (self.frame.mode == MODE_JOINT_STEREO) joint = calcScalefactorsJ(&mut self.frame)
+    else calcScalefactors(&mut self.frame)
+
+    const isJoint: usize = self.frame.mode == MODE_JOINT_STEREO ? 1 : 0
+    const isDual: usize = self.frame.mode == MODE_DUAL_CHANNEL ? 1 : 0
+    const frameLen = 4 + (4 * sbN * ch) / 8 + ((nBlk * @cast<usize>(self.frame.bitpool) * (1 + isDual) + isJoint * sbN) + 7) / 8
+    var pkt = try Packet.new(env.alloc, frameLen)
+    const dst = match pkt.data.bytesMut() { .Some(b) => b, .None => { return .Err(.OutOfMemory) }, }
+    if (self.msbc) {
+      dst[0] = MSBC_SYNCWORD
+      dst[1] = 0
+      dst[2] = 0
+    } else {
+      dst[0] = SBC_SYNCWORD
+      dst[1] = (@cast<u8>(self.frame.freq & 3) << 6) |
+        (@cast<u8>(((nBlk >> 2) - 1) & 3) << 4) |
+        (@cast<u8>(self.frame.mode & 3) << 2) |
+        (@cast<u8>(self.frame.allocation & 1) << 1) |
+        (sbN == 8 ? @cast<u8>(1) : @cast<u8>(0))
+      dst[2] = @cast<u8>(self.frame.bitpool)
+    }
+    var crcHeader: [11]u8 = {}
+    crcHeader[0] = dst[1]
+    crcHeader[1] = dst[2]
+    var crcPos: usize = 16
+    if (self.frame.mode == MODE_JOINT_STEREO) {
+      crcHeader[crcPos >> 3] = @cast<u8>(joint)
+      crcPos += sbN
+    }
+    for (var c: usize = 0; c < ch; c++) {
+      for (var sb: usize = 0; sb < sbN; sb++) {
+        const sf = self.frame.scaleFactor[c][sb] & 0x0F
+        crcHeader[crcPos >> 3] = @cast<u8>((@cast<u32>(crcHeader[crcPos >> 3]) << 4) | sf)
+        crcPos += 4
+      }
+    }
+    if ((crcPos & 7) != 0) crcHeader[crcPos >> 3] = @cast<u8>(@cast<u32>(crcHeader[crcPos >> 3]) << @cast<u32>(8 - (crcPos & 7)))
+    dst[3] = sbcCrc8(crcHeader[..], crcPos)
+    var bw = SbcBw.new(dst[4..])
+    if (self.frame.mode == MODE_JOINT_STEREO) bw.put(@cast<u32>(sbN), joint)
+    for (var c: usize = 0; c < ch; c++) {
+      for (var sb: usize = 0; sb < sbN; sb++) {
+        bw.put(4, self.frame.scaleFactor[c][sb] & 0x0F)
+      }
+    }
+
+    var bits: [2][8]i32 = {}
+    calcBits(&self.frame, &mut bits)
+    var levels: [2][8]u32 = {}
+    var deltas: [2][8]u32 = {}
+    for (var c: usize = 0; c < ch; c++) {
+      for (var sb: usize = 0; sb < sbN; sb++) {
+        const sh = self.frame.scaleFactor[c][sb] + SCALE_OUT_BITS + 2
+        levels[c][sb] = ((@cast<u32>(1) << @cast<u32>(bits[c][sb])) - @cast<u32>(1)) << @cast<u32>(32 - sh)
+        deltas[c][sb] = @cast<u32>(1) << @cast<u32>(self.frame.scaleFactor[c][sb] + SCALE_OUT_BITS + 1)
+      }
+    }
+    for (var blk: usize = 0; blk < nBlk; blk++) {
+      for (var c: usize = 0; c < ch; c++) {
+        for (var sb: usize = 0; sb < sbN; sb++) {
+          if (bits[c][sb] == 0) continue
+          const sum = deltas[c][sb] + @cast<u32>(self.frame.sbSample[blk][c][sb])
+          const s = @cast<u32>((@cast<u64>(levels[c][sb]) * @cast<u64>(sum)) >> 32)
+          bw.put(@cast<u32>(bits[c][sb]), s)
+        }
+      }
+    }
+    bw.flush()
+    pkt.pts = fr.pts
+    pkt.dts = fr.pts
+    pkt.duration = @cast<i64>(nBlk * sbN)
+    return out.packet(pkt)
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> { return .Ok() }
+}
+
+// ---- Parser ----
+owned struct SbcParser {
+  joiner: Joiner,
+  header: [3]u8,
+  headerSize: usize,
+  bufferedSize: usize,
+}
+
+fn openParser(a: SyncAllocRef, params: &CodecParams) -> Result<AnyParser, Error> {
+  return AnyParser.new<SbcParser>(a, { .joiner = Joiner.new(a), .header = {}, .headerSize = 0, .bufferedSize = 0 })
+}
+
+fn parseSbcHeader(state: &mut ParserState, params: &mut CodecParams, data: &[u8]) -> isize {
+  if (data.len < 3) return -1
+  if (data[0] == MSBC_SYNCWORD && data[1] == 0 && data[2] == 0) {
+    params.layout = ChannelLayout.unspecified(1)
+    params.sampleRate = 16000
+    params.frameSize = 120
+    state.duration = 120
+    return 57
+  }
+  if (data[0] != SBC_SYNCWORD) return -2
+  const sr = (data[1] >> 6) & 3
+  const blocks = (((@cast<usize>(data[1]) >> 4) & 3) + 1) << 2
+  const mode = (data[1] >> 2) & 3
+  const subbands = ((@cast<usize>(data[1]) & 1) + 1) << 2
+  const bitpool = @cast<usize>(data[2])
+  const channels: usize = mode == MODE_MONO ? 1 : 2
+  const joint: usize = mode == MODE_JOINT_STEREO ? 1 : 0
+  const dual: usize = mode == MODE_DUAL_CHANNEL ? 1 : 0
+  const length = 4 + (subbands * channels) / 2 + (((dual + 1) * blocks * bitpool + joint * subbands) + 7) / 8
+  params.layout = ChannelLayout.unspecified(@cast<u16>(channels))
+  params.sampleRate = SAMPLE_RATES[@cast<usize>(sr)]
+  params.frameSize = @cast<u32>(subbands * blocks)
+  state.duration = @cast<i32>(subbands * blocks)
+  return @cast<isize>(length)
+}
+
+impl Parser for SbcParser {
+  fn parse<'a>(self: &'a mut Self, a: SyncAllocRef, state: &mut ParserState, params: &mut CodecParams, data: Padded<'a>) -> Result<Parsed<'a>, Error> {
+    const raw = data.bytes()
+    var next: isize = -1
+    if (self.headerSize > 0) {
+      var i: usize = 0
+      while (self.headerSize < 3 && i < raw.len) {
+        self.header[self.headerSize] = raw[i]
+        self.headerSize++
+        i++
+      }
+      if (self.headerSize < 3) {
+        self.bufferedSize += raw.len
+        return .Ok({ .used = @cast<i32>(raw.len), .frame = Padded.empty() })
+      }
+      next = parseSbcHeader(state, params, self.header[..]) - @cast<isize>(self.bufferedSize)
+      self.headerSize = 0
+      self.bufferedSize = 0
+    } else {
+      next = parseSbcHeader(state, params, raw)
+      if (next >= @cast<isize>(raw.len)) next = -1
+    }
+    if (next < 0) {
+      const keep = raw.len < 3 ? raw.len : 3
+      for (var i: usize = 0; i < keep; i++) self.header[i] = raw[i]
+      self.headerSize = keep
+      self.bufferedSize = raw.len
+    }
+    const endOpt: Option<i32> = next >= 0 ? .Some(@cast<i32>(next)) : .None
+    const joined = try self.joiner.join(endOpt, data)
+    const frame = match joined {
+      .Some(f) => f,
+      .None => { return .Ok({ .used = @cast<i32>(raw.len), .frame = Padded.empty() }) },
+    }
+    return .Ok({ .used = next >= 0 ? @cast<i32>(next) : @cast<i32>(raw.len), .frame = frame })
+  }
+}
+
+const SBC_ENC_FMTS: [1]SampleFormat = { .S16 }
+const SBC_LAYOUTS: [2]ChannelLayout = { MONO, STEREO }
+const SBC_PARSER_CODECS: [1]CodecId = { .Sbc }
+
+pub const SBC_DECODER: DecoderDesc = {
+  .name = "sbc", .codec = CodecId.Sbc, .license = 0, .open = openDec,
+}
+pub const SBC_ENCODER: EncoderDesc = {
+  .name = "sbc", .codec = CodecId.Sbc, .license = 0, .flags = ENCODER_SMALL_LAST_FRAME,
+  .options = ENC_OPTIONS[..], .sampleFormats = SBC_ENC_FMTS[..], .layouts = SBC_LAYOUTS[..],
+  .sampleRates = SAMPLE_RATES[..], .open = openEnc,
+}
+pub const SBC_PARSER: ParserDesc = {
+  .name = "sbc", .codecs = SBC_PARSER_CODECS[..], .license = 0, .open = openParser,
+}
