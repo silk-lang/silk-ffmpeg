@@ -35,6 +35,9 @@ for name in ${@:-$(ls -d */)}; do
         silk --backend=$b -O3 --no-cache -o "$out/p" $name/main.silk; say $name $b "$(objdump -d "$out/p" | grep -c 'call.*distance') calls that should be inlined"; done ;;
     vector_copy) for b in direct llvm; do
         silk --backend=$b -O3 --no-cache -c -o "$out/p.o" $name/main.silk; say $name $b "$(objdump -d "$out/p.o" | grep -c xmm) instructions with xmm"; done ;;
+    float_vectors) for b in direct llvm; do
+        silk --backend=$b -O3 --no-cache -c -o "$out/p.o" $name/main.silk
+        for f in sum sumOfBits; do say $name $b "$(objdump -d "$out/p.o" --disassemble=$f | grep -c xmm) instructions with xmm in $f"; done; done ;;
     llvm_data_sections|pixel_loop)
       for b in direct llvm; do
         case $name in
