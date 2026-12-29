@@ -1,3 +1,16 @@
+import {
+  isSound as track,
+  newTrack,
+  busFor,
+  buses,
+  silenced,
+  layoutAudio,
+  freeLane,
+  availableLane,
+  mixerRow,
+  updateMixer,
+  nameFor,
+} from './tracks.js'
 import { workspace } from './workspace.js'
 import { exportDialog, isAudioFormat } from './exports.js'
 import { clipDuration as length, sourceTime } from './timing.js'
@@ -198,6 +211,8 @@ const presetRatios = { '16:9': 16 / 9, '9:16': 9 / 16, '1:1': 1, '4:5': 4 / 5, '
 const fresh = () => ({
   assets: [],
   clips: [],
+  audioTracks: [],
+  videoTrack: newTrack(),
   selected: 0,
   time: 0,
   ratio: '16:9',
@@ -221,7 +236,6 @@ let p = { ...fresh(), id: 'demo', name: 'Demo project', demo: true },
   busy = false,
   recorder
 // Keep the contiguous filmstrip first, followed by independently placed audio.
-const track = (c) => !!c && (!c.asset.video || c.audioOnly === true)
 const videos = () => p.clips.filter((c) => !track(c))
 const hasVideo = () => p.clips.some((c) => !track(c))
 const waveView = () => p.collapsed || (!hasVideo() && p.clips.length > 0)
@@ -272,14 +286,16 @@ function snapshot() {
   return {
     assets: [...p.assets],
     custom: p.custom,
+    audioTracks: p.audioTracks.map((b) => ({ ...b })),
+    videoTrack: { ...p.videoTrack },
     clips: p.clips.map((c) => ({ ...c })),
     time: p.time,
     selected: p.selected,
     ratio: p.ratio,
   }
 }
-function remember() {
-  pause()
+function remember(keepPlaying = false) {
+  if (!keepPlaying) pause()
   library.changed()
   $('.notice').textContent = ''
   p.history.push(snapshot())
@@ -305,6 +321,7 @@ function layout() {
   for (const c of p.clips) {
     for (const key of ['fadeIn', 'fadeOut', 'videoIn', 'videoOut']) c[key] = Math.min(c[key], length(c))
   }
+  layoutAudio(p)
   layoutVideo(videos())
   p.time = clamp(p.time, 0, duration())
 }
@@ -335,16 +352,143 @@ function buttons() {
   $('#right').disabled = !c || (!isAudio() && p.selected === videos().length - 1)
   $('#loop').setAttribute('aria-pressed', p.loop)
 }
-function muted(c) {
+const playingBuses = new Map()
+function clipMuted(c) {
   return c.muted || (!c.solo && p.clips.some((a) => a.solo))
 }
-function audioClips() {
-  return p.clips.map((c, i) => ({
-    ...c,
-    muted: muted(c),
-    fadeIn: Math.max(c.fadeIn, c.overlap || 0),
-    fadeOut: Math.max(c.fadeOut, p.clips[i + 1]?.overlap || 0),
-  }))
+function audioClips(live = false) {
+  const solo = buses(p).some((b) => b.solo)
+  return p.clips.map((c, i) => {
+    const bus = busFor(p, c),
+      busMuted = silenced(bus, solo)
+    return {
+      ...c,
+      bus,
+      busMuted,
+      muted: clipMuted(c) || (!live && (busMuted || !bus.volume)),
+      fadeIn: Math.max(c.fadeIn, c.overlap || 0),
+      fadeOut: Math.max(c.fadeOut, p.clips[i + 1]?.overlap || 0),
+    }
+  })
+}
+function refreshMix() {
+  const solo = buses(p).some((b) => b.solo)
+  for (const [bus, { gain, stereo }] of playingBuses) {
+    gain.gain.setTargetAtTime(silenced(bus, solo) ? 0 : bus.volume / 100, context.currentTime, 0.01)
+    stereo.pan.setTargetAtTime(bus.pan / 100, context.currentTime, 0.01)
+  }
+  for (const row of all('.mixer-row')) {
+    const bus = +row.dataset.lane < 0 ? p.videoTrack : p.audioTracks[+row.dataset.lane]
+    updateMixer(row, bus, solo)
+  }
+  for (const el of lanes.querySelectorAll('.scene')) {
+    const c = p.clips[+el.dataset.index]
+    const dimmed = clipMuted(c) || silenced(busFor(p, c), solo) || !busFor(p, c).volume
+    el.querySelector('canvas').style.opacity = dimmed ? '.1' : Math.min(1, c.volume / 100)
+  }
+}
+function editTrack(bus, index) {
+  pause()
+  const count = p.clips.filter((c) => busFor(p, c) === bus).length
+  const range = (key, label, min, max) =>
+    '<label>' +
+    label +
+    '<output id="' +
+    key +
+    '-display"></output><input type="range" id="' +
+    key +
+    '" min="' +
+    min +
+    '" max="' +
+    max +
+    '"></label>'
+  openModal(
+    'Track settings',
+    '<div class="track-form"><label>Track name<input type="text" id="track-name" maxlength="48"></label>' +
+      range('track-volume', 'Volume', 0, 200) +
+      range('track-pan', 'Pan', -100, 100) +
+      '<p>These settings apply to every clip on this track. Each clip keeps its own level and fades.</p>' +
+      (index < 0 ? '' : '<button id="remove-track">' + icon('Trash2') + 'Remove track</button>') +
+      '</div>',
+    'Apply',
+    () => {
+      remember()
+      bus.name = $('#track-name').value.trim()
+      bus.volume = $('#track-volume').valueAsNumber
+      bus.pan = $('#track-pan').valueAsNumber
+      modal.close()
+      render()
+    },
+  )
+  const name = $('#track-name')
+  name.value = bus.name
+  name.placeholder = nameFor(newTrack(), index)
+  name.focus()
+  for (const [key, value] of [
+    ['track-volume', bus.volume],
+    ['track-pan', bus.pan],
+  ]) {
+    const range = $('#' + key)
+    range.value = value
+    range.oninput = () => {
+      const v = range.valueAsNumber
+      $('#' + key + '-display').textContent =
+        key === 'track-volume'
+          ? v + '%'
+          : v === 0
+            ? 'Center'
+            : Math.abs(v) + '% ' + (v < 0 ? 'left' : 'right')
+      rangeFill(range)
+    }
+    range.oninput()
+  }
+  if (index >= 0)
+    $('#remove-track').onclick = () => {
+      if (count && !confirm('Remove this track and its clips? The source files will stay in the library.'))
+        return
+      remember()
+      const selected = chosen()
+      p.audioTracks.splice(index, 1)
+      p.clips = p.clips.filter((c) => !track(c) || c.lane !== index)
+      for (const c of p.clips) if (track(c) && c.lane > index) c.lane--
+      p.selected = Math.max(0, p.clips.indexOf(selected))
+      modal.close()
+      render()
+      notice('Track removed.', true)
+    }
+  drawIcons()
+}
+function addHeader(bus, index, height) {
+  const row = mixerRow({
+    bus,
+    index,
+    height,
+    icon,
+    edit: () => editTrack(bus, index),
+    toggle: (key) => {
+      remember(true)
+      bus[key] = !bus[key]
+      if (bus[key]) bus[key === 'solo' ? 'muted' : 'solo'] = false
+      refreshMix()
+    },
+    volume: (value, start) => {
+      if (start) remember(true)
+      bus.volume = value
+      library.changed()
+      refreshMix()
+    },
+  })
+  $('.mixer').append(row)
+}
+$('#add-track').setAttribute('aria-label', 'Add audio track')
+$('#add-track').title = 'Add audio track'
+$('#add-track').onclick = () => {
+  if (busy || recorder) return notice('Finish importing or recording first.')
+  remember()
+  p.audioTracks.push(newTrack())
+  timeline()
+  timelineScroll.scrollTop = timelineScroll.scrollHeight
+  syncMixerScroll()
 }
 function changeProject(project) {
   pause()
@@ -365,7 +509,11 @@ function separateAudio() {
   const c = chosen()
   if (!c?.asset.buffer || track(c)) return notice('This clip has no readable audio.')
   remember()
-  const sound = audioClips()[p.selected]
+  const sound = {
+    ...c,
+    fadeIn: Math.max(c.fadeIn, c.overlap || 0),
+    fadeOut: Math.max(c.fadeOut, p.clips[p.selected + 1]?.overlap || 0),
+  }
   p.clips.push({ ...sound, audioOnly: true, muted: false, dissolve: 0, overlap: 0, videoIn: 0, videoOut: 0 })
   c.muted = true
   c.solo = false
@@ -434,14 +582,17 @@ $('#left').onclick = () => move(-1)
 $('#right').onclick = () => move(1)
 $('#reset').onclick = () => {
   remember()
-  p.clips[p.selected] = { ...makeClip(chosen().asset, chosen().at), audioOnly: chosen().audioOnly }
+  p.clips[p.selected] = {
+    ...makeClip(chosen().asset, chosen().at),
+    audioOnly: chosen().audioOnly,
+    lane: chosen().lane,
+  }
   focus(p.selected)
 }
-function append(asset) {
+function append(asset, place) {
   remember()
-  const index = asset.video ? videos().length : p.clips.length
-  p.clips.splice(index, 0, makeClip(asset, asset.video ? 0 : p.time))
-  focus(index)
+  const clip = insertAsset(asset, place)
+  focus(p.clips.indexOf(clip))
 }
 
 function retainedAssets(project) {
@@ -494,7 +645,7 @@ function showAssets() {
     row.asset = asset
     const b = document.createElement('button')
     b.className = 'asset'
-    b.title = 'Select ' + asset.name
+    attachAssetDrag(b, asset)
     b.innerHTML = '<div class="thumb"></div><span><b></b><small></small></span>'
     b.querySelector('b').textContent = asset.name
     b.querySelector('small').textContent = stamp(Math.round(asset.duration))
@@ -620,17 +771,157 @@ document.addEventListener('focusin', (e) => {
 window.addEventListener('resize', closeMenu)
 window.addEventListener('scroll', closeMenu, true)
 
-$('#import').onclick = $('#empty').onclick = () => picker.click()
+let pickerTarget
+function chooseFiles(target) {
+  pickerTarget = target
+  picker.accept = target ? 'audio/*,.m4a,.flac,.opus' : 'video/*,audio/*,.mkv,.mov,.m4a,.flac,.opus'
+  picker.click()
+}
+$('#import').onclick = $('#empty').onclick = () => chooseFiles()
 picker.onchange = () => {
-  importFiles([...picker.files])
+  importFiles([...picker.files], pickerTarget)
+  pickerTarget = null
   picker.value = ''
+}
+function audioRowAt(y) {
+  const offset = y - lanes.getBoundingClientRect().top - videoHeight()
+  return clamp(Math.floor(offset / rowHeight), -1, p.audioTracks.length)
+}
+function targetAt(x, y) {
+  const rect = timelineScroll.getBoundingClientRect()
+  if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) return
+  const time = duration() ? round(clamp(timelineTime(x), 0, Math.min(trackSpan, 36000))) : 0
+  const cut = videos().filter((c) => time >= c.at + length(c) / 2).length
+  return { time, cut, lane: audioRowAt(y) }
+}
+function audioPosition(clip, place) {
+  let at = place.time
+  const preference = place.lane
+  if (preference >= 0) {
+    const edges = p.clips
+      .filter((c) => track(c) && c !== clip && c.lane === preference)
+      .flatMap((c) => [endTime(c), c.at - length(clip)])
+    const closest = edges.filter((n) => n >= 0).sort((a, b) => Math.abs(a - at) - Math.abs(b - at))[0]
+    if (Math.abs(closest - at) * pxPerSecond <= 6) at = closest
+  }
+  return { at, lane: availableLane(p, clip, preference, at) }
+}
+function previewDrop(place, asset, audio) {
+  $('.drop-marker')?.remove()
+  if (!place) return
+  const marker = document.createElement('div')
+  marker.className = 'drop-marker'
+  let time = place.time,
+    top = 0,
+    height = videoHeight() || rowHeight
+  if (audio) {
+    const pos = asset ? audioPosition(makeClip(asset), place) : place
+    const lane = pos.lane >= 0 ? pos.lane : p.audioTracks.length
+    time = pos.at ?? time
+    top = videoHeight() + rowHeight * lane
+    height = rowHeight
+    const fresh = lane >= p.audioTracks.length
+    if (fresh) top = Math.max(0, top - rowHeight)
+    marker.textContent =
+      (fresh ? 'New track' : nameFor(p.audioTracks[lane], lane)) + ' · ' + preciseTime(time)
+    marker.classList.add('sound-marker')
+  } else {
+    time = videos()[place.cut]?.at ?? videoEnd()
+    marker.textContent = 'Insert video · ' + preciseTime(time)
+  }
+  const x = time * pxPerSecond
+  marker.style.left = x + 'px'
+  marker.style.top = top + 'px'
+  marker.style.height = height - 5 + 'px'
+  marker.dataset.label = marker.textContent
+  marker.dataset.time = preciseTime(time)
+  marker.textContent = ''
+  marker.classList.toggle('from-right', x - timelineScroll.scrollLeft > timelineScroll.clientWidth / 2)
+  lanes.append(marker)
+}
+function insertAsset(asset, place) {
+  const clip = makeClip(asset)
+  if (asset.video) {
+    const index = place?.cut ?? videos().length
+    if (p.clips[index]) p.clips[index].dissolve = 0
+    p.clips.splice(index, 0, clip)
+    if (place) place.cut = index + 1
+  } else {
+    if (place) Object.assign(clip, audioPosition(clip, place))
+    else clip.at = p.time
+    p.clips.push(clip)
+    layoutAudio(p)
+  }
+  return clip
+}
+function attachAssetDrag(button, asset) {
+  button.title = 'Drag ' + asset.name + ' to the timeline or click to select'
+  let start, ghost
+  function clear() {
+    start = null
+    ghost?.remove()
+    ghost = null
+    previewDrop()
+    document.body.classList.remove('placing-media')
+  }
+  button.onpointerdown = (e) => {
+    if (e.button !== 0 || busy || recorder || drag || !e.isPrimary) return
+    start = { x: e.clientX, y: e.clientY, id: e.pointerId }
+    button.setPointerCapture(e.pointerId)
+  }
+  button.onpointermove = (e) => {
+    if (start?.id !== e.pointerId) return
+    if (!ghost) {
+      if (Math.hypot(e.clientX - start.x, e.clientY - start.y) < 5) return
+      pause()
+      ghost = document.createElement('div')
+      ghost.className = 'drag-asset'
+      ghost.textContent = asset.name
+      document.body.append(ghost)
+      document.body.classList.add('placing-media')
+    }
+    ghost.style.left = clamp(e.clientX + 12, 4, innerWidth - ghost.offsetWidth - 6) + 'px'
+    ghost.style.top = Math.max(4, e.clientY - 46) + 'px'
+    const place = targetAt(e.clientX, e.clientY)
+    previewDrop(place, asset, !asset.video)
+    if (place) {
+      const rect = timelineScroll.getBoundingClientRect()
+      if (e.clientX < rect.left + 20) timelineScroll.scrollLeft -= 10
+      if (e.clientX > rect.right - 20) timelineScroll.scrollLeft += 10
+      if (e.clientY > rect.bottom - 10) timelineScroll.scrollTop += 8
+      if (e.clientY < rect.top + 10) timelineScroll.scrollTop -= 8
+    } else if (e.clientY > innerHeight - 45) window.scrollBy({ top: 20, behavior: 'instant' })
+  }
+  button.onpointerup = (e) => {
+    if (start?.id !== e.pointerId || !ghost) return
+    const place = targetAt(e.clientX, e.clientY)
+    clear()
+    // A captured pointer still produces a click, even when released off the button.
+    const swallow = (e) => e.stopImmediatePropagation()
+    button.addEventListener('click', swallow, { capture: true, once: true })
+    setTimeout(() => button.removeEventListener('click', swallow, true), 0)
+    if (place && p.assets.includes(asset)) append(asset, place)
+  }
+  button.onpointercancel = button.onlostpointercapture = clear
+  button.onkeydown = (e) => {
+    if (e.key === 'Escape' && start) {
+      e.preventDefault()
+      clear()
+    }
+  }
 }
 for (const event of ['dragover', 'dragleave', 'drop'])
   window.addEventListener(event, (e) => {
+    if (!e.dataTransfer.types.includes('Files') && event !== 'dragleave') return
     e.preventDefault()
     if (event === 'dragleave' && e.relatedTarget) return
-    document.body.classList.toggle('dragging', event === 'dragover' && e.dataTransfer.types.includes('Files'))
-    if (event === 'drop' && e.dataTransfer.files.length) importFiles([...e.dataTransfer.files])
+    const place = targetAt(e.clientX, e.clientY)
+    document.body.classList.toggle('dragging', event === 'dragover' && !place)
+    if (event === 'dragover') {
+      e.dataTransfer.dropEffect = 'copy'
+      previewDrop(place, null, e.dataTransfer.items[0]?.type.startsWith('audio/'))
+    } else previewDrop()
+    if (event === 'drop' && e.dataTransfer.files.length) importFiles([...e.dataTransfer.files], place)
   })
 async function loadDemo() {
   const project = p
@@ -675,7 +966,7 @@ function prepare(asset) {
     })
     .catch(() => {})
 }
-async function importFiles(files) {
+async function importFiles(files, place) {
   if (busy || recorder || !files.length || $('dialog[open]')) return
   busy = true
   pause()
@@ -692,6 +983,20 @@ async function importFiles(files) {
     }
   }
   if (assets.length) {
+    if (!place && assets.every((a) => !a.video)) {
+      const empty = p.audioTracks.findIndex((_, i) => !p.clips.some((c) => track(c) && c.lane === i))
+      if (empty !== -1) place = { lane: empty, time: p.time }
+    }
+    if (p.demo && place && p.loaded && p.assets.length) {
+      try {
+        await library.copyDemo()
+      } catch {
+        for (const a of assets) releaseAsset(a)
+        busy = false
+        $('#import span').textContent = 'Import media'
+        return notice('Could not copy the demo. Start a new project and try again.')
+      }
+    }
     if (p.demo) {
       const templates = structuredClone(p.outputs)
       const name = assets[0].name.replace(/\.[^.]+$/, '') || 'Untitled'
@@ -701,14 +1006,12 @@ async function importFiles(files) {
     }
     remember()
     const initialVideo = !hasVideo()
-    const insertAt = p.time
     p.assets.push(...assets)
     let first
     for (const a of assets) {
       prepare(a)
-      const clip = makeClip(a, a.video ? 0 : insertAt)
+      const clip = insertAsset(a, place)
       first ||= clip
-      p.clips.splice(a.video ? videos().length : p.clips.length, 0, clip)
     }
     if (initialVideo && hasVideo()) {
       p.custom = null
@@ -747,6 +1050,7 @@ $('#record').onclick = async () => {
     stream = await navigator.mediaDevices.getUserMedia({ audio: true })
     recorder = new MediaRecorder(stream)
     const chunks = []
+    const place = { time: p.time, lane: -1 }
     recorder.ondataavailable = (e) => chunks.push(e.data)
     recorder.onstop = () => {
       stream.getTracks().forEach((t) => t.stop())
@@ -754,7 +1058,7 @@ $('#record').onclick = async () => {
       recorder = null
       buttons()
       recordingLabel(false)
-      importFiles([new File(chunks, 'Recording.' + (type.includes('mp4') ? 'm4a' : 'webm'), { type })])
+      importFiles([new File(chunks, 'Recording.' + (type.includes('mp4') ? 'm4a' : 'webm'), { type })], place)
     }
     recorder.start()
     $('#export').disabled = true
@@ -961,6 +1265,7 @@ function pause() {
   if (!playing) return
   playing = false
   playback?.abort()
+  playingBuses.clear()
   $('.monitor').classList.remove('preparing')
   cancelAnimationFrame(clock)
   for (const s of sounding) s.stop()
@@ -988,14 +1293,15 @@ async function toggle(until = Infinity) {
   let start
   try {
     await context.resume()
-    const clips = await prepareSound(context, audioClips(), signal, offset)
+    const clips = await prepareSound(context, audioClips(true), signal, offset)
     // Let the first frame finish seeking before the audio clock starts.
     const deadline = performance.now() + 2500
     while (!waveView() && !signal.aborted && !paintVideo(ctx) && performance.now() < deadline)
       await new Promise((resolve) => setTimeout(resolve, 30))
     signal.throwIfAborted()
     start = context.currentTime
-    sounding = schedule(context, master, clips, offset, start)
+    sounding = schedule(context, master, clips, offset, start, playingBuses)
+    refreshMix()
   } catch (error) {
     if (!signal.aborted) {
       pause()
@@ -1274,7 +1580,15 @@ function inspector() {
         : 'Crossfades overlap picture and sound. Set a duration to 0 for a cut.') +
       '</p>'
   } else {
-    if (audio) html += (track(c) ? number('Position (s)', 'at', c.at, 36000) : '') + speedControls + trims
+    if (audio)
+      html +=
+        (track(c)
+          ? '<div class="pair routing"><label>Track<select id="clip-lane"></select></label>' +
+            number('Position (s)', 'at', c.at, 36000) +
+            '</div>'
+          : '') +
+        speedControls +
+        trims
     html +=
       '<div class="volume"><button id="mute" aria-label="Mute clip" aria-pressed="' +
       c.muted +
@@ -1289,9 +1603,25 @@ function inspector() {
       slider('Fade out', 'fadeOut', 0, length(c), 's')
     if (!track(c) && c.asset.buffer)
       html += '<button id="separate" class="soft">' + icon('AudioLines') + 'Separate audio</button>'
-    if (p.clips.length > 1) html += '<button id="solo" aria-pressed="' + !!c.solo + '">Solo track</button>'
+    if (p.clips.length > 1) html += '<button id="solo" aria-pressed="' + !!c.solo + '">Solo clip</button>'
   }
   options.innerHTML = html
+  if ($('#clip-lane')) {
+    const menu = $('#clip-lane')
+    menu.onchange = () => {
+      const next = Number(menu.value)
+      if (next === c.lane) return
+      if (!freeLane(p, c, next)) {
+        menu.value = c.lane
+        return notice('A clip already plays there. Choose another time or track.')
+      }
+      remember()
+      if (next === p.audioTracks.length) p.audioTracks.push(newTrack())
+      c.lane = next
+      focus(p.selected, p.time - c.at)
+    }
+  }
+  syncLanePicker()
   if ($('#speed')) {
     const preset = $('#speed-preset'),
       field = $('#speed')
@@ -1384,6 +1714,7 @@ function inspector() {
       if (!e.target.value || !e.target.validity.valid) return (e.target.value = round(c.at))
       remember()
       c.at = e.target.valueAsNumber
+      layoutAudio(p)
       timeline()
       seek(c.at)
       buttons()
@@ -1563,44 +1894,96 @@ function redrawWindow() {
     drawSource(el, p.clips[+el.dataset.index], el.dataset.ink)
   }
 }
+const rowHeight = 62
+const videoHeight = () =>
+  !hasVideo() ? 0 : waveView() ? rowHeight : matchMedia('(max-width:760px)').matches ? 70 : 94
+function syncLanePicker() {
+  const menu = $('#clip-lane')
+  if (!menu || !isAudio()) return
+  menu.replaceChildren(
+    ...p.audioTracks.map((b, i) => new Option(nameFor(b, i), i)),
+    new Option('+ New track', p.audioTracks.length),
+  )
+  menu.value = chosen().lane
+}
+function syncMixerScroll() {
+  $('.mixer').style.transform = 'translateY(-' + timelineScroll.scrollTop + 'px)'
+}
+function drawRows() {
+  const mixer = $('.mixer')
+  mixer.replaceChildren()
+  const height = videoHeight()
+  $('.arrangement').classList.toggle('has-rows', !!height || !!p.audioTracks.length)
+  if (height) addHeader(p.videoTrack, -1, height - 5)
+  p.audioTracks.forEach((bus, i) => {
+    addHeader(bus, i, rowHeight - 5)
+    const empty = !p.clips.some((c) => track(c) && c.lane === i)
+    const row = document.createElement(empty ? 'button' : 'div')
+    row.className = 'audio-row' + (empty ? ' vacant' : '')
+    row.dataset.lane = i
+    row.style.top = height + i * rowHeight + 'px'
+    if (empty) {
+      row.innerHTML = '<span>' + icon('Plus') + 'Drop audio or choose a file</span>'
+      row.setAttribute('aria-label', 'Add audio to ' + nameFor(bus, i))
+      row.onclick = () => chooseFiles({ lane: i, time: p.time })
+    }
+    lanes.append(row)
+  })
+  syncMixerScroll()
+  return height + p.audioTracks.length * rowHeight
+}
+// Keep the mixer aligned when scrolling over a track header.
+$('.mixer-window').addEventListener(
+  'wheel',
+  (e) => {
+    if (!e.deltaY || e.ctrlKey) return
+    const before = timelineScroll.scrollTop
+    timelineScroll.scrollTop += e.deltaY * (e.deltaMode === 1 ? 18 : 1)
+    if (before !== timelineScroll.scrollTop) e.preventDefault()
+  },
+  { passive: false },
+)
 timelineScroll.onscroll = () => {
+  syncMixerScroll()
   if (duration()) redrawWindow()
 }
 function timeline() {
   const d = duration()
   if (!d) resetTimelineScale()
   else p.viewDuration ||= d
+  lanes.replaceChildren()
+  syncLanePicker()
+  const top = drawRows()
+  lanes.style.height = top ? top - 5 + 'px' : ''
   const view = Math.max(1, timelineScroll.clientWidth - 8)
   pxPerSecond = (view * p.zoom) / (p.viewDuration || 1)
   trackSpan = Math.max(d, (p.viewDuration || 1) / p.zoom)
   tracks.style.width = Math.max(view, d * pxPerSecond) + 'px'
   $('.needle').setAttribute('aria-valuemax', round(d))
   $('.needle').hidden = !d
-  lanes.replaceChildren()
   if (!d) {
     $('.ruler').replaceChildren()
-    lanes.style.height = ''
+    refreshMix()
+    drawIcons()
+    if (top) return
     lanes.innerHTML = '<button class="drop">Add media to the timeline</button>'
-    $('.drop').onclick = () => picker.click()
+    $('.drop').onclick = () => chooseFiles()
     return
   }
-  const count = videos().length
-  const filmHeight = waveView() ? 62 : matchMedia('(max-width:760px)').matches ? 70 : 94
-  let top = hasVideo() ? filmHeight : 0
   for (const [i, c] of p.clips.entries()) {
     const item = document.createElement('div')
     item.className = track(c) ? 'scene sound-scene' : 'scene video-scene'
     item.dataset.index = i
-    item.dataset.ink = track(c) ? ['#249e99', '#5c8ce8', '#dc8732', '#9368ff'][(i - count) % 4] : '#8965ee'
-    item.dataset.color = (i - count + 1) % 4
+    item.dataset.ink = track(c) ? ['#249e99', '#5c8ce8', '#dc8732', '#9368ff'][c.lane % 4] : '#8965ee'
+    item.dataset.color = track(c) ? (c.lane + 1) % 4 : 0
     item.tabIndex = 0
     item.setAttribute('role', 'button')
     item.setAttribute('aria-label', c.asset.name + ' · ' + round(length(c)) + ' seconds')
     item.style.left = c.at * pxPerSecond + 'px'
     item.style.width = length(c) * pxPerSecond + 'px'
     if (track(c)) {
-      item.style.top = top + 'px'
-      top += 62
+      item.dataset.lane = c.lane
+      item.style.top = videoHeight() + rowHeight * c.lane + 'px'
     } else if (!waveView()) item.innerHTML = '<div class="strip"></div>'
     item.onkeydown = (e) => {
       if (e.target === item && e.key === 'Enter') {
@@ -1610,7 +1993,6 @@ function timeline() {
     }
     const peaks = document.createElement('canvas')
     peaks.height = track(c) || waveView() ? 48 : 30
-    peaks.style.opacity = muted(c) ? '.1' : Math.min(1, c.volume / 100)
     const name = document.createElement('span')
     name.textContent = (c.speed !== 1 ? c.speed + '× · ' : '') + c.asset.name
     item.append(peaks, name)
@@ -1624,7 +2006,7 @@ function timeline() {
     lanes.append(item)
     decorateScene(item, c, i)
   }
-  lanes.style.height = top - 5 + 'px'
+  refreshMix()
   if (!waveView()) decorateTimeline(lanes)
   highlight()
   pointer()
@@ -1690,6 +2072,7 @@ tracks.onpointerdown = (e) => {
   drag = {
     id: e.pointerId,
     x: e.clientX,
+    y: e.clientY,
     time,
     item,
     edge,
@@ -1705,7 +2088,7 @@ tracks.onpointerdown = (e) => {
 }
 tracks.onpointermove = (e) => {
   if (!drag || drag.id !== e.pointerId) return
-  moveDrag(e.clientX)
+  moveDrag(e.clientX, e.clientY)
   cancelAnimationFrame(drag.pan)
   const bounds = timelineScroll.getBoundingClientRect()
   const left = e.clientX - bounds.left
@@ -1720,16 +2103,16 @@ tracks.onpointermove = (e) => {
     const limit = Math.max(0, tracks.offsetWidth + 8 - timelineScroll.clientWidth)
     timelineScroll.scrollLeft = clamp(last + delta, 0, limit)
     if (timelineScroll.scrollLeft === last) return
-    moveDrag(e.clientX)
+    moveDrag(e.clientX, e.clientY)
     drag.pan = requestAnimationFrame(pan)
   }
   drag.pan = requestAnimationFrame(pan)
 }
-function moveDrag(clientX) {
+function moveDrag(clientX, clientY) {
   const { item, edge, c, before, x } = drag
   const pos = timelineTime(clientX)
   if (drag.scrub) return seek(pos)
-  if (Math.abs(clientX - x) < 3 && !drag.moving) return
+  if (Math.abs(clientX - x) < 3 && (!isAudio() || Math.abs(clientY - drag.y) < 5) && !drag.moving) return
   if (!drag.moving) {
     drag.moving = true
     item.classList.add(edge ? 'trimming' : 'moving')
@@ -1757,10 +2140,15 @@ function moveDrag(clientX) {
     )
     seek(c.at + (edge === 'end' ? length(c) - 0.001 : 0), false)
   } else if (isAudio()) {
-    c.at = Math.max(0, before.at + change)
+    const lane = clamp(audioRowAt(clientY), 0, p.audioTracks.length - 1)
+    const delta = Math.abs(clientX - x) < 4 ? 0 : change
+    Object.assign(c, audioPosition(c, { lane, time: clamp(before.at + delta, 0, 36000) }))
     item.style.left = c.at * pxPerSecond + 'px'
+    item.style.top = videoHeight() + Math.min(c.lane, p.audioTracks.length - 1) * rowHeight + 'px'
+    item.style.zIndex = 4
     if ($('#at')) $('#at').value = round(c.at)
-    trimTip('Start ' + c.at.toFixed(3) + 's', c.at * pxPerSecond)
+    const label = p.audioTracks[c.lane] ? nameFor(p.audioTracks[c.lane], c.lane) : 'New track'
+    trimTip(label + ' · ' + c.at.toFixed(3) + 's', c.at * pxPerSecond)
   } else {
     item.style.transform = 'translateX(' + change * pxPerSecond + 'px)'
     drag.to = p.clips.indexOf(findAt(clamp(pos, 0, duration())))
@@ -1783,7 +2171,11 @@ function finishDrag(cancel) {
   if (
     cancel ||
     to === from ||
-    (to == null && after.start === before.start && after.end === before.end && after.at === before.at)
+    (to == null &&
+      after.start === before.start &&
+      after.end === before.end &&
+      after.at === before.at &&
+      after.lane === before.lane)
   ) {
     render()
     return
@@ -2020,7 +2412,7 @@ $('#help').onclick = () => {
     ['Redo', '⇧ + ⌘ / Ctrl + Z'],
   ]
   const tips = isAudio()
-    ? 'Drag a track to move it. Trim with either edge.'
+    ? 'Drag clips across tracks or trim either edge. Click a track name for volume and pan. M mutes a track and S solos it.'
     : 'Drag a filmstrip to reorder clips. Scrub along the waveform and drag either edge to trim. Use the button between clips to crossfade.'
   openModal(
     'Editing shortcuts',

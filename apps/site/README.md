@@ -1,6 +1,6 @@
 # Silk Media editor
 
-[page.silk](page.silk) renders the landing page with Loom. [site.js](site.js) combines video, separate audio and recordings on one timeline. The first import replaces the demo. Further imports add media to the active project. Open the project menu to rename, duplicate, switch or delete projects. Choose **Save copy** to keep edits to the demo.
+[page.silk](page.silk) renders the landing page with Loom. [site.js](site.js) combines video, separate audio and recordings on one timeline. Use **Import media** to replace the demo. Dropping files directly on the demo timeline or recording over it saves a local copy of that edit. Further imports add media to the active project. Open the project menu to rename, duplicate, switch or delete projects. Choose **Save copy** to keep edits to the demo.
 
 [workspace.js](workspace.js) and [projects.js](projects.js) save source files and edits to IndexedDB in this browser. Wait for **Saved locally** before closing the page. The last project reopens on the same device and origin. Undo history lasts for the current tab. Private browsing, storage limits, eviction and clearing site data can affect saved copies. Keep the original media.
 
@@ -24,7 +24,9 @@ Open [the standalone editor](https://silk-media-preview.juliaortiz-js.workers.de
 - **Crop** works on the original frame. Drag to make a selection, move or resize the rectangle, or enter source pixels. Apply the crop to the selected clip or also resize the project canvas. Fit and Fill preserve proportions. Drag the preview to position the image or enter offsets in canvas pixels from the center.
 - Select **Fades** for a fade from or to black. Click the button between scenes to adjust their crossfade. Each crossfade overlaps picture and sound, shortening the project by the overlap. Click **Preview fade** to play the transition closest to the playhead.
 - **Speed** accepts 0.25× to 8× on individual video and audio clips. Changing speed keeps the trim points and retimes the filmstrip and waveform. **Keep pitch** uses the Silk WebAssembly `atempo` filter on the trimmed audio in a worker before playback or export. The first playback can take longer. Clear the checkbox to let pitch follow speed.
-- Audio clips can overlap. Shift a clip by dragging it or editing its start position. Set pan, volume and fades independently. Record requests microphone access when clicked. **Hide video** switches to waveforms. **Audio → Separate audio** adds an independent track and mutes the original clip. Solo temporarily silences other tracks.
+- Click **+ Audio track** to create an empty track. Drop files or drag library items to the timeline. Video snaps to the nearest cut. Audio starts at the drop time. Click an empty track to choose a file. **Record** requests microphone access and places the recording at the starting playhead position.
+- Several clips can share a track. Drag sounds between rows or choose **Track** in the clip inspector. Overlapping sounds use separate tracks. Splitting a clip keeps both pieces on the same track. **Hide video** switches to waveforms. **Audio → Separate audio** moves a scene’s sound onto an audio track and mutes the original.
+- Click a track name for its name, volume, pan and removal controls. The track fader adjusts the whole track during playback. **M** mutes a track. **S** solos one or more tracks. Each clip retains its own volume, pan, fades and timing. Track settings apply during playback and export.
 - Space toggles playback. Arrow keys step by 1/30 second, and Shift increases the step to one second. Use S to split, I or O to trim at the playhead, and Backspace or Delete to remove a clip. Press ? for the shortcut list. Ctrl/Cmd+Z undoes edits. Add Shift to redo.
 
 ## Export

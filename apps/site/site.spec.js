@@ -521,3 +521,143 @@ test('batch export encodes individual sizes, rates and the offset soundtrack loc
   expect(square.map((s) => s.codec_name)).toEqual(['vp9'])
   expect(square[0]).toMatchObject({ width: 1080, height: 1080, r_frame_rate: '25/1' })
 })
+
+test('drag library clips onto the timeline, place them on another track and undo', async ({ page }) => {
+  await page.click('#expand')
+  await page
+    .locator('.asset')
+    .nth(1)
+    .dragTo(page.locator('.video-scene').first(), { targetPosition: { x: 36, y: 22 } })
+  await expect(page.locator('.video-scene span')).toHaveText([
+    'lake.mp4',
+    'dolomites.mp4',
+    'lake.mp4',
+    'sunset.mp4',
+  ])
+  await page.click('#undo')
+  await page.click('#add-track')
+  const vacant = page.locator('.vacant')
+  await expect(vacant).toHaveCount(1)
+  const sound = page.locator('.asset').last()
+  await sound.dragTo(vacant, { targetPosition: { x: 100, y: 25 } })
+  const dropped = page.locator('.sound-scene').last()
+  await expect(dropped).toHaveAttribute('data-lane', '1')
+  const origin = await page.locator('.lanes').boundingBox()
+  expect((await dropped.boundingBox()).x - origin.x).toBeCloseTo(101, -1)
+  await setNumber(page, '#end', 2)
+  await sound.dragTo(page.locator('.audio-row').last(), { targetPosition: { x: 420, y: 25 } })
+  await expect(page.locator('.sound-scene[data-lane="1"]')).toHaveCount(2)
+  await setNumber(page, '#end', 1)
+  await page.click('#add-track')
+  await dropped.dragTo(vacant)
+  await expect(dropped).toHaveAttribute('data-lane', '2')
+  await page.click('#undo')
+  await expect(dropped).toHaveAttribute('data-lane', '1')
+  await page.click('#undo')
+  await expect(vacant).toHaveCount(0)
+  await sound.dragTo(page.locator('#preview'))
+  await expect(page.locator('.sound-scene')).toHaveCount(3)
+  await expect(page.locator('.drag-asset,.drop-marker')).toHaveCount(0)
+})
+
+test('track settings affect every clip in the exported mix and survive reopening', async ({ page }) => {
+  await page.setInputFiles('#picker', mediaFile('alpine.mp3'))
+  await expect(page.locator('.video-scene')).toHaveCount(0)
+  await setNumber(page, '#end', 1)
+  await page.click('#duplicate')
+  await expect(page.locator('.sound-scene[data-lane="0"]')).toHaveCount(2)
+  await page.click('#add-track')
+  await page.locator('.asset').dragTo(page.locator('.vacant'), { targetPosition: { x: 1, y: 12 } })
+  await expect(page.locator('.sound-scene[data-lane="1"]')).toHaveCount(1)
+  await setNumber(page, '#end', 1)
+  await page.click('.mixer-row[data-lane="1"] .track-mute')
+  await page.locator('.track-settings').first().click()
+  await page.fill('#track-name', 'Voice')
+  await page.locator('#track-pan').press('End')
+  await page.click('#modal button.primary')
+  await page.locator('.track-fader').first().press('Home')
+  await page.locator('.track-fader').first().press('ArrowRight')
+  await page.locator('.track-fader').first().press('End')
+  await expect(page.locator('.save-state')).toHaveText('Saved locally')
+  await page.reload()
+  await expect(page.locator('.track-settings').first()).toHaveText('Voice')
+  await expect(page.locator('.track-mute').last()).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.locator('.track-fader').first()).toHaveValue('200')
+  await page.locator('.track-solo').first().click()
+  await expect(page.locator('.track-solo').first()).toHaveAttribute('aria-pressed', 'true')
+  await page.locator('.track-solo').first().click()
+  await expect(page.locator('.track-mute').last()).toHaveAttribute('aria-pressed', 'true')
+  async function peaks() {
+    const { file } = await exportFile(page, 'wav')
+    const samples = execFileSync('ffmpeg', [
+      '-loglevel',
+      'error',
+      '-i',
+      file,
+      '-ar',
+      '8000',
+      '-f',
+      's16le',
+      '-',
+    ])
+    return [0, 1].map((i) => {
+      let left = 0,
+        right = 0
+      for (let j = 8000 * i; j < 8000 * (i + 1); j++) {
+        left += Math.abs(samples.readInt16LE(j * 4))
+        right += Math.abs(samples.readInt16LE(j * 4 + 2))
+      }
+      expect(left).toBeLessThan(right * 0.001)
+      expect(right).toBeGreaterThan(1000)
+      return right
+    })
+  }
+  const loud = await peaks()
+  await page
+    .locator('.track-fader')
+    .first()
+    .evaluate((input) => {
+      input.value = 50
+      input.dispatchEvent(new Event('input'))
+      input.dispatchEvent(new Event('change'))
+    })
+  const quiet = await peaks()
+  for (let i = 0; i < 2; i++) expect(quiet[i] / loud[i]).toBeCloseTo(0.25, 2)
+  page.once('dialog', (dialog) => dialog.accept())
+  await page.locator('.track-settings').first().click()
+  await page.click('#remove-track')
+  await expect(page.locator('.sound-scene')).toHaveCount(1)
+  await page.click('#undo')
+  await expect(page.locator('.sound-scene[data-lane="0"]')).toHaveCount(2)
+})
+
+test('external drops target the requested track and preserve the existing edit', async ({ page }) => {
+  await page.click('#add-track')
+  await page.locator('.vacant').evaluate(async (row) => {
+    const audio = await (await fetch('/alpine.mp3')).blob()
+    const transfer = new DataTransfer()
+    transfer.items.add(new File([audio], 'voice.mp3', { type: 'audio/mpeg' }))
+    const target = row.getBoundingClientRect()
+    for (const type of ['dragover', 'drop'])
+      row.dispatchEvent(
+        new DragEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          clientX: target.left + target.width / 4,
+          clientY: target.top + 20,
+          dataTransfer: transfer,
+        }),
+      )
+  })
+  await expect(page.locator('.sound-scene[data-lane="1"] span')).toHaveText('voice.mp3', { timeout: 20000 })
+  expect(Number(await page.inputValue('#at'))).toBeCloseTo(4.5, 1)
+  await expect(page.locator('.video-scene')).toHaveCount(3)
+  await expect(page.locator('#clip-lane')).toHaveValue('1')
+  await page.selectOption('#clip-lane', '2')
+  await expect(page.locator('.sound-scene.selected')).toHaveAttribute('data-lane', '2')
+  await page.click('#undo')
+  await expect(page.locator('.sound-scene.selected')).toHaveAttribute('data-lane', '1')
+  await expect(page.locator('.save-state')).toHaveText('Saved locally')
+  await page.reload()
+  await expect(page.locator('.sound-scene[data-lane="1"] span')).toHaveText('voice.mp3', { timeout: 20000 })
+})

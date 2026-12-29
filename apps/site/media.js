@@ -109,7 +109,19 @@ export async function filmstrip(asset) {
 }
 
 // The same graph feeds speakers for playback and the offline mix for export.
-export function schedule(ctx, destination, clips, position, origin) {
+export function schedule(ctx, destination, clips, position, origin, buses = new Map()) {
+  // Mix every clip through its track before sending it to the master.
+  function channel(clip) {
+    if (!buses.has(clip.bus)) {
+      const gain = ctx.createGain(),
+        stereo = ctx.createStereoPanner()
+      gain.gain.value = clip.busMuted ? 0 : clip.bus.volume / 100
+      stereo.pan.value = clip.bus.pan / 100
+      gain.connect(stereo).connect(destination)
+      buses.set(clip.bus, { gain, stereo })
+    }
+    return buses.get(clip.bus).gain
+  }
   const sources = []
   for (const clip of clips) {
     if (!clip.asset.buffer || clip.muted || !clip.volume) continue
@@ -138,7 +150,7 @@ export function schedule(ctx, destination, clips, position, origin) {
       if (from < duration - fadeOut) gain.gain.setValueAtTime(level, t + duration - fadeOut - from)
       gain.gain.linearRampToValueAtTime(0, t + duration - from)
     }
-    source.connect(gain).connect(stereo).connect(destination)
+    source.connect(gain).connect(stereo).connect(channel(clip))
     source.start(t, offset)
     source.stop(t + duration - from)
     sources.push(source)

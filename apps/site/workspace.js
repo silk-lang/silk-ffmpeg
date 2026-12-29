@@ -88,6 +88,8 @@ export function workspace({ fresh, current, show, prepare, release, blocked, not
         asset: assets.find((a) => a.id === source),
       }))
       const project = { ...fresh(), ...record, assets, clips, status: 'Saved locally', persisted: !files }
+      project.audioTracks ||= []
+      project.videoTrack ||= fresh().videoTrack
       assets.forEach(prepare)
       return project
     } catch (error) {
@@ -247,5 +249,13 @@ export function workspace({ fresh, current, show, prepare, release, blocked, not
   }
   $('#projects').onclick = () => showProjects()
   $('#new-project').onclick = () => showProjects(true)
-  return { start, changed, create, flush }
+  async function copyDemo() {
+    const copy = await hydrate(
+      { ...describe(demo), id: crypto.randomUUID(), name: 'Demo edit' },
+      demo.assets.map((a) => a.file),
+    )
+    activate(copy)
+    changed()
+  }
+  return { start, changed, create, flush, copyDemo }
 }
