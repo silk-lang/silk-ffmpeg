@@ -1,8 +1,10 @@
+import { workspace } from './workspace.js'
+import { exportDialog, isAudioFormat } from './exports.js'
 import { clipDuration as length, sourceTime } from './timing.js'
 import { prepareSound } from './tempo.js'
 import { openCrop } from './crop.js'
 import { layoutVideo, layersAt, composite, maxDissolve } from './transitions.js'
-import { context, master, readFile, filmstrip, schedule, mix, waveform } from './media.js'
+import { context, master, readFile, filmstrip, schedule } from './media.js'
 import {
   createElement,
   ShieldCheck,
@@ -31,11 +33,14 @@ import {
   RotateCcw,
   Download,
   X,
-  Video,
   Undo2,
   Redo2,
   Trash2,
   FilePlus2,
+  FolderOpen,
+  ChevronDown,
+  PanelTopClose,
+  PanelTopOpen,
   Plus,
   Minus,
   Repeat2,
@@ -44,10 +49,8 @@ import {
   Mic,
   Square,
   FlipHorizontal2,
-  Music2,
   Image,
   Film,
-  GripVertical,
   Monitor,
   Settings2,
   StepBack,
@@ -97,11 +100,14 @@ const icons = {
   RotateCcw,
   Download,
   X,
-  Video,
   Undo2,
   Redo2,
   Trash2,
   FilePlus2,
+  FolderOpen,
+  ChevronDown,
+  PanelTopClose,
+  PanelTopOpen,
   Plus,
   Minus,
   Repeat2,
@@ -110,10 +116,8 @@ const icons = {
   Mic,
   Square,
   FlipHorizontal2,
-  Music2,
   Image,
   Film,
-  GripVertical,
   Monitor,
   Settings2,
   StepBack,
@@ -200,13 +204,15 @@ const fresh = () => ({
   custom: null,
   history: [],
   future: [],
-  bed: null,
+  id: crypto.randomUUID(),
+  name: 'Untitled',
+  collapsed: false,
+  outputs: [],
   zoom: 1,
-  demo: true,
+  demo: false,
   loop: false,
 })
-const projects = { video: fresh(), audio: fresh() }
-let p = projects.video,
+let p = { ...fresh(), id: 'demo', name: 'Demo project', demo: true },
   playing = false,
   playback,
   clock,
@@ -214,11 +220,18 @@ let p = projects.video,
   panel = 'clip',
   busy = false,
   recorder
-const isAudio = () => p === projects.audio
+// Keep the contiguous filmstrip first, followed by independently placed audio.
+const track = (c) => !!c && (!c.asset.video || c.audioOnly === true)
+const videos = () => p.clips.filter((c) => !track(c))
+const hasVideo = () => p.clips.some((c) => !track(c))
+const waveView = () => p.collapsed || (!hasVideo() && p.clips.length > 0)
 const chosen = () => p.clips[p.selected]
-const duration = () => p.clips.reduce((end, c) => Math.max(end, c.at + length(c)), 0)
-const findAt = (time) => p.clips.find((c) => c.at <= time && c.at + length(c) > time) || p.clips.at(-1)
-const active = () => (isAudio() ? chosen() : findAt(p.time))
+const isAudio = () => track(chosen())
+const endTime = (c) => c.at + length(c)
+const duration = () => p.clips.reduce((end, c) => Math.max(end, endTime(c)), 0)
+const videoEnd = () => videos().reduce((end, c) => Math.max(end, endTime(c)), 0)
+const findAt = (time) => videos().find((c) => c.at <= time && endTime(c) > time) || videos().at(-1)
+const active = () => (waveView() ? chosen() : findAt(p.time))
 const makeClip = (asset, at = 0) => ({
   asset,
   at,
@@ -263,11 +276,11 @@ function snapshot() {
     time: p.time,
     selected: p.selected,
     ratio: p.ratio,
-    bed: p.bed,
   }
 }
 function remember() {
   pause()
+  library.changed()
   $('.notice').textContent = ''
   p.history.push(snapshot())
   const expired = p.history.length > 50 ? [p.history.shift()] : []
@@ -285,13 +298,14 @@ function restore(from, to) {
   $('.notice').textContent = ''
   to.push(snapshot())
   Object.assign(p, from.pop())
+  library.changed()
   render()
 }
 function layout() {
   for (const c of p.clips) {
     for (const key of ['fadeIn', 'fadeOut', 'videoIn', 'videoOut']) c[key] = Math.min(c[key], length(c))
   }
-  if (!isAudio()) layoutVideo(p.clips)
+  layoutVideo(videos())
   p.time = clamp(p.time, 0, duration())
 }
 function focus(index, offset = 0) {
@@ -300,76 +314,70 @@ function focus(index, offset = 0) {
   layout()
   p.time = chosen() ? chosen().at + clamp(offset, 0, Math.max(0, length(chosen()) - 0.001)) : 0
   render()
+  const item = lanes.querySelector('.selected')
+  if (item) {
+    const area = timelineScroll.getBoundingClientRect(),
+      row = item.getBoundingClientRect()
+    if (row.bottom > area.bottom - 4) timelineScroll.scrollTop += row.bottom - area.bottom + 4
+    else if (row.top < area.top + 30) timelineScroll.scrollTop += row.top - area.top - 30
+  }
 }
 function buttons() {
   const c = chosen()
-  $('#mix').disabled = !c
   $('#transitions').disabled = !c
-  $('#transitions').hidden = isAudio()
+  $('#transitions').hidden = isAudio() || waveView()
   $('#step-back').disabled = $('#step-forward').disabled = !c
   $('#undo').disabled = !p.history.length
   $('#redo').disabled = !p.future.length
   for (const id of ['play', 'prev', 'next', 'reset', 'export', 'duplicate', 'delete', 'snapshot'])
     $('#' + id).disabled = !c
   $('#left').disabled = !c || (isAudio() ? c.at === 0 : p.selected === 0)
-  $('#right').disabled = !c || (!isAudio() && p.selected === p.clips.length - 1)
+  $('#right').disabled = !c || (!isAudio() && p.selected === videos().length - 1)
   $('#loop').setAttribute('aria-pressed', p.loop)
 }
+function muted(c) {
+  return c.muted || (!c.solo && p.clips.some((a) => a.solo))
+}
 function audioClips() {
-  if (isAudio()) return p.clips.map((c) => ({ ...c }))
-  const clips = p.clips.map((c, i) => ({
+  return p.clips.map((c, i) => ({
     ...c,
+    muted: muted(c),
     fadeIn: Math.max(c.fadeIn, c.overlap || 0),
     fadeOut: Math.max(c.fadeOut, p.clips[i + 1]?.overlap || 0),
   }))
-  if (p.bed) clips.push(p.bed)
-  return clips
 }
-$('#remove-bed').onclick = () => {
-  remember()
-  p.bed = null
-  render()
-}
-$('#mix').onclick = async () => {
-  if (busy || recorder || !duration()) return
-  if (!projects.video.clips.length) return notice('Import video before adding a soundtrack.')
-  if (!p.clips.some((c) => !c.muted && c.volume)) return notice('Unmute a track to create a mix.')
+function changeProject(project) {
   pause()
-  busy = true
-  $('#mix').disabled = true
-  try {
-    const clips = p.clips.map((c) => ({ ...c }))
-    const total = duration()
-    const buffer = await mix(await prepareSound(context, clips, new AbortController().signal), total)
-    const asset = { buffer, peaks: waveform(buffer), duration: buffer.duration }
-    p = projects.video
-    remember()
-    p.bed = makeClip(asset)
-    p.time = 0
-    focus(0)
-    notice('Mix added from the start of the video.')
-  } catch {
-    notice('Could not render the soundtrack. Try a shorter mix.')
-  } finally {
-    busy = false
-    $('#mix').disabled = false
-  }
-}
-function change(mode) {
-  if (busy || recorder) return notice('Finish the current import or recording first.')
-  pause()
-  panel = 'clip'
   $('.notice').textContent = ''
-  p = projects[mode]
+  p = project
+  panel = 'clip'
   render()
-  if (!p.loaded) loadDemo()
+  if (p.demo && !p.loaded) loadDemo()
 }
-$('#audio').onclick = () => change('audio')
-$('#video').onclick = () => change('video')
+$('#collapse').onclick = () => {
+  pause()
+  p.collapsed = !p.collapsed
+  panel = p.collapsed ? 'sound' : 'clip'
+  library.changed()
+  render()
+}
+function separateAudio() {
+  const c = chosen()
+  if (!c?.asset.buffer || track(c)) return notice('This clip has no readable audio.')
+  remember()
+  const sound = audioClips()[p.selected]
+  p.clips.push({ ...sound, audioOnly: true, muted: false, dissolve: 0, overlap: 0, videoIn: 0, videoOut: 0 })
+  c.muted = true
+  c.solo = false
+  focus(p.clips.length - 1, p.time - c.at)
+  notice('Audio moved to its own track. The original clip is muted.', true)
+}
+
 $('#undo').onclick = () => restore(p.history, p.future)
 $('#redo').onclick = () => restore(p.future, p.history)
 $('#loop').onclick = () => {
   p.loop = !p.loop
+  library.changed()
   buttons()
 }
 $('#duplicate').onclick = () => {
@@ -426,13 +434,14 @@ $('#left').onclick = () => move(-1)
 $('#right').onclick = () => move(1)
 $('#reset').onclick = () => {
   remember()
-  p.clips[p.selected] = makeClip(chosen().asset, chosen().at)
+  p.clips[p.selected] = { ...makeClip(chosen().asset, chosen().at), audioOnly: chosen().audioOnly }
   focus(p.selected)
 }
 function append(asset) {
   remember()
-  p.clips.push(makeClip(asset, isAudio() ? p.time : duration()))
-  focus(p.clips.length - 1)
+  const index = asset.video ? videos().length : p.clips.length
+  p.clips.splice(index, 0, makeClip(asset, asset.video ? 0 : p.time))
+  focus(index)
 }
 
 function retainedAssets(project) {
@@ -523,8 +532,8 @@ function decorateScene(item, c, i) {
     showMenu(item, i, e.clientX, e.clientY)
   }
   for (const [edge, value] of [
-    ['in', isAudio() ? c.fadeIn : c.videoIn],
-    ['out', isAudio() ? c.fadeOut : c.videoOut],
+    ['in', track(c) || waveView() ? c.fadeIn : c.videoIn],
+    ['out', track(c) || waveView() ? c.fadeOut : c.videoOut],
   ]) {
     if (!value) continue
     const shade = document.createElement('div')
@@ -534,7 +543,7 @@ function decorateScene(item, c, i) {
   }
 }
 function decorateTimeline(container) {
-  p.clips.forEach((c, i) => {
+  videos().forEach((c, i) => {
     if (!i) return
     const join = tool(
       'Blend',
@@ -582,7 +591,8 @@ function showMenu(item, index, x, y) {
     ['Scissors', 'Split at playhead', 'split'],
     ['CopyPlus', 'Duplicate', 'duplicate'],
   ]
-  if (!isAudio())
+  if (!isAudio() && c.asset.buffer) actions.push(['AudioLines', 'Separate audio', separateAudio])
+  if (!isAudio() && !waveView())
     actions.push(['Crop', 'Crop…', cropClip], ['Blend', 'Fades & transitions', () => tab('fade')])
   actions.push(['Trash2', 'Delete clip', 'delete'])
   for (const [symbol, label, action] of actions) {
@@ -610,22 +620,6 @@ document.addEventListener('focusin', (e) => {
 window.addEventListener('resize', closeMenu)
 window.addEventListener('scroll', closeMenu, true)
 
-function clearProject() {
-  pause()
-  for (const a of retainedAssets(p)) releaseAsset(a)
-  Object.assign(p, fresh(), { loaded: true, demo: false })
-  panel = 'clip'
-  render()
-}
-$('#clear').onclick = () => {
-  if (busy || recorder) return
-  if (
-    !p.assets.length ||
-    (p.demo && !p.bed) ||
-    confirm('Clear this project and all its edits? Your original files are safe.')
-  )
-    clearProject()
-}
 $('#import').onclick = $('#empty').onclick = () => picker.click()
 picker.onchange = () => {
   importFiles([...picker.files])
@@ -641,7 +635,7 @@ for (const event of ['dragover', 'dragleave', 'drop'])
 async function loadDemo() {
   const project = p
   project.loaded = true
-  const files = isAudio() ? ['alpine.mp3', 'dolomites.mp4'] : ['dolomites.mp4', 'lake.mp4', 'sunset.mp4']
+  const files = ['dolomites.mp4', 'lake.mp4', 'sunset.mp4', 'alpine.mp3']
   try {
     const assets = await Promise.all(
       files.map(async (name) => {
@@ -649,26 +643,22 @@ async function loadDemo() {
         if (!r.ok) throw Error('Demo unavailable')
         return readFile(
           new File([await r.blob()], name, { type: r.headers.get('Content-Type') }),
-          project === projects.audio,
+          name.endsWith('.mp3'),
         )
       }),
     )
-    if (!project.demo) {
-      for (const a of assets) if (a.video) URL.revokeObjectURL(a.video.src)
-      return
-    }
+    project.unavailable = false
     project.assets = assets
     project.clips = assets.map((a) => makeClip(a))
-    if (project === projects.audio) {
-      assets[1].name = 'Mountain wind'
-      Object.assign(project.clips[1], { at: 2, volume: 60, fadeIn: 1, fadeOut: 1 })
-    } else for (const c of project.clips) c.end = Math.min(c.end, 6)
+    for (const c of project.clips) if (c.asset.video) c.end = Math.min(c.end, 6)
+    Object.assign(project.clips.at(-1), { volume: 28, fadeIn: 0.5, fadeOut: 1 })
     project.time = 2.4
     project.clips.forEach((c) => prepare(c.asset))
     if (project === p) render()
   } catch {
-    if (project.demo && p === project) {
-      project.demo = false
+    project.loaded = false
+    if (p === project) {
+      project.unavailable = true
       render()
       notice('Import a file to start editing.')
     }
@@ -677,7 +667,7 @@ async function loadDemo() {
 function prepare(asset) {
   if (!asset.video) return
   asset.video.onseeked = () => {
-    if (!isAudio() && previewLayers().some((layer) => layer.clip.asset === asset)) paint()
+    if (!waveView() && previewLayers().some((layer) => layer.clip.asset === asset)) paint()
   }
   filmstrip(asset)
     .then(() => {
@@ -694,31 +684,39 @@ async function importFiles(files) {
   const errors = []
   for (const file of files) {
     try {
-      assets.push(await readFile(file, isAudio()))
+      const audio =
+        file.type.startsWith('audio/') || /\.(wav|mp3|flac|aac|m4a|oga|ogg|opus|aiff)$/i.test(file.name)
+      assets.push(await readFile(file, audio))
     } catch (e) {
       errors.push(e.message)
     }
   }
   if (assets.length) {
     if (p.demo) {
-      const bed = p.bed
-      clearProject()
-      p.bed = bed
+      const templates = structuredClone(p.outputs)
+      const name = assets[0].name.replace(/\.[^.]+$/, '') || 'Untitled'
+      for (const o of templates) if (o.name === p.name) o.name = name
+      library.create(name)
+      p.outputs = templates.filter((o) => assets.some((a) => a.video) || isAudioFormat(o.format))
     }
     remember()
-    const index = p.clips.length
+    const initialVideo = !hasVideo()
+    const insertAt = p.time
     p.assets.push(...assets)
+    let first
     for (const a of assets) {
       prepare(a)
-      p.clips.push(makeClip(a, isAudio() ? p.time : 0))
+      const clip = makeClip(a, a.video ? 0 : insertAt)
+      first ||= clip
+      p.clips.splice(a.video ? videos().length : p.clips.length, 0, clip)
     }
-    if (index === 0 && !isAudio()) {
+    if (initialVideo && hasVideo()) {
       p.custom = null
-      const a = assets[0],
+      const a = videos()[0].asset,
         ratio = a.width / a.height
       p.ratio = Object.keys(presetRatios).find((k) => Math.abs(presetRatios[k] - ratio) < 0.01) || 'Original'
     }
-    focus(index)
+    focus(p.clips.indexOf(first))
   }
   if (errors.length) notice(errors[0])
   else if (assets.some((a) => a.unreadable))
@@ -726,6 +724,16 @@ async function importFiles(files) {
   busy = false
   $('#import span').textContent = 'Import media'
 }
+function recordingLabel(recording) {
+  const label = recording ? 'Stop recording' : 'Record'
+  const button = $('#record')
+  button.setAttribute('aria-label', label)
+  button.title = label
+  button.innerHTML = icon(recording ? 'Square' : 'Mic') + '<span>' + label + '</span>'
+  button.classList.toggle('recording', recording)
+  drawIcons()
+}
+recordingLabel(false)
 $('#record').onclick = async () => {
   if (recorder) {
     if (recorder.state === 'recording') recorder.stop()
@@ -745,16 +753,12 @@ $('#record').onclick = async () => {
       const type = recorder.mimeType
       recorder = null
       buttons()
-      $('#record').innerHTML = icon('Mic') + '<span>Record</span>'
-      $('#record').classList.remove('recording')
-      drawIcons()
+      recordingLabel(false)
       importFiles([new File(chunks, 'Recording.' + (type.includes('mp4') ? 'm4a' : 'webm'), { type })])
     }
     recorder.start()
     $('#export').disabled = true
-    $('#record').classList.add('recording')
-    $('#record').innerHTML = icon('Square') + '<span>Stop recording</span>'
-    drawIcons()
+    recordingLabel(true)
   } catch {
     stream?.getTracks().forEach((t) => t.stop())
     recorder = null
@@ -766,7 +770,7 @@ $('#record').onclick = async () => {
 
 function ratio() {
   if (p.ratio === 'custom' && p.custom) return p.custom[0] / p.custom[1]
-  const a = p.assets[0]
+  const a = p.assets.find((a) => a.video)
   return presetRatios[p.ratio] || (a?.width ? a.width / a.height : 16 / 9)
 }
 const even = (n) => Math.max(2, Math.round(n / 2) * 2)
@@ -776,7 +780,7 @@ function dimensions(longest) {
 }
 function projectSize() {
   if (p.ratio === 'custom' && p.custom) return p.custom
-  const a = p.assets[0]
+  const a = p.assets.find((a) => a.video)
   return dimensions(a?.width ? Math.max(a.width, a.height) : 1920)
 }
 const sizeFields = (w, h) =>
@@ -834,7 +838,7 @@ function wave(g, c, w, h, color) {
 function paint() {
   const c = active()
   if (!c) return
-  if (isAudio()) {
+  if (waveView()) {
     const w = canvas.width,
       h = canvas.height
     ctx.fillStyle = '#161429'
@@ -867,11 +871,11 @@ function paint() {
   } else paintVideo(ctx)
 }
 function previewLayers() {
-  if (drag?.edge) {
+  if (drag?.edge && !track(drag.c)) {
     const c = drag.c
     return [{ clip: c, alpha: 1, time: drag.edge === 'start' ? c.start : Math.max(c.start, c.end - 0.001) }]
   }
-  return layersAt(p.clips, p.time)
+  return layersAt(videos(), p.time)
 }
 // A split or duplicate can have two independent source positions at one cut.
 function previewVideos(layers) {
@@ -886,7 +890,7 @@ function previewVideos(layers) {
         v.muted = true
         v.onseeked = a.video.onseeked
         v.onloadeddata = () => {
-          if (!isAudio() && p.assets.includes(a)) sync()
+          if (!waveView() && p.assets.includes(a)) sync()
         }
       }
       videos.set(clip, a.secondary)
@@ -904,7 +908,7 @@ function paintVideo(target) {
 }
 function sync() {
   if (!chosen()) return
-  if (!isAudio()) {
+  if (!waveView()) {
     const layers = previewLayers(),
       videos = previewVideos(layers)
     const used = new Set(videos.values())
@@ -943,7 +947,7 @@ function seek(t, select = true) {
     select &&
     chosen() &&
     chosen() !== active() &&
-    !layersAt(p.clips, p.time).some((l) => l.clip === chosen())
+    !layersAt(videos(), p.time).some((l) => l.clip === chosen())
   ) {
     p.selected = p.clips.indexOf(active())
     inspector()
@@ -987,7 +991,7 @@ async function toggle(until = Infinity) {
     const clips = await prepareSound(context, audioClips(), signal, offset)
     // Let the first frame finish seeking before the audio clock starts.
     const deadline = performance.now() + 2500
-    while (!isAudio() && !signal.aborted && !paintVideo(ctx) && performance.now() < deadline)
+    while (!waveView() && !signal.aborted && !paintVideo(ctx) && performance.now() < deadline)
       await new Promise((resolve) => setTimeout(resolve, 30))
     signal.throwIfAborted()
     start = context.currentTime
@@ -1027,9 +1031,9 @@ $('#prev').onclick = () => {
 }
 $('#next').onclick = () => {
   pause()
-  const index = p.clips.findIndex((c) => c.at > p.time + 0.001)
+  const index = videos().findIndex((c) => c.at > p.time + 0.001)
   if (index >= 0 && !isAudio()) focus(index, p.clips[index].overlap / 2)
-  else seek(index >= 0 ? p.clips[index].at : duration())
+  else seek(Math.min(duration(), ...p.clips.filter((c) => c.at > p.time + 0.001).map((c) => c.at)))
 }
 $('#sound').onclick = () => {
   master.gain.value = +!master.gain.value
@@ -1076,7 +1080,7 @@ function select(label, id, values, initial) {
     '<select id="' +
     id +
     '">' +
-    Object.entries(values)
+    (Array.isArray(values) ? values : Object.entries(values))
       .map(
         ([k, v]) => '<option value="' + k + '" ' + (k === initial ? 'selected' : '') + '>' + v + '</option>',
       )
@@ -1163,7 +1167,7 @@ function refreshDurations() {
     if (!range) continue
     const cross = key.startsWith('dissolve')
     const index = p.selected + Number(key === 'dissolveNext')
-    const max = cross ? maxDissolve(p.clips, index) : length(c)
+    const max = cross ? maxDissolve(videos(), index) : length(c)
     const value = cross ? p.clips[index].overlap : Math.min(c[key], max)
     const field = $('#' + key + '-value')
     field.max = round(max)
@@ -1177,7 +1181,7 @@ function refreshDurations() {
 }
 function inspector() {
   const c = chosen(),
-    audio = isAudio()
+    audio = isAudio() || waveView()
   $('.edit-tabs').hidden = audio || !c
   for (const row of all('.asset-row')) row.classList.toggle('current', row.asset === c?.asset)
   const title = $('.inspector h2')
@@ -1243,7 +1247,7 @@ function inspector() {
     html += slider('Fade in from black', 'videoIn', 0, length(c), 's', c.videoIn, (v) => fade('videoIn', v))
     html += slider('Fade out to black', 'videoOut', 0, length(c), 's', c.videoOut, (v) => fade('videoOut', v))
     for (const i of [index, index + 1]) {
-      if (!i || !p.clips[i]) continue
+      if (!i || !videos()[i]) continue
       const target = p.clips[i]
       const key = i === index ? 'dissolve' : 'dissolveNext'
       html += slider(
@@ -1265,12 +1269,12 @@ function inspector() {
       '<button id="audition">' +
       icon('Play') +
       'Preview fade</button><p>' +
-      (p.clips.length === 1
+      (videos().length === 1
         ? 'Add another clip for a crossfade.'
         : 'Crossfades overlap picture and sound. Set a duration to 0 for a cut.') +
       '</p>'
   } else {
-    if (audio) html += number('Position (s)', 'at', c.at, 36000) + speedControls + trims
+    if (audio) html += (track(c) ? number('Position (s)', 'at', c.at, 36000) : '') + speedControls + trims
     html +=
       '<div class="volume"><button id="mute" aria-label="Mute clip" aria-pressed="' +
       c.muted +
@@ -1283,11 +1287,9 @@ function inspector() {
       slider('Pan', 'pan', -100, 100) +
       slider('Fade in', 'fadeIn', 0, length(c), 's') +
       slider('Fade out', 'fadeOut', 0, length(c), 's')
-    if (audio)
-      html +=
-        '<button id="solo" aria-pressed="' +
-        (p.clips.length > 1 && !c.muted && p.clips.every((a) => a === c || a.muted)) +
-        '">Solo track</button>'
+    if (!track(c) && c.asset.buffer)
+      html += '<button id="separate" class="soft">' + icon('AudioLines') + 'Separate audio</button>'
+    if (p.clips.length > 1) html += '<button id="solo" aria-pressed="' + !!c.solo + '">Solo track</button>'
   }
   options.innerHTML = html
   if ($('#speed')) {
@@ -1352,6 +1354,7 @@ function inspector() {
       if (apply) timeline()
     }
     function commit() {
+      library.changed()
       changing = false
       if (apply) refreshDurations()
       else if (key !== 'scale') timeline()
@@ -1385,9 +1388,11 @@ function inspector() {
       seek(c.at)
       buttons()
     }
+  if ($('#separate')) $('#separate').onclick = separateAudio
   if ($('#mute'))
     $('#mute').onclick = () => {
       remember()
+      if (c.solo) c.solo = false
       c.muted = !c.muted
       render()
     }
@@ -1395,7 +1400,8 @@ function inspector() {
     $('#solo').onclick = () => {
       remember()
       const solo = $('#solo').getAttribute('aria-pressed') !== 'true'
-      for (const a of p.clips) a.muted = solo && a !== c
+      for (const a of p.clips) a.solo = solo && a === c
+      if (solo) c.muted = false
       render()
     }
   if ($('#crop')) {
@@ -1556,10 +1562,7 @@ function redrawWindow() {
   for (const el of lanes.querySelectorAll('.scene')) {
     drawSource(el, p.clips[+el.dataset.index], el.dataset.ink)
   }
-  const mixTrack = lanes.querySelector('.mix-track')
-  if (p.bed && mixTrack) drawSource(mixTrack, { ...p.bed, end: Math.min(duration(), p.bed.end) }, '#279e91')
 }
-
 timelineScroll.onscroll = () => {
   if (duration()) redrawWindow()
 }
@@ -1581,19 +1584,24 @@ function timeline() {
     $('.drop').onclick = () => picker.click()
     return
   }
+  const count = videos().length
+  const filmHeight = waveView() ? 62 : matchMedia('(max-width:760px)').matches ? 70 : 94
+  let top = hasVideo() ? filmHeight : 0
   for (const [i, c] of p.clips.entries()) {
     const item = document.createElement('div')
-    item.className = 'scene'
+    item.className = track(c) ? 'scene sound-scene' : 'scene video-scene'
     item.dataset.index = i
-    item.dataset.ink = isAudio() ? ['#9368ff', '#249e99', '#5c8ce8', '#dc8732'][i % 4] : '#8965ee'
-    item.dataset.color = i % 4
+    item.dataset.ink = track(c) ? ['#249e99', '#5c8ce8', '#dc8732', '#9368ff'][(i - count) % 4] : '#8965ee'
+    item.dataset.color = (i - count + 1) % 4
     item.tabIndex = 0
     item.setAttribute('role', 'button')
     item.setAttribute('aria-label', c.asset.name + ' · ' + round(length(c)) + ' seconds')
     item.style.left = c.at * pxPerSecond + 'px'
     item.style.width = length(c) * pxPerSecond + 'px'
-    if (isAudio()) item.style.top = i * 62 + 'px'
-    else item.innerHTML = '<div class="strip"></div>'
+    if (track(c)) {
+      item.style.top = top + 'px'
+      top += 62
+    } else if (!waveView()) item.innerHTML = '<div class="strip"></div>'
     item.onkeydown = (e) => {
       if (e.target === item && e.key === 'Enter') {
         focus(i)
@@ -1601,8 +1609,8 @@ function timeline() {
       }
     }
     const peaks = document.createElement('canvas')
-    peaks.height = isAudio() ? 48 : 30
-    peaks.style.opacity = c.muted ? '.1' : Math.min(1, c.volume / 100)
+    peaks.height = track(c) || waveView() ? 48 : 30
+    peaks.style.opacity = muted(c) ? '.1' : Math.min(1, c.volume / 100)
     const name = document.createElement('span')
     name.textContent = (c.speed !== 1 ? c.speed + '× · ' : '') + c.asset.name
     item.append(peaks, name)
@@ -1616,19 +1624,8 @@ function timeline() {
     lanes.append(item)
     decorateScene(item, c, i)
   }
-  if (p.bed) {
-    const row = document.createElement('div')
-    row.className = 'mix-track'
-    row.style.left = '0px'
-    const bed = document.createElement('canvas')
-    bed.className = 'backing'
-    bed.height = 32
-    bed.title = 'Audio mix'
-    row.append(bed)
-    lanes.append(row)
-  }
-  lanes.style.height = isAudio() ? p.clips.length * 62 + 'px' : p.bed ? '125px' : ''
-  if (!isAudio()) decorateTimeline(lanes)
+  lanes.style.height = top - 5 + 'px'
+  if (!waveView()) decorateTimeline(lanes)
   highlight()
   pointer()
   redrawWindow()
@@ -1636,6 +1633,7 @@ function timeline() {
 }
 function zoom(value) {
   const anchor = p.time * pxPerSecond - timelineScroll.scrollLeft
+  library.changed()
   p.zoom = clamp(value, 1, Number($('#zoom').max))
   $('#zoom').value = p.zoom
   rangeFill($('#zoom'))
@@ -1815,13 +1813,23 @@ canvas.onpointerdown = (e) => {
   if (!chosen() || e.button !== 0) return
   const box = canvas.getBoundingClientRect(),
     c = chosen()
-  if (isAudio()) {
+  if (waveView()) {
     pause()
     seek(
       c.at +
         clamp((((e.clientX - box.left) / box.width) * c.asset.duration - c.start) / c.speed, 0, length(c)),
     )
     return
+  }
+  if (track(c)) {
+    if (playing) return pause()
+    const video = findAt(p.time)
+    if (!video) return
+    p.selected = p.clips.indexOf(video)
+    inspector()
+    highlight()
+    buttons()
+    return canvas.onpointerdown(e)
   }
   const { x, y } = c
   let moved = false
@@ -1849,6 +1857,7 @@ canvas.onpointerdown = (e) => {
     moved = true
   }
   canvas.onlostpointercapture = () => {
+    if (moved) library.changed()
     screen.classList.remove('guide-x', 'guide-y')
     canvas.onpointermove = null
     if (!moved) toggle()
@@ -1856,19 +1865,29 @@ canvas.onpointerdown = (e) => {
 }
 function render() {
   layout()
-  $('.studio').classList.toggle('audio', isAudio())
-  for (const mode of ['video', 'audio']) $('#' + mode).setAttribute('aria-pressed', p === projects[mode])
+  const wave = waveView()
+  $('.studio').classList.toggle('audio', wave)
+  $('#projects span').textContent = p.name
+  $('#projects').title = p.name + ' · Projects'
+  $('.save-state').textContent = p.status || ''
   $('#empty').hidden = !!chosen()
-  $('.screen').classList.toggle('loading', !chosen() && p.demo && !isAudio())
+  const loading = !chosen() && p.demo && !p.unavailable && !p.assets.length
+  $('.screen').classList.toggle('loading', loading)
   $('.hint').hidden = !p.demo
-  $('#empty').textContent = p.demo && !p.loaded ? 'Loading demo…' : 'Import media to start'
+  $('#empty').textContent = loading ? 'Loading demo…' : 'Import video or audio'
   canvas.hidden = !chosen()
-  picker.accept = isAudio() ? 'audio/*,video/*' : 'video/*,.mkv,.mov'
-  $('#snapshot').hidden = isAudio()
-  $('#record').hidden = !isAudio()
-  $('#mix').hidden = !isAudio()
-  $('.bed').hidden = !p.bed
-  $('.project-size').hidden = isAudio()
+  picker.accept = 'video/*,audio/*,.mkv,.mov,.m4a,.flac,.opus'
+  $('#snapshot').hidden = wave
+  $('.project-size').hidden = !hasVideo() || wave
+  $('#collapse').hidden = !hasVideo()
+  $('#collapse').innerHTML =
+    icon(wave ? 'PanelTopOpen' : 'PanelTopClose') +
+    '<span>' +
+    (wave ? 'Show video' : 'Hide video') +
+    '</span>'
+  $('#collapse').title = wave ? 'Show video' : 'Hide video and edit waveforms'
+  $('#collapse').setAttribute('aria-label', wave ? 'Show video' : 'Hide video')
+  $('#collapse').setAttribute('aria-pressed', wave)
   const ratioMenu = $('#ratio')
   ratioMenu.replaceChildren(
     ...[...Object.keys(presetRatios), 'Original', 'custom'].map(
@@ -1877,14 +1896,14 @@ function render() {
   )
   ratioMenu.value = p.ratio
   ratioMenu.title = 'Canvas · ' + projectSize().join(' × ')
-  const [w, h] = isAudio() ? [1280, 720] : dimensions(1280)
+  const [w, h] = wave ? [1280, 720] : dimensions(1280)
   if (canvas.width !== w || canvas.height !== h) {
     canvas.width = w
     canvas.height = h
   }
   canvas.style.aspectRatio = canvas.width + '/' + canvas.height
   canvas.style.setProperty('--preview-ratio', canvas.width / canvas.height)
-  canvas.title = isAudio() ? 'Click to seek' : 'Click to play. Drag to position the clip.'
+  canvas.title = wave ? 'Click to seek' : 'Click to play. Drag to position the clip.'
   $('#zoom').value = p.zoom
   rangeFill($('#zoom'))
   showAssets()
@@ -2015,28 +2034,12 @@ $('#help').onclick = () => {
   )
 }
 
-const mime = {
-  mp4: 'video/mp4',
-  mov: 'video/quicktime',
-  webm: 'video/webm',
-  mkv: 'video/x-matroska',
-  gif: 'image/gif',
-  wav: 'audio/wav',
-  m4a: 'audio/mp4',
-  flac: 'audio/flac',
-  ogg: 'audio/ogg',
-}
-let worker,
-  preparation,
-  link,
+let link,
   generation = 0
 const primary = $('button.primary'),
   status = $('#status')
 function stopExport() {
   generation++
-  preparation?.abort()
-  worker?.terminate()
-  worker = null
   if (link) {
     URL.revokeObjectURL(link.href)
     link.remove()
@@ -2052,7 +2055,7 @@ function openModal(title, html, label, run) {
   $('.fields').innerHTML = html
   primary.textContent = label
   primary.onclick = async () => {
-    if (worker || $('.fields').inert) {
+    if ($('.fields').inert) {
       stopExport()
       primary.textContent = label
       return
@@ -2076,13 +2079,11 @@ function openModal(title, html, label, run) {
   modal.showModal()
 }
 function complete(blob, ext) {
-  worker?.terminate()
-  worker = null
   primary.hidden = true
   status.textContent = 'Ready · ' + (blob.size / 1e6).toFixed(2) + ' MB'
   link = document.createElement('a')
   link.href = URL.createObjectURL(blob)
-  link.download = 'silk-' + (isAudio() ? 'mix' : 'project') + '.' + ext
+  link.download = 'silk-frame.' + ext
   link.className = 'primary'
   link.innerHTML = icon('Download') + 'Download ' + ext.toUpperCase()
   primary.after(link)
@@ -2090,108 +2091,43 @@ function complete(blob, ext) {
 }
 modal.onclose = stopExport
 $('#close').onclick = () => modal.close()
+const library = workspace({
+  fresh,
+  current: () => p,
+  show: changeProject,
+  prepare,
+  release: releaseAsset,
+  notice,
+  blocked: () => {
+    if (busy || recorder) {
+      notice('Finish importing or recording first.')
+      return true
+    }
+    pause()
+    return false
+  },
+})
 $('#export').onclick = () => {
   if (busy || recorder) return notice('Finish importing or recording before export.')
   pause()
-  const audioFormats = { wav: 'WAV · PCM', flac: 'FLAC · Lossless', m4a: 'M4A · AAC', ogg: 'Ogg · Opus' }
-  const formats = isAudio()
-    ? audioFormats
-    : {
-        mp4: 'MP4 · H.264',
-        webm: 'WebM · VP9',
-        mov: 'MOV · H.264',
-        mkv: 'MKV · VP9',
-        gif: 'GIF · 10 fps',
-        ...audioFormats,
-      }
-  const size = projectSize()
-  const info = p.clips.length + (isAudio() ? ' tracks' : ' clips') + ' · ' + round(duration()) + ' seconds'
-  const fields =
-    '<p>' +
-    info +
-    '</p>' +
-    select('Format', 'format', formats) +
-    '<div class="video-fields">' +
-    select('Resolution', 'resolution', {
-      source: 'Canvas · ' + size.join(' × '),
-      hd: '1080p',
-      medium: '720p',
-      small: '480p',
-      tiny: '360p',
-      custom: 'Custom size',
-    }) +
-    '<div id="custom-size" hidden>' +
-    sizeFields(...size) +
-    '<label class="check"><input id="lock" type="checkbox" checked>Keep canvas ratio</label>' +
-    '</div>' +
-    select('Quality', 'quality', { high: 'High', medium: 'Balanced', compact: 'Compress · smaller file' }) +
-    number('Frame rate (fps)', 'fps', 30, 120) +
-    '<label class="check"><input id="include" type="checkbox" checked>Include audio</label></div>'
-  openModal(isAudio() ? 'Export mix' : 'Export timeline', fields, 'Export', async (id, fail) => {
-    const ext = $('#format').value,
-      audioOnly = !!audioFormats[ext]
-    const fps = ext === 'gif' ? 10 : $('#fps').valueAsNumber
-    if (!audioOnly && !(fps >= 1 && fps <= 120)) return fail('Choose a frame rate between 1 and 120.')
-    const res = $('#resolution').value
-    const [width, height] = audioOnly
-      ? [0, 0]
-      : ext === 'gif'
-        ? dimensions(480)
-        : res === 'custom'
-          ? readSize()
-          : res === 'source'
-            ? size
-            : dimensions({ hd: 1920, medium: 1280, small: 854, tiny: 640 }[res])
-    if (width > 8192 || height > 8192) return fail('Choose a smaller resolution.')
-    const job = {
-      clips: [],
-      ext,
-      mime: mime[ext],
-      width,
-      height,
-      duration: duration(),
-      fps,
-      quality: $('#quality').value,
-    }
-    if (!audioOnly) job.clips = p.clips.map(({ asset, ...c }) => ({ ...c, file: asset.file }))
-    const audioWanted = audioOnly || ($('#include').checked && ext !== 'gif')
-    if (audioWanted && audioClips().some((c) => c.asset.unreadable && !c.muted))
-      return fail('Cannot read an audio track. Mute that clip or turn off audio.')
-    if (audioWanted && audioClips().some((c) => c.asset.buffer && !c.muted && c.volume)) {
-      status.textContent = 'Mixing audio…'
-      preparation = new AbortController()
-      const sound = await prepareSound(context, audioClips(), preparation.signal)
-      if (id !== generation) return
-      const result = await mix(sound, duration())
-      if (id !== generation) return
-      job.samples = [result.getChannelData(0), result.getChannelData(1)]
-    } else if (audioOnly) return fail('No audible tracks. Unmute a track or add audio first.')
-    if (id !== generation) return
-    worker = new Worker('/process.js', { type: 'module' })
-    worker.onmessage = ({ data }) => {
-      if (data.error) fail(data.error)
-      else if (data.blob) complete(data.blob, ext)
-      else status.textContent = data.status
-    }
-    worker.onerror = () => fail('Could not load the export worker. Reload and try again.')
-    worker.postMessage(job, job.samples?.map((a) => a.buffer) || [])
+  exportDialog({
+    previewVideos,
+    project: p,
+    videos: videos(),
+    audio: audioClips(),
+    duration: duration(),
+    videoDuration: videoEnd(),
+    size: projectSize(),
+    changed: library.changed,
+    select,
+    number,
+    icon,
+    drawIcons,
   })
-  const update = () => {
-    const ext = $('#format').value
-    $('.video-fields').hidden = !!audioFormats[ext] || ext === 'gif'
-    status.textContent = ext === 'gif' ? 'GIF exports use a 480 px canvas without audio.' : ''
-    primary.textContent = 'Export ' + ext.toUpperCase()
-  }
-  const lockSize = () => {
-    if ($('#lock').checked) $('#height').value = even($('#width').valueAsNumber / ratio())
-  }
-  $('#width').oninput = $('#lock').onchange = lockSize
-  $('#height').oninput = () => {
-    if ($('#lock').checked) $('#width').value = even($('#height').valueAsNumber * ratio())
-  }
-  $('#resolution').onchange = (e) => ($('#custom-size').hidden = e.target.value !== 'custom')
-  $('#format').onchange = update
-  update()
 }
 render()
-loadDemo()
+busy = true
+library.start().then((opened) => {
+  busy = false
+  if (!opened) loadDemo()
+})

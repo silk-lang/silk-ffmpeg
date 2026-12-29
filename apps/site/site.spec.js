@@ -1,23 +1,18 @@
 import { test, expect } from '@playwright/test'
-import { readFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 
 async function exportFile(page, ext, size) {
   await page.click('#export')
   await page.selectOption('#format', ext)
   if (size) await page.selectOption('#resolution', size)
-  await page.click('button.primary')
-  await page.locator('a.primary, button.primary:has-text("Export")').waitFor()
-  expect(await page.locator('#status').textContent()).toContain('Ready')
-  const pending = page.waitForEvent('download')
-  await page.locator('a.primary').click()
-  const file = await (await pending).path()
+  const file = await downloadOutput(page, '#single')
   const data = JSON.parse(
     execFileSync('ffprobe', ['-v', 'error', '-show_streams', '-show_format', '-of', 'json', file], {
       encoding: 'utf8',
     }),
   )
-  await page.click('#close')
+  await page.click('#exit-exports')
   return { ...data, file }
 }
 
@@ -28,23 +23,23 @@ async function setNumber(page, selector, value) {
 
 test.beforeEach(async ({ page }) => {
   await page.goto('/')
-  await expect(page.locator('.scene')).toHaveCount(3, { timeout: 20000 })
+  await expect(page.locator('.video-scene')).toHaveCount(3, { timeout: 20000 })
 })
 
 test('split, duplicate, delete, undo, redo and reorder preserve scene boundaries', async ({ page }) => {
   await page.click('#split')
-  await expect(page.locator('.scene')).toHaveCount(4)
+  await expect(page.locator('.video-scene')).toHaveCount(4)
   await expect(page.locator('#start')).toHaveValue('2.4')
   await page.click('#duplicate')
-  await expect(page.locator('.scene')).toHaveCount(5)
+  await expect(page.locator('.video-scene')).toHaveCount(5)
   await page.click('#delete')
-  await expect(page.locator('.scene')).toHaveCount(4)
+  await expect(page.locator('.video-scene')).toHaveCount(4)
   await page.click('#undo')
-  await expect(page.locator('.scene')).toHaveCount(5)
+  await expect(page.locator('.video-scene')).toHaveCount(5)
   await page.click('#redo')
-  await page.locator('.scene').nth(1).click()
+  await page.locator('.video-scene').nth(1).click()
   await page.click('#right')
-  await expect(page.locator('.scene span')).toHaveText([
+  await expect(page.locator('.video-scene span')).toHaveText([
     'dolomites.mp4',
     'lake.mp4',
     'dolomites.mp4',
@@ -83,15 +78,15 @@ test('local uploads, crop, trim and MP4 export only fetch static code and combin
       buffer: readFileSync('public/' + name + '.mp4'),
     })),
   )
-  await expect(page.locator('.scene')).toHaveCount(2, { timeout: 20000 })
+  await expect(page.locator('.video-scene')).toHaveCount(2, { timeout: 20000 })
   await page.selectOption('#ratio', '1:1')
   await setNumber(page, '#end', 1)
-  await page.locator('.scene').nth(1).click()
+  await page.locator('.video-scene').nth(1).click()
   await setNumber(page, '#end', 1)
   await page.click('#export')
-  await page.click('button.primary')
+  await page.click('#single')
   await page.getByText('Cancel', { exact: true }).click()
-  await page.click('#close')
+  await page.click('#exit-exports')
   const { streams, format, file } = await exportFile(page, 'mp4', 'tiny')
   expect(Number(format.duration)).toBeCloseTo(2, 1)
   expect(streams.map((s) => s.codec_name)).toEqual(['h264', 'aac'])
@@ -116,54 +111,67 @@ test('local uploads, crop, trim and MP4 export only fetch static code and combin
   expect(sent).toEqual([])
 })
 
-test('mix overlapping tracks and carry a rendered copy into the video timeline', async ({ page }) => {
-  await page.click('#audio')
-  await expect(page.locator('.scene')).toHaveCount(2, { timeout: 15000 })
-  await page.click('#solo')
-  await page.click('#solo')
+const mediaFile = (name) => ({
+  name,
+  mimeType: name.endsWith('.mp3') ? 'audio/mpeg' : 'video/mp4',
+  buffer: readFileSync('public/' + name),
+})
+
+test('mix overlapping audio, add video and separate sound without losing mute settings', async ({ page }) => {
+  await page.setInputFiles('#picker', [mediaFile('alpine.mp3'), mediaFile('alpine.mp3')])
+  await expect(page.locator('.sound-scene')).toHaveCount(2)
+  await expect(page.locator('#collapse')).toBeHidden()
   await setNumber(page, '#end', 4)
-  await page.locator('.scene').nth(1).click()
+  await page.locator('.sound-scene').nth(1).click()
   await setNumber(page, '#at', 1)
   await setNumber(page, '#end', 4)
   const { streams, format } = await exportFile(page, 'flac')
   expect(streams.map((s) => s.codec_name)).toEqual(['flac'])
   expect(Number(format.duration)).toBeCloseTo(5, 1)
-  await page.click('#mix')
-  await expect(page.locator('.backing')).toBeVisible()
-  await page.click('#remove-bed')
-  await expect(page.locator('.backing')).toHaveCount(0)
-  await page.click('#undo')
-  await expect(page.locator('.backing')).toBeVisible()
+  await page.setInputFiles('#picker', mediaFile('lake.mp4'))
+  await expect(page.locator('.video-scene')).toHaveCount(1)
+  await page.click('#collapse')
+  await expect(page.locator('#collapse')).toHaveAttribute('aria-label', 'Show video')
+  await page.click('#separate')
+  await expect(page.locator('.sound-scene')).toHaveCount(3)
+  await page.click('#solo')
+  await page.click('#solo')
+  await page.click('.video-scene')
+  await expect(page.locator('#mute')).toHaveAttribute('aria-pressed', 'true')
+  await page.click('#collapse')
+  await expect(page.locator('#ratio')).toBeVisible()
+  for (let i = 0; i < 3; i++) await page.click('#undo')
+  await expect(page.locator('.sound-scene')).toHaveCount(2)
 })
 
 test('mobile preview, portrait cropping, navigation and playback', async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 800 })
   await page.selectOption('#ratio', '9:16')
   await page.click('#next')
-  await expect(page.locator('.scene.selected span')).toHaveText('lake.mp4')
+  await expect(page.locator('.video-scene.selected span')).toHaveText('lake.mp4')
   await page.click('#play')
   await expect(page.locator('#play')).toHaveAttribute('title', 'Pause')
   await page.click('#play')
-  for (const id of ['#video', '#audio']) {
+  for (const id of ['#collapse', '#collapse']) {
     await page.click(id)
-    await page.waitForSelector('.scene')
+    await page.waitForSelector('.video-scene')
     expect(await page.evaluate(() => document.body.scrollWidth <= innerWidth)).toBe(true)
   }
 })
 
 test('delete via keyboard or clip menu, restore with undo, reuse sources', async ({ page }) => {
-  const clips = page.locator('.scene')
+  const clips = page.locator('.video-scene')
   await clips.nth(1).click()
   await page.keyboard.press('Backspace')
   await expect(clips).toHaveCount(2)
-  await expect(page.locator('.asset')).toHaveCount(3)
+  await expect(page.locator('.asset')).toHaveCount(4)
   await page.click('.notice button')
   await expect(clips).toHaveCount(3)
   await clips.nth(1).click({ button: 'right' })
   await page.click('.clip-menu button:last-child')
-  await expect(page.locator('.scene span')).toHaveText(['dolomites.mp4', 'sunset.mp4'])
+  await expect(page.locator('.video-scene span')).toHaveText(['dolomites.mp4', 'sunset.mp4'])
   await page.click('[aria-label="Add lake.mp4 to timeline"]')
-  await expect(page.locator('.scene span')).toHaveText(['dolomites.mp4', 'sunset.mp4', 'lake.mp4'])
+  await expect(page.locator('.video-scene span')).toHaveText(['dolomites.mp4', 'sunset.mp4', 'lake.mp4'])
   await page.click('.selected .more')
   await page.click('.clip-menu button:last-child')
   await page.keyboard.press('Control+z')
@@ -174,8 +182,8 @@ test('delete via keyboard or clip menu, restore with undo, reuse sources', async
 })
 
 test('waveform samples stay aligned during trim, after release and undo', async ({ page }) => {
-  const first = page.locator('.scene').first()
-  const other = page.locator('.scene').nth(1)
+  const first = page.locator('.video-scene').first()
+  const other = page.locator('.video-scene').nth(1)
   const width = async (el) => (await el.boundingBox()).width
   const samples = () =>
     first
@@ -245,6 +253,9 @@ test('crop, cancel, position and restore keep the source and canvas independent'
 })
 
 test('fades, overlap and custom dimensions survive export', async ({ page }) => {
+  await page.click('.sound-scene')
+  await page.click('#delete')
+  await page.locator('.video-scene').first().click()
   await page.click('#delete')
   await setNumber(page, '#end', 1.5)
   await page.click('#fade-tab')
@@ -301,9 +312,9 @@ test('speed preserves source-based cuts and retimes only the selected scene, inc
     mimeType: 'video/mp4',
     buffer: readFileSync('public/lake.mp4'),
   })
-  await expect(page.locator('.scene')).toHaveCount(1)
+  await expect(page.locator('.video-scene')).toHaveCount(1)
   await setNumber(page, '#end', 4)
-  const width = async () => (await page.locator('.scene').first().boundingBox()).width
+  const width = async () => (await page.locator('.video-scene').first().boundingBox()).width
   const original = await width()
   await page.selectOption('#speed-preset', '2')
   await expect(page.locator('#speed')).toHaveValue('2')
@@ -364,7 +375,7 @@ test('editor-only view preserves edits, playback, zoom and keyboard focus', asyn
   await page.keyboard.press('Escape')
   await expect(page.locator('header')).toBeVisible()
   await page.click('#undo')
-  await expect(page.locator('.scene')).toHaveCount(3)
+  await expect(page.locator('.video-scene')).toHaveCount(3)
   await page.click('#play')
   await page.keyboard.press('f')
   await expect(page.locator('#play')).toHaveAttribute('title', 'Pause')
@@ -373,11 +384,140 @@ test('editor-only view preserves edits, playback, zoom and keyboard focus', asyn
   await page.reload()
   await expect(page.locator('#expand')).toHaveAttribute('aria-pressed', 'true')
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.click('#audio')
-  await expect(page.locator('.scene')).toHaveCount(2, { timeout: 20000 })
+  await page.click('#collapse')
+  await expect(page.locator('.video-scene')).toHaveCount(3, { timeout: 20000 })
   await expect(page.locator('#expand')).toBeInViewport()
   await expect(page.locator('.timeline')).toBeInViewport()
   await page.click('#expand')
   await expect(page.locator('header')).toBeVisible()
+  await expect(page.locator('.video-scene')).toHaveCount(3)
+})
+
+test('projects reopen with their media, independent edits and output lists', async ({ page }) => {
+  await page.setInputFiles('#picker', [mediaFile('lake.mp4'), mediaFile('alpine.mp3')])
+  await expect(page.locator('#projects span')).toHaveText('lake')
+  await setNumber(page, '#end', 2)
+  await page.click('#collapse')
+  await page.click('#export')
+  await page.selectOption('#fps', '29.97')
+  await page.click('#add-output')
+  await page.getByRole('button', { name: /Reels & Stories/ }).click()
+  await page.fill('#output-name', 'Vertical')
+  await page.click('#exit-exports')
+  await page.click('#projects')
+  await page.fill('#project-name', 'First cut')
+  await page.click('#rename-project')
+  await page.click('#new-project')
+  await page.fill('#project-name', 'Second cut')
+  await page.click('#rename-project')
+  await expect(page.locator('.scene')).toHaveCount(0)
+  await page.setInputFiles('#picker', mediaFile('sunset.mp4'))
+  await expect(page.locator('.scene span')).toHaveText('sunset.mp4')
+  await expect(page.locator('.save-state')).toHaveText('Saved locally')
+  await page.reload()
+  await expect(page.locator('#projects span')).toHaveText('Second cut')
+  await expect(page.locator('.scene span')).toHaveText('sunset.mp4')
+  await page.click('#projects')
+  await page.locator('.open-project').filter({ hasText: 'First cut' }).click()
+  await expect(page.locator('.scene span')).toHaveText(['lake.mp4', 'alpine.mp3'])
+  await expect(page.locator('#collapse')).toHaveAttribute('aria-label', 'Show video')
+  await expect(page.locator('#end')).toHaveValue('2')
+  await page.click('#export')
+  await expect(page.locator('.out-row b')).toHaveText(['lake', 'Vertical'])
+  await page.locator('.out-row').first().click()
+  await expect(page.locator('#fps')).toHaveValue('29.97')
+  await page.locator('.out-row').last().click()
+  await expect(page.locator('#resolution')).toHaveValue('vertical')
+  await page.click('#exit-exports')
+  await page.click('#projects')
+  await page.click('#copy-project')
+  await expect(page.locator('#projects span')).toHaveText('First cut copy')
+  await page.click('#export')
+  await page.click('#remove-output')
+  await expect(page.locator('.out-row')).toHaveCount(1)
+  await page.click('#exit-exports')
+  await page.click('#delete')
+  await expect(page.locator('.scene')).toHaveCount(1)
+  await page.click('#projects')
+  page.once('dialog', (dialog) => dialog.accept())
+  await page.click('[aria-label="Delete First cut copy"]')
+  await page.click('#projects')
+  await expect(page.locator('.open-project')).toHaveCount(3)
+  await page.locator('.open-project').filter({ hasText: 'First cut' }).click()
   await expect(page.locator('.scene')).toHaveCount(2)
+  await page.click('#export')
+  await expect(page.locator('.out-row b')).toHaveText(['lake', 'Vertical'])
+})
+
+async function downloadOutput(page, button) {
+  await page.click(button)
+  await expect(page.locator('#single')).not.toHaveText('Cancel', { timeout: 60000 })
+  expect(await page.locator('#export-info').textContent()).toContain('Ready')
+  const pending = page.waitForEvent('download')
+  await page.click('#exports a.primary')
+  return (await pending).path()
+}
+
+test('batch export encodes individual sizes, rates and the offset soundtrack locally', async ({ page }) => {
+  await page.setInputFiles('#picker', [mediaFile('lake.mp4'), mediaFile('alpine.mp3')])
+  await expect(page.locator('.video-scene')).toHaveCount(1)
+  await setNumber(page, '#end', 1)
+  await page.click('#sound-tab')
+  await page.click('#mute')
+  await page.click('.sound-scene')
+  await setNumber(page, '#at', 0.25)
+  await setNumber(page, '#end', 1)
+  await page.click('#export')
+  await page.fill('#output-name', 'Wide')
+  await page.selectOption('#resolution', 'custom')
+  await setNumber(page, '#width', 320)
+  await expect(page.locator('#height')).toHaveValue('180')
+  await page.selectOption('#fps', '24')
+  await page.selectOption('#mode', 'bitrate')
+  await setNumber(page, '#bitrate', 450)
+  await setNumber(page, '#keyframes', 0.5)
+  await page.selectOption('#audioRate', '96')
+  await page.click('#add-output')
+  await page.getByRole('button', { name: /Square post/ }).click()
+  await expect(page.locator('#resolution')).toHaveValue('square')
+  await expect(page.locator('#framing')).toHaveValue('fill')
+  await page.selectOption('#format', 'webm')
+  await page.selectOption('#fps', '25')
+  await page.uncheck('#include')
+  await page.locator('.out-row').first().click()
+  await expect(page.locator('#bitrate')).toHaveValue('450')
+  const single = await downloadOutput(page, '#single')
+  const pcm = execFileSync('ffmpeg', [
+    '-loglevel',
+    'error',
+    '-i',
+    single,
+    '-vn',
+    '-ac',
+    '1',
+    '-ar',
+    '8000',
+    '-f',
+    's16le',
+    '-',
+  ])
+  expect(pcm.subarray(0, 2000).some((n) => n)).toBe(false)
+  expect(pcm.subarray(10000, 14000).some((n) => n)).toBe(true)
+  const file = await downloadOutput(page, '#batch')
+  expect(execFileSync('unzip', ['-Z1', file], { encoding: 'utf8' }).trim().split('\n')).toEqual([
+    'Wide.mp4',
+    'Square post.webm',
+  ])
+  function probe(name) {
+    const input = execFileSync('unzip', ['-p', file, name], { maxBuffer: 10000000 })
+    const path = test.info().outputPath(name)
+    writeFileSync(path, input)
+    return JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-show_streams', '-of', 'json', path])).streams
+  }
+  const wide = probe('Wide.mp4'),
+    square = probe('Square post.webm')
+  expect(wide.map((s) => s.codec_name)).toEqual(['h264', 'aac'])
+  expect(wide[0]).toMatchObject({ width: 320, height: 180, r_frame_rate: '24/1' })
+  expect(square.map((s) => s.codec_name)).toEqual(['vp9'])
+  expect(square[0]).toMatchObject({ width: 1080, height: 1080, r_frame_rate: '25/1' })
 })

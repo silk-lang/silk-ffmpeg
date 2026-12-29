@@ -19,6 +19,7 @@ writeFileSync(
 <link rel="stylesheet" href="/timeline.css">
 <link rel="stylesheet" href="/crop.css">
 <link rel="stylesheet" href="/editor.css">
+<link rel="stylesheet" href="/workspace.css">
 <meta name="robots" content="noindex,nofollow">
 <script type="module" src="/site.js"></script></head>`,
   ),
@@ -34,6 +35,7 @@ const credits = [
   'Moraine Lake by Joshua Woroniecki (https://www.pexels.com/video/20600550/) and Sunset by Rhys Abel (https://www.pexels.com/video/17694508/). Edited excerpts with synthesized wind. Alpine instrumental generated with OpenAI Sound.',
   'https://www.pexels.com/video/15708456/ — https://www.pexels.com/license/',
   'Mediabunny source: https://www.npmjs.com/package/mediabunny/v/1.66.8',
+  'client-zip\n' + readFileSync('node_modules/client-zip/LICENSE.txt', 'utf8'),
   'gifenc\n' + readFileSync('node_modules/gifenc/LICENSE.md', 'utf8'),
   ...['mediabunny', 'lucide', '@fontsource-variable/inter', '@fontsource/ibm-plex-mono'].map(
     (name) => name + '\n' + readFileSync('node_modules/' + name + '/LICENSE', 'utf8'),

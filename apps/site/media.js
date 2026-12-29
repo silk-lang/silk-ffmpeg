@@ -1,7 +1,7 @@
 import { clipDuration, sourceTime } from './timing.js'
 
-// Media and undo history live only in this tab. Object URLs belong to the
-// source file, so splitting and duplicating a scene never copy media data.
+// Clips share one object URL per source. Splitting or duplicating a scene
+// only changes the edit list.
 export const context = new AudioContext({ sampleRate: 48000 })
 export const master = context.createGain()
 master.connect(context.destination)

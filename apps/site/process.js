@@ -30,12 +30,12 @@ const formats = {
   ogg: OggOutputFormat,
 }
 
-async function encodeAudio(samples, opus) {
+async function encodeAudio(samples, opus, bitrate = 160000) {
   const output = new Output({
     format: opus ? new OggOutputFormat() : new WavOutputFormat(),
     target: new BufferTarget(),
   })
-  const source = new AudioSampleSource(opus ? { codec: 'opus', bitrate: 160000 } : { codec: 'pcm-s16' })
+  const source = new AudioSampleSource(opus ? { codec: 'opus', bitrate } : { codec: 'pcm-s16' })
   output.addAudioTrack(source)
   await output.start()
   await feedAudio(source, samples)
@@ -66,7 +66,7 @@ async function feedAudio(source, samples) {
   source.close()
 }
 
-async function silk(audio, ext, video) {
+async function silk(audio, ext, bitrate, video) {
   postMessage({ status: 'Encoding audio with Silk…' })
   const av = await Module.load(await WebAssembly.compileStreaming(fetch('/av.wasm')))
   const output = 'mix.' + ext
@@ -76,7 +76,13 @@ async function silk(audio, ext, video) {
   const inputs = { 'mix.wav': fromBytes(new Uint8Array(audio)) }
   if (video) inputs['scene.mp4'] = fromBytes(new Uint8Array(video))
   const { code, files, log } = await av.run(
-    [...args, '-c:a', ext === 'flac' ? 'flac' : 'aac', output],
+    [
+      ...args,
+      '-c:a',
+      ext === 'flac' ? 'flac' : 'aac',
+      ...(ext === 'flac' ? [] : ['-b:a', String(bitrate)]),
+      output,
+    ],
     inputs,
   )
   if (code || !files[output]?.length) throw Error(log.join(' ') || 'Audio encoding failed. Try WebM or WAV.')
@@ -149,7 +155,7 @@ async function encode(job) {
     const gif = GIFEncoder()
     await frames(job, new OffscreenCanvas(width, height), (ctx, time, length) => {
       const rgba = ctx.getImageData(0, 0, width, height).data
-      const palette = quantize(rgba, 128)
+      const palette = quantize(rgba, job.colors)
       // GIF stores centiseconds, and many players reset 0–1 cs to 10 cs.
       const delay = Math.max(2, Math.round((time + length) * 100) - Math.round(time * 100)) * 10
       gif.writeFrame(applyPalette(rgba, palette), width, height, { palette, delay })
@@ -158,24 +164,22 @@ async function encode(job) {
     return gif.bytes()
   }
   if (['wav', 'ogg', 'flac', 'm4a'].includes(ext)) {
-    const audio = await encodeAudio(samples, ext === 'ogg')
-    return ext === 'wav' || ext === 'ogg' ? audio : silk(audio, ext)
+    const audio = await encodeAudio(samples, ext === 'ogg', job.audioBitrate)
+    return ext === 'wav' || ext === 'ogg' ? audio : silk(audio, ext, job.audioBitrate)
   }
   const web = ext === 'webm' || ext === 'mkv'
   const output = new Output({ format: new formats[ext](), target: new BufferTarget() })
   const canvas = new OffscreenCanvas(width, height)
   const video = new CanvasSource(canvas, {
     codec: web ? 'vp9' : 'avc',
-    quality:
-      quality === 'compact'
-        ? new Quality({ bitrate: Math.round(width * height * 0.65) })
-        : new Quality(quality),
+    quality: new Quality(quality),
+    keyFrameInterval: job.keyframes,
   })
   // A constant-rate hint snaps a partial last frame to the nearest whole
   // frame. Keep its actual duration when trimming between frame boundaries.
   const frameCount = job.duration * fps
   output.addVideoTrack(video, Math.abs(frameCount - Math.round(frameCount)) < 1e-8 ? { frameRate: fps } : {})
-  const sound = web && samples ? new AudioSampleSource({ codec: 'opus', bitrate: 160000 }) : null
+  const sound = web && samples ? new AudioSampleSource({ codec: 'opus', bitrate: job.audioBitrate }) : null
   if (sound) output.addAudioTrack(sound)
   await output.start()
   const render = async () => {
@@ -185,7 +189,7 @@ async function encode(job) {
   await Promise.all([render(), sound ? feedAudio(sound, samples) : null])
   await output.finalize()
   const buffer = output.target.buffer
-  if (!web && samples) return silk(await encodeAudio(samples, false), ext, buffer)
+  if (!web && samples) return silk(await encodeAudio(samples, false), ext, job.audioBitrate, buffer)
   return buffer
 }
 
