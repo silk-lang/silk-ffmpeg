@@ -1,0 +1,877 @@
+/*
+ * Copyright (C) 2004 Michael Niedermayer <michaelni@gmx.at>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/snowdec.c (FFmpeg 9.1): `snow` video decoder.
+import av_bits { RangeReader }
+import std.mem.allocator { AllocRef }
+import std.mem.ops { swap }
+import av_core {
+  AnyDecoder, CodecParams, Decoder, DecoderDesc, DecoderOpening, DECODER_SETS_PROPERTIES,
+  Env, Error, FrameSink, noMemory, Packet, Padded, PixelFormat, VideoFrame
+}
+import av_dsp {
+  H264QpelDsp, h264QpelDsp8, SliceBuffer, SnowDsp, snowDsp, SnowInverse, SnowWavelet,
+  VideoDsp, videoDsp8
+}
+import common {
+  avLog2, BLOCK_INTRA, BlockNode, clampU8, clipI32, FRAC_BITS, getSymbol, getSymbol2,
+  LOSSLESS_QLOG, MAX_DECOMPOSITIONS, MAX_PLANES, MAX_REF_FRAMES, MB_SIZE, MID_STATE, midPred,
+  NULL_BLOCK, obmcTable, Plane, predBlock, predMv, QBIAS_SHIFT, QEXPSHIFT, QROOT, QSHIFT,
+  sameBlock, setBlocks, SNOW_RAC_STATES, SubBand, XAndCoeff
+}
+import std.collections.vec { Vec }
+import tables { QEXP, QUANT3BA }
+
+owned struct RefPic {
+  hasData: bool,
+  keyframe: bool,
+  width: u32,
+  height: u32,
+  format: PixelFormat,
+  planes: [4]Vec<u8>,
+  strides: [4]usize,
+}
+
+fn emptyRef(a: AllocRef) -> RefPic {
+  return {
+    .hasData = false, .keyframe = false, .width = 0, .height = 0, .format = .Yuv420p,
+    .planes = { Vec<u8>.new(a), Vec<u8>.new(a), Vec<u8>.new(a), Vec<u8>.new(a) },
+    .strides = {},
+  }
+}
+
+fn copyIntoRef(dst: &mut RefPic, vf: &VideoFrame, keyframe: bool) -> Result<void, Error> {
+  dst.width = vf.width
+  dst.height = vf.height
+  dst.format = vf.format
+  dst.keyframe = keyframe
+  dst.hasData = true
+  const bytes = vf.data.bytes()
+  for (var p: usize = 0; p < 4; p++) {
+    dst.planes[p].clear()
+    dst.strides[p] = 0
+    if (vf.planes[p].stride <= 0) continue
+    const st = @cast<usize>(vf.planes[p].stride)
+    const first = vf.planes[p].first
+    const h = p == 0 ? @cast<usize>(vf.height) : @cast<usize>((vf.height + 1) >> 1)
+    const total = p == 0 ? (st * h) : (st * @cast<usize>(vf.height))
+    const avail = first + total <= bytes.len ? total : (bytes.len > first ? (bytes.len - first) : 0)
+    dst.strides[p] = st
+    for (var i: usize = 0; i < avail; i++) _ = try (dst.planes[p].push(bytes[first + i]) |> Result.mapErr(noMemory))
+  }
+  return .Ok()
+}
+
+fn emptyBand(a: AllocRef) -> SubBand {
+  var st: [34][32]u8 = {}
+  for (var i: usize = 0; i < 34; i++) {
+    for (var j: usize = 0; j < 32; j++) st[i][j] = MID_STATE
+  }
+  return {
+    .level = 0, .stride = 0, .width = 0, .height = 0, .qlog = 0,
+    .bufOffset = 0, .bufXOffset = 0, .bufYOffset = 0, .strideLine = 1,
+    .xCoeff = Vec<XAndCoeff>.new(a), .state = st,
+  }
+}
+
+fn emptyPlane(a: AllocRef) -> Plane {
+  return {
+    .width = 0, .height = 0,
+    .band = {
+      { emptyBand(a), emptyBand(a), emptyBand(a), emptyBand(a) },
+      { emptyBand(a), emptyBand(a), emptyBand(a), emptyBand(a) },
+      { emptyBand(a), emptyBand(a), emptyBand(a), emptyBand(a) },
+      { emptyBand(a), emptyBand(a), emptyBand(a), emptyBand(a) },
+      { emptyBand(a), emptyBand(a), emptyBand(a), emptyBand(a) },
+      { emptyBand(a), emptyBand(a), emptyBand(a), emptyBand(a) },
+      { emptyBand(a), emptyBand(a), emptyBand(a), emptyBand(a) },
+      { emptyBand(a), emptyBand(a), emptyBand(a), emptyBand(a) },
+    },
+    .htaps = 6, .hcoeff = { 40, -10, 2, 0 }, .diagMc = 1, .fastMc = true,
+  }
+}
+
+owned struct SnowDec {
+  params: CodecParams,
+  width: u32,
+  height: u32,
+  pixFmt: PixelFormat,
+  nbPlanes: usize,
+  chromaHShift: u32,
+  chromaVShift: u32,
+  version: i32,
+  alwaysReset: bool,
+  keyframe: bool,
+  spatialType: i32,
+  temporalType: i32,
+  spatialCount: i32,
+  temporalCount: i32,
+  colorspaceType: i32,
+  spatialScalability: i32,
+  maxRefFrames: i32,
+  refFrames: i32,
+  qlog: i32,
+  mvScale: i32,
+  qbias: i32,
+  bWidth: i32,
+  bHeight: i32,
+  blockMaxDepth: i32,
+  headerState: [32]u8,
+  blockState: Vec<u8>,
+  plane: [MAX_PLANES]Plane,
+  block: Vec<BlockNode>,
+  refs: [MAX_REF_FRAMES]RefPic,
+  hasCurrent: bool,
+  curFmt: PixelFormat,
+  scratch: Vec<u8>,
+  edgeTmp: Vec<u8>,
+  tempIdwt: Vec<i16>,
+  qpel: H264QpelDsp<u8>,
+  vdsp: VideoDsp<u8>,
+  dwt: SnowDsp,
+}
+
+fn open(c: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  if (c.params.width <= 0 || c.params.height <= 0 || c.params.width > 65532) return .Err(.InvalidData)
+  const a = c.alloc.asAllocRef()
+  var bs = Vec<u8>.new(a)
+  _ = try (bs.pushRepeated(MID_STATE, 128 + 32 * 128) |> Result.mapErr(noMemory))
+  var hs: [32]u8 = {}
+  for (var i: usize = 0; i < 32; i++) hs[i] = MID_STATE
+  var tmp = Vec<i16>.new(a)
+  _ = try (tmp.pushRepeated(0, @cast<usize>(c.params.width) + 16) |> Result.mapErr(noMemory))
+  const cp = c.params.share()
+  var et = Vec<u8>.new(a)
+  _ = try (et.pushRepeated(0, 64 * 112) |> Result.mapErr(noMemory))
+  return AnyDecoder.new<SnowDec>(c.alloc, {
+    .params = cp,
+    .width = @cast<u32>(c.params.width), .height = @cast<u32>(c.params.height),
+    .pixFmt = .Yuv420p, .nbPlanes = 3, .chromaHShift = 1, .chromaVShift = 1,
+    .version = 0, .alwaysReset = false, .keyframe = true,
+    .spatialType = 0, .temporalType = 0, .spatialCount = 1, .temporalCount = 0,
+    .colorspaceType = 0, .spatialScalability = 0, .maxRefFrames = 1, .refFrames = 0,
+    .qlog = 0, .mvScale = 0, .qbias = 0, .bWidth = 0, .bHeight = 0, .blockMaxDepth = 0,
+    .headerState = hs, .blockState = bs,
+    .plane = { emptyPlane(a), emptyPlane(a), emptyPlane(a), emptyPlane(a) },
+    .block = Vec<BlockNode>.new(a),
+    .refs = {
+      emptyRef(a), emptyRef(a), emptyRef(a), emptyRef(a), emptyRef(a), emptyRef(a), emptyRef(a), emptyRef(a)
+    },
+    .hasCurrent = false, .curFmt = .Yuv420p,
+    .scratch = Vec<u8>.new(a),
+    .edgeTmp = et, .tempIdwt = tmp,
+    .qpel = h264QpelDsp8(), .vdsp = videoDsp8(), .dwt = snowDsp(),
+  })
+}
+
+fn resetContexts(s: &mut SnowDec) {
+  for (var pi: usize = 0; pi < 3; pi++) {
+    for (var lv: usize = 0; lv < MAX_DECOMPOSITIONS; lv++) {
+      const startO: usize = lv != 0 ? 1 : 0
+      for (var o: usize = startO; o < 4; o++) {
+        for (var i: usize = 0; i < 34; i++) {
+          for (var j: usize = 0; j < 32; j++) s.plane[pi].band[lv][o].state[i][j] = MID_STATE
+        }
+      }
+    }
+  }
+  for (var i: usize = 0; i < 32; i++) s.headerState[i] = MID_STATE
+  const bs = s.blockState.asMutSlice()
+  for (var i: usize = 0; i < bs.len; i++) bs[i] = MID_STATE
+}
+
+fn getSym(c: &mut RangeReader, st: &mut [u8], isSigned: bool) -> Result<i32, Error> {
+  return match getSymbol(c, st, isSigned) { .Ok(v) => .Ok(v), .Err(_) => .Err(.InvalidData), }
+}
+
+fn decodeQlogs(s: &mut SnowDec, c: &mut RangeReader) -> Result<void, Error> {
+  for (var pi: usize = 0; pi < s.nbPlanes; pi++) {
+    for (var lv: usize = 0; lv < @cast<usize>(s.spatialCount); lv++) {
+      const startO: usize = lv != 0 ? 1 : 0
+      for (var o: usize = startO; o < 4; o++) {
+        var q: i32 = 0
+        if (pi == 2) q = s.plane[1].band[lv][o].qlog
+        else if (o == 2) q = s.plane[pi].band[lv][1].qlog
+        else q = try getSym(c, s.headerState[..], true)
+        s.plane[pi].band[lv][o].qlog = q
+      }
+    }
+  }
+  return .Ok()
+}
+
+fn decodeHeader(s: &mut SnowDec, c: &mut RangeReader) -> Result<void, Error> {
+  var kstate: [32]u8 = {}
+  for (var i: usize = 0; i < 32; i++) kstate[i] = MID_STATE
+  s.keyframe = c.read(&SNOW_RAC_STATES, &mut kstate[0]) != 0
+  if (s.keyframe || s.alwaysReset) {
+    resetContexts(s)
+    s.spatialType = 0
+    s.qlog = 0
+    s.qbias = 0
+    s.mvScale = 0
+    s.blockMaxDepth = 0
+  }
+  if (s.keyframe) {
+    const ver = try getSym(c, s.headerState[..], false)
+    if (ver < 0 || ver > 0) return .Err(.InvalidData)
+    s.version = ver
+    s.alwaysReset = c.read(&SNOW_RAC_STATES, &mut s.headerState[0]) != 0
+    s.temporalType = try getSym(c, s.headerState[..], false)
+    s.temporalCount = try getSym(c, s.headerState[..], false)
+    const sc = try getSym(c, s.headerState[..], false)
+    if (sc <= 0 || sc > @cast<i32>(MAX_DECOMPOSITIONS)) return .Err(.InvalidData)
+    s.spatialCount = sc
+    s.colorspaceType = try getSym(c, s.headerState[..], false)
+    if (s.colorspaceType == 1) {
+      s.pixFmt = .Gray
+      s.nbPlanes = 1
+      s.chromaHShift = 0
+      s.chromaVShift = 0
+    } else if (s.colorspaceType == 0) {
+      const ch = try getSym(c, s.headerState[..], false)
+      const cv = try getSym(c, s.headerState[..], false)
+      if (ch == 1 && cv == 1) s.pixFmt = .Yuv420p
+      else if (ch == 0 && cv == 0) s.pixFmt = .Yuv444p
+      else if (ch == 2 && cv == 2) s.pixFmt = .Yuv410p
+      else return .Err(.InvalidData)
+      s.chromaHShift = @cast<u32>(ch)
+      s.chromaVShift = @cast<u32>(cv)
+      s.nbPlanes = 3
+    } else {
+      return .Err(.InvalidData)
+    }
+    s.spatialScalability = @cast<i32>(c.read(&SNOW_RAC_STATES, &mut s.headerState[0]))
+    const mr = try getSym(c, s.headerState[..], false)
+    if (mr < 0 || mr >= @cast<i32>(MAX_REF_FRAMES)) return .Err(.InvalidData)
+    s.maxRefFrames = mr + 1
+    try decodeQlogs(s, c)
+  } else {
+    if (c.read(&SNOW_RAC_STATES, &mut s.headerState[0]) != 0) {
+      const lim = s.nbPlanes < 2 ? s.nbPlanes : 2
+      for (var pi: usize = 0; pi < lim; pi++) {
+        s.plane[pi].diagMc = @cast<i32>(c.read(&SNOW_RAC_STATES, &mut s.headerState[0]))
+        const htRaw = try getSym(c, s.headerState[..], false)
+        if (htRaw < 0 || htRaw >= 3) return .Err(.InvalidData)
+        const ht = htRaw * 2 + 2
+        s.plane[pi].htaps = ht
+        var sum: i32 = 0
+        for (var i: i32 = ht / 2; i >= 1; i--) {
+          const hc = try getSym(c, s.headerState[..], false)
+          if (hc < 0 || hc > 127) return .Err(.InvalidData)
+          const signedVal = hc * (1 - 2 * (i & 1))
+          s.plane[pi].hcoeff[@cast<usize>(i)] = @cast<i8>(signedVal)
+          sum += signedVal
+        }
+        s.plane[pi].hcoeff[0] = @cast<i8>(32 - sum)
+      }
+      s.plane[2].diagMc = s.plane[1].diagMc
+      s.plane[2].htaps = s.plane[1].htaps
+      s.plane[2].hcoeff = s.plane[1].hcoeff
+    }
+    if (c.read(&SNOW_RAC_STATES, &mut s.headerState[0]) != 0) {
+      const sc = try getSym(c, s.headerState[..], false)
+      if (sc <= 0 || sc > @cast<i32>(MAX_DECOMPOSITIONS)) return .Err(.InvalidData)
+      s.spatialCount = sc
+      try decodeQlogs(s, c)
+    }
+  }
+  s.spatialType += try getSym(c, s.headerState[..], true)
+  if (s.spatialType < 0 || s.spatialType > 1) return .Err(.InvalidData)
+  const minW = s.width >> s.chromaHShift
+  const minH = s.height >> s.chromaVShift
+  const minDim = minW < minH ? minW : minH
+  if ((minDim >> @cast<u32>(s.spatialCount - 1)) <= 1) return .Err(.InvalidData)
+  s.qlog += try getSym(c, s.headerState[..], true)
+  s.mvScale += try getSym(c, s.headerState[..], true)
+  s.qbias += try getSym(c, s.headerState[..], true)
+  s.blockMaxDepth += try getSym(c, s.headerState[..], true)
+  if (s.blockMaxDepth < 0 || s.blockMaxDepth > 1 || s.mvScale < 0 || s.mvScale > 256) return .Err(.InvalidData)
+  if (s.qbias < -127 || s.qbias > 127) return .Err(.InvalidData)
+  return .Ok()
+}
+
+fn decodeQBranch(s: &mut SnowDec, c: &mut RangeReader, level: i32, x: i32, y: i32) -> Result<void, Error> {
+  const w = s.bWidth << @cast<u32>(s.blockMaxDepth)
+  const rem = @cast<u32>(s.blockMaxDepth - level)
+  const idx = @cast<usize>((x + y * w) << rem)
+  const trx = (x + 1) << rem
+  const left = x > 0 ? s.block.asSlice()[idx - 1] : NULL_BLOCK
+  const top = y > 0 ? s.block.asSlice()[idx - @cast<usize>(w)] : NULL_BLOCK
+  const tl = (y > 0 && x > 0) ? s.block.asSlice()[idx - @cast<usize>(w) - 1] : left
+  const tr = (y > 0 && trx < w && ((x & 1) == 0 || level == 0)) ? s.block.asSlice()[idx - @cast<usize>(w) + (1 << rem)] : tl
+  const sCtx = @cast<usize>(2 * @cast<i32>(left.level) + 2 * @cast<i32>(top.level) + @cast<i32>(tl.level) + @cast<i32>(tr.level))
+  if (s.keyframe) {
+    setBlocks(s.block.asMutSlice(), s.bWidth, s.blockMaxDepth, level, x, y, 128, 128, 128, 0, 0, 0, BLOCK_INTRA)
+    return .Ok()
+  }
+  const bs = s.blockState.asMutSlice()
+  if (level == s.blockMaxDepth || c.read(&SNOW_RAC_STATES, &mut bs[4 + sCtx]) != 0) {
+    var l = @cast<i32>(left.color[0])
+    var cb = @cast<i32>(left.color[1])
+    var cr = @cast<i32>(left.color[2])
+    var refIdx: i32 = 0
+    const refCtx = avLog2(2 * @cast<i32>(left.refIdx)) + avLog2(2 * @cast<i32>(top.refIdx))
+    const dxLt = @cast<i32>(left.mx) - @cast<i32>(top.mx)
+    const dyLt = @cast<i32>(left.my) - @cast<i32>(top.my)
+    const mxCtx = avLog2(2 * (dxLt < 0 ? -dxLt : dxLt))
+    const myCtx = avLog2(2 * (dyLt < 0 ? -dyLt : dyLt))
+    const typ: u8 = c.read(&SNOW_RAC_STATES, &mut bs[1 + @cast<usize>(left.typ) + @cast<usize>(top.typ)]) != 0 ? BLOCK_INTRA : 0
+    var mx: i32 = 0
+    var my: i32 = 0
+    if (typ != 0) {
+      const pm = predMv(s.refFrames, 0, &left, &top, &tr)
+      mx = pm[0]
+      my = pm[1]
+      const ld = try getSym(c, bs[32..], true)
+      if (ld < -255 || ld > 255) return .Err(.InvalidData)
+      l += ld
+      if (s.nbPlanes > 2) {
+        const cbd = try getSym(c, bs[64..], true)
+        const crd = try getSym(c, bs[96..], true)
+        if (cbd < -255 || cbd > 255 || crd < -255 || crd > 255) return .Err(.InvalidData)
+        cb += cbd
+        cr += crd
+      }
+    } else {
+      if (s.refFrames > 1) refIdx = try getSym(c, bs[@cast<usize>(128 + 1024 + 32 * refCtx)..], false)
+      if (refIdx < 0 || refIdx >= s.refFrames) return .Err(.InvalidData)
+      const pm = predMv(s.refFrames, @cast<usize>(refIdx), &left, &top, &tr)
+      const rFlag = refIdx != 0 ? 16 : 0
+      mx = pm[0] + (try getSym(c, bs[@cast<usize>(128 + 32 * (mxCtx + rFlag))..], true))
+      my = pm[1] + (try getSym(c, bs[@cast<usize>(128 + 32 * (myCtx + rFlag))..], true))
+    }
+    setBlocks(s.block.asMutSlice(), s.bWidth, s.blockMaxDepth, level, x, y, @cast<u8>(l & 255), @cast<u8>(cb & 255), @cast<u8>(cr & 255), @cast<i16>(mx), @cast<i16>(my), @cast<u8>(refIdx), typ)
+    return .Ok()
+  }
+  try decodeQBranch(s, c, level + 1, 2 * x, 2 * y)
+  try decodeQBranch(s, c, level + 1, 2 * x + 1, 2 * y)
+  try decodeQBranch(s, c, level + 1, 2 * x, 2 * y + 1)
+  return decodeQBranch(s, c, level + 1, 2 * x + 1, 2 * y + 1)
+}
+
+fn unpackCoeffs(c: &mut RangeReader, b: &mut SubBand, hasParent: bool, parentW: i32, parentXc: &[XAndCoeff]) -> Result<void, Error> {
+  const w = b.width
+  const h = b.height
+  b.xCoeff.clear()
+  var runs = getSymbol2(c, b.state[30][..], 0)
+  var run: i32 = 2147483647
+  if (runs > 0) {
+    runs--
+    run = getSymbol2(c, b.state[1][..], 3)
+  } else {
+    runs--
+  }
+  var prevStart: usize = 0
+  var prevIdx: usize = 0
+  var pIdx: usize = 0
+  var pRowStart: usize = 0
+  for (var y: i32 = 0; y < h; y++) {
+    var v: i32 = 0
+    var lt: i32 = 0
+    var t: i32 = 0
+    var rt: i32 = 0
+    const rowStart = b.xCoeff.len()
+    if (y > 0 && prevIdx < b.xCoeff.len() && @cast<i32>(b.xCoeff.asSlice()[prevIdx].x) == 0) {
+      rt = @cast<i32>(b.xCoeff.asSlice()[prevIdx].coeff)
+    }
+    var x: i32 = 0
+    while (x < w) {
+      var p: i32 = 0
+      const l = v
+      lt = t
+      t = rt
+      if (y > 0) {
+        if (prevIdx < b.xCoeff.len() && @cast<i32>(b.xCoeff.asSlice()[prevIdx].x) <= x) prevIdx++
+        if (prevIdx < b.xCoeff.len() && @cast<i32>(b.xCoeff.asSlice()[prevIdx].x) == x + 1) rt = @cast<i32>(b.xCoeff.asSlice()[prevIdx].coeff)
+        else rt = 0
+      }
+      if (hasParent) {
+        if (pIdx < parentXc.len && (x >> 1) > @cast<i32>(parentXc[pIdx].x)) pIdx++
+        if (pIdx < parentXc.len && (x >> 1) == @cast<i32>(parentXc[pIdx].x)) p = @cast<i32>(parentXc[pIdx].coeff)
+      }
+      if ((l | lt | t | rt | p) != 0) {
+        const ctx = avLog2(3 * (l >> 1) + (lt >> 1) + (t & ~1) + (rt >> 1) + (p >> 1))
+        const ctxU = @cast<usize>(ctx < 31 ? ctx : 31)
+        v = @cast<i32>(c.read(&SNOW_RAC_STATES, &mut b.state[0][ctxU]))
+        if (v != 0) {
+          v = 2 * (getSymbol2(c, b.state[ctxU + 2][..], ctx - 4) + 1)
+          const signCtx = @cast<usize>(16 + 1 + 3 + @cast<i32>(QUANT3BA[@cast<usize>(l & 255)]) + 3 * @cast<i32>(QUANT3BA[@cast<usize>(t & 255)]))
+          v += @cast<i32>(c.read(&SNOW_RAC_STATES, &mut b.state[0][signCtx]))
+          if (v < 0 || v > 65535) v = 1
+          _ = try (b.xCoeff.push({ .x = @cast<i16>(x), .coeff = @cast<u16>(v) }) |> Result.mapErr(noMemory))
+        }
+      } else {
+        if (run == 0) {
+          if (runs > 0) {
+            runs--
+            run = getSymbol2(c, b.state[1][..], 3)
+          } else {
+            runs--
+            run = 2147483647
+          }
+          v = 2 * (getSymbol2(c, b.state[2][..], -4) + 1)
+          v += @cast<i32>(c.read(&SNOW_RAC_STATES, &mut b.state[0][20]))
+          if (v < 0 || v > 65535) v = 1
+          _ = try (b.xCoeff.push({ .x = @cast<i16>(x), .coeff = @cast<u16>(v) }) |> Result.mapErr(noMemory))
+        } else {
+          run--
+          v = 0
+          var maxRun: i32 = y > 0 ? (@cast<i32>(b.xCoeff.asSlice()[prevIdx].x) - x - 2) : (w - x - 1)
+          if (run < maxRun) maxRun = run
+          if (hasParent && pIdx < parentXc.len) {
+            const pLim = 2 * @cast<i32>(parentXc[pIdx].x) - x - 1
+            if (pLim < maxRun) maxRun = pLim
+          }
+          if (maxRun < 0) maxRun = 0
+          x += maxRun
+          run -= maxRun
+        }
+      }
+      x++
+    }
+    _ = try (b.xCoeff.push({ .x = @cast<i16>(w + 1), .coeff = 0 }) |> Result.mapErr(noMemory))
+    prevIdx = rowStart
+    if (hasParent) {
+      if ((y & 1) != 0) {
+        while (pIdx < parentXc.len && @cast<i32>(parentXc[pIdx].x) != parentW + 1) pIdx++
+        if (pIdx < parentXc.len) pIdx++
+        pRowStart = pIdx
+      } else {
+        pIdx = pRowStart
+      }
+    }
+  }
+  _ = try (b.xCoeff.push({ .x = @cast<i16>(w + 1), .coeff = 0 }) |> Result.mapErr(noMemory))
+  return .Ok()
+}
+
+fn decodeSubbandSlice(s: &SnowDec, b: &SubBand, sb: &mut SliceBuffer, startY: i32, endY: i32, idxIn: &mut usize) {
+  const w = b.width
+  const qlog = clipI32(s.qlog + b.qlog, 0, QROOT * 16)
+  var qmul: u32 = @cast<u32>(QEXP[@cast<usize>(qlog & (QROOT - 1))]) << @cast<u32>(qlog >> QSHIFT)
+  var qadd: i32 = (@cast<i32>(s.qbias) * @cast<i32>(qmul)) >> QBIAS_SHIFT
+  if ((b.level == 0 && b.bufXOffset == 0 && b.bufYOffset == 0) || s.qlog == LOSSLESS_QLOG) {
+    qadd = 0
+    qmul = 1u32 << QEXPSHIFT
+  }
+  var idx = *idxIn
+  const xc = b.xCoeff.asSlice()
+  for (var y: i32 = startY; y < endY; y++) {
+    const lineOff = sb.row(@cast<usize>(y) * b.strideLine + b.bufYOffset) + b.bufXOffset
+    const data = sb.data.asMutSlice()
+    for (var z: usize = 0; z < @cast<usize>(w); z++) data[lineOff + z] = 0
+    while (idx < xc.len) {
+      const v = @cast<i32>(xc[idx].coeff)
+      const x = @cast<i32>(xc[idx].x)
+      idx++
+      if (x >= w) break
+      const t = @cast<i32>((@cast<u32>(v >> 1) * qmul + @cast<u32>(qadd)) >> QEXPSHIFT)
+      const u = -(v & 1)
+      data[lineOff + @cast<usize>(x)] = @cast<i16>((t ^ u) - u)
+    }
+  }
+  *idxIn = idx
+}
+
+fn correlateSlice(sb: &mut SliceBuffer, b: &SubBand, startY: i32, endY: i32) {
+  const w = @cast<usize>(b.width)
+  var prevOff: usize = 0
+  if (startY > 0) prevOff = sb.row(@cast<usize>(startY - 1) * b.strideLine + b.bufYOffset) + b.bufXOffset
+  for (var y: i32 = startY; y < endY; y++) {
+    const lineOff = sb.row(@cast<usize>(y) * b.strideLine + b.bufYOffset) + b.bufXOffset
+    const data = sb.data.asMutSlice()
+    for (var x: usize = 0; x < w; x++) {
+      if (x > 0) {
+        if (y > 0) {
+          const left = @cast<i32>(data[lineOff + x - 1])
+          const top = @cast<i32>(data[prevOff + x])
+          const tl = @cast<i32>(data[prevOff + x - 1])
+          data[lineOff + x] = @cast<i16>(@cast<i32>(data[lineOff + x]) + midPred(left, top, left + top - tl))
+        } else {
+          data[lineOff + x] = @cast<i16>(@cast<i32>(data[lineOff + x]) + @cast<i32>(data[lineOff + x - 1]))
+        }
+      } else if (y > 0) {
+        data[lineOff] = @cast<i16>(@cast<i32>(data[lineOff]) + @cast<i32>(data[prevOff]))
+      }
+    }
+    prevOff = lineOff
+  }
+}
+
+fn dequantizeSlice(s: &SnowDec, sb: &mut SliceBuffer, b: &SubBand, startY: i32, endY: i32) {
+  if (s.qlog == LOSSLESS_QLOG) return
+  const w = @cast<usize>(b.width)
+  const qlog = clipI32(s.qlog + b.qlog, 0, QROOT * 16)
+  const qmul: u32 = @cast<u32>(QEXP[@cast<usize>(qlog & (QROOT - 1))]) << @cast<u32>(qlog >> QSHIFT)
+  const qadd: u32 = @cast<u32>((s.qbias * @cast<i32>(qmul)) >> QBIAS_SHIFT)
+  for (var y: i32 = startY; y < endY; y++) {
+    const lineOff = sb.row(@cast<usize>(y) * b.strideLine + b.bufYOffset) + b.bufXOffset
+    const data = sb.data.asMutSlice()
+    for (var x: usize = 0; x < w; x++) {
+      const v = @cast<i32>(data[lineOff + x])
+      if (v < 0) data[lineOff + x] = @cast<i16>(-@cast<i32>((@cast<u32>(-v) * qmul + qadd) >> QEXPSHIFT))
+      else if (v > 0) data[lineOff + x] = @cast<i16>((@cast<u32>(v) * qmul + qadd) >> QEXPSHIFT)
+    }
+  }
+}
+
+fn addYblockDec(
+  blks: &[BlockNode], bWidth: i32, bHeight: i32, mvScale: i32, chromaHShift: u32,
+  fastMc: bool, diagMc: bool, hcoeff: &[4]i8,
+  qpel: &H264QpelDsp<u8>, vdsp: &VideoDsp<u8>,
+  scratch: &mut [u8], et: &mut [u8],
+  sb: &SliceBuffer, dst8: &mut [u8], dstFirst: usize, dstStride: usize,
+  obmc: &[u8], srcXIn: i32, srcYIn: i32, bwIn: i32, bhIn: i32, w: i32, h: i32,
+  obmcStride: usize, bx: i32, by: i32, planeIdx: usize,
+  refSlices: &[&[u8]]
+) {
+  var bx0 = bx
+  var bx1 = bx + 1
+  var by0 = by
+  var by1 = by + 1
+  if (bx0 < 0) bx0 = bx1
+  else if (bx1 >= bWidth) bx1 = bx0
+  if (by0 < 0) by0 = by1
+  else if (by1 >= bHeight) by1 = by0
+  const bStride = @cast<usize>(bWidth)
+  const lt = blks[@cast<usize>(bx0) + @cast<usize>(by0) * bStride]
+  const rt = blks[@cast<usize>(bx1) + @cast<usize>(by0) * bStride]
+  const lb = blks[@cast<usize>(bx0) + @cast<usize>(by1) * bStride]
+  const rb = blks[@cast<usize>(bx1) + @cast<usize>(by1) * bStride]
+  var obmcOff: usize = 0
+  var sx = srcXIn
+  var sy = srcYIn
+  var bw = bwIn
+  var bh = bhIn
+  if (sx < 0) {
+    obmcOff += @cast<usize>(-sx)
+    bw += sx
+    sx = 0
+  }
+  if (sx + bw > w) bw = w - sx
+  if (sy < 0) {
+    obmcOff += @cast<usize>(-sy) * obmcStride
+    bh += sy
+    sy = 0
+  }
+  if (sy + bh > h) bh = h - sy
+  if (bw <= 0 || bh <= 0) return
+  const dOff = dstFirst + @cast<usize>(sx) + @cast<usize>(sy) * dstStride
+  const tmpStep: usize = dstStride >= 112 ? 16 : (16 * dstStride)
+
+  var pOff: [4]usize = {}
+  pOff[0] = 3 * tmpStep
+  predBlock(qpel, vdsp, refSlices, mvScale, chromaHShift, fastMc, diagMc, hcoeff, scratch, pOff[0], et, dstStride, sx, sy, bw, bh, &lt, planeIdx, w, h)
+  var nextOff = pOff[0] + tmpStep
+  if (sameBlock(&lt, &rt)) {
+    pOff[1] = pOff[0]
+  } else {
+    pOff[1] = nextOff
+    nextOff += tmpStep
+    predBlock(qpel, vdsp, refSlices, mvScale, chromaHShift, fastMc, diagMc, hcoeff, scratch, pOff[1], et, dstStride, sx, sy, bw, bh, &rt, planeIdx, w, h)
+  }
+  if (sameBlock(&lt, &lb)) {
+    pOff[2] = pOff[0]
+  } else if (sameBlock(&rt, &lb)) {
+    pOff[2] = pOff[1]
+  } else {
+    pOff[2] = nextOff
+    nextOff += tmpStep
+    predBlock(qpel, vdsp, refSlices, mvScale, chromaHShift, fastMc, diagMc, hcoeff, scratch, pOff[2], et, dstStride, sx, sy, bw, bh, &lb, planeIdx, w, h)
+  }
+  if (sameBlock(&lt, &rb)) {
+    pOff[3] = pOff[0]
+  } else if (sameBlock(&rt, &rb)) {
+    pOff[3] = pOff[1]
+  } else if (sameBlock(&lb, &rb)) {
+    pOff[3] = pOff[2]
+  } else {
+    pOff[3] = nextOff
+    predBlock(qpel, vdsp, refSlices, mvScale, chromaHShift, fastMc, diagMc, hcoeff, scratch, pOff[3], et, dstStride, sx, sy, bw, bh, &rb, planeIdx, w, h)
+  }
+  const halfOs = obmcStride >> 1
+  const sbData = sb.data.asSlice()
+  const sbLines = sb.lines.asSlice()
+  for (var y: i32 = 0; y < bh; y++) {
+    const yu = @cast<usize>(y)
+    const o1 = obmcOff + yu * obmcStride
+    const o2 = o1 + halfOs
+    const o3 = o1 + obmcStride * halfOs
+    const o4 = o3 + halfOs
+    const rowOff = sbLines[@cast<usize>(sy + y)]
+    for (var x: i32 = 0; x < bw; x++) {
+      const xu = @cast<usize>(x)
+      const pIdx = xu + yu * dstStride
+      var v: i32 = @cast<i32>(obmc[o1 + xu]) * @cast<i32>(scratch[pOff[3] + pIdx]) +
+        @cast<i32>(obmc[o2 + xu]) * @cast<i32>(scratch[pOff[2] + pIdx]) +
+        @cast<i32>(obmc[o3 + xu]) * @cast<i32>(scratch[pOff[1] + pIdx]) +
+        @cast<i32>(obmc[o4 + xu]) * @cast<i32>(scratch[pOff[0] + pIdx])
+      v >>= 2 // LOG2_OBMC_MAX (6) - FRAC_BITS (4)
+      v += @cast<i32>(sbData[rowOff + @cast<usize>(sx + x)])
+      v = (v + 8) >> 4
+      dst8[dOff + pIdx] = clampU8(v)
+    }
+  }
+}
+
+impl Decoder for SnowDec {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn decode(self: &mut Self, env: &Env, pkt: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    if (data.len() == 0) return .Ok(0)
+    var c = RangeReader.new(data)
+    try decodeHeader(self, &mut c)
+    if (self.hasCurrent && self.curFmt != self.pixFmt) return .Err(.PatchWelcome)
+    // Configure planes and subbands
+    const needScratch = @cast<usize>(self.width) * 2 + 256
+    const scTotal = needScratch * 112
+    if (self.scratch.len() < scTotal) {
+      self.scratch.clear()
+      _ = try (self.scratch.pushRepeated(0, scTotal) |> Result.mapErr(noMemory))
+    }
+    for (var pi: usize = 0; pi < self.nbPlanes; pi++) {
+      var pw = @cast<i32>(self.width)
+      var ph = @cast<i32>(self.height)
+      if (pi != 0) {
+        pw = (pw + (1 << self.chromaHShift) - 1) >> self.chromaHShift
+        ph = (ph + (1 << self.chromaVShift) - 1) >> self.chromaVShift
+      }
+      self.plane[pi].width = pw
+      self.plane[pi].height = ph
+      self.plane[pi].fastMc = self.plane[pi].diagMc != 0 && self.plane[pi].htaps == 6 &&
+        self.plane[pi].hcoeff[0] == 40 && self.plane[pi].hcoeff[1] == -10 && self.plane[pi].hcoeff[2] == 2
+      var w = pw
+      var h = ph
+      var lv = self.spatialCount - 1
+      while (lv >= 0) {
+        const lvu = @cast<usize>(lv)
+        const startO: usize = lv != 0 ? 1 : 0
+        for (var o: usize = startO; o < 4; o++) {
+          const b = &mut self.plane[pi].band[lvu][o]
+          b.level = lv
+          b.stride = @cast<usize>(pw) << @cast<u32>(self.spatialCount - lv)
+          b.width = (w + ((o & 1) == 0 ? 1 : 0)) >> 1
+          b.height = (h + (o <= 1 ? 1 : 0)) >> 1
+          b.strideLine = 1usize << @cast<u32>(self.spatialCount - lv)
+          b.bufXOffset = (o & 1) != 0 ? @cast<usize>((w + 1) >> 1) : 0
+          b.bufYOffset = o > 1 ? (b.strideLine >> 1) : 0
+        }
+        w = (w + 1) >> 1
+        h = (h + 1) >> 1
+        lv--
+      }
+    }
+    // Allocate blocks
+    self.bWidth = (@cast<i32>(self.width) + 15) >> 4
+    self.bHeight = (@cast<i32>(self.height) + 15) >> 4
+    const nBlocks = @cast<usize>(self.bWidth * self.bHeight) << @cast<u32>(self.blockMaxDepth * 2)
+    self.block.clear()
+    for (var i: usize = 0; i < nBlocks; i++) _ = try (self.block.push(NULL_BLOCK) |> Result.mapErr(noMemory))
+    // Prepare reference frames (rotate last slot to front)
+    const mr = @cast<usize>(self.maxRefFrames)
+    if (self.keyframe) {
+      self.refFrames = 0
+    } else {
+      var rf: usize = 0
+      while (rf < mr && self.refs[rf].hasData) {
+        if (rf > 0 && self.refs[rf - 1].keyframe) break
+        rf++
+      }
+      self.refFrames = @cast<i32>(rf)
+      if (rf == 0) return .Err(.InvalidData)
+    }
+    // Decode block tree
+    for (var by: i32 = 0; by < self.bHeight; by++) {
+      for (var bx: i32 = 0; bx < self.bWidth; bx++) {
+        if (c.position() >= c.end()) return .Err(.InvalidData)
+        try decodeQBranch(self, &mut c, 0, bx, by)
+      }
+    }
+    // Allocate output VideoFrame
+    var vf = try VideoFrame.new(env.alloc, self.pixFmt, self.width, self.height)
+    vf.pts = pkt.pts
+    vf.isKey = self.keyframe
+    // Ensure scratch holds linesize[0] * 112
+    const ls0 = @cast<usize>(vf.planes[0].stride)
+    if (self.edgeTmp.len() < ls0 * 48 + 64) {
+      self.edgeTmp.clear()
+      _ = try (self.edgeTmp.pushRepeated(0, ls0 * 48 + 64) |> Result.mapErr(noMemory))
+    }
+    if (self.scratch.len() < ls0 * 112) {
+      self.scratch.clear()
+      _ = try (self.scratch.pushRepeated(0, ls0 * 112) |> Result.mapErr(noMemory))
+    }
+    const mbH = self.bHeight << @cast<u32>(self.blockMaxDepth)
+    const mbW = self.bWidth << @cast<u32>(self.blockMaxDepth)
+    const blockSize = MB_SIZE >> @cast<u32>(self.blockMaxDepth)
+    const sbCount = @cast<usize>(blockSize + self.spatialCount * 8 + 1)
+    for (var pi: usize = 0; pi < self.nbPlanes; pi++) {
+      const pw = self.plane[pi].width
+      const ph = self.plane[pi].height
+      for (var lv: usize = 0; lv < @cast<usize>(self.spatialCount); lv++) {
+        const startO: usize = lv != 0 ? 1 : 0
+        for (var o: usize = startO; o < 4; o++) {
+          var curB = emptyBand(env.alloc.asAllocRef())
+          swap(&mut curB, &mut self.plane[pi].band[lv][o])
+          if (lv > 0) {
+            const pW = self.plane[pi].band[lv - 1][o].width
+            try unpackCoeffs(&mut c, &mut curB, true, pW, self.plane[pi].band[lv - 1][o].xCoeff.asSlice())
+          } else {
+            const emptyXc: &[XAndCoeff] = {}
+            try unpackCoeffs(&mut c, &mut curB, false, 0, emptyXc)
+          }
+          swap(&mut curB, &mut self.plane[pi].band[lv][o])
+        }
+      }
+      var sb = try SliceBuffer.new(env.alloc, @cast<usize>(ph), sbCount, @cast<usize>(pw))
+      const kind: SnowWavelet = self.spatialType != 0 ? .W5_3 : .W9_7
+      var idwt = SnowInverse.startBuffered(&mut sb, @cast<usize>(pw), @cast<usize>(ph), 1, kind, @cast<usize>(self.spatialCount))
+      var decState: [MAX_DECOMPOSITIONS][4]usize = {}
+      var yd: i32 = 0
+      var yq: i32 = 0
+      const blockW = pi != 0 ? (blockSize >> self.chromaHShift) : blockSize
+      const blockH = pi != 0 ? (blockSize >> self.chromaVShift) : blockSize
+      const obmc = obmcTable(@cast<usize>(self.blockMaxDepth + (pi != 0 ? @cast<i32>(self.chromaHShift) : 0)))
+      const obmcStride = @cast<usize>(pi != 0 ? ((2 * blockSize) >> self.chromaHShift) : (2 * blockSize))
+      const dstStride = @cast<usize>(vf.planes[pi].stride)
+      const dstFirst = vf.planes[pi].first
+      // Gather reference plane slices for this plane
+      const emptyB: &[u8] = {}
+      var refSlices: [MAX_REF_FRAMES]&[u8] = { emptyB, emptyB, emptyB, emptyB, emptyB, emptyB, emptyB, emptyB }
+      for (var rf: usize = 0; rf < @cast<usize>(self.refFrames); rf++) {
+        refSlices[rf] = self.refs[rf].planes[pi].asSlice()
+      }
+      const dstBuf = match vf.data.bytesMut() { .Some(b) => b, .None => { return .Err(.OutOfMemory) }, }
+      for (var mby: i32 = 0; mby <= mbH; mby++) {
+        var sliceStartY = blockH * mby
+        var sliceH = blockH * (mby + 1)
+        if (!self.keyframe) {
+          sliceStartY = sliceStartY - (blockH >> 1)
+          if (sliceStartY < 0) sliceStartY = 0
+          sliceH -= blockH >> 1
+        }
+        for (var lv: usize = 0; lv < @cast<usize>(self.spatialCount); lv++) {
+          const startO: usize = lv != 0 ? 1 : 0
+          for (var o: usize = startO; o < 4; o++) {
+            const b = &self.plane[pi].band[lv][o]
+            const shift = @cast<u32>(self.spatialCount - @cast<i32>(lv))
+            const extra = self.spatialCount - @cast<i32>(lv) + 3
+            var startY = mby > 0 ? (((blockH * mby) >> shift) + extra) : 0
+            var endY = ((blockH * (mby + 1)) >> shift) + extra
+            if (!self.keyframe) {
+              const adj = blockH >> (shift + 1)
+              startY = startY - adj > 0 ? (startY - adj) : 0
+              endY = endY - adj > 0 ? (endY - adj) : 0
+            }
+            if (startY > b.height) startY = b.height
+            if (endY > b.height) endY = b.height
+            if (startY != endY) {
+              if (o == 0) {
+                const cEnd = (endY + 1) < b.height ? (endY + 1) : b.height
+                const cStart = (startY > 0 ? (startY + 1) : 0) < b.height ? (startY > 0 ? (startY + 1) : 0) : b.height
+                decodeSubbandSlice(self, b, &mut sb, cStart, cEnd, &mut decState[0][0])
+                correlateSlice(&mut sb, b, cStart, cEnd)
+                dequantizeSlice(self, &mut sb, b, startY, endY)
+              } else {
+                decodeSubbandSlice(self, b, &mut sb, startY, endY, &mut decState[lv][o])
+              }
+            }
+          }
+        }
+        while (yd < sliceH) {
+          idwt.advanceBuffered(&self.dwt, &mut sb, self.tempIdwt.asMutSlice(), yd)
+          yd += 4
+        }
+        if (self.qlog == LOSSLESS_QLOG) {
+          const limY = sliceH < ph ? sliceH : ph
+          while (yq < limY) {
+            const rowOff = sb.row(@cast<usize>(yq))
+            const sd = sb.data.asMutSlice()
+            for (var x: usize = 0; x < @cast<usize>(pw); x++) sd[rowOff + x] = @cast<i16>(@cast<i32>(sd[rowOff + x]) * (1 << FRAC_BITS))
+            yq++
+          }
+        }
+        if (self.keyframe) {
+          if (mby < mbH) {
+            const y0 = blockH * mby
+            const y1 = blockH * (mby + 1) < ph ? (blockH * (mby + 1)) : ph
+            const sd = sb.data.asSlice()
+            for (var y: i32 = y0; y < y1; y++) {
+              const rowOff = sb.lines.asSlice()[@cast<usize>(y)]
+              const dRow = dstFirst + @cast<usize>(y) * dstStride
+              for (var x: usize = 0; x < @cast<usize>(pw); x++) {
+                const v = (@cast<i32>(sd[rowOff + x]) + (128 << FRAC_BITS) + 8) >> FRAC_BITS
+                dstBuf[dRow + x] = clampU8(v)
+              }
+            }
+          }
+        } else {
+          for (var mbx: i32 = 0; mbx <= mbW; mbx++) {
+            addYblockDec(
+              self.block.asSlice(), mbW, mbH, self.mvScale, self.chromaHShift,
+              self.plane[pi].fastMc, self.plane[pi].diagMc != 0, &self.plane[pi].hcoeff,
+              &self.qpel, &self.vdsp, self.scratch.asMutSlice(), self.edgeTmp.asMutSlice(),
+              &sb, dstBuf, dstFirst, dstStride, obmc, blockW * mbx - blockW / 2, blockH * mby - blockH / 2, blockW, blockH, pw, ph, obmcStride, mbx - 1, mby - 1, pi, refSlices[..]
+            )
+          }
+        }
+        var ry = sliceStartY < ph ? sliceStartY : ph
+        const rEnd = sliceH < ph ? sliceH : ph
+        while (ry < rEnd) {
+          sb.release(@cast<usize>(ry))
+          ry++
+        }
+      }
+      sb.flush()
+    }
+    // Store reconstructed frame in refs[0]
+    self.hasCurrent = true
+    self.curFmt = self.pixFmt
+    if (mr > 1) {
+      var tmpRef = emptyRef(env.alloc.asAllocRef())
+      swap(&mut tmpRef, &mut self.refs[mr - 1])
+      var ri = mr - 1
+      while (ri > 0) {
+        var prev = emptyRef(env.alloc.asAllocRef())
+        swap(&mut prev, &mut self.refs[ri - 1])
+        swap(&mut self.refs[ri], &mut prev)
+        ri--
+      }
+      swap(&mut self.refs[0], &mut tmpRef)
+    }
+    try copyIntoRef(&mut self.refs[0], &vf, self.keyframe)
+    self.params.pixelFormat = self.pixFmt
+    self.params.width = @cast<i32>(self.width)
+    self.params.height = @cast<i32>(self.height)
+    try out.frame(.Video(vf))
+    return .Ok(data.len())
+  }
+  fn flush(self: &mut Self) {
+    for (var i: usize = 0; i < MAX_REF_FRAMES; i++) self.refs[i].hasData = false
+    self.refFrames = 0
+    self.hasCurrent = false
+  }
+}
+
+pub const SNOW_DECODER: DecoderDesc = {
+  .name = "snow", .codec = .Snow, .license = 0, .flags = DECODER_SETS_PROPERTIES,
+  .options = {}, .filters = "", .open = open,
+}
