@@ -150,3 +150,18 @@ silk fmt "$here/../../packages/filters/audio_visual/src/fonts.silk"
 
 python3 -I "$here/canopus.py" "$1" "$here/../../packages/codecs/packed_canopus_speedhq/src/canopus_tables.silk"
 silk fmt "$here/../../packages/codecs/packed_canopus_speedhq/src/canopus_tables.silk"
+
+(cd "$here/../.." && python3 -I tools/tables/vp3.py "$1")
+silk fmt "$here/../../packages/codecs/vp3_theora/src/vp3data.silk"
+
+python3 -I "$here/msmpeg4.py" "$1" "$here/../../packages/codecs/msmpeg4_wmv12/src/tables.silk"
+silk fmt "$here/../../packages/codecs/msmpeg4_wmv12/src/tables.silk"
+
+python3 -I "$here/amr.py" "$1" "$here/../../packages/codecs/amr_speech/src"
+silk fmt "$here"/../../packages/codecs/amr_speech/src/{amrnb_tables,amrwb_tables}.silk
+
+(cd "$here/../.." && python3 -I tools/tables/snow.py "$1")
+silk fmt "$here/../../packages/codecs/snow/src/tables.silk"
+
+python3 -I "$here/lossless_audio.py" "$1" "$here/../../packages/codecs/lossless_audio_other/src/tables.silk"
+silk fmt "$here/../../packages/codecs/lossless_audio_other/src/tables.silk"

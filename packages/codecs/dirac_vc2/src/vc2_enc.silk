@@ -1,0 +1,696 @@
+/*
+ * Copyright (C) 2016 Open Broadcast Systems Ltd.
+ * Author        2016 Rostislav Pehlivanov <atomnuker@gmail.com>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/vc2enc.c (FFmpeg 9.1): SMPTE VC-2 HQ profile encoder.
+import av_core {
+  AnyEncoder, CodecParams, ColorRange, ColorSpace, ColorTransfer, Encoder, ENCODER_FRAME_DURATION, EncoderDesc, EncoderOpening, Env,
+  Error, Frame, noMemory, OptionDesc, Packet, PacketSink, PixelFormat, Rational, rescale, setOptions, VideoFrame
+}
+import dirac_dsp { vc2SubbandDwt }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import tables {
+  clipI32, DIRAC_DEFAULT_QMAT, DIRAC_MAX_QUANT_INDEX, DIRAC_PCODE_AUX, DIRAC_PCODE_END_SEQ, DIRAC_PCODE_PICTURE_HQ,
+  DIRAC_PCODE_SEQ_HEADER, DIRAC_QSCALE_TAB, log2U32, MAX_DWT_LEVELS, wrBe32
+}
+
+const SLICE_REDIST_TOTAL: usize = 150
+const VC2_QM_DEF: i32 = 0
+const VC2_QM_COL: i32 = 1
+const VC2_QM_FLAT: i32 = 2
+
+struct BaseFmt {
+  pixFmt: PixelFormat,
+  tb: Rational,
+  w: u32,
+  h: u32,
+  interlaced: bool,
+  level: i32,
+}
+const BASE_FMTS: [22]BaseFmt = {
+  { .Yuv420p, { 1001, 15000 }, 176, 120, false, 1 },
+  { .Yuv420p, { 2, 25 }, 176, 144, false, 1 },
+  { .Yuv420p, { 1001, 15000 }, 352, 240, false, 1 },
+  { .Yuv420p, { 2, 25 }, 352, 288, false, 1 },
+  { .Yuv420p, { 1001, 15000 }, 704, 480, false, 1 },
+  { .Yuv420p, { 2, 25 }, 704, 576, false, 1 },
+  { .Yuv422p10le, { 1001, 30000 }, 720, 480, true, 2 },
+  { .Yuv422p10le, { 1, 25 }, 720, 576, true, 2 },
+  { .Yuv422p10le, { 1001, 60000 }, 1280, 720, false, 3 },
+  { .Yuv422p10le, { 1, 50 }, 1280, 720, false, 3 },
+  { .Yuv422p10le, { 1001, 30000 }, 1920, 1080, true, 3 },
+  { .Yuv422p10le, { 1, 25 }, 1920, 1080, true, 3 },
+  { .Yuv422p10le, { 1001, 60000 }, 1920, 1080, false, 3 },
+  { .Yuv422p10le, { 1, 50 }, 1920, 1080, false, 3 },
+  { .Yuv444p12le, { 1, 24 }, 2048, 1080, false, 4 },
+  { .Yuv444p12le, { 1, 24 }, 4096, 2160, false, 5 },
+  { .Yuv422p10le, { 1001, 60000 }, 3840, 2160, false, 6 },
+  { .Yuv422p10le, { 1, 50 }, 3840, 2160, false, 6 },
+  { .Yuv422p10le, { 1001, 60000 }, 7680, 4320, false, 7 },
+  { .Yuv422p10le, { 1, 50 }, 7680, 4320, false, 7 },
+  { .Yuv422p10le, { 1001, 24000 }, 1920, 1080, false, 3 },
+  { .Yuv422p10le, { 1001, 30000 }, 720, 486, true, 2 },
+}
+
+const VC2_QM_COL_TAB: [5][4]u8 = {
+  { 20, 9, 15, 4 }, { 0, 6, 6, 4 }, { 0, 3, 3, 5 }, { 0, 3, 5, 1 }, { 0, 11, 10, 11 },
+}
+
+fn alignUp(v: usize, a: usize) -> usize { return (v + a - 1) & ~(a - 1) }
+
+struct EncBand { off: usize, stride: usize, w: usize, h: usize }
+owned struct EncPlane {
+  band: [5][4]EncBand,
+  coef: Vec<i32>,
+  synth: Vec<i32>,
+  w: usize,
+  h: usize,
+  dwtW: usize,
+  dwtH: usize,
+  stride: usize,
+}
+struct SliceArg {
+  cache: [116]i32,
+  x: usize,
+  y: usize,
+  quantIdx: i32,
+  bitsCeil: i32,
+  bitsFloor: i32,
+  bytes: usize,
+}
+
+struct BitOut { acc: u64, bits: u32 }
+impl BitOut {
+  fn put(self: &mut Self, dst: &mut Vec<u8>, n: u32, val: u64) {
+    if (n == 0) return
+    const mask: u64 = n == 64 ? 0xFFFFFFFFFFFFFFFFu64 : ((1u64 << n) - 1u64)
+    self.acc = (self.acc << n) | (val & mask)
+    self.bits += n
+    while (self.bits >= 8) {
+      self.bits -= 8
+      _ = dst.push(@cast<u8>((self.acc >> self.bits) & 255))
+    }
+  }
+  fn align(self: &mut Self, dst: &mut Vec<u8>) {
+    if (self.bits > 0) {
+      _ = dst.push(@cast<u8>((self.acc << (8u32 - self.bits)) & 255))
+      self.acc = 0
+      self.bits = 0
+    }
+  }
+  fn putUe(self: &mut Self, dst: &mut Vec<u8>, valIn: u32) {
+    const v = valIn + 1
+    const top = log2U32(v)
+    var i = top
+    while (i > 0) {
+      i--
+      self.put(dst, 2, @cast<u64>((v >> i) & 1u32))
+    }
+    self.put(dst, 1, 1)
+  }
+  fn putStr(self: &mut Self, dst: &mut Vec<u8>, s: &[u8], nul: bool) {
+    for (var i: usize = 0; i < s.len; i++) self.put(dst, 8, @cast<u64>(s[i]))
+    if (nul) self.put(dst, 8, 0)
+  }
+}
+
+fn countUe(v: u32) -> i32 { return @cast<i32>(2 * log2U32(v + 1) + 1) }
+
+struct Vc2Opts {
+  tolerance: f64,
+  slice_width: i32,
+  slice_height: i32,
+  wavelet_depth: i32,
+  wavelet_type: i32,
+  qm: i32,
+}
+const VC2_OPTS: [6]OptionDesc = {
+  {
+    .name = "tolerance", .kind = .Double, .usual = .Real(5.0), .min = 0.0, .max = 45.0, .field = "tolerance"
+  },
+  {
+    .name = "slice_width", .kind = .Int, .usual = .Number(32), .min = 32.0, .max = 1024.0, .field = "slice_width"
+  },
+  {
+    .name = "slice_height", .kind = .Int, .usual = .Number(16), .min = 8.0, .max = 1024.0, .field = "slice_height"
+  },
+  {
+    .name = "wavelet_depth", .kind = .Int, .usual = .Number(4), .min = 1.0, .max = 5.0, .field = "wavelet_depth"
+  },
+  {
+    .name = "wavelet_type", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 4.0, .field = "wavelet_type"
+  },
+  {
+    .name = "qm", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 2.0, .field = "qm"
+  },
+}
+
+owned struct Vc2Enc {
+  params: CodecParams,
+  tb: Rational,
+  bitexact: bool,
+  opts: Vc2Opts,
+  planes: [3]EncPlane,
+  slices: Vec<SliceArg>,
+  qmagic: [116][2]u32,
+  qscaleLen: [116]u32,
+  quant: [5][4]u8,
+  customQm: bool,
+  diffOffset: i32,
+  bpp: usize,
+  bppIdx: u32,
+  picNum: u32,
+  baseVf: i32,
+  level: i32,
+  profile: i32,
+  strictCompliance: bool,
+  numX: usize,
+  numY: usize,
+  prefixBytes: usize,
+  sizeScaler: usize,
+  cxs: u32,
+  cys: u32,
+  interlaced: bool,
+  frameMaxBytes: i64,
+  sliceMaxBytes: i64,
+  sliceMinBytes: i64,
+  nextParseOff: usize,
+  lastPcode: u32,
+}
+
+fn emptyPlane(e: AllocRef) -> EncPlane {
+  return { {}, Vec<i32>.new(e), Vec<i32>.new(e), 0, 0, 0, 0, 0 }
+}
+
+fn openVc2Enc(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> {
+  var opts: Vc2Opts = { 5.0, 32, 16, 4, 0, 0 }
+  try setOptions(o.alloc, &mut opts, VC2_OPTS[..], o.options)
+  const p = o.params
+  const pf = p.pixelFormat
+  if (pf != .Yuv420p && pf != .Yuv422p && pf != .Yuv444p && pf != .Yuv420p10le && pf != .Yuv422p10le && pf != .Yuv444p10le && pf != .Yuv420p12le && pf != .Yuv422p12le && pf != .Yuv444p12le) {
+    return .Err(.InvalidArgument)
+  }
+  const sw = @cast<u32>(opts.slice_width)
+  const sh = @cast<u32>(opts.slice_height)
+  if ((sw & (sw - 1)) != 0 || (sh & (sh - 1)) != 0 || sw > p.width || sh > p.height) return .Err(.InvalidArgument)
+  const wt = @cast<u32>(opts.wavelet_type)
+  if (wt != 0 && wt != 1 && wt != 3 && wt != 4) return .Err(.InvalidArgument)
+  const interlaced = o.settings.isInterlaced
+  const tb = o.settings.timeUnit
+  var baseVf: i32 = -1
+  var level: i32 = 3
+  for (var i: usize = 0; i < 22; i++) {
+    const f = BASE_FMTS[i]
+    if (f.pixFmt == pf && f.tb.num == tb.num && f.tb.den == tb.den && f.w == p.width && f.h == p.height && f.interlaced == interlaced) {
+      baseVf = @cast<i32>(i + 1)
+      level = f.level
+      break
+    }
+  }
+  var strict = true
+  if (baseVf <= 0) {
+    if (o.settings.compliance < 1) {
+      strict = false
+      baseVf = 0
+    } else {
+      return .Err(.InvalidArgument)
+    }
+  }
+  const cxs: u32 = (pf == .Yuv444p || pf == .Yuv444p10le || pf == .Yuv444p12le) ? 0 : 1
+  const cys: u32 = (pf == .Yuv420p || pf == .Yuv420p10le || pf == .Yuv420p12le) ? 1 : 0
+  var bpp: usize = 1
+  var bppIdx: u32 = 2
+  var diffOffset: i32 = 128
+  if (pf == .Yuv420p10le || pf == .Yuv422p10le || pf == .Yuv444p10le) {
+    bpp = 2
+    bppIdx = 3
+    diffOffset = 512
+  } else if (pf == .Yuv420p12le || pf == .Yuv422p12le || pf == .Yuv444p12le) {
+    bpp = 2
+    bppIdx = 4
+    diffOffset = 2048
+  } else if (p.color.range == .Jpeg) {
+    bppIdx = 1
+  }
+  const depth = @cast<usize>(opts.wavelet_depth)
+  var planes: [3]EncPlane = {
+    emptyPlane(o.alloc.asAllocRef()), emptyPlane(o.alloc.asAllocRef()), emptyPlane(o.alloc.asAllocRef())
+  }
+  for (var i: usize = 0; i < 3; i++) {
+    const pw = @cast<usize>(p.width >> (i == 0 ? 0u32 : cxs))
+    var ph = @cast<usize>(p.height >> (i == 0 ? 0u32 : cys))
+    if (interlaced) ph >>= 1
+    const dwtW = alignUp(pw, 1usize << depth)
+    const dwtH = alignUp(ph, 1usize << depth)
+    const stride = alignUp(dwtW, 32)
+    var coef = Vec<i32>.new(o.alloc.asAllocRef())
+    _ = try (coef.pushRepeated(0i32, stride * dwtH) |> Result.mapErr(noMemory))
+    var synth = Vec<i32>.new(o.alloc.asAllocRef())
+    _ = try (synth.pushRepeated(0i32, dwtW * dwtH + stride * 4) |> Result.mapErr(noMemory))
+    var ep: EncPlane = { {}, coef, synth, pw, ph, dwtW, dwtH, stride }
+    var w = dwtW
+    var h = dwtH
+    var lv = depth
+    while (lv > 0) {
+      lv--
+      w >>= 1
+      h >>= 1
+      for (var ori: usize = 0; ori < 4; ori++) {
+        const off = (ori > 1 ? h * stride : 0usize) + ((ori & 1) != 0 ? w : 0usize)
+        ep.band[lv][ori] = { off, stride, w, h }
+      }
+    }
+    planes[i] = ep
+  }
+  const numX = planes[0].dwtW / @cast<usize>(sw)
+  const numY = planes[0].dwtH / @cast<usize>(sh)
+  if (numX == 0 || numY == 0) return .Err(.InvalidArgument)
+  var slices = Vec<SliceArg>.new(o.alloc.asAllocRef())
+  _ = try (slices.pushRepeated({}, numX * numY) |> Result.mapErr(noMemory))
+  var qmagic: [116][2]u32 = {}
+  var qscaleLen: [116]u32 = {}
+  for (var i: usize = 0; i < 116; i++) {
+    const qf = @cast<u64>(DIRAC_QSCALE_TAB[i])
+    const m = log2U32(@cast<u32>(qf))
+    qscaleLen[i] = m + 32
+    const t = @cast<u32>((1u64 << (m + 32)) / qf)
+    const r = (@cast<u64>(t) * qf + qf) & 0xFFFFFFFFu64
+    if ((qf & (qf - 1)) == 0) {
+      qmagic[i][0] = 0xFFFFFFFF
+      qmagic[i][1] = 0xFFFFFFFF
+    } else if (r <= (1u64 << m)) {
+      qmagic[i][0] = t + 1
+      qmagic[i][1] = 0
+    } else {
+      qmagic[i][0] = t
+      qmagic[i][1] = t
+    }
+  }
+  var outP = p.share()
+  if (outP.bitRate <= 0) outP.bitRate = 600000000
+  return AnyEncoder.new<Vc2Enc>(o.alloc, {
+    outP, tb, o.settings.isBitexact, opts, planes, slices, qmagic, qscaleLen, {}, false, diffOffset, bpp, bppIdx, 0, baseVf, level, 3, strict, numX, numY, 0, 2, cxs, cys, interlaced, 0, 0, 0, 0, 0,
+  })
+}
+
+impl Vc2Enc {
+  fn initQm(self: &mut Self) {
+    const depth = @cast<usize>(self.opts.wavelet_depth)
+    const wi = @cast<usize>(self.opts.wavelet_type)
+    if (depth <= 4 && self.opts.qm == VC2_QM_DEF) {
+      self.customQm = false
+      for (var lv: usize = 0; lv < depth; lv++) {
+        for (var ori: usize = 0; ori < 4; ori++) self.quant[lv][ori] = DIRAC_DEFAULT_QMAT[wi][lv][ori]
+      }
+      return
+    }
+    self.customQm = true
+    for (var lv: usize = 0; lv < depth; lv++) {
+      for (var ori: usize = 0; ori < 4; ori++) {
+        if (self.opts.qm == VC2_QM_DEF) self.quant[lv][ori] = lv <= 3 ? DIRAC_DEFAULT_QMAT[wi][lv][ori] : VC2_QM_COL_TAB[lv][ori]
+        else if (self.opts.qm == VC2_QM_COL) self.quant[lv][ori] = VC2_QM_COL_TAB[lv][ori]
+        else self.quant[lv][ori] = 0
+      }
+    }
+  }
+  fn ssizeRound(self: &Self, b: i64) -> i64 {
+    const ss = @cast<i64>(self.sizeScaler)
+    return ((b + ss - 1) & ~(ss - 1)) + 4 + @cast<i64>(self.prefixBytes)
+  }
+  fn quantVal(self: &Self, c: i32, qi: usize) -> u32 {
+    const ac = @cast<u64>(c < 0 ? -c : c)
+    const qm = @cast<u64>(self.qmagic[qi][0]) << 2
+    const qa = @cast<u64>(self.qmagic[qi][1])
+    return @cast<u32>((qm * ac + qa) >> self.qscaleLen[qi])
+  }
+  fn countSlice(self: &mut Self, si: usize, qiIn: i32) -> i32 {
+    const qi = @cast<usize>(clipI32(qiIn, 0, @cast<i32>(DIRAC_MAX_QUANT_INDEX) - 1))
+    const cached = self.slices.asSlice()[si].cache[qi]
+    if (cached != 0) return cached
+    const sx = self.slices.asSlice()[si].x
+    const sy = self.slices.asSlice()[si].y
+    const depth = @cast<usize>(self.opts.wavelet_depth)
+    var bits: i32 = @cast<i32>(8 * self.prefixBytes + 8)
+    for (var pl: usize = 0; pl < 3; pl++) {
+      const startB = bits >> 3
+      bits += 8
+      const coef = self.planes[pl].coef.asSlice()
+      for (var lv: usize = 0; lv < depth; lv++) {
+        const ori0: usize = lv == 0 ? 0 : 1
+        for (var ori = ori0; ori < 4; ori++) {
+          const b = self.planes[pl].band[lv][ori]
+          const qm = @cast<i32>(self.quant[lv][ori])
+          const bqi = @cast<usize>(@cast<i32>(qi) > qm ? (@cast<i32>(qi) - qm) : 0)
+          const left = b.w * sx / self.numX
+          const right = b.w * (sx + 1) / self.numX
+          const top = b.h * sy / self.numY
+          const bottom = b.h * (sy + 1) / self.numY
+          for (var y = top; y < bottom; y++) {
+            const ro = b.off + y * b.stride
+            for (var x = left; x < right; x++) {
+              const ca = self.quantVal(coef[ro + x], bqi)
+              bits += countUe(ca)
+              if (ca != 0) bits += 1
+            }
+          }
+        }
+      }
+      bits = (bits + 7) & ~7
+      const blen = (bits >> 3) - startB - 1
+      const ss = @cast<i32>(self.sizeScaler)
+      const pads = (blen + ss - 1) / ss
+      bits += (pads * ss - blen) * 8
+    }
+    self.slices.asMutSlice()[si].cache[qi] = bits
+    return bits
+  }
+  fn rateControl(self: &mut Self, si: usize) {
+    const top = self.slices.asSlice()[si].bitsCeil
+    const bot = self.slices.asSlice()[si].bitsFloor
+    var qbuf0: i32 = -1
+    var qbuf1: i32 = -1
+    var q = self.slices.asSlice()[si].quantIdx
+    var step: i32 = 1
+    var bitsLast: i32 = 0
+    var bits = self.countSlice(si, q)
+    var iter: u32 = 0
+    while ((bits > top || bits < bot) && iter < 256) {
+      iter++
+      const sstep = bits > top ? step : -step
+      q = clipI32(q + sstep, 0, @cast<i32>(DIRAC_MAX_QUANT_INDEX) - 1)
+      bits = self.countSlice(si, q)
+      if (qbuf1 == q) {
+        q = qbuf0 > q ? qbuf0 : q
+        bits = q == qbuf0 ? bitsLast : bits
+        break
+      }
+      step = clipI32(step / 2, 1, (@cast<i32>(DIRAC_MAX_QUANT_INDEX) - 1) / 2)
+      qbuf1 = qbuf0
+      qbuf0 = q
+      bitsLast = bits
+    }
+    self.slices.asMutSlice()[si].quantIdx = clipI32(q, 0, @cast<i32>(DIRAC_MAX_QUANT_INDEX) - 1)
+    const rb = @cast<usize>(self.ssizeRound(@cast<i64>(bits >> 3)))
+    self.slices.asMutSlice()[si].bytes = rb
+  }
+  fn dwtPlane(self: &mut Self, pl: usize, vf: &VideoFrame, field: u32) {
+    const skip: usize = self.interlaced ? 2 : 1
+    const srcBase = vf.planes[pl].first
+    const srcBytes = vf.data.bytes()[srcBase..]
+    const ls = @cast<usize>(vf.planes[pl].stride)
+    const p = &mut self.planes[pl]
+    var buf = p.coef.asMutSlice()
+    for (var y: usize = 0; y < p.h; y++) {
+      const sy = y * skip + (field == 2 ? 1usize : 0usize)
+      const ro = y * p.stride
+      for (var x: usize = 0; x < p.w; x++) {
+        var pv: i32 = 0
+        if (self.bpp == 1) {
+          pv = @cast<i32>(srcBytes[sy * ls + x])
+        } else {
+          const bo = sy * ls + x * 2
+          pv = @cast<i32>(@cast<u32>(srcBytes[bo]) | (@cast<u32>(srcBytes[bo + 1]) << 8))
+        }
+        buf[ro + x] = pv - self.diffOffset
+      }
+      for (var x = p.w; x < p.stride; x++) buf[ro + x] = 0
+    }
+    for (var y = p.h; y < p.dwtH; y++) {
+      const ro = y * p.stride
+      for (var x: usize = 0; x < p.stride; x++) buf[ro + x] = 0
+    }
+    var lv = @cast<usize>(self.opts.wavelet_depth)
+    while (lv > 0) {
+      lv--
+      const b = p.band[lv][0]
+      vc2SubbandDwt(@cast<u32>(self.opts.wavelet_type), buf, p.synth.asMutSlice(), p.stride, b.w, b.h)
+    }
+  }
+  fn putParseInfo(self: &mut Self, pb: &mut BitOut, dst: &mut Vec<u8>, pcode: u32) {
+    pb.align(dst)
+    const curPos = dst.len()
+    pb.putStr(dst, "BBCD", false)
+    pb.put(dst, 8, @cast<u64>(pcode))
+    const dist = @cast<u32>(curPos - self.nextParseOff)
+    if (self.nextParseOff + 9 <= dst.len()) wrBe32(dst.asMutSlice(), self.nextParseOff + 5, dist)
+    self.nextParseOff = curPos
+    pb.put(dst, 32, pcode == DIRAC_PCODE_END_SEQ ? 13u64 : 0u64)
+    pb.put(dst, 32, self.lastPcode == DIRAC_PCODE_END_SEQ ? 13u64 : @cast<u64>(dist))
+    self.lastPcode = pcode
+  }
+  fn encodeField(self: &mut Self, vf: &VideoFrame, dst: &mut Vec<u8>, aux: &[u8], field: u32) {
+    for (var pl: usize = 0; pl < 3; pl++) self.dwtPlane(pl, vf, field)
+    self.initQm()
+    const totalSlices = self.numX * self.numY
+    for (var sy: usize = 0; sy < self.numY; sy++) {
+      for (var sx: usize = 0; sx < self.numX; sx++) {
+        const si = sy * self.numX + sx
+        var s = &mut self.slices.asMutSlice()[si]
+        s.x = sx
+        s.y = sy
+        s.bitsCeil = @cast<i32>(self.sliceMaxBytes << 3)
+        s.bitsFloor = @cast<i32>(self.sliceMinBytes << 3)
+        s.cache = {}
+      }
+    }
+    var usedBytes: i64 = 0
+    for (var si: usize = 0; si < totalSlices; si++) {
+      self.rateControl(si)
+      usedBytes += @cast<i64>(self.slices.asSlice()[si].bytes)
+    }
+    const rCount = totalSlices < SLICE_REDIST_TOTAL ? totalSlices : SLICE_REDIST_TOTAL
+    var bytesTop: [150]usize = {}
+    var topIdx: [150]usize = {}
+    var hasTop: [150]bool = {}
+    for (var si: usize = 0; si < totalSlices; si++) {
+      const sb = self.slices.asSlice()[si].bytes
+      for (var j: usize = 0; j < rCount; j++) {
+        if (sb > bytesTop[j]) {
+          bytesTop[j] = sb
+          topIdx[j] = si
+          hasTop[j] = true
+          break
+        }
+      }
+    }
+    var left = self.frameMaxBytes - usedBytes
+    while (left > 0) {
+      var dist: u32 = 0
+      for (var j: usize = 0; j < rCount; j++) {
+        if (left <= 0) break
+        if (!hasTop[j]) break
+        const si = topIdx[j]
+        const q = self.slices.asSlice()[si].quantIdx
+        if (q <= 0) break
+        const prev = @cast<i64>(self.slices.asSlice()[si].bytes)
+        const nq = q - 1
+        const cb = @cast<i64>(self.countSlice(si, nq) >> 3)
+        const nb = self.ssizeRound(cb)
+        const diff = nb - prev
+        if (left - diff > 0) {
+          self.slices.asMutSlice()[si].quantIdx = nq
+          self.slices.asMutSlice()[si].bytes = @cast<usize>(nb)
+          left -= diff
+          dist++
+        }
+      }
+      if (dist == 0) break
+    }
+
+    var pb: BitOut = { 0, 0 }
+    self.putParseInfo(&mut pb, dst, DIRAC_PCODE_SEQ_HEADER)
+    pb.align(dst)
+    pb.putUe(dst, 2)
+    pb.putUe(dst, 0)
+    pb.putUe(dst, @cast<u32>(self.profile))
+    pb.putUe(dst, @cast<u32>(self.level))
+    pb.putUe(dst, @cast<u32>(self.baseVf))
+    pb.put(dst, 1, self.strictCompliance ? 0 : 1)
+    if (!self.strictCompliance) {
+      pb.putUe(dst, self.params.width)
+      pb.putUe(dst, self.params.height)
+    }
+    pb.put(dst, 1, self.strictCompliance ? 0 : 1)
+    if (!self.strictCompliance) {
+      const idx: u32 = (self.cxs == 1 && self.cys == 0) ? 1 : ((self.cxs == 1 && self.cys == 1) ? 2 : 0)
+      pb.putUe(dst, idx)
+    }
+    pb.put(dst, 1, self.strictCompliance ? 0 : 1)
+    if (!self.strictCompliance) pb.putUe(dst, self.interlaced ? 1 : 0)
+    pb.put(dst, 1, self.strictCompliance ? 0 : 1)
+    if (!self.strictCompliance) {
+      pb.putUe(dst, 0)
+      pb.putUe(dst, @cast<u32>(self.tb.den))
+      pb.putUe(dst, @cast<u32>(self.tb.num))
+    }
+    pb.put(dst, 1, self.strictCompliance ? 0 : 1)
+    if (!self.strictCompliance) {
+      pb.putUe(dst, 0)
+      pb.putUe(dst, @cast<u32>((match self.params.sampleAspect { .Some(r) => r.num, .None => 0 })))
+      pb.putUe(dst, @cast<u32>((match self.params.sampleAspect { .Some(r) => r.den, .None => 1 })))
+    }
+    pb.put(dst, 1, 0)
+    pb.put(dst, 1, self.strictCompliance ? 0 : 1)
+    if (!self.strictCompliance) pb.putUe(dst, self.bppIdx)
+    pb.put(dst, 1, self.strictCompliance ? 0 : 1)
+    if (!self.strictCompliance) {
+      pb.putUe(dst, 0)
+      pb.put(dst, 1, 1)
+      const pri: u32 = self.params.color.primaries == .Bt470bg ? 2 : ((self.params.color.primaries == .Smpte170m || self.params.color.primaries == .Smpte240m) ? 1 : 0)
+      pb.putUe(dst, pri)
+      pb.put(dst, 1, 1)
+      const spc: u32 = self.params.color.space == .Rgb ? 3 : (self.params.color.space == .Ycgco ? 2 : (self.params.color.space == .Bt470bg ? 1 : 0))
+      pb.putUe(dst, spc)
+      pb.put(dst, 1, 1)
+      const trc: u32 = self.params.color.transfer == .Linear ? 2 : (self.params.color.transfer == .Bt1361Ecg ? 1 : 0)
+      pb.putUe(dst, trc)
+    }
+    pb.putUe(dst, self.interlaced ? 1 : 0)
+
+    self.putParseInfo(&mut pb, dst, DIRAC_PCODE_AUX)
+    pb.putStr(dst, aux, true)
+
+    self.putParseInfo(&mut pb, dst, DIRAC_PCODE_PICTURE_HQ)
+    pb.align(dst)
+    pb.put(dst, 32, @cast<u64>(self.picNum))
+    self.picNum++
+    pb.align(dst)
+    pb.putUe(dst, @cast<u32>(self.opts.wavelet_type))
+    pb.putUe(dst, @cast<u32>(self.opts.wavelet_depth))
+    pb.putUe(dst, @cast<u32>(self.numX))
+    pb.putUe(dst, @cast<u32>(self.numY))
+    pb.putUe(dst, @cast<u32>(self.prefixBytes))
+    pb.putUe(dst, @cast<u32>(self.sizeScaler))
+    pb.put(dst, 1, self.customQm ? 1 : 0)
+    if (self.customQm) {
+      pb.putUe(dst, @cast<u32>(self.quant[0][0]))
+      for (var lv: usize = 0; lv < @cast<usize>(self.opts.wavelet_depth); lv++) {
+        pb.putUe(dst, @cast<u32>(self.quant[lv][1]))
+        pb.putUe(dst, @cast<u32>(self.quant[lv][2]))
+        pb.putUe(dst, @cast<u32>(self.quant[lv][3]))
+      }
+    }
+    pb.align(dst)
+
+    // Encode slices (VC-2 13.5.3 hq_slice).
+    const depth = @cast<usize>(self.opts.wavelet_depth)
+    for (var si: usize = 0; si < totalSlices; si++) {
+      const sl = self.slices.asSlice()[si]
+      const sliceStart = dst.len()
+      for (var k: usize = 0; k < self.prefixBytes; k++) _ = dst.push(0)
+      var spb: BitOut = { 0, 0 }
+      spb.put(dst, 8, @cast<u64>(sl.quantIdx))
+      for (var pl: usize = 0; pl < 3; pl++) {
+        const lenPos = dst.len()
+        _ = dst.push(0)
+        const coef = self.planes[pl].coef.asSlice()
+        for (var lv: usize = 0; lv < depth; lv++) {
+          const ori0: usize = lv == 0 ? 0 : 1
+          for (var ori = ori0; ori < 4; ori++) {
+            const qm = @cast<i32>(self.quant[lv][ori])
+            const bqi = @cast<usize>(sl.quantIdx > qm ? (sl.quantIdx - qm) : 0)
+            const b = self.planes[pl].band[lv][ori]
+            const left = b.w * sl.x / self.numX
+            const right = b.w * (sl.x + 1) / self.numX
+            const top = b.h * sl.y / self.numY
+            const bottom = b.h * (sl.y + 1) / self.numY
+            for (var y = top; y < bottom; y++) {
+              const ro = b.off + y * b.stride
+              for (var x = left; x < right; x++) {
+                const cv = coef[ro + x]
+                const ca = self.quantVal(cv, bqi)
+                spb.putUe(dst, ca)
+                if (ca != 0) spb.put(dst, 1, cv < 0 ? 1 : 0)
+              }
+            }
+          }
+        }
+        spb.align(dst)
+        const blen = dst.len() - lenPos - 1
+        var pads: usize = 0
+        if (pl == 2) {
+          const outLen = dst.len() - sliceStart - self.prefixBytes
+          const diff = sl.bytes > outLen ? (sl.bytes - outLen) : 0usize
+          pads = alignUp(blen + diff, self.sizeScaler) / self.sizeScaler
+        } else {
+          pads = alignUp(blen, self.sizeScaler) / self.sizeScaler
+        }
+        const padc = pads * self.sizeScaler - blen
+        dst.asMutSlice()[lenPos] = @cast<u8>(pads)
+        for (var k: usize = 0; k < padc; k++) _ = dst.push(0xFF)
+      }
+    }
+    self.putParseInfo(&mut pb, dst, DIRAC_PCODE_END_SEQ)
+  }
+}
+
+impl Encoder for Vc2Enc {
+  fn params(self: &Self) -> &CodecParams { return &self.params }
+  fn encode(self: &mut Self, env: &Env, f: &Frame, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const vf = match f { .Video(x) => x, _ => { return .Err(.InvalidArgument) }, }
+    const aux: &'static [u8] = self.bitexact ? "Lavc" : "Lavc63.16.100"
+    const headerSize: i64 = 100 + @cast<i64>(aux.len) + 1
+    self.sizeScaler = 2
+    self.prefixBytes = 0
+    self.lastPcode = 0
+    self.nextParseOff = 0
+    const rBr = self.params.bitRate >> (self.interlaced ? 1 : 0)
+    const fb = match rescale(rBr, @cast<i64>(self.tb.num), @cast<i64>(self.tb.den), .NearInf) { .Some(v) => v, .None => 0i64, }
+    self.frameMaxBytes = (fb >> 3) - headerSize
+    self.sliceMaxBytes = match rescale(self.frameMaxBytes, 1, @cast<i64>(self.numX * self.numY), .NearInf) { .Some(v) => v, .None => 0i64, }
+    const sliceCeil = self.sliceMaxBytes
+    var sigSize: i64 = 256
+    while (sigSize > 255) {
+      var rSize = self.ssizeRound(self.sliceMaxBytes)
+      if (rSize > sliceCeil) {
+        self.sliceMaxBytes -= rSize - sliceCeil
+        rSize = self.ssizeRound(self.sliceMaxBytes)
+      }
+      sigSize = rSize / @cast<i64>(self.sizeScaler)
+      self.sizeScaler <<= 1
+    }
+    self.sliceMinBytes = self.sliceMaxBytes - @cast<i64>(@cast<f64>(self.sliceMaxBytes) * (self.opts.tolerance / @cast<f64>(100.0f32)))
+    if (self.sliceMinBytes < 0 || self.sliceMaxBytes > 0x0FFFFFFF) return .Err(.InvalidArgument)
+
+    var dst = Vec<u8>.new(env.alloc.asAllocRef())
+    self.encodeField(vf, &mut dst, aux, self.interlaced ? 1 : 0)
+    if (self.interlaced) self.encodeField(vf, &mut dst, aux, 2)
+    var pkt = try Packet.new(env.alloc, dst.len())
+    if let .Some(pd) = pkt.data.bytesMut() {
+      const s = dst.asSlice()
+      for (var i: usize = 0; i < s.len; i++) pd[i] = s[i]
+    }
+    pkt.pts = vf.pts
+    pkt.dts = vf.pts
+    pkt.duration = vf.duration
+    pkt.flags = 1
+    return out.packet(pkt)
+  }
+  fn drain(self: &mut Self, _: &Env, _: &mut dyn PacketSink) -> Result<void, Error> { return .Ok() }
+}
+
+const VC2_FMTS: [9]PixelFormat = {
+  .Yuv420p, .Yuv422p, .Yuv444p, .Yuv420p10le, .Yuv422p10le, .Yuv444p10le, .Yuv420p12le, .Yuv422p12le, .Yuv444p12le,
+}
+pub const VC2_ENCODER: EncoderDesc = {
+  .name = "vc2", .codec = .Dirac, .license = 0, .flags = ENCODER_FRAME_DURATION,
+  .options = VC2_OPTS[..], .pixelFormats = VC2_FMTS[..], .open = openVc2Enc,
+}
