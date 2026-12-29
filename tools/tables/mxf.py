@@ -220,8 +220,9 @@ def main() -> int:
     lines.append("}")
 
     # DV ULs
-    dv_blk = extract_block(mxfenc_c, "mxf_dv_uls[]")
-    dv_rows = re.findall(r"\{\s*\{([^{}]+)\}\s*,\s*\{([^{}]+)\}\s*\}", dv_blk)
+    dv_blk = re.sub(r"//[^\n]*", "", extract_block(mxfenc_c, "mxf_dv_uls[]"))
+    dv_rows = re.findall(r"\{\s*\{([^{}]+)\}\s*,\s*\{([^{}]+)\}\s*,?\s*\}", dv_blk)
+    assert len(dv_rows) == 10, f"expected 10 DV ULs, got {len(dv_rows)}"
     lines.append(f"\npub const DV_ULS: [{len(dv_rows)}]DvUlEntry = {{")
     for c, k in dv_rows:
         lines.append(f"  {{ {fmt_uid(parse_hex16(c))}, {fmt_uid(parse_hex16(k))} }},")
