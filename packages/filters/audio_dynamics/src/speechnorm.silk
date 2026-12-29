@@ -1,0 +1,404 @@
+/*
+ * Copyright (c) 2020 Paul B Mahol
+ *
+ * Speech Normalizer
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavfilter/af_speechnorm.c (FFmpeg 9.1).
+//! `speechnorm` speech normalizer filter (`fltp`, `dblp`).
+import av_core {
+  AnyFilter, AudioFrame, Commands, Env, Error, FilterCreation, FilterDesc, FilterSetup, FormatQuery, Frame, FrameFilter,
+  noMemory, OptionDesc, Pads, SampleFormat, setOptions, setRuntimeOption
+}
+import av_graph { ONE_AUDIO }
+import common { DBL_EPSILON, DBL_MIN, maxD, minD, optBool, optF64, optStr, soundLike }
+import std.collections.vec { Vec }
+import std.math
+
+const MIN_PEAK: f64 = 1.0 / 32768.0
+
+owned struct SpeechOpts {
+  peak: f64,
+  expansion: f64,
+  compression: f64,
+  threshold: f64,
+  raise: f64,
+  fall: f64,
+  channels: Option<Vec<u8>>,
+  invert: bool,
+  link: bool,
+  rms: f64,
+}
+const OPTIONS: [10]OptionDesc = {
+  optF64("peak", "set the peak value", 0.95, 0.0, 1.0, true),
+  optF64("expansion", "set the max expansion factor", 2.0, 1.0, 50.0, true),
+  optF64("compression", "set the max compression factor", 2.0, 1.0, 50.0, true),
+  optF64("threshold", "set the threshold value", 0.0, 0.0, 1.0, true),
+  optF64("raise", "set the expansion raising amount", 0.001, 0.0, 1.0, true),
+  optF64("fall", "set the compression raising amount", 0.001, 0.0, 1.0, true),
+  optStr("channels", "set channels to filter", "all", true),
+  optBool("invert", "set inverted filtering", 0, true),
+  optBool("link", "set linked channels filtering", 0, true),
+  optF64("rms", "set the RMS value", 0.0, 0.0, 1.0, true),
+}
+
+struct PeriodItem { size: usize, kind: i32, maxPeak: f64, rmsSum: f64 }
+owned struct SpeechCh {
+  state: i32,
+  pi: Vec<PeriodItem>,
+  gainState: f64,
+  piMaxPeak: f64,
+  piRmsSum: f64,
+  piSize: usize,
+  head: usize,
+}
+impl SpeechCh {
+  fn count(self: &Self) -> usize { return self.pi.len() - self.head }
+  fn compact(self: &mut Self) {
+    if (self.head > 4096) {
+      const rem = self.pi.len() - self.head
+      const ms = self.pi.asMutSlice()
+      for (var i: usize = 0; i < rem; i++) ms[i] = ms[self.head + i]
+      self.pi.truncate(rem)
+      self.head = 0
+    }
+  }
+  fn pushItem(self: &mut Self, it: PeriodItem) -> Result<void, Error> {
+    self.compact()
+    _ = try (self.pi.push(it) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+}
+
+owned struct SpeechNorm {
+  opts: SpeechOpts,
+  fmt: SampleFormat,
+  chans: Vec<SpeechCh>,
+  queue: Vec<AudioFrame>,
+  qHead: usize,
+  prevGain: f64,
+  maxPeriod: usize,
+}
+
+impl SpeechNorm {
+  fn nextGain(self: &Self, peak: f64, rmsSum: f64, size: usize, state: f64) -> f64 {
+    const comp = 1.0 / self.opts.compression
+    const isUp = self.opts.invert ? peak <= self.opts.threshold : peak >= self.opts.threshold
+    var expV = minD(self.opts.expansion, self.opts.peak / peak)
+    if (self.opts.rms > DBL_EPSILON && size > 0) {
+      expV = minD(expV, self.opts.rms / math.sqrt(rmsSum / @cast<f64>(size)))
+    }
+    if (isUp) return minD(expV, state + self.opts.raise)
+    return minD(expV, maxD(comp, state - self.opts.fall))
+  }
+  fn analyzeCh(self: &mut Self, ch: usize, s: &AudioFrame) -> Result<void, Error> {
+    const ns = @cast<usize>(s.samples)
+    if (ns == 0) return .Ok()
+    const cc = &mut self.chans.asMutSlice()[ch]
+    const mp = self.maxPeriod
+    const isFlt = self.fmt == .Fltp
+    var fSrc: &[f32] = {}
+    var dSrc: &[f64] = {}
+    if (isFlt) {
+      if let .Some(_p) = s.samplePlanes<f32>() { fSrc = _p.row(ch) }
+    } else {
+      if let .Some(_p) = s.samplePlanes<f64>() { dSrc = _p.row(ch) }
+    }
+    if (cc.pi.len() == cc.head) {
+      _ = try (cc.pi.push({ 0, 0, DBL_MIN, 0.0 }) |> Result.mapErr(noMemory))
+    }
+    if (cc.state < 0) {
+      const v0 = isFlt ? @cast<f64>(fSrc[0]) : dSrc[0]
+      cc.state = v0 >= 0.0 ? 1 : 0
+    }
+    var n: usize = 0
+    while (n < ns) {
+      const last = cc.pi.len() - 1
+      const v = isFlt ? @cast<f64>(fSrc[n]) : dSrc[n]
+      const sign = v >= 0.0 ? 1 : 0
+      if (cc.state != sign || cc.pi.asSlice()[last].size > mp) {
+        const oldState = cc.state
+        const oldPeak = cc.pi.asSlice()[last].maxPeak
+        const oldRms = cc.pi.asSlice()[last].rmsSum
+        cc.state = sign
+        if (oldPeak >= MIN_PEAK || cc.pi.asSlice()[last].size > mp) {
+          cc.pi.asMutSlice()[last].kind = 1
+          const nextPeak = sign != oldState ? DBL_MIN : oldPeak
+          const nextRms = sign != oldState ? 0.0 : oldRms
+          try cc.pushItem({ 0, 0, nextPeak, nextRms })
+        }
+      }
+      const curIdx = cc.pi.len() - 1
+      var pk = cc.pi.asSlice()[curIdx].maxPeak
+      var rs = cc.pi.asSlice()[curIdx].rmsSum
+      var sz = cc.pi.asSlice()[curIdx].size
+      if (isFlt) {
+        var pkF = @cast<f32>(pk)
+        var rsF = @cast<f32>(rs)
+        if (cc.state != 0) {
+          while (n < ns) {
+            const x = fSrc[n]
+            if (x < 0.0f32) break
+            if (x > pkF) pkF = x
+            rsF += x * x
+            sz++
+            n++
+          }
+        } else {
+          while (n < ns) {
+            const x = fSrc[n]
+            if (x >= 0.0f32) break
+            if (-x > pkF) pkF = -x
+            rsF += x * x
+            sz++
+            n++
+          }
+        }
+        pk = @cast<f64>(pkF)
+        rs = @cast<f64>(rsF)
+      } else if (cc.state != 0) {
+        while (n < ns) {
+          const x = dSrc[n]
+          if (x < 0.0) break
+          pk = maxD(pk, x)
+          rs += x * x
+          sz++
+          n++
+        }
+      } else {
+        while (n < ns) {
+          const x = dSrc[n]
+          if (x >= 0.0) break
+          pk = maxD(pk, -x)
+          rs += x * x
+          sz++
+          n++
+        }
+      }
+      cc.pi.asMutSlice()[curIdx].maxPeak = pk
+      cc.pi.asMutSlice()[curIdx].rmsSum = rs
+      cc.pi.asMutSlice()[curIdx].size = sz
+    }
+    return .Ok()
+  }
+  fn availSamples(self: &Self) -> usize {
+    var minS: usize = 0x7FFFFFFF
+    for (var ch: usize = 0; ch < self.chans.len(); ch++) {
+      const cc = &self.chans.asSlice()[ch]
+      var sum = cc.piSize
+      var idx = cc.head
+      while (idx < cc.pi.len()) {
+        if (cc.pi.asSlice()[idx].kind == 0) break
+        sum += cc.pi.asSlice()[idx].size
+        idx++
+      }
+      if (sum < minS) minS = sum
+    }
+    return minS
+  }
+  fn nextPi(self: &mut Self, ch: usize) {
+    var peak: f64 = 0.0
+    var rms: f64 = 0.0
+    var sz: usize = 0
+    var gs: f64 = 0.0
+    var need = false
+    {
+      const cc = &mut self.chans.asMutSlice()[ch]
+      if (cc.piSize == 0 && cc.head < cc.pi.len()) {
+        const it = cc.pi.asSlice()[cc.head]
+        cc.head++
+        cc.piSize = it.size
+        cc.piRmsSum = it.rmsSum
+        cc.piMaxPeak = it.maxPeak
+        peak = it.maxPeak
+        rms = it.rmsSum
+        sz = it.size
+        gs = cc.gainState
+        need = true
+      }
+    }
+    if (need) {
+      const ng = self.nextGain(peak, rms, sz, gs)
+      self.chans.asMutSlice()[ch].gainState = ng
+    }
+  }
+  fn minGainLook(self: &Self, ch: usize, maxSize: usize) -> f64 {
+    const cc = &self.chans.asSlice()[ch]
+    var mg = self.opts.expansion
+    var gs = cc.gainState
+    var sz = cc.piSize
+    var idx = cc.head
+    mg = minD(mg, gs)
+    while (sz <= maxSize && idx < cc.pi.len()) {
+      const it = cc.pi.asSlice()[idx]
+      if (it.kind == 0) break
+      gs = self.nextGain(it.maxPeak, it.rmsSum, it.size, gs)
+      mg = minD(mg, gs)
+      sz += it.size
+      idx++
+    }
+    return mg
+  }
+  fn emitReady(self: &mut Self, env: &Env, pads: &mut dyn Pads, eof: bool) -> Result<void, Error> {
+    while (self.qHead < self.queue.len()) {
+      const need = @cast<usize>(self.queue.asSlice()[self.qHead].samples)
+      if (!eof && self.availSamples() < need) break
+      var inF = self.queue.asSlice()[self.qHead].share()
+      self.qHead++
+      var out = try soundLike(env.alloc, pads.output(0), inF.samples, &inF)
+      const nch = self.chans.len()
+      const enabled = pads.isEnabled()
+      const isFlt = self.fmt == .Fltp
+      if (!self.opts.link) {
+        for (var ch: usize = 0; ch < nch; ch++) {
+          var n: usize = 0
+          while (n < need) {
+            self.nextPi(ch)
+            const rem = self.chans.asSlice()[ch].piSize
+            const take = (need - n) < rem ? (need - n) : rem
+            if (take == 0) break
+            const g = self.chans.asSlice()[ch].gainState
+            self.chans.asMutSlice()[ch].piSize -= take
+            if (isFlt) {
+              var src: &[f32] = {}
+              if let .Some(_p) = inF.samplePlanes<f32>() { src = _p.row(ch) }
+              if let .Some(_dp) = out.samplePlanesMut<f32>() {
+                var _dp2 = _dp
+                const dst = _dp2.row(ch)
+                for (var i = n; i < n + take; i++) dst[i] = enabled ? src[i] * @cast<f32>(g) : src[i]
+              }
+            } else {
+              var src: &[f64] = {}
+              if let .Some(_p) = inF.samplePlanes<f64>() { src = _p.row(ch) }
+              if let .Some(_dp) = out.samplePlanesMut<f64>() {
+                var _dp2 = _dp
+                const dst = _dp2.row(ch)
+                for (var i = n; i < n + take; i++) dst[i] = enabled ? src[i] * g : src[i]
+              }
+            }
+            n += take
+          }
+        }
+      } else {
+        var n: usize = 0
+        while (n < need) {
+          var minSz = need - n
+          for (var ch: usize = 0; ch < nch; ch++) {
+            self.nextPi(ch)
+            const rem = self.chans.asSlice()[ch].piSize
+            if (rem < minSz) minSz = rem
+          }
+          if (minSz == 0) break
+          var g = self.opts.expansion
+          for (var ch: usize = 0; ch < nch; ch++) g = minD(g, self.minGainLook(ch, minSz))
+          for (var ch: usize = 0; ch < nch; ch++) {
+            self.chans.asMutSlice()[ch].piSize -= minSz
+            if (isFlt) {
+              var src: &[f32] = {}
+              if let .Some(_p) = inF.samplePlanes<f32>() { src = _p.row(ch) }
+              if let .Some(_dp) = out.samplePlanesMut<f32>() {
+                var _dp2 = _dp
+                const dst = _dp2.row(ch)
+                for (var i = n; i < n + minSz; i++) {
+                  const pgF = @cast<f32>(self.prevGain)
+                  const gF = @cast<f32>(g)
+                  const mix = @cast<f32>(i - n) / @cast<f32>(minSz)
+                  const gg = pgF + (gF - pgF) * mix
+                  dst[i] = enabled ? src[i] * gg : src[i]
+                }
+              }
+            } else {
+              var src: &[f64] = {}
+              if let .Some(_p) = inF.samplePlanes<f64>() { src = _p.row(ch) }
+              if let .Some(_dp) = out.samplePlanesMut<f64>() {
+                var _dp2 = _dp
+                const dst = _dp2.row(ch)
+                for (var i = n; i < n + minSz; i++) {
+                  const mix = @cast<f64>(i - n) / @cast<f64>(minSz)
+                  const gg = self.prevGain + (g - self.prevGain) * mix
+                  dst[i] = enabled ? src[i] * gg : src[i]
+                }
+              }
+            }
+          }
+          self.prevGain = g
+          n += minSz
+        }
+      }
+      try pads.give(0, .Audio(out))
+    }
+    if (self.qHead == self.queue.len()) {
+      self.queue.clear()
+      self.qHead = 0
+    }
+    return .Ok()
+  }
+}
+
+impl Commands for SpeechNorm {
+  fn command(self: &mut Self, env: &Env, name: &[u8], val: &[u8], _: &mut dyn FilterSetup) -> Result<void, Error> {
+    const oldLink = self.opts.link
+    try setRuntimeOption<SpeechOpts>(env.alloc, &mut self.opts, OPTIONS[..], name, val)
+    if (oldLink != self.opts.link) self.prevGain = 1.0
+    return .Ok()
+  }
+}
+impl FrameFilter for SpeechNorm {
+  fn formats(self: &mut Self, q: &mut dyn FormatQuery) -> Result<bool, Error> {
+    const fmts: [2]i32 = { 8, 9 }
+    try q.allow(.Common, .Samples, fmts[..])
+    return .Ok(true)
+  }
+  fn configure(self: &mut Self, env: &Env, _: u32, links: &mut dyn FilterSetup) -> Result<void, Error> {
+    const l = links.input(0)
+    self.fmt = l.sampleFormat
+    self.maxPeriod = @cast<usize>(l.sampleRate / 10)
+    self.prevGain = 1.0
+    self.chans.clear()
+    for (var ch: usize = 0; ch < @cast<usize>(l.layout.channels); ch++) {
+      _ = try (self.chans.push({
+        -1, Vec<PeriodItem>.new(env.alloc.asAllocRef()), self.opts.expansion, 0.0, 0.0, 0, 0
+      }) |> Result.mapErr(noMemory))
+    }
+    return .Ok()
+  }
+  fn frame(self: &mut Self, env: &Env, _: u32, f: Frame, pads: &mut dyn Pads) -> Result<void, Error> {
+    var s = match f { .Audio(x) => x, _ => { return .Err(.InvalidArgument) }, }
+    const nch = self.chans.len()
+    for (var ch: usize = 0; ch < nch; ch++) try self.analyzeCh(ch, &s)
+    _ = try (self.queue.push(s) |> Result.mapErr(noMemory))
+    return self.emitReady(env, pads, false)
+  }
+  fn finish(self: &mut Self, env: &Env, pads: &mut dyn Pads) -> Result<void, Error> {
+    return self.emitReady(env, pads, true)
+  }
+}
+
+fn openSpeechNorm(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
+  var opts: SpeechOpts = { 0.95, 2.0, 2.0, 0.0, 0.001, 0.001, .None, false, false, 0.0 }
+  try setOptions<SpeechOpts>(c.alloc, &mut opts, OPTIONS[..], c.options)
+  return AnyFilter.withCommands<SpeechNorm>(c.alloc, {
+    opts, .None, Vec<SpeechCh>.new(c.alloc.asAllocRef()), Vec<AudioFrame>.new(c.alloc.asAllocRef()), 0, 1.0, 4800,
+  })
+}
+
+pub const SPEECHNORM_FILTER: FilterDesc = {
+  .name = "speechnorm", .license = 0, .flags = 1, .options = OPTIONS[..],
+  .inputs = ONE_AUDIO[..], .outputs = ONE_AUDIO[..], .open = openSpeechNorm,
+}

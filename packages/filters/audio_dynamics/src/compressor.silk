@@ -1,0 +1,291 @@
+/*
+ * Copyright (C) 2001-2010 Krzysztof Foltman, Markus Schmidt, Thor Harald Johansen and others
+ * Copyright (c) 2015 Paul B Mahol
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavfilter/af_sidechaincompress.c (FFmpeg 9.1).
+//! `acompressor` and `sidechaincompress` audio filters.
+import av_core {
+  AnyFilter, Commands, Env, Error, Filter, FilterCreation, FilterDesc, FilterSetup, FormatQuery, Frame, FrameFilter,
+  MediaKind, noMemory, OptionDesc, Pads, Rational, rescaleTime, setOptions, setRuntimeOption
+}
+import av_graph { newSound, ONE_AUDIO }
+import common {
+  absD, DblFifo, hermite, isFakeInf, isOwnAudio, maxD, minD, optConst, optF64, optInt, soundLike, soundOf
+}
+import std.collections.vec { Vec }
+import std.math
+
+struct CompOpts {
+  level_in: f64,
+  mode: i32,
+  threshold: f64,
+  ratio: f64,
+  attack: f64,
+  release: f64,
+  makeup: f64,
+  knee: f64,
+  link: i32,
+  detection: i32,
+  level_sc: f64,
+  mix: f64,
+}
+const OPTIONS: [18]OptionDesc = {
+  optF64("level_in", "set input gain", 1.0, 0.015625, 64.0, true),
+  optInt("mode", "set mode", 0, 0.0, 1.0, "mode", true),
+  optConst("downward", 0, "mode"),
+  optConst("upward", 1, "mode"),
+  optF64("threshold", "set threshold", 0.125, 0.000976563, 1.0, true),
+  optF64("ratio", "set ratio", 2.0, 1.0, 20.0, true),
+  optF64("attack", "set attack", 20.0, 0.01, 2000.0, true),
+  optF64("release", "set release", 250.0, 0.01, 9000.0, true),
+  optF64("makeup", "set make up gain", 1.0, 1.0, 64.0, true),
+  optF64("knee", "set knee", 2.82843, 1.0, 8.0, true),
+  optInt("link", "set link type", 0, 0.0, 1.0, "link", true),
+  optConst("average", 0, "link"),
+  optConst("maximum", 1, "link"),
+  optInt("detection", "set detection", 1, 0.0, 1.0, "detection", true),
+  optConst("peak", 0, "detection"),
+  optConst("rms", 1, "detection"),
+  optF64("level_sc", "set sidechain gain", 1.0, 0.015625, 64.0, true),
+  optF64("mix", "set mix", 1.0, 0.0, 1.0, true),
+}
+
+struct CompState {
+  attackCoeff: f64,
+  releaseCoeff: f64,
+  linSlope: f64,
+  thres: f64,
+  kneeStart: f64,
+  kneeStop: f64,
+  linKneeStart: f64,
+  linKneeStop: f64,
+  adjKneeStart: f64,
+  adjKneeStop: f64,
+  compKneeStart: f64,
+  compKneeStop: f64,
+}
+
+fn compCfg(st: &mut CompState, opts: &CompOpts, sr: f64) {
+  st.thres = math.log(opts.threshold)
+  const sq = math.sqrt(opts.knee)
+  st.linKneeStart = opts.threshold / sq
+  st.linKneeStop = opts.threshold * sq
+  st.adjKneeStart = st.linKneeStart * st.linKneeStart
+  st.adjKneeStop = st.linKneeStop * st.linKneeStop
+  st.kneeStart = math.log(st.linKneeStart)
+  st.kneeStop = math.log(st.linKneeStop)
+  st.compKneeStart = (st.kneeStart - st.thres) / opts.ratio + st.thres
+  st.compKneeStop = (st.kneeStop - st.thres) / opts.ratio + st.thres
+  st.attackCoeff = minD(1.0, 1.0 / (opts.attack * sr / 4000.0))
+  st.releaseCoeff = minD(1.0, 1.0 / (opts.release * sr / 4000.0))
+}
+
+fn compGain(st: &CompState, opts: &CompOpts) -> f64 {
+  var slope = math.log(st.linSlope)
+  if (opts.detection != 0) slope *= 0.5
+  var gain: f64 = 0.0
+  var delta: f64 = 0.0
+  if (isFakeInf(opts.ratio)) {
+    gain = st.thres
+    delta = 0.0
+  } else {
+    gain = (slope - st.thres) / opts.ratio + st.thres
+    delta = 1.0 / opts.ratio
+  }
+  if (opts.mode != 0) {
+    if (opts.knee > 1.0 && slope > st.kneeStart) {
+      gain = hermite(slope, st.kneeStop, st.kneeStart, st.kneeStop, st.compKneeStart, 1.0, delta)
+    }
+  } else {
+    if (opts.knee > 1.0 && slope < st.kneeStop) {
+      gain = hermite(slope, st.kneeStart, st.kneeStop, st.kneeStart, st.compKneeStop, 1.0, delta)
+    }
+  }
+  return math.exp(gain - slope)
+}
+
+fn runComp(st: &mut CompState, opts: &CompOpts, src: &[f64], dst: &mut [f64], scsrc: &[f64], ns: usize, nch: usize, scCh: usize, levelIn: f64, levelSc: f64) {
+  for (var i: usize = 0; i < ns; i++) {
+    var absS = absD(scsrc[i * scCh] * levelSc)
+    if (opts.link == 1) {
+      for (var c: usize = 1; c < scCh; c++) absS = maxD(absD(scsrc[i * scCh + c] * levelSc), absS)
+    } else {
+      for (var c: usize = 1; c < scCh; c++) absS += absD(scsrc[i * scCh + c] * levelSc)
+      absS /= @cast<f64>(scCh)
+    }
+    if (opts.detection != 0) absS *= absS
+    st.linSlope += (absS - st.linSlope) * (absS > st.linSlope ? st.attackCoeff : st.releaseCoeff)
+    var detected = false
+    if (opts.mode != 0) {
+      detected = st.linSlope < (opts.detection != 0 ? st.adjKneeStop : st.linKneeStop)
+    } else {
+      detected = st.linSlope > (opts.detection != 0 ? st.adjKneeStart : st.linKneeStart)
+    }
+    var g: f64 = 1.0
+    if (st.linSlope > 0.0 && detected) g = compGain(st, opts)
+    const factor = levelIn * (g * opts.makeup * opts.mix + (1.0 - opts.mix))
+    for (var c: usize = 0; c < nch; c++) dst[i * nch + c] = src[i * nch + c] * factor
+  }
+}
+
+owned struct ACompressor { opts: CompOpts, st: CompState }
+impl Commands for ACompressor {
+  fn command(self: &mut Self, env: &Env, name: &[u8], val: &[u8], links: &mut dyn FilterSetup) -> Result<void, Error> {
+    try setRuntimeOption<CompOpts>(env.alloc, &mut self.opts, OPTIONS[..], name, val)
+    compCfg(&mut self.st, &self.opts, @cast<f64>(links.output(0).sampleRate))
+    return .Ok()
+  }
+}
+impl FrameFilter for ACompressor {
+  fn formats(self: &mut Self, q: &mut dyn FormatQuery) -> Result<bool, Error> {
+    const fmts: [1]i32 = { 4 }
+    try q.allow(.Common, .Samples, fmts[..])
+    return .Ok(true)
+  }
+  fn configure(self: &mut Self, _: &Env, _: u32, links: &mut dyn FilterSetup) -> Result<void, Error> {
+    compCfg(&mut self.st, &self.opts, @cast<f64>(links.input(0).sampleRate))
+    return .Ok()
+  }
+  fn frame(self: &mut Self, env: &Env, _: u32, f: Frame, pads: &mut dyn Pads) -> Result<void, Error> {
+    var s = match f { .Audio(x) => x, _ => { return .Err(.InvalidArgument) }, }
+    const nch = @cast<usize>(s.layout.channels)
+    const ns = @cast<usize>(s.samples)
+    var out = try soundLike(env.alloc, pads.output(0), s.samples, &s)
+    var src: &[f64] = {}
+    if let .Some(_p) = s.samplePlanes<f64>() { src = _p.row(0) }
+    if let .Some(_dp) = out.samplePlanesMut<f64>() {
+      var _dp2 = _dp
+      const dst = _dp2.row(0)
+      runComp(&mut self.st, &self.opts, src, dst, src, ns, nch, nch, self.opts.level_in, self.opts.level_in)
+    }
+    return pads.give(0, .Audio(out))
+  }
+  fn finish(self: &mut Self, _: &Env, _: &mut dyn Pads) -> Result<void, Error> { return .Ok() }
+}
+
+const SC_INPUTS: [2]MediaKind = { .Audio, .Audio }
+
+owned struct SidechainCompress {
+  opts: CompOpts,
+  st: CompState,
+  fifo0: DblFifo,
+  fifo1: DblFifo,
+  pts: i64,
+  tmp0: Vec<f64>,
+  tmp1: Vec<f64>,
+}
+impl Commands for SidechainCompress {
+  fn command(self: &mut Self, env: &Env, name: &[u8], val: &[u8], links: &mut dyn FilterSetup) -> Result<void, Error> {
+    try setRuntimeOption<CompOpts>(env.alloc, &mut self.opts, OPTIONS[..], name, val)
+    compCfg(&mut self.st, &self.opts, @cast<f64>(links.output(0).sampleRate))
+    return .Ok()
+  }
+}
+impl Filter for SidechainCompress {
+  fn formats(self: &mut Self, q: &mut dyn FormatQuery) -> Result<bool, Error> {
+    const fmts: [1]i32 = { 4 }
+    try q.allow(.Common, .Samples, fmts[..])
+    try q.allowAll(.Input(1), .Layouts)
+    return .Ok(true)
+  }
+  fn configure(self: &mut Self, env: &Env, _: u32, links: &mut dyn FilterSetup) -> Result<void, Error> {
+    const tb0 = links.input(0).timeUnit
+    links.output(0).timeUnit = tb0
+    self.fifo0 = DblFifo.new(env.alloc, @cast<usize>(links.input(0).layout.channels))
+    self.fifo1 = DblFifo.new(env.alloc, @cast<usize>(links.input(1).layout.channels))
+    compCfg(&mut self.st, &self.opts, @cast<f64>(links.output(0).sampleRate))
+    return .Ok()
+  }
+  fn activate(self: &mut Self, env: &Env, pads: &mut dyn Pads) -> Result<void, Error> {
+    if let .Some(e) = pads.refused(0) {
+      pads.refuse(0, e)
+      pads.refuse(1, e)
+      return .Ok()
+    }
+    if let .Some(s0) = soundOf(pads.take(0)) {
+      if let .Some(_sp) = s0.samplePlanes<f64>() { try self.fifo0.pushFrame(_sp.row(0), @cast<usize>(s0.samples)) }
+    }
+    if let .Some(s1) = soundOf(pads.take(1)) {
+      if let .Some(_sp) = s1.samplePlanes<f64>() { try self.fifo1.pushFrame(_sp.row(0), @cast<usize>(s1.samples)) }
+    }
+    const avail = self.fifo0.samples() < self.fifo1.samples() ? self.fifo0.samples() : self.fifo1.samples()
+    if (avail > 0) {
+      const ol = pads.output(0)
+      const nch0 = @cast<usize>(pads.input(0).layout.channels)
+      const nch1 = @cast<usize>(pads.input(1).layout.channels)
+      self.tmp0.clear()
+      self.tmp1.clear()
+      _ = try (self.tmp0.pushRepeated(0.0, avail * nch0) |> Result.mapErr(noMemory))
+      _ = try (self.tmp1.pushRepeated(0.0, avail * nch1) |> Result.mapErr(noMemory))
+      self.fifo0.popSamples(self.tmp0.asMutSlice(), avail)
+      self.fifo1.popSamples(self.tmp1.asMutSlice(), avail)
+      var out = try newSound(env.alloc, ol, @cast<u32>(avail))
+      out.pts = .Some(self.pts)
+      const srTb: Rational = { 1, @cast<i32>(ol.sampleRate) }
+      self.pts += rescaleTime(@cast<i64>(avail), srTb, ol.timeUnit, .NearInf) |> Option.unwrapOr(0)
+      if let .Some(_dp) = out.samplePlanesMut<f64>() {
+        var _dp2 = _dp
+        const dst = _dp2.row(0)
+        runComp(&mut self.st, &self.opts, self.tmp0.asSlice(), dst, self.tmp1.asSlice(), avail, nch0, nch1, self.opts.level_in, self.opts.level_sc)
+      }
+      return pads.give(0, .Audio(out))
+    }
+    if let .Some(_) = pads.ended(0) {
+      pads.end(0, { .EndOfFile, .Some(self.pts) })
+      return .Ok()
+    }
+    if let .Some(_) = pads.ended(1) {
+      pads.end(0, { .EndOfFile, .Some(self.pts) })
+      return .Ok()
+    }
+    if (pads.isWanted(0)) {
+      if (self.fifo0.samples() == 0) pads.ask(0)
+      if (self.fifo1.samples() == 0) pads.ask(1)
+    }
+    return .Ok()
+  }
+}
+
+fn defCompOpts() -> CompOpts {
+  return { 1.0, 0, 0.125, 2.0, 20.0, 250.0, 1.0, 2.82843, 0, 1, 1.0, 1.0 }
+}
+fn openACompressor(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
+  var opts = defCompOpts()
+  try setOptions<CompOpts>(c.alloc, &mut opts, OPTIONS[..], c.options)
+  return AnyFilter.withCommands<ACompressor>(c.alloc, { opts, { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 } })
+}
+fn openSidechainCompress(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
+  var opts = defCompOpts()
+  try setOptions<CompOpts>(c.alloc, &mut opts, OPTIONS[..], c.options)
+  return AnyFilter.activeWithCommands<SidechainCompress>(c.alloc, {
+    opts, { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 },
+    DblFifo.new(c.alloc, 1), DblFifo.new(c.alloc, 1), 0,
+    Vec<f64>.new(c.alloc.asAllocRef()), Vec<f64>.new(c.alloc.asAllocRef()),
+  })
+}
+
+pub const ACOMPRESSOR_FILTER: FilterDesc = {
+  .name = "acompressor", .license = 0, .flags = 0, .options = OPTIONS[..],
+  .inputs = ONE_AUDIO[..], .outputs = ONE_AUDIO[..], .open = openACompressor,
+}
+pub const SIDECHAINCOMPRESS_FILTER: FilterDesc = {
+  .name = "sidechaincompress", .license = 0, .flags = 0, .options = OPTIONS[..],
+  .inputs = SC_INPUTS[..], .outputs = ONE_AUDIO[..], .open = openSidechainCompress,
+}
