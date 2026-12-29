@@ -1,0 +1,797 @@
+/*
+ * DV encoder
+ * Copyright (c) 2003 Roman Shaposhnik
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ *
+ * quant_deadzone code and fixes sponsored by NOA GmbH
+ */
+
+// Port of libavcodec/dvenc.c (FFmpeg 9.1).
+//! `dvvideo` encoder: DV25 (4:1:1 / 4:2:0 / PAL 4:1:1), DV50 (4:2:2), and DV100 (720p/1080i).
+import av_core {
+  AnyEncoder, Buffer, ChromaLocation, CodecParams, ColorRange, Encoder, EncoderDesc, EncoderOpening,
+  Env, Error, Frame, OptionDesc, Packet, PacketSink, PixelFormat, Rational, setOptions, VideoFrame
+}
+import av_dsp { compareDsp, CompareDsp, fdctDsp, FdctDsp, pixBlockDsp8, PixBlockDsp, ZIGZAG }
+import av_headers { dvProfileOf, DvProfile }
+import dv_common {
+  calcMbXy, DV_HEADER525, DV_HEADER625, DV_MAX_BPM, DV_MAX_WORK_CHUNKS, DV_SECT_AUDIO,
+  DV_SECT_HEADER, DV_SECT_SUBCODE, DV_SECT_VAUX, DV_SECT_VIDEO, DV_VIDEO_CONTROL, DV_VIDEO_SOURCE,
+  initDynamicTables, isHd, WorkChunk, workPoolSize
+}
+import dv_tables {
+  DV_ENC_SIZE, DV_ENC_VLC, DV_QUANT_OFFSET, DV_QUANT_SHIFTS, DV_VLC_MAP_LEV_SIZE,
+  DV_VLC_MAP_RUN_SIZE, DV_WEIGHT_1080, DV_WEIGHT_248, DV_WEIGHT_720, DV_WEIGHT_88,
+  DV_ZIGZAG248_DIRECT, DV100_QLEVELS, DV100_QSTEP_INV
+}
+
+const VS_TOTAL_AC_BITS_HD: i32 = (68 * 6 + 52 * 2) * 5
+const VS_TOTAL_AC_BITS: i32 = (100 * 4 + 68 * 2) * 5
+const MB_AREA_START: [5]usize = { 1, 6, 21, 43, 64 }
+const DV_WEIGHT_BITS: u32 = 18
+const DV100_NUM_QLEVELS: usize = 31
+const DV100_QLEVEL_INC: i32 = 4
+const DV100_QSTEP_BITS: u32 = 16
+
+struct DvEncOpts { quantDeadzone: i32 }
+
+const OPTIONS: [1]OptionDesc = {
+  {
+    .name = "quant_deadzone", .field = "quantDeadzone", .help = "Quantizer dead zone", .kind = .Int, .usual = .Number(7), .min = 0.0, .max = 1024.0
+  },
+}
+
+const FORMATS: [3]PixelFormat = { .Yuv411p, .Yuv422p, .Yuv420p }
+const RANGES: [1]ColorRange = { .Mpeg }
+const LOCS: [1]ChromaLocation = { .Topleft }
+
+pub const DVVIDEO_ENCODER: EncoderDesc = {
+  .name = "dvvideo", .codec = .Dvvideo, .license = 0, .flags = 0,
+  .options = OPTIONS[..], .pixelFormats = FORMATS[..], .ranges = RANGES[..],
+  .locations = LOCS[..], .open = openDvEnc,
+}
+
+struct DvPb {
+  bufStart: usize,
+  bufLen: usize,
+  pos: usize,
+  cache: u64,
+  bitLeft: u32,
+}
+
+fn pbInit(start: usize, len: usize) -> DvPb {
+  return { .bufStart = start, .bufLen = len, .pos = 0, .cache = 0, .bitLeft = 32 }
+}
+
+fn pbBitsLeft(pb: &DvPb) -> i32 {
+  return (@cast<i32>(pb.bufLen) - @cast<i32>(pb.pos)) * 8 - 32 + @cast<i32>(pb.bitLeft)
+}
+
+fn pbPut(pb: &mut DvPb, dst: &mut [u8], n: u32, value: u32) {
+  if (n == 0) return
+  const mask: u64 = n == 32 ? 0xFFFFFFFF : ((1u64 << n) - 1)
+  const v: u64 = @cast<u64>(value) & mask
+  if (n < pb.bitLeft) {
+    pb.cache = (pb.cache << n) | v
+    pb.bitLeft -= n
+  } else {
+    const val = (pb.cache << pb.bitLeft) | (v >> (n - pb.bitLeft))
+    const o = pb.bufStart + pb.pos
+    if (pb.pos + 4 <= pb.bufLen && o + 4 <= dst.len) {
+      dst[o] = @cast<u8>((val >> 24) & 0xFF)
+      dst[o + 1] = @cast<u8>((val >> 16) & 0xFF)
+      dst[o + 2] = @cast<u8>((val >> 8) & 0xFF)
+      dst[o + 3] = @cast<u8>(val & 0xFF)
+    }
+    pb.pos += 4
+    pb.bitLeft = 32 - (n - pb.bitLeft)
+    pb.cache = v
+  }
+}
+
+fn pbPutSigned(pb: &mut DvPb, dst: &mut [u8], n: u32, value: i32) {
+  const mask: u32 = n == 32 ? 0xFFFFFFFF : ((1u32 << n) - 1)
+  pbPut(pb, dst, n, @cast<u32>(value) & mask)
+}
+
+fn pbFlush(pb: &mut DvPb, dst: &mut [u8]) {
+  if (pb.bitLeft < 32) {
+    const val = (pb.cache << pb.bitLeft) & 0xFFFFFFFF
+    var rem = 32 - pb.bitLeft
+    var sh: u32 = 24
+    while (rem > 0) {
+      if (pb.pos < pb.bufLen && pb.bufStart + pb.pos < dst.len) {
+        dst[pb.bufStart + pb.pos] = @cast<u8>((val >> sh) & 0xFF)
+      }
+      pb.pos++
+      rem = rem >= 8 ? (rem - 8) : 0
+      if (sh >= 8) sh -= 8
+    }
+  }
+  pb.bitLeft = 32
+  pb.cache = 0
+}
+
+struct VlcOut { vlc: u32, size: u32 }
+fn rl2vlc(run: usize, level: i32, sign: u32) -> VlcOut {
+  const lu: usize = @cast<usize>(level)
+  if (run < DV_VLC_MAP_RUN_SIZE && lu < DV_VLC_MAP_LEV_SIZE) {
+    return { DV_ENC_VLC[run][lu] | sign, @cast<u32>(DV_ENC_SIZE[run][lu]) }
+  }
+  var vlc: u32 = 0
+  var size: u32 = 0
+  if (lu < DV_VLC_MAP_LEV_SIZE) {
+    vlc = DV_ENC_VLC[0][lu] | sign
+    size = @cast<u32>(DV_ENC_SIZE[0][lu])
+  } else {
+    vlc = 0xFE00u32 | (@cast<u32>(level) << 1) | sign
+    size = 16
+  }
+  if (run > 0) {
+    const r = run -1
+    if (r < 15) {
+      vlc |= DV_ENC_VLC[r][0] << size
+      size += @cast<u32>(DV_ENC_SIZE[r][0])
+    } else {
+      vlc |= (0x1F80u32 | @cast<u32>(r)) << size
+      size += 13
+    }
+  }
+  return { vlc, size }
+}
+
+fn rl2vlcSize(run: usize, level: i32) -> i32 {
+  const lu: usize = @cast<usize>(level)
+  if (run < DV_VLC_MAP_RUN_SIZE && lu < DV_VLC_MAP_LEV_SIZE) {
+    return @cast<i32>(DV_ENC_SIZE[run][lu])
+  }
+  var size: i32 = lu < DV_VLC_MAP_LEV_SIZE ? @cast<i32>(DV_ENC_SIZE[0][lu]) : 16
+  if (run > 0) {
+    const r = run -1
+    size += r < 15 ? @cast<i32>(DV_ENC_SIZE[r][0]) : 13
+  }
+  return size
+}
+
+struct EncBlockInfo {
+  areaQ: [4]i32,
+  bitSize: [4]i32,
+  prev: [5]usize,
+  curAc: usize,
+  cno: i32,
+  dctMode: u32,
+  mb: [64]i16,
+  next: [64]u8,
+  sign: [64]u8,
+  partialBitCount: u32,
+  partialBitBuffer: u32,
+  save: [64]i16,
+  minQlevel: i32,
+}
+
+fn encodeAc(bi: &mut EncBlockInfo, pbs: &mut [5 * DV_MAX_BPM]DvPb, dst: &mut [u8], pbIdxIn: usize, pbEnd: usize) -> usize {
+  var pbIdx = pbIdxIn
+  var size = bi.partialBitCount
+  var vlc = bi.partialBitBuffer
+  bi.partialBitCount = 0
+  bi.partialBitBuffer = 0
+  while (true) {
+    while (true) {
+      const left = pbBitsLeft(&pbs[pbIdx])
+      if (@cast<i32>(size) <= left) break
+      if (left > 0) {
+        const lu: u32 = @cast<u32>(left)
+        size -= lu
+        pbPut(&mut pbs[pbIdx], dst, lu, vlc >> size)
+        const m: u32 = size == 32 ? 0xFFFFFFFF : ((1u32 << size) - 1)
+        vlc &= m
+      }
+      if (pbIdx + 1 >= pbEnd) {
+        bi.partialBitCount = size
+        bi.partialBitBuffer = vlc
+        return pbIdx
+      }
+      pbIdx++
+    }
+    pbPut(&mut pbs[pbIdx], dst, size, vlc)
+    if (bi.curAc >= 64) break
+    const p = bi.curAc
+    bi.curAc = @cast<usize>(bi.next[p])
+    if (bi.curAc < 64) {
+      const e = rl2vlc(bi.curAc - p - 1, @cast<i32>(bi.mb[bi.curAc]), @cast<u32>(bi.sign[bi.curAc]))
+      vlc = e.vlc
+      size = e.size
+    } else {
+      size = 4
+      vlc = 6
+    }
+  }
+  return pbIdx
+}
+
+fn dv100Quantize(level: i32, qsinv: i32) -> i32 {
+  return (level * qsinv + 1024 + (1 << (DV100_QSTEP_BITS - 1))) >> DV100_QSTEP_BITS
+}
+
+fn dv100ActualQuantize(b: &mut EncBlockInfo, qlevel: usize) -> i32 {
+  const ql = @cast<i32>(DV100_QLEVELS[qlevel])
+  const qno = ql >> 2
+  const cno = ql & 3
+  if (b.areaQ[0] == qno && b.cno == cno) return b.bitSize[0]
+  const qsinv = DV100_QSTEP_INV[@cast<usize>(qno)]
+  b.areaQ[0] = qno
+  b.cno = cno
+  b.bitSize[0] = 4
+  var prev: usize = 0
+  for (var k: usize = 1; k < 64; k++) {
+    var ac = dv100Quantize(@cast<i32>(b.save[k]), qsinv) >> @cast<u32>(cno)
+    if (ac != 0) {
+      if (ac > 255) ac = 255
+      b.mb[k] = @cast<i16>(ac)
+      b.bitSize[0] += rl2vlcSize(k - prev - 1, ac)
+      b.next[prev] = @cast<u8>(k)
+      prev = k
+    }
+  }
+  b.next[prev] = 64
+  return b.bitSize[0]
+}
+
+fn guessQnosHd(blks: &mut [5 * DV_MAX_BPM]EncBlockInfo, qnos: &mut [5]i32) {
+  var minQl: [5]i32 = {}
+  var qls: [5]i32 = {}
+  var sizes: [5]i32 = {}
+  var cache: [5 * 8][DV100_NUM_QLEVELS]u16 = {}
+  for (var i: usize = 0; i < 5; i++) {
+    minQl[i] = 1
+    for (var j: usize = 0; j < 8; j++) {
+      if (blks[8 * i + j].minQlevel > minQl[i]) minQl[i] = blks[8 * i + j].minQlevel
+    }
+  }
+  for (var i: usize = 0; i < 5; i++) {
+    qls[i] = 1
+    if (qls[i] < minQl[i]) qls[i] = minQl[i]
+    qnos[i] = @cast<i32>(DV100_QLEVELS[@cast<usize>(qls[i])]) >> 2
+    sizes[i] = 0
+    for (var j: usize = 0; j < 8; j++) {
+      const s = dv100ActualQuantize(&mut blks[8 * i + j], @cast<usize>(qls[i]))
+      cache[8 * i + j][@cast<usize>(qls[i])] = @cast<u16>(s)
+      sizes[i] += s
+    }
+  }
+  const sumAll = sizes[0] + sizes[1] + sizes[2] + sizes[3] + sizes[4]
+  if (sumAll > VS_TOTAL_AC_BITS_HD) {
+    var largest: usize = @cast<usize>(sizes[0] % 5)
+    var done: i32 = 0
+    while (true) {
+      for (var i: usize = 0; i < 5; i++) {
+        if (qls[i] < qls[largest]) largest = i
+      }
+      const idx = largest
+      largest = (largest + 1) % 5
+      qls[idx] += DV100_QLEVEL_INC
+      if (qls[idx] > @cast<i32>(DV100_NUM_QLEVELS - 1)) {
+        qls[idx] = @cast<i32>(DV100_NUM_QLEVELS - 1)
+        done++
+      }
+      qnos[idx] = @cast<i32>(DV100_QLEVELS[@cast<usize>(qls[idx])]) >> 2
+      sizes[idx] = 0
+      for (var j: usize = 0; j < 8; j++) {
+        if (cache[8 * idx + j][@cast<usize>(qls[idx])] == 0) {
+          cache[8 * idx + j][@cast<usize>(qls[idx])] = @cast<u16>(dv100ActualQuantize(&mut blks[8 * idx + j], @cast<usize>(qls[idx])))
+        }
+        sizes[idx] += @cast<i32>(cache[8 * idx + j][@cast<usize>(qls[idx])])
+      }
+      if (sizes[0] + sizes[1] + sizes[2] + sizes[3] + sizes[4] <= VS_TOTAL_AC_BITS_HD || done >= 5) break
+    }
+  } else if (sumAll < VS_TOTAL_AC_BITS_HD) {
+    var largest: usize = @cast<usize>(sizes[0] % 5)
+    while (qls[0] > minQl[0] || qls[1] > minQl[1] || qls[2] > minQl[2] || qls[3] > minQl[3] || qls[4] > minQl[4]) {
+      for (var i: usize = 0; i < 5; i++) {
+        if (qls[i] > minQl[i] && qls[i] > qls[largest]) largest = i
+      }
+      const idx = largest
+      largest = (largest + 1) % 5
+      if (qls[idx] <= minQl[idx]) continue
+      const saved = qls[idx]
+      qls[idx] -= DV100_QLEVEL_INC
+      if (qls[idx] < minQl[idx]) qls[idx] = minQl[idx]
+      qnos[idx] = @cast<i32>(DV100_QLEVELS[@cast<usize>(qls[idx])]) >> 2
+      sizes[idx] = 0
+      for (var j: usize = 0; j < 8; j++) {
+        if (cache[8 * idx + j][@cast<usize>(qls[idx])] == 0) {
+          cache[8 * idx + j][@cast<usize>(qls[idx])] = @cast<u16>(dv100ActualQuantize(&mut blks[8 * idx + j], @cast<usize>(qls[idx])))
+        }
+        sizes[idx] += @cast<i32>(cache[8 * idx + j][@cast<usize>(qls[idx])])
+      }
+      if (sizes[0] + sizes[1] + sizes[2] + sizes[3] + sizes[4] > VS_TOTAL_AC_BITS_HD) {
+        qls[idx] = saved
+        qnos[idx] = @cast<i32>(DV100_QLEVELS[@cast<usize>(qls[idx])]) >> 2
+        break
+      }
+    }
+  }
+  for (var i: usize = 0; i < 5; i++) {
+    for (var j: usize = 0; j < 8; j++) {
+      _ = dv100ActualQuantize(&mut blks[8 * i + j], @cast<usize>(qls[i]))
+    }
+  }
+}
+
+fn guessQnosSd(blks: &mut [5 * DV_MAX_BPM]EncBlockInfo, qnos: &mut [5]i32) {
+  var sizes: [5]i32 = { 1 << 24, 1 << 24, 1 << 24, 1 << 24, 1 << 24 }
+  while (true) {
+    var bIdx: usize = 0
+    for (var i: usize = 0; i < 5; i++) {
+      if (qnos[i] == 0) {
+        bIdx += 6
+        continue
+      }
+      qnos[i]--
+      sizes[i] = 0
+      for (var j: usize = 0; j < 6; j++) {
+        var b = &mut blks[bIdx]
+        for (var a: usize = 0; a < 4; a++) {
+          const targetQ: i32 = @cast<i32>(DV_QUANT_SHIFTS[@cast<usize>(qnos[i]) + @cast<usize>(DV_QUANT_OFFSET[@cast<usize>(b.cno)])][a])
+          if (b.areaQ[a] != targetQ) {
+            b.bitSize[a] = 1
+            b.areaQ[a]++
+            var prev = b.prev[a]
+            var k = @cast<usize>(b.next[prev])
+            while (k < MB_AREA_START[a + 1]) {
+              const nk = @cast<usize>(b.next[k])
+              b.mb[k] >>= 1
+              if (b.mb[k] != 0) {
+                b.bitSize[a] += rl2vlcSize(k - prev - 1, @cast<i32>(b.mb[k]))
+                prev = k
+              } else {
+                if (nk >= MB_AREA_START[a + 1] && nk < 64) {
+                  var a2 = a + 1
+                  while (a2 < 4 && nk >= MB_AREA_START[a2 + 1]) {
+                    b.prev[a2] = prev
+                    a2++
+                  }
+                  if (a2 < 4) {
+                    const nv = @cast<i32>(b.mb[nk])
+                    b.bitSize[a2] += rl2vlcSize(nk - prev - 1, nv) - rl2vlcSize(nk - k - 1, nv)
+                    b.prev[a2] = prev
+                  }
+                }
+                b.next[prev] = @cast<u8>(nk)
+              }
+              k = nk
+            }
+            b.prev[a + 1] = prev
+          }
+          sizes[i] += b.bitSize[a]
+        }
+        bIdx++
+      }
+      if (VS_TOTAL_AC_BITS >= sizes[0] + sizes[1] + sizes[2] + sizes[3] + sizes[4]) return
+    }
+    if ((qnos[0] | qnos[1] | qnos[2] | qnos[3] | qnos[4]) == 0) break
+  }
+  var a: i32 = 2
+  while (a == 2 || VS_TOTAL_AC_BITS < sizes[0]) {
+    sizes[0] = 5 * 6 * 4
+    for (var j: usize = 0; j < 30; j++) {
+      var b = &mut blks[j]
+      var prev = b.prev[0]
+      var k = @cast<usize>(b.next[prev])
+      while (k < 64) {
+        const nk = @cast<usize>(b.next[k])
+        if (@cast<i32>(b.mb[k]) < a && @cast<i32>(b.mb[k]) > -a) {
+          b.next[prev] = @cast<u8>(nk)
+        } else {
+          sizes[0] += rl2vlcSize(k - prev - 1, @cast<i32>(b.mb[k]))
+          prev = k
+        }
+        k = nk
+      }
+    }
+    a += a
+  }
+}
+
+owned struct DvEncoder {
+  params: CodecParams,
+  sys: &'static DvProfile,
+  workChunks: [DV_MAX_WORK_CHUNKS]WorkChunk,
+  quantDeadzone: i32,
+  isInterlaced: bool,
+  fdsp: FdctDsp,
+  pdsp: PixBlockDsp<u8>,
+  cmp: CompareDsp,
+  frameNum: u64,
+}
+
+fn openDvEnc(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> {
+  var opts: DvEncOpts = { .quantDeadzone = 7 }
+  try setOptions(o.alloc, &mut opts, OPTIONS[..], o.options)
+  if (o.params.color.location != .Topleft && o.params.color.location != .Unspecified && o.settings.compliance > 0) {
+    return .Err(.InvalidArgument)
+  }
+  const sys = match dvProfileOf(o.params.width, o.params.height, o.params.pixelFormat, o.settings.timeUnit) {
+    .Some(p) => p,
+    .None => { return .Err(.InvalidArgument) },
+  }
+  var params = o.params.share()
+  params.pixelFormat = sys.format
+  params.width = sys.width
+  params.height = sys.height
+  params.color.location = .Topleft
+  var chunks: [DV_MAX_WORK_CHUNKS]WorkChunk = {}
+  initDynamicTables(&mut chunks, sys)
+  return AnyEncoder.new<DvEncoder>(o.alloc, {
+    .params = params, .sys = sys, .workChunks = chunks, .quantDeadzone = opts.quantDeadzone,
+    .isInterlaced = o.settings.isInterlaced, .fdsp = fdctDsp(8, .Auto), .pdsp = pixBlockDsp8(),
+    .cmp = compareDsp(), .frameNum = 0,
+  })
+}
+
+impl DvEncoder {
+  fn guessDctMode(self: &Self, plane: &[u8], at: usize, stride: isize) -> u32 {
+    if (!self.isInterlaced) return 0
+    // FFmpeg defaults ildct_cmp to VSAD (vsadIntra[0] / vsad[0])
+    const ps = self.cmp.vsadIntra[1](plane, at, plane, at, stride, 8) - 400
+    if (ps > 0) {
+      const isVal = self.cmp.vsadIntra[1](plane, at, plane, at, stride * 2, 4) +
+        self.cmp.vsadIntra[1](plane, @cast<usize>(@cast<isize>(at) + stride), plane, @cast<usize>(@cast<isize>(at) + stride), stride * 2, 4)
+      return ps > isVal ? 1 : 0
+    }
+    return 0
+  }
+
+  fn setClassSd(self: &Self, blk: &[64]i16, bi: &mut EncBlockInfo, is248: bool, bias: i32) -> i32 {
+    const classes: [4]i32 = { -1, -1, 255, 0xFFFF }
+    const zz = is248 ? &DV_ZIGZAG248_DIRECT : &ZIGZAG
+    const weight = is248 ? &DV_WEIGHT_248 : &DV_WEIGHT_88
+    var maxV = classes[0]
+    var prev: usize = 0
+    const dz: u32 = @cast<u32>(self.quantDeadzone)
+    const thresh: u32 = 2 * dz
+    bi.mb[0] = blk[0]
+    var lastI: usize = 64
+    for (var area: usize = 0; area < 4; area++) {
+      bi.prev[area] = prev
+      bi.bitSize[area] = 1
+      for (var i = MB_AREA_START[area]; i < MB_AREA_START[area + 1]; i++) {
+        var level: i32 = @cast<i32>(blk[@cast<usize>(zz[i])])
+        if (level < -self.quantDeadzone || level > self.quantDeadzone) {
+          bi.sign[i] = @cast<u8>((level >> 31) & 1)
+          const absL = level < 0 ? -level : level
+          level = (absL * weight[i] + (1 << (DV_WEIGHT_BITS + 3))) >> (DV_WEIGHT_BITS + 4)
+          if (level == 0) continue
+          bi.mb[i] = @cast<i16>(level)
+          if (level > maxV) maxV = level
+          bi.bitSize[area] += rl2vlcSize(i - prev - 1, level)
+          bi.next[prev] = @cast<u8>(i)
+          prev = i
+        }
+      }
+    }
+    bi.next[prev] = @cast<u8>(lastI)
+    var cno: i32 = 0
+    while (cno < 3 && maxV > classes[@cast<usize>(cno)]) cno++
+    cno += bias
+    if (cno >= 3) {
+      cno = 3
+      prev = 0
+      var i = @cast<usize>(bi.next[prev])
+      for (var area: usize = 0; area < 4; area++) {
+        bi.prev[area] = prev
+        bi.bitSize[area] = 1
+        while (i < MB_AREA_START[area + 1]) {
+          const ni = @cast<usize>(bi.next[i])
+          bi.mb[i] >>= 1
+          if (bi.mb[i] != 0) {
+            bi.bitSize[area] += rl2vlcSize(i - prev - 1, @cast<i32>(bi.mb[i]))
+            bi.next[prev] = @cast<u8>(i)
+            prev = i
+          }
+          i = ni
+        }
+      }
+      bi.next[prev] = @cast<u8>(i)
+    }
+    bi.cno = cno
+    return bi.bitSize[0] + bi.bitSize[1] + bi.bitSize[2] + bi.bitSize[3]
+  }
+
+  fn setClassHd(self: &Self, blk: &[64]i16, bi: &mut EncBlockInfo, weight: &[64]i32) {
+    var maxV: i32 = 0
+    for (var i: usize = 0; i < 64; i += 2) {
+      const l0: i32 = @cast<i32>(blk[@cast<usize>(ZIGZAG[i])])
+      const l1: i32 = @cast<i32>(blk[@cast<usize>(ZIGZAG[i + 1])])
+      bi.sign[i] = @cast<u8>((l0 >> 31) & 1)
+      bi.sign[i + 1] = @cast<u8>((l1 >> 31) & 1)
+      const a0 = l0 < 0 ? -l0 : l0
+      const a1 = l1 < 0 ? -l1 : l1
+      const w0 = (a0 * weight[i] + 4096 + (1 << 17)) >> 18
+      const w1 = (a1 * weight[i + 1] + 4096 + (1 << 17)) >> 18
+      bi.save[i] = @cast<i16>(w0)
+      bi.save[i + 1] = @cast<i16>(w1)
+      if (w0 > maxV) maxV = w0
+      if (w1 > maxV) maxV = w1
+    }
+    bi.mb[0] = blk[0]
+    bi.bitSize = { 4, 0, 0, 0 }
+    bi.minQlevel = (maxV + 256) >> 8
+    bi.areaQ[0] = 25
+    bi.cno = 0
+  }
+
+  fn initEncBlock(self: &Self, bi: &mut EncBlockInfo, src: Option<&[u8]>, at: usize, stride: isize, chroma: usize) -> i32 {
+    var blk: [64]i16 = {}
+    bi.areaQ = {}
+    bi.partialBitCount = 0
+    bi.partialBitBuffer = 0
+    bi.curAc = 0
+    const hd = isHd(self.sys)
+    if let .Some(data) = src {
+      if (hd) {
+        self.pdsp.getPixels(&mut blk, data, at, stride << bi.dctMode)
+        self.fdsp.fdct(&mut blk)
+      } else {
+        bi.dctMode = self.guessDctMode(data, at, stride)
+        self.pdsp.getPixels(&mut blk, data, at, stride)
+        if (bi.dctMode != 0) self.fdsp.fdct248(&mut blk)
+        else self.fdsp.fdct(&mut blk)
+      }
+    } else {
+      bi.dctMode = 0
+    }
+    if (hd) {
+      const weights = self.sys.height == 1080 ? &DV_WEIGHT_1080[chroma] : &DV_WEIGHT_720[chroma]
+      self.setClassHd(&blk, bi, weights)
+      return 4
+    }
+    const is248 = bi.dctMode != 0
+    return self.setClassSd(&blk, bi, is248, @cast<i32>(chroma))
+  }
+
+  fn writeDifId(kind: u8, chan: u8, seq: u8, dif: u8, dst: &mut [u8], off: usize) -> usize {
+    const fsc: u8 = chan & 1
+    const fsp: u8 = 1 - (chan >> 1)
+    dst[off] = kind
+    dst[off + 1] = (seq << 4) | (fsc << 3) | (fsp << 2) | 3
+    dst[off + 2] = dif
+    return off + 3
+  }
+
+  fn writeSsybId(syb: u8, fr: u8, dst: &mut [u8], off: usize) -> usize {
+    if (syb == 0 || syb == 6) dst[off] = (fr << 7) | 0x0F
+    else if (syb == 11) dst[off] = (fr << 7) | 0x7F
+    else dst[off] = (fr << 7) | 0x0F
+    dst[off + 1] = 0xF0 | (syb & 0x0F)
+    dst[off + 2] = 0xFF
+    return off + 3
+  }
+
+  fn writePack(self: &Self, packId: u8, frame: &VideoFrame, dst: &mut [u8], off: usize) -> usize {
+    const apt: u8 = self.sys.format == PixelFormat.Yuv420p ? 0 : 1
+    var fs: u8 = 0
+    if (self.sys.height >= 720) fs = (self.sys.height == 720 || frame.isTopFieldFirst) ? 0x40 : 0x00
+    else fs = frame.isTopFieldFirst ? 0x00 : 0x40
+    const noSar: Rational = { 0, 1 }
+    const sar: Rational = match self.params.sampleAspect { .Some(r) => r, .None => noSar, }
+    const dar10: i32 = sar.den != 0
+      ? @cast<i32>((@cast<f64>(sar.num) / @cast<f64>(sar.den)) * @cast<f64>(self.sys.width) / @cast<f64>(self.sys.height) * 10.0)
+    : 0
+    const aspect: u8 = (isHd(self.sys) || dar10 >= 17) ? 0x02 : 0x00
+    dst[off] = packId
+    if (packId == DV_HEADER525 || packId == DV_HEADER625) {
+      dst[off + 1] = 0xF8 | apt
+      dst[off + 2] = 0x78 | apt
+      dst[off + 3] = 0x78 | apt
+      dst[off + 4] = 0x78 | apt
+    } else if (packId == DV_VIDEO_SOURCE) {
+      dst[off + 1] = 0xFF
+      dst[off + 2] = 0xFF
+      dst[off + 3] = 0xC0 | @cast<u8>((self.sys.dsf << 5) | self.sys.kind)
+      dst[off + 4] = 0xFF
+    } else if (packId == DV_VIDEO_CONTROL) {
+      dst[off + 1] = 0x3F
+      dst[off + 2] = 0xC8 | aspect
+      dst[off + 3] = 0xBC | fs
+      dst[off + 4] = 0xFF
+    } else {
+      dst[off + 1] = 0xFF
+      dst[off + 2] = 0xFF
+      dst[off + 3] = 0xFF
+      dst[off + 4] = 0xFF
+    }
+    return off + 5
+  }
+
+  fn formatFrame(self: &Self, frame: &VideoFrame, dst: &mut [u8]) {
+    var off: usize = 0
+    const chanOff: u8 = (self.sys.height == 720 && (self.frameNum & 1) != 0) ? 2 : 0
+    const hdrPack: u8 = self.sys.dsf != 0 ? DV_HEADER625 : DV_HEADER525
+    const halfSeg = self.sys.segments / 2
+    for (var chan: u32 = 0; chan < self.sys.channels; chan++) {
+      const ch = @cast<u8>(chan) + chanOff
+      for (var i: u32 = 0; i < self.sys.segments; i++) {
+        const seq = @cast<u8>(i)
+        for (var z: usize = 0; z < 80 * 6; z++) dst[off + z] = 0xFF
+        var p = Self.writeDifId(DV_SECT_HEADER, ch, seq, 0, dst, off)
+        p = self.writePack(hdrPack, frame, dst, p)
+        off += 80
+        for (var j: u8 = 0; j < 2; j++) {
+          p = Self.writeDifId(DV_SECT_SUBCODE, ch, seq, j, dst, off)
+          const fr: u8 = i < halfSeg ? 1 : 0
+          for (var k: u8 = 0; k < 6; k++) p = Self.writeSsybId(k, fr, dst, p) + 5
+          off += 80
+        }
+        for (var j: u8 = 0; j < 3; j++) {
+          p = Self.writeDifId(DV_SECT_VAUX, ch, seq, j, dst, off)
+          p = self.writePack(DV_VIDEO_SOURCE, frame, dst, p)
+          p = self.writePack(DV_VIDEO_CONTROL, frame, dst, p)
+          p += 7 * 5
+          p = self.writePack(DV_VIDEO_SOURCE, frame, dst, p)
+          _ = self.writePack(DV_VIDEO_CONTROL, frame, dst, p)
+          off += 80
+        }
+        for (var j: u32 = 0; j < 135; j++) {
+          if ((j % 15) == 0) {
+            for (var z: usize = 0; z < 80; z++) dst[off + z] = 0xFF
+            _ = Self.writeDifId(DV_SECT_AUDIO, ch, seq, @cast<u8>(j / 15), dst, off)
+            off += 80
+          }
+          _ = Self.writeDifId(DV_SECT_VIDEO, ch, seq, @cast<u8>(j), dst, off)
+          off += 80
+        }
+      }
+    }
+  }
+
+  fn encodeVideoSegment(self: &Self, chunk: &WorkChunk, frame: &VideoFrame, dst: &mut [u8]) {
+    const sys = self.sys
+    const bpm: usize = @cast<usize>(sys.blocks)
+    const hd = isHd(sys)
+    var blks: [5 * DV_MAX_BPM]EncBlockInfo = {}
+    var pbs: [5 * DV_MAX_BPM]DvPb = {}
+    var qnos: [5]i32 = {}
+    var vsBitSize: i32 = 0
+    const srcBuf = frame.data.bytes()
+    const pls = frame.planes
+    for (var mbIdx: usize = 0; mbIdx < 5; mbIdx++) {
+      const xy = calcMbXy(sys, dst, chunk, mbIdx)
+      const mbX: isize = @cast<isize>(xy.x)
+      const mbY: isize = @cast<isize>(xy.y)
+      qnos[mbIdx] = hd ? 1 : 15
+      const baseB = mbIdx * bpm
+      const yStride = pls[0].stride
+      const yAt = @cast<usize>(@cast<isize>(pls[0].first) + (mbY * yStride + mbX) * 8)
+      const dm: u32 = (sys.height == 1080 && xy.y < 134) ? self.guessDctMode(srcBuf, yAt, yStride) : 0
+      for (var i: usize = 0; i < 8 && baseB + i < 5 * DV_MAX_BPM; i++) blks[baseB + i].dctMode = dm
+      const yStep: isize = (sys.format == PixelFormat.Yuv420p || (sys.format == PixelFormat.Yuv411p && xy.x >= 704 / 8) || (sys.height >= 720 && xy.y != 134))
+      ? (yStride << (3 * (1 - dm)))
+      : 16
+      if (sys.kind == 4) {
+        vsBitSize += self.initEncBlock(&mut blks[baseB + 0], .Some(srcBuf), yAt, yStride, 0)
+        vsBitSize += self.initEncBlock(&mut blks[baseB + 1], .None, 0, yStride, 0)
+        vsBitSize += self.initEncBlock(&mut blks[baseB + 2], .Some(srcBuf), yAt + 8, yStride, 0)
+        vsBitSize += self.initEncBlock(&mut blks[baseB + 3], .None, 0, yStride, 0)
+      } else {
+        vsBitSize += self.initEncBlock(&mut blks[baseB + 0], .Some(srcBuf), yAt, yStride, 0)
+        vsBitSize += self.initEncBlock(&mut blks[baseB + 1], .Some(srcBuf), yAt + 8, yStride, 0)
+        vsBitSize += self.initEncBlock(&mut blks[baseB + 2], .Some(srcBuf), @cast<usize>(@cast<isize>(yAt) + yStep), yStride, 0)
+        vsBitSize += self.initEncBlock(&mut blks[baseB + 3], .Some(srcBuf), @cast<usize>(@cast<isize>(yAt) + 8 + yStep), yStride, 0)
+      }
+      var curB = baseB + 4
+      const cShiftY: u32 = sys.format == PixelFormat.Yuv420p ? 1 : 0
+      const cShiftX: u32 = sys.format == PixelFormat.Yuv411p ? 2 : 1
+      const cOff = ((mbY >> cShiftY) * pls[1].stride + (mbX >> cShiftX)) * 8
+      for (var cp: usize = 0; cp < 2; cp++) {
+        const planeIdx: usize = cp == 0 ? 2 : 1
+        const cStride = pls[planeIdx].stride
+        const cAt = @cast<usize>(@cast<isize>(pls[planeIdx].first) + cOff)
+        const cYStep: isize = xy.y == 134 ? 8 : (cStride << (3 * (1 - blks[curB].dctMode)))
+        if (sys.format == PixelFormat.Yuv411p && xy.x >= 704 / 8) {
+          var scratch: [128]u8 = {}
+          for (var i: usize = 0; i < 8; i++) {
+            const r0 = @cast<usize>(@cast<isize>(cAt) + @cast<isize>(i) * cStride)
+            const r1 = @cast<usize>(@cast<isize>(cAt) + @cast<isize>(i + 8) * cStride)
+            for (var x: usize = 0; x < 4; x++) {
+              scratch[i * 16 + x] = srcBuf[r0 + x]
+              scratch[i * 16 + 4 + x] = srcBuf[r1 + x]
+            }
+          }
+          vsBitSize += self.initEncBlock(&mut blks[curB], .Some(scratch[..]), 0, 16, 1)
+          curB++
+        } else {
+          vsBitSize += self.initEncBlock(&mut blks[curB], .Some(srcBuf), cAt, cStride, 1)
+          curB++
+          if (bpm == 8) {
+            vsBitSize += self.initEncBlock(&mut blks[curB], .Some(srcBuf), @cast<usize>(@cast<isize>(cAt) + cYStep), cStride, 1)
+            curB++
+          }
+        }
+      }
+    }
+    if (hd) guessQnosHd(&mut blks, &mut qnos)
+    else if (VS_TOTAL_AC_BITS < vsBitSize) guessQnosSd(&mut blks, &mut qnos)
+
+    const difOff: usize = @cast<usize>(chunk.bufOffset) * 80
+    var p = difOff
+    for (var mbIdx: usize = 0; mbIdx < 5; mbIdx++) {
+      const startMb = mbIdx * bpm
+      dst[p + 3] = @cast<u8>(qnos[mbIdx])
+      p += 4
+      for (var i: usize = 0; i < bpm; i++) {
+        const j = startMb + i
+        const sz: usize = @cast<usize>(sys.blockBits[i] >> 3)
+        pbs[j] = pbInit(p, sz)
+        pbPutSigned(&mut pbs[j], dst, 9, ((@cast<i32>(blks[j].mb[0]) >> 3) - 1024 + 2) >> 2)
+        pbPut(&mut pbs[j], dst, 1, (hd && i != 0) ? 1 : blks[j].dctMode)
+        pbPut(&mut pbs[j], dst, 2, @cast<u32>(blks[j].cno))
+        _ = encodeAc(&mut blks[j], &mut pbs, dst, j, j + 1)
+        p += sz
+      }
+      var pbIdx = startMb
+      for (var i: usize = 0; i < bpm; i++) {
+        if (blks[startMb + i].partialBitCount != 0) {
+          pbIdx = encodeAc(&mut blks[startMb + i], &mut pbs, dst, pbIdx, startMb + bpm)
+        }
+      }
+    }
+    var pbIdx: usize = 0
+    for (var j: usize = 0; j < 5 * bpm; j++) {
+      if (blks[j].partialBitCount != 0) pbIdx = encodeAc(&mut blks[j], &mut pbs, dst, pbIdx, 5 * bpm)
+    }
+    for (var j: usize = 0; j < 5 * bpm; j++) {
+      pbFlush(&mut pbs[j], dst)
+      var z = pbs[j].pos
+      while (z < pbs[j].bufLen) {
+        dst[pbs[j].bufStart + z] = 0xFF
+        z++
+      }
+    }
+    if (hd) {
+      for (var mbIdx: usize = 0; mbIdx < 5; mbIdx++) {
+        var dataOff = difOff + mbIdx * 80 + 4
+        for (var i: usize = 0; i < bpm; i++) {
+          dst[dataOff + 1] = (dst[dataOff + 1] & 0xCF) | (@cast<u8>(blks[bpm * mbIdx + i].cno) << 4)
+          dataOff += @cast<usize>(sys.blockBits[i] >> 3)
+        }
+      }
+    }
+  }
+}
+
+impl Encoder for DvEncoder {
+  fn params(self: &Self) -> &CodecParams { return &self.params }
+  fn encode(self: &mut Self, env: &Env, f: &Frame, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const v = match f { .Video(v) => v, _ => { return .Err(.InvalidArgument) }, }
+    var buf = try Buffer.zeroed(env.alloc, @cast<usize>(self.sys.frameSize))
+    if let .Some(dst) = buf.bytesMut() {
+      self.formatFrame(v, dst)
+      const nChunks = workPoolSize(self.sys)
+      for (var i: usize = 0; i < nChunks; i++) self.encodeVideoSegment(&self.workChunks[i], v, dst)
+    }
+    self.frameNum++
+    var pkt = Packet.over(buf)
+    pkt.pts = v.pts
+    pkt.dts = v.pts
+    pkt.duration = v.duration
+    pkt.flags = 1
+    return out.packet(pkt)
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> { return .Ok() }
+}
