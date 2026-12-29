@@ -29,6 +29,9 @@ for (const path of process.argv.length > 2 ? process.argv.slice(2) : [new URL('o
       const { files } = await m.run(['-i', 'in', 'out.wav'], { in: source(file('s16_stereo.wav')) })
       const again = await m.run(['-i', 'in', '-bitexact', '-f', 'framecrc', '-'], { in: source(files['out.wav'].slice()) })
       assert.equal(again.text, text('s16_stereo.decoded'))
+      // A filter and an output that both write to the standard output.
+      const both = await m.run(['-i', 'in', '-af', 'ametadata=add:key=a:value=b,ametadata=print:file=-', '-bitexact', '-f', 'framecrc', '-'], { in: source(file('s16_stereo.wav')) })
+      assert.ok(both.text.includes('\na=b\n') && both.text.includes(text('s16_stereo.decoded')), both.text)
     }
     // The player, and a seek into the middle: 600 frames of stereo at 2 kHz.
     const bytes = file('s16_stereo.wav'), raw = new DataView(bytes.buffer, 44)
