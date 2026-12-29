@@ -184,6 +184,9 @@ COMMANDS = [
     # The unit of time of filters with several inputs is the one that both have in common.
     "-f lavfi -i testsrc2=s=64x48:r=5:d=1 -f lavfi -i testsrc=s=64x48:r=7:d=1.4 -filter_complex "
     "[1]format=yuv420p,split=3[b][c][d];[0][b]mix[e];[e][c][d]maskedmerge,tpad=stop=2 -bitexact -f framecrc -",
+    # The inputs of `mergeplanes` share one format, here `gbrp10`, and it ends with the first of them.
+    "-f lavfi -i testsrc2=s=64x48:r=5:d=1 -f lavfi -i testsrc=s=64x48:r=7:d=0.6 -filter_complex "
+    "[0]format=yuv444p10[a];[a][1]mergeplanes=format=gbrp10:map1s=1:map2p=2,tpad=stop=2 -bitexact -f framecrc -",
 ]
 with open(f"{out}/commands", "w") as commands:
     for c in COMMANDS:
