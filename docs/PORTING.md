@@ -23,6 +23,7 @@ this repository, unless a path is given. The port itself needs release 13080.
 13. [Tests](#13-tests)
 14. [WebAssembly](#14-webassembly)
 15. [Comparing with C](#15-comparing-with-c)
+16. [Vectors](#16-vectors)
 
 ## 1. Steps for one component
 
@@ -877,3 +878,31 @@ For readers and kernels, link the C file itself with the Silk one and compare in
 one field changed. Where the port must differ, because C has undefined behavior there, write it down in the comment at the top of `src/lib.silk`.
 
 An example from a port of `libavcodec/golomb.h`: 8,000,000 reads over 20,000 random buffers found one difference that reading the code had missed, the early `return` of section 7.
+
+## 16. Vectors
+
+`packages/core/base/src/simd.silk` has what kernels share: loads and stores of 16, 8 and 4 bytes, samples of 8 or 16 bits as numbers of 16 bits, turned blocks and shifts. One source serves
+Direct, LLVM and wasm with 128 bits. Measure first (`tools/bench/run.py`), and write a kernel for what a profile shows.
+
+**The numbers stay those of C.** The scalar code stays too: for the depths and sizes that the kernel does not take, and as what a test compares with.
+
+- 16 bits are enough for a transform only up to some size of the input. `tools/tables/vp9_transforms.py` works that limit out, and `_addVectors` of `av_vp9` leaves a block above it to the scalar code. A test needs input at the limit: files do not have it.
+- C stores a sum in an `int16_t` more often than it seems (`block[0] += 32` in H.264). It wraps there, and so must the kernel.
+- The order of additions of floats counts. Put results that do not depend on each other side by side, as `fourSums` of `av_resample` does, not parts of one sum.
+- A search for the best of many can skip 4 at once if none is better than the best so far.
+- A kernel that reads or writes more than C does goes past the end of a plane sooner or later. The build with bounds checks finds it (`silk build -O3 -fbounds-checks`), equal output does not.
+
+**Three builds have to work, and the usual commands make only the first.** In `apps/web`:
+
+- `silk build` makes the default module.
+- `silk build --target web_scalar` makes the one for engines without SIMD. Direct takes each vector operation apart there, and the kernels made that module up to 9 times as slow. So the scalar code stays in
+  the package, and `HAS_VECTORS` of `av_core` leads to it: `static if (!HAS_VECTORS) { return findDirByOne<P>(...) }`. Generic code behind it is only checked when this target is built, which takes 10 s.
+- `silk build --target web_llvm` takes 9 minutes, and is the only one that finds a kernel that LLVM cannot compile for wasm (`wasm_multiply_high`).
+
+**What makes the difference on Direct**, which makes the default modules and quick builds ([COMPILER.md](COMPILER.md) has the items):
+
+- Direct inlines up to a limit for each caller. Kernels are small functions with `[[gnu::noinline]]`, and helpers from another module are `always_inline` with a type parameter, even one that they do not need.
+- `r[i] = r[k]` for vectors in arrays is slow: `take` and `put` for values, `loadInto` and `storeFrom` for copies.
+- A vector of `f32` that a loop keeps from round to round is an `I32x4` with the same bits.
+- On wasm, shift by constants. 32-bit numbers in arrays are `I16x8` with `takeWide` and `putWide`.
+- Products of 16-bit numbers in pairs, `multiplyAddPairs`, are one instruction everywhere. A 32-bit `multiply` is several on x86-64 without SSE4.1.

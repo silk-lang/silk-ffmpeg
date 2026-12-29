@@ -84,6 +84,8 @@ Vector kernels for what profiles show, frame threads, threads in wasm. Compiler:
 
 Done when the decoders of tier 1 are measured against FFmpeg with assembly and the numbers are published.
 
+The [measurements](TESTING.md#speed-of-what-people-do-most) and vector kernels for 128 bits are there. Wider vectors and threads in wasm are not.
+
 ### 5. Older formats still in wide use, then tier 2
 
 First MPEG-1, MPEG-2, MPEG-4 Part 2, H.263, AVI and FLV: archives and broadcasters still use them, so they come before the professional formats. They are the items `mpegvideo-common`, `mpeg12-video`,
