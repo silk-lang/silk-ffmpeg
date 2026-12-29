@@ -187,6 +187,15 @@ COMMANDS = [
     # The inputs of `mergeplanes` share one format, here `gbrp10`, and it ends with the first of them.
     "-f lavfi -i testsrc2=s=64x48:r=5:d=1 -f lavfi -i testsrc=s=64x48:r=7:d=0.6 -filter_complex "
     "[0]format=yuv444p10[a];[a][1]mergeplanes=format=gbrp10:map1s=1:map2p=2,tpad=stop=2 -bitexact -f framecrc -",
+    # What `astats`, `ssim` and `xpsnr` write into the metadata, as lines in a picture. In C these are drawn again and again on the same
+    # memory, so the filter behind has to copy them.
+    "-f lavfi -i sine=b=4:d=0.5:r=8000,aformat=sample_fmts=fltp,volume=0.7,astats=metadata=1:reset=1:length=0.03,"
+    "adrawgraph=m1=lavfi.astats.1.Entropy:m2=lavfi.astats.Overall.RMS_trough:m3=lavfi.astats.1.Noise_floor:m4=lavfi.astats.1.Bit_depth4:"
+    "min=-32:max=32:s=32x512:r=25,hflip -bitexact -f framecrc -",
+    "-f lavfi -i testsrc2=s=64x48:r=10:d=0.5 -f lavfi -i testsrc=s=64x48:r=10:d=0.5 -filter_complex "
+    "[0]format=yuv420p16,split[a][b];[1]format=yuv420p16,split[c][d];[a][c]ssim[e];[b][d]xpsnr[f];"
+    "[e]drawgraph=m1=lavfi.ssim.Y:m2=lavfi.ssim.All:min=-0.1:max=0.1:s=32x400[g];"
+    "[f]drawgraph=m1=lavfi.xpsnr.xpsnr.y:m2=lavfi.xpsnr.xpsnr.u:min=-10:max=10:s=32x400[h];[g][h]hstack -bitexact -f framecrc -",
 ]
 with open(f"{out}/commands", "w") as commands:
     for c in COMMANDS:
