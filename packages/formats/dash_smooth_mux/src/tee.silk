@@ -1,0 +1,405 @@
+/*
+ * Tee pseudo-muxer
+ * Copyright (c) 2012 Nicolas George
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/tee.c and libavformat/tee_common.c (FFmpeg 9.1).
+//! `tee`: multiplex the same encoded streams to multiple `|`-separated slave outputs.
+import av_core {
+  AnyMuxer, AnyPacketFilter, Container, Dictionary, Env, Error, Fifo, findPacketFilter, Linked, linkedSets, MediaKind, Muxer,
+  MUXER_NO_FILE, MuxerDesc, MuxerOpening, AnyOutput, OptionDesc, Packet, WriteBuffer, Writer, Rational, FilterOpening,
+  PacketSink, rescaleTime, Rounding, setOptions, Stream
+}
+import common {
+  applyChildCheck, cloneContainer, drainBsfs, eqAsciiFold, eqBytes, NullOutput, openChild, parseBoolAscii, parseIntAscii, pickChildMuxer, pushByte, pushBytes, StreamBsf
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { take }
+
+owned struct TeeOpts {
+  useFifo: bool,
+  fifoOptions: Option<Vec<u8>>,
+}
+
+const OPTIONS: [2]OptionDesc = {
+  {
+    .name = "use_fifo", .field = "useFifo", .kind = .Bool, .usual = .Number(0), .help = "use fifo pseudo-muxer"
+  },
+  {
+    .name = "fifo_options", .field = "fifoOptions", .kind = .Text, .usual = .None, .help = "fifo pseudo-muxer options"
+  },
+}
+
+pub const TEE_MUXER: MuxerDesc = {
+  .name = "tee",
+  .extensions = "",
+  .license = 0,
+  .flags = MUXER_NO_FILE,
+  .videoCodec = .None,
+  .audioCodec = .None,
+  .subtitleCodec = .None,
+  .options = OPTIONS[..],
+  .open = open,
+}
+
+owned struct TeeSlave {
+  mux: AnyMuxer,
+  desc: &'static MuxerDesc,
+  file: Container,
+  out: Option<AnyOutput>,
+  streamMap: Vec<i32>,
+  bsfs: Vec<StreamBsf>,
+  ignoreFail: bool,
+  alive: bool,
+  wb: WriteBuffer,
+}
+
+owned struct TeeMuxer {
+  alloc: SyncAllocRef,
+  useFifo: bool,
+  linked: Linked,
+  isBitexact: bool,
+  compliance: i32,
+  maxDelay: i64,
+  now: Option<i64>,
+  seed: u64,
+  parentUnits: Vec<Rational>,
+  slaves: Vec<TeeSlave>,
+}
+
+struct FifoSink<'a> { q: &'a mut Fifo<Packet> }
+impl<'a> PacketSink for FifoSink<'a> {
+  fn packet(self: &mut Self, p: Packet) -> Result<void, Error> { return self.q.push(p) }
+}
+
+fn open(m: &mut MuxerOpening) -> Result<AnyMuxer, Error> {
+  var o: TeeOpts = { false, .None }
+  try setOptions(m.alloc, &mut o, OPTIONS[..], m.options)
+  const a = m.alloc.asAllocRef()
+  var pu = Vec<Rational>.new(a)
+  for (var i: usize = 0; i < m.file.streams.len(); i++) {
+    _ = try (pu.push(m.file.streams.asSlice()[i].timeUnit) |> Result.mapErr(|_| Error.OutOfMemory))
+  }
+  return AnyMuxer.new<TeeMuxer>(m.alloc, {
+    .alloc = m.alloc, .useFifo = o.useFifo, .linked = m.linked, .isBitexact = m.isBitexact,
+    .compliance = m.compliance, .maxDelay = m.maxDelay, .now = m.now, .seed = m.seed,
+    .parentUnits = move pu, .slaves = Vec<TeeSlave>.new(a),
+  })
+}
+
+fn parseSlaveSpec(a: SyncAllocRef, raw: &[u8], opts: &mut Dictionary, outPath: &mut Vec<u8>) -> Result<void, Error> {
+  if (raw.len == 0) return .Err(.InvalidArgument)
+  if (raw[0] != '[') {
+    return pushBytes(outPath, raw)
+  }
+  var i: usize = 1
+  if (i < raw.len && raw[i] == ']') {
+    return pushBytes(outPath, raw[2..])
+  }
+  while (i < raw.len) {
+    const k0 = i
+    while (i < raw.len && raw[i] != '=' && raw[i] != ':' && raw[i] != ']') i++
+    if (i >= raw.len || raw[i] != '=') return .Err(.InvalidArgument)
+    const key = raw[k0..i]
+    i++
+    var val = Vec<u8>.new(a.asAllocRef())
+    while (i < raw.len && raw[i] != ':' && raw[i] != ']') {
+      if (raw[i] == '\\' && i + 1 < raw.len) {
+        i++
+      }
+      try pushByte(&mut val, raw[i])
+      i++
+    }
+    try opts.set(a, key, val.asSlice(), 0)
+    if (i >= raw.len) return .Err(.InvalidArgument)
+    if (raw[i] == ']') {
+      i++
+      return pushBytes(outPath, raw[i..])
+    }
+    i++
+  }
+  return .Err(.InvalidArgument)
+}
+
+fn matchesSelect(spec: &[u8], stIdx: usize, st: &Stream) -> Result<bool, Error> {
+  var s: usize = 0
+  while (s < spec.len) {
+    var e = s
+    while (e < spec.len && spec[e] != ',') e++
+    const tok = spec[s..e]
+    if (eqBytes(tok, "v") || eqBytes(tok, "V")) {
+      if (match st.params.kind { .Video => true, _ => false, }) return .Ok(true)
+    } else if (eqBytes(tok, "a")) {
+      if (match st.params.kind { .Audio => true, _ => false, }) return .Ok(true)
+    } else if (eqBytes(tok, "s")) {
+      if (match st.params.kind { .Subtitle => true, _ => false, }) return .Ok(true)
+    } else if (tok.len > 0) {
+      const idx = try parseIntAscii(tok)
+      if (idx == @cast<i64>(stIdx)) return .Ok(true)
+    }
+    s = e < spec.len ? (e + 1) : e
+  }
+  return .Ok(false)
+}
+
+fn splitSlaves(a: SyncAllocRef, url: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
+  var res = Vec<Vec<u8>>.new(a.asAllocRef())
+  var cur = Vec<u8>.new(a.asAllocRef())
+  var i: usize = 0
+  while (i < url.len) {
+    if (url[i] == '\\' && i + 1 < url.len && (url[i + 1] == '|' || url[i + 1] == '\\')) {
+      try pushByte(&mut cur, url[i + 1])
+      i += 2
+      continue
+    }
+    if (url[i] == '|') {
+      _ = try (res.push(move cur) |> Result.mapErr(|_| Error.OutOfMemory))
+      cur = Vec<u8>.new(a.asAllocRef())
+      i++
+      continue
+    }
+    try pushByte(&mut cur, url[i])
+    i++
+  }
+  _ = try (res.push(move cur) |> Result.mapErr(|_| Error.OutOfMemory))
+  return .Ok(res)
+}
+
+impl Muxer for TeeMuxer {
+  fn begin(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    _ = out
+    const specs = try splitSlaves(self.alloc, file.name.asSlice())
+    if (specs.len() == 0) return .Err(.InvalidArgument)
+    for (var si: usize = 0; si < specs.len(); si++) {
+      var opts = Dictionary.new()
+      var path = Vec<u8>.new(self.alloc.asAllocRef())
+      try parseSlaveSpec(self.alloc, specs.asSlice()[si].asSlice(), &mut opts, &mut path)
+      var fmtName = Vec<u8>.new(self.alloc.asAllocRef())
+      var selectSpec = Vec<u8>.new(self.alloc.asAllocRef())
+      var bsfSel = Vec<Vec<u8>>.new(self.alloc.asAllocRef())
+      var bsfName = Vec<Vec<u8>>.new(self.alloc.asAllocRef())
+      var ignoreFail = false
+      var useFifo = self.useFifo
+      var childOpts = Dictionary.new()
+      for (var k: usize = 0; k < opts.len(); k++) {
+        const e = opts.at(k)
+        if (eqBytes(e.key, "f")) {
+          try pushBytes(&mut fmtName, e.value)
+        } else if (eqBytes(e.key, "select")) {
+          try pushBytes(&mut selectSpec, e.value)
+        } else if (eqBytes(e.key, "onfail")) {
+          if (eqAsciiFold(e.value, "ignore")) ignoreFail = true
+          else if (eqAsciiFold(e.value, "abort")) ignoreFail = false
+          else return .Err(.InvalidArgument)
+        } else if (eqBytes(e.key, "use_fifo")) {
+          useFifo = try parseBoolAscii(e.value)
+        } else if (eqBytes(e.key, "bsfs")) {
+          _ = try (bsfSel.push(Vec<u8>.new(self.alloc.asAllocRef())) |> Result.mapErr(|_| Error.OutOfMemory))
+          var bn = Vec<u8>.new(self.alloc.asAllocRef())
+          try pushBytes(&mut bn, e.value)
+          _ = try (bsfName.push(move bn) |> Result.mapErr(|_| Error.OutOfMemory))
+        } else if (e.key.len > 5 && eqBytes(e.key[..5], "bsfs/")) {
+          var bs = Vec<u8>.new(self.alloc.asAllocRef())
+          try pushBytes(&mut bs, e.key[5..])
+          var bn = Vec<u8>.new(self.alloc.asAllocRef())
+          try pushBytes(&mut bn, e.value)
+          _ = try (bsfSel.push(move bs) |> Result.mapErr(|_| Error.OutOfMemory))
+          _ = try (bsfName.push(move bn) |> Result.mapErr(|_| Error.OutOfMemory))
+        } else if (eqBytes(e.key, "fifo_options")) {
+          _ = e.value
+        } else {
+          try childOpts.set(self.alloc, e.key, e.value, 0)
+        }
+      }
+      if (useFifo) {
+        if (fmtName.len() > 0) try childOpts.set(self.alloc, "fifo_format", fmtName.asSlice(), 0)
+        fmtName.clear()
+        try pushBytes(&mut fmtName, "fifo")
+      }
+      const desc = try pickChildMuxer(self.linked, fmtName.asSlice(), path.asSlice())
+      var child = Container.new(self.alloc)
+      try pushBytes(&mut child.name, path.asSlice())
+      child.metadata = file.metadata.share()
+      var smap = Vec<i32>.new(self.alloc.asAllocRef())
+      var bsfs = Vec<StreamBsf>.new(self.alloc.asAllocRef())
+      var outCount: i32 = 0
+      for (var i: usize = 0; i < file.streams.len(); i++) {
+        const st = &file.streams.asSlice()[i]
+        var keep = true
+        if (selectSpec.len() > 0) keep = try matchesSelect(selectSpec.asSlice(), i, st)
+        if (!keep) {
+          _ = try (smap.push(-1) |> Result.mapErr(|_| Error.OutOfMemory))
+          continue
+        }
+        const outIdx = @cast<usize>(outCount)
+        _ = try (smap.push(outCount) |> Result.mapErr(|_| Error.OutOfMemory))
+        outCount++
+        var st2 = Stream.new(st.params.share(), st.timeUnit)
+        st2.id = st.id
+        st2.disposition = st.disposition
+        st2.metadata = st.metadata.share()
+        st2.start = st.start
+        st2.duration = st.duration
+        st2.sampleAspect = st.sampleAspect
+        st2.averageRate = st.averageRate
+        st2.realRate = st.realRate
+        _ = try child.add(st2)
+        _ = try (bsfs.push({ .checked = false, .filter = .None }) |> Result.mapErr(|_| Error.OutOfMemory))
+      }
+      var cm = try openChild(self.alloc, desc, &mut child, &mut childOpts, self.isBitexact, self.compliance, self.maxDelay, self.now, self.seed, self.linked)
+      var wb = WriteBuffer.new(self.alloc.asAllocRef())
+      var opened = Option<AnyOutput>.None
+      if ((desc.flags & MUXER_NO_FILE) == 0) {
+        const files = try env.ownFiles()
+        var f = try files.create(path.asSlice())
+        var w = Writer.new(&mut wb, f.get())
+        try cm.get().begin(env, &child, &mut w)
+        w.flush()
+        opened = .Some(move f)
+      } else {
+        var no: NullOutput = {}
+        var w = Writer.new(&mut wb, &mut no)
+        try cm.get().begin(env, &child, &mut w)
+        w.flush()
+      }
+      for (var oi: usize = 0; oi < child.streams.len(); oi++) {
+        for (var bi: usize = 0; bi < bsfSel.len(); bi++) {
+          const sel = bsfSel.asSlice()[bi].asSlice()
+          const nm = bsfName.asSlice()[bi].asSlice()
+          const matchB = sel.len == 0 ? true : (try matchesSelect(sel, oi, &child.streams.asSlice()[oi]))
+          if (matchB && nm.len > 0) {
+            if let .Some(bdesc) = findPacketFilter(linkedSets(self.linked), nm, child.streams.asSlice()[oi].params.codec) {
+              var bopts = Dictionary.new()
+              var bo: FilterOpening = {
+                .alloc = self.alloc,
+                .params = &child.streams.asSlice()[oi].params,
+                .timeUnit = child.streams.asSlice()[oi].timeUnit,
+                .options = &mut bopts,
+              }
+              var pf = try bdesc.open(&mut bo)
+              bsfs.asMutSlice()[oi] = { .checked = true, .filter = .Some(move pf) }
+            }
+          }
+        }
+      }
+      _ = try (self.slaves.push({
+        .mux = move cm, .desc = desc, .file = move child, .out = move opened,
+        .streamMap = move smap, .bsfs = move bsfs, .ignoreFail = ignoreFail, .alive = true, .wb = move wb,
+      }) |> Result.mapErr(|_| Error.OutOfMemory))
+    }
+    return .Ok()
+  }
+
+  fn packet(self: &mut Self, env: &Env, file: &Container, pkt: &Packet, out: &mut Writer) -> Result<void, Error> {
+    _ = file
+    _ = out
+    const srcStream = @cast<usize>(pkt.stream)
+    for (var si: usize = 0; si < self.slaves.len(); si++) {
+      var sl = &mut self.slaves.asMutSlice()[si]
+      if (!sl.alive || srcStream >= sl.streamMap.len()) continue
+      const dstIdx = sl.streamMap.asSlice()[srcStream]
+      if (dstIdx < 0) continue
+      var p = pkt.share()
+      p.stream = @cast<u32>(dstIdx)
+      const di = @cast<usize>(dstIdx)
+      if (srcStream < file.streams.len() && di < sl.file.streams.len()) {
+        const srcTb = file.streams.asSlice()[srcStream].timeUnit
+        const dstTb = sl.file.streams.asSlice()[di].timeUnit
+        if (srcTb.num != dstTb.num || srcTb.den != dstTb.den) {
+          if let .Some(pts) = p.pts { p.pts = rescaleTime(pts, srcTb, dstTb, Rounding.NearInf) }
+          if let .Some(dts) = p.dts { p.dts = rescaleTime(dts, srcTb, dstTb, Rounding.NearInf) }
+          if (p.duration > 0) p.duration = rescaleTime(p.duration, srcTb, dstTb, Rounding.NearInf) |> Option.unwrapOr(p.duration)
+        }
+      }
+      var q = Fifo<Packet>.new(env.alloc)
+      var res = Result<void, Error>.Ok()
+      if (di < sl.file.streams.len()) {
+        res = applyChildCheck(env, self.linked, sl.desc, &sl.file.streams.asSlice()[di], p.stream, &mut sl.bsfs, p, &mut q)
+      } else {
+        res = q.push(p)
+      }
+      if let .Ok(_) = res {
+        while let .Some(fp) = q.pop() {
+          var wres = Result<void, Error>.Ok()
+          if let .Some(f) = &mut sl.out {
+            var w = Writer.new(&mut sl.wb, f.get())
+            wres = sl.mux.get().packet(env, &sl.file, &fp, &mut w)
+            if let .Ok(_) = wres { w.flush() }
+          } else {
+            var no: NullOutput = {}
+            var w = Writer.new(&mut sl.wb, &mut no)
+            wres = sl.mux.get().packet(env, &sl.file, &fp, &mut w)
+            if let .Ok(_) = wres { w.flush() }
+          }
+          if let .Err(e) = wres {
+            res = .Err(e)
+            break
+          }
+        }
+      }
+      if let .Err(e) = res {
+        if (sl.ignoreFail) sl.alive = false
+        else return .Err(e)
+      }
+    }
+    return .Ok()
+  }
+
+  fn end(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    _ = file
+    _ = out
+    for (var si: usize = 0; si < self.slaves.len(); si++) {
+      var sl = &mut self.slaves.asMutSlice()[si]
+      if (!sl.alive) continue
+      var drained = Fifo<Packet>.new(env.alloc)
+      try drainBsfs(env, &sl.file, &mut sl.bsfs, &mut drained)
+      while let .Some(fp) = drained.pop() {
+        if let .Some(f) = &mut sl.out {
+          var w = Writer.new(&mut sl.wb, f.get())
+          _ = sl.mux.get().packet(env, &sl.file, &fp, &mut w)
+          w.flush()
+        } else {
+          var no: NullOutput = {}
+          var w = Writer.new(&mut sl.wb, &mut no)
+          _ = sl.mux.get().packet(env, &sl.file, &fp, &mut w)
+          w.flush()
+        }
+      }
+      if let .Some(f0) = take(&mut sl.out) {
+        var f = f0
+        var w = Writer.new(&mut sl.wb, f.get())
+        const tr = sl.mux.get().end(env, &sl.file, &mut w)
+        if let .Ok(_) = tr { w.flush() }
+        const fr = Result<void, Error>.Ok()
+        if (!sl.ignoreFail) {
+          try tr
+          try fr
+        }
+      } else {
+        var no: NullOutput = {}
+        var w = Writer.new(&mut sl.wb, &mut no)
+        const tr = sl.mux.get().end(env, &sl.file, &mut w)
+        if let .Ok(_) = tr { w.flush() }
+        if (!sl.ignoreFail) try tr
+      }
+    }
+    return .Ok()
+  }
+}
