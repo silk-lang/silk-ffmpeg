@@ -1,0 +1,346 @@
+/*
+ * RAW DTS demuxer
+ * Copyright (c) 2008 Benjamin Larsson
+ *
+ * Raw DTS-HD demuxer
+ * Copyright (c) 2012 Paul B Mahol
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/dtsdec.c and libavformat/dtshddec.c (FFmpeg 9.1).
+import av_bits { BigEndian, BitReader }
+import av_core {
+  AnyDemuxer, CodecParams, Container, Demuxer, DEMUXER_GENERIC_INDEX, DemuxerDesc, Env, Error,
+  FileOpening, noMemory, Packet, Padded, Parsing, Probing, Reader, SeekMode, Stream
+}
+import av_hash { crc }
+import raw_packets { RAW_OPTIONS, rawPacketSize, readRaw }
+import std.collections.vec { Vec }
+
+pub const DCA_SYNCWORD_CORE_BE: u32 = 0x7FFE8001
+pub const DCA_SYNCWORD_CORE_LE: u32 = 0xFE7F0180
+pub const DCA_SYNCWORD_CORE_14B_BE: u32 = 0x1FFFE800
+pub const DCA_SYNCWORD_CORE_14B_LE: u32 = 0xFF1F00E8
+pub const DCA_SYNCWORD_SUBSTREAM: u32 = 0x64582025
+
+const DCA_CORE_FRAME_HEADER_SIZE: usize = 18
+const DCA_PCMBLOCK_SAMPLES: u32 = 32
+const DCA_SUBBAND_SAMPLES: u32 = 8
+const DCA_AMODE_COUNT: u32 = 16
+const DCA_LFE_FLAG_INVALID: u32 = 3
+
+pub const DCA_SAMPLE_RATES: [16]u32 = {
+  0, 8000, 16000, 32000, 0, 0, 11025, 22050, 44100, 0, 0, 12000, 24000, 48000, 96000, 192000
+}
+const DCA_BITS_PER_SAMPLE: [8]u8 = { 16, 16, 20, 20, 0, 24, 24, 0 }
+
+fn rb16(b: &[u8], o: usize) -> u16 { return (@cast<u16>(b[o]) << 8) | @cast<u16>(b[o + 1]) }
+fn rl16(b: &[u8], o: usize) -> u16 { return @cast<u16>(b[o]) | (@cast<u16>(b[o + 1]) << 8) }
+fn rb32(b: &[u8], o: usize) -> u32 {
+  return (@cast<u32>(b[o]) << 24) | (@cast<u32>(b[o + 1]) << 16) | (@cast<u32>(b[o + 2]) << 8) | @cast<u32>(b[o + 3])
+}
+
+fn popcount32(x: u32) -> u32 {
+  var v = x
+  var c: u32 = 0
+  while (v != 0) {
+    c += v & 1
+    v >>= 1
+  }
+  return c
+}
+
+fn countDcaChsForMask(mask: u32) -> u32 {
+  return popcount32((mask & 0xFFFF) | ((mask & 0xAE66) << 16))
+}
+
+fn convertDcaBitstream(src: &[u8], dst: &mut [u8]) -> Option<usize> {
+  const n = src.len < dst.len ? src.len : dst.len
+  if (n < 4) return .None
+  const mrk = rb32(src, 0)
+  if (mrk == DCA_SYNCWORD_CORE_BE || mrk == DCA_SYNCWORD_SUBSTREAM) {
+    for (var i: usize = 0; i < n; i++) dst[i] = src[i]
+    return .Some(n)
+  }
+  if (mrk == DCA_SYNCWORD_CORE_LE) {
+    const pairs = (n + 1) >> 1
+    for (var i: usize = 0; i < pairs; i++) {
+      const si = i * 2
+      const b0 = si < src.len ? src[si] : 0u8
+      const b1 = si + 1 < src.len ? src[si + 1] : 0u8
+      if (si < dst.len) dst[si] = b1
+      if (si + 1 < dst.len) dst[si + 1] = b0
+    }
+    return .Some(n)
+  }
+  if (mrk == DCA_SYNCWORD_CORE_14B_BE || mrk == DCA_SYNCWORD_CORE_14B_LE) {
+    var outBits: u32 = 0
+    var acc: u32 = 0
+    var outPos: usize = 0
+    const pairs = (n + 1) >> 1
+    for (var i: usize = 0; i < pairs; i++) {
+      const si = i * 2
+      const w = (si + 1 < src.len)
+      ? ((mrk == DCA_SYNCWORD_CORE_14B_BE ? rb16(src, si) : rl16(src, si)) & 0x3FFF)
+      : 0u16
+      acc = (acc << 14) | @cast<u32>(w)
+      outBits += 14
+      while (outBits >= 8) {
+        outBits -= 8
+        if (outPos < dst.len) dst[outPos] = @cast<u8>((acc >> outBits) & 0xFF)
+        outPos++
+      }
+    }
+    if (outBits > 0 && outPos < dst.len) {
+      dst[outPos] = @cast<u8>((acc << (8 - outBits)) & 0xFF)
+      outPos++
+    }
+    return .Some(outPos)
+  }
+  return .None
+}
+
+fn parseDcaCoreSrCode(hdr: &[u8], len: usize) -> Option<usize> {
+  var padded: [96]u8 = {}
+  const copyLen = len < 24 ? len : 24
+  for (var i: usize = 0; i < copyLen; i++) padded[i] = hdr[i]
+  const p = match Padded.from(padded[..], copyLen) { .Some(x) => x, .None => { return .None }, }
+  var br = match BitReader<BigEndian>.new(p) { .Ok(x) => x, .Err(_) => { return .None }, }
+  if (br.read(32) != DCA_SYNCWORD_CORE_BE) return .None
+  _ = br.read(1)
+  const deficitSamples = br.read(5) + 1
+  if (deficitSamples != DCA_PCMBLOCK_SAMPLES) return .None
+  const crcPresent = br.read(1) != 0
+  const npcmblocks = br.read(7) + 1
+  if ((npcmblocks & (DCA_SUBBAND_SAMPLES - 1)) != 0) return .None
+  const frameSize = br.read(14) + 1
+  if (frameSize < 96) return .None
+  const amode = br.read(6)
+  if (amode >= DCA_AMODE_COUNT) return .None
+  const srCode = @cast<usize>(br.read(4))
+  if (DCA_SAMPLE_RATES[srCode] == 0) return .None
+  _ = br.read(5)
+  if (br.read(1) != 0) return .None
+  _ = br.read(7)
+  _ = br.read(2)
+  const lfePresent = br.read(2)
+  if (lfePresent == DCA_LFE_FLAG_INVALID) return .None
+  _ = br.read(1)
+  if (crcPresent) _ = br.read(16)
+  _ = br.read(7)
+  const pcmrCode = @cast<usize>(br.read(3))
+  if (DCA_BITS_PER_SAMPLE[pcmrCode] == 0) return .None
+  return .Some(srCode)
+}
+
+fn dtsProbe(p: &Probing) -> u32 {
+  const b = p.head
+  if (b.len < 6) return 0
+  var state: u32 = 0xFFFFFFFF
+  var markers: [64]i32 = {}
+  var exssMarkers: i32 = 0
+  var exssNextPos: usize = 0
+  var diff: i64 = 0
+  var diffCount: i64 = 1
+  const start: usize = b.len < 4096 ? b.len : 4096
+  if (start + 2 >= b.len) return 0
+  var pos: usize = start
+  while (pos + 2 < b.len) {
+    state = (state << 16) | @cast<u32>(rb16(b, pos))
+    if (pos >= 4) {
+      const a = @cast<i32>(@cast<i16>(rl16(b, pos)))
+      const c = @cast<i32>(@cast<i16>(rl16(b, pos - 4)))
+      if (a != 0 || c != 0) {
+        const d = a - c
+        diff += @cast<i64>(d < 0 ? -d : d)
+        diffCount++
+      }
+    }
+    if (state == DCA_SYNCWORD_SUBSTREAM) {
+      if (pos >= exssNextPos && pos >= 2 && pos + 10 <= b.len) {
+        var epad: [96]u8 = {}
+        const epLen = (b.len - (pos - 2)) < 16 ? (b.len - (pos - 2)) : 16
+        for (var k: usize = 0; k < epLen; k++) epad[k] = b[pos - 2 + k]
+        if let .Some(ep) = Padded.from(epad[..], epLen) {
+          if let .Ok(eb0) = BitReader<BigEndian>.new(ep) {
+            var eb = eb0
+            _ = eb.read(32)
+            _ = eb.read(10)
+            const wide = eb.read(1)
+            const hdrSize = @cast<usize>(eb.read(8 + 4 * wide) + 1)
+            const frameSize = @cast<usize>(eb.read(16 + 4 * wide) + 1)
+            if ((hdrSize & 3) == 0 && (frameSize & 3) == 0 && hdrSize >= 16 && frameSize >= hdrSize && pos - 2 + hdrSize <= b.len) {
+              if (crc(.N16Ccitt, 0xFFFF, b[pos + 3..pos + 3 + (hdrSize - 5)]) == 0) {
+                if (pos == exssNextPos) exssMarkers++
+                else exssMarkers = exssMarkers - 1 > 1 ? exssMarkers - 1 : 1
+                exssNextPos = pos + frameSize
+                pos += 2
+                continue
+              }
+            }
+          }
+        }
+      }
+      pos += 2
+      continue
+    }
+    if (pos + 4 > b.len || pos < 2) {
+      pos += 2
+      continue
+    }
+    const next16 = rb16(b, pos + 2)
+    var marker: i32 = -1
+    if (state == DCA_SYNCWORD_CORE_BE && (next16 & 0xFC00) == 0xFC00) marker = 0
+    else if (state == DCA_SYNCWORD_CORE_LE && (next16 & 0x00FC) == 0x00FC) marker = 1
+    else if (state == DCA_SYNCWORD_CORE_14B_BE && (next16 & 0xFFF0) == 0x07F0) marker = 2
+    else if (state == DCA_SYNCWORD_CORE_14B_LE && (next16 & 0xF0FF) == 0xF007) marker = 3
+    if (marker >= 0) {
+      var hdr: [DCA_CORE_FRAME_HEADER_SIZE]u8 = {}
+      const avail = b.len - (pos - 2)
+      const sliceLen = avail < DCA_CORE_FRAME_HEADER_SIZE ? avail : DCA_CORE_FRAME_HEADER_SIZE
+      if let .Some(convLen) = convertDcaBitstream(b[pos - 2..pos - 2 + sliceLen], hdr[..]) {
+        if let .Some(srCode) = parseDcaCoreSrCode(hdr[..], convLen) {
+          markers[@cast<usize>(marker) + 4 * srCode]++
+        }
+      }
+    }
+    pos += 2
+  }
+  if (exssMarkers > 3) return 51
+  var sum: i32 = 0
+  var maxIdx: usize = 0
+  for (var i: usize = 0; i < 64; i++) {
+    sum += markers[i]
+    if (markers[maxIdx] < markers[i]) maxIdx = i
+  }
+  if (markers[maxIdx] > 3 && (@cast<i64>(b.len) / @cast<i64>(markers[maxIdx])) < 32768 && markers[maxIdx] * 4 > sum * 3 && (diff / diffCount) > 600) {
+    return 51
+  }
+  return 0
+}
+
+struct DtsDemux { packetSize: usize }
+
+fn openDts(env: &Env, io: &mut Reader, o: &mut FileOpening) -> Result<AnyDemuxer, Error> {
+  const size = try rawPacketSize(env.alloc, o)
+  var s = Stream.new(CodecParams.new(.Dts), { 1, 90000 })
+  s.start = .Some(0)
+  s.parsing = Parsing.FullRaw
+  _ = try o.file.add(s)
+  return AnyDemuxer.new<DtsDemux>(env.alloc, { size })
+}
+
+impl Demuxer for DtsDemux {
+  fn next(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader) -> Result<Option<Packet>, Error> {
+    return readRaw(env, io, self.packetSize)
+  }
+  fn seek(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader, stream: u32, time: i64, mode: SeekMode) -> Result<Option<i64>, Error> {
+    return .Err(.NotSeekable)
+  }
+}
+
+pub const DTS_DEMUXER: DemuxerDesc = {
+  .name = "dts", .license = 0, .flags = DEMUXER_GENERIC_INDEX, .options = RAW_OPTIONS[..],
+  .extensions = "dts", .probe = .Some(dtsProbe), .open = openDts,
+}
+
+const DTSHDHDR: u64 = 0x4454534844484452
+const AUPR_HDR: u64 = 0x415550522D484452
+const FILEINFO: u64 = 0x46494C45494E464F
+const STRMDATA: u64 = 0x5354524D44415441
+
+fn dtshdProbe(p: &Probing) -> u32 {
+  if (p.head.len < 8) return 0
+  const v = (@cast<u64>(rb32(p.head, 0)) << 32) | @cast<u64>(rb32(p.head, 4))
+  return v == DTSHDHDR ? 100 : 0
+}
+
+struct DtshdDemux {
+  dataEnd: u64,
+}
+
+fn openDtshd(env: &Env, io: &mut Reader, o: &mut FileOpening) -> Result<AnyDemuxer, Error> {
+  var st = Stream.new(CodecParams.new(.Dts), { 1, 90000 })
+  st.parsing = Parsing.FullRaw
+  var dataEnd: u64 = 0
+  var dataStart: u64 = 0
+  while (!io.isEnd()) {
+    const chunkType = io.be64()
+    const chunkSize = io.be64()
+    if (io.isEnd()) break
+    if (chunkSize < 4 || chunkSize > (1u64 << 61)) return .Err(.InvalidData)
+    if (chunkType == STRMDATA) {
+      dataStart = io.position()
+      if (dataStart > 0xFFFFFFFFFFFFFFFF - chunkSize) return .Err(.InvalidData)
+      dataEnd = dataStart + chunkSize
+      if (dataEnd <= chunkSize) return .Err(.InvalidData)
+      if (!io.isSeekable()) break
+      io.skip(chunkSize)
+    } else if (chunkType == AUPR_HDR) {
+      if (chunkSize < 21) return .Err(.InvalidData)
+      io.skip(3)
+      const sr = io.be24()
+      if (sr == 0) return .Err(.InvalidData)
+      st.params.sampleRate = sr
+      const numFrames = @cast<u64>(io.be32())
+      const spf = @cast<u64>(io.be16())
+      st.duration = .Some(@cast<i64>(numFrames * spf))
+      _ = io.be32()
+      _ = io.byte()
+      const chMask = @cast<u32>(io.be16())
+      st.params.layout = { .Unspecified, countDcaChsForMask(chMask), 0, {} }
+      const initPad = io.be16()
+      st.params.initialPadding = initPad
+      st.start = .Some(@cast<i64>(initPad))
+      io.skip(chunkSize - 21)
+    } else if (chunkType == FILEINFO && chunkSize <= 16 * 1024 * 1024) {
+      var val = Vec<u8>.new(env.alloc.asAllocRef())
+      _ = try (val.pushRepeated(0, @cast<usize>(chunkSize)) |> Result.mapErr(noMemory))
+      const got = io.read(val.asMutSlice())
+      if (got == @cast<usize>(chunkSize)) {
+        const end = got > 0 && val.asSlice()[got - 1] == 0 ? got - 1 : got
+        _ = o.file.metadata.set(env.alloc, "fileinfo", val.asSlice()[..end], 0)
+      }
+    } else {
+      io.skip(chunkSize)
+    }
+  }
+  if (dataEnd == 0) return .Err(.EndOfFile)
+  if (io.isSeekable()) io.seek(dataStart)
+  if (st.params.sampleRate != 0) st.timeUnit = { 1, @cast<i32>(st.params.sampleRate) }
+  _ = try o.file.add(st)
+  return AnyDemuxer.new<DtshdDemux>(env.alloc, { dataEnd })
+}
+
+impl Demuxer for DtshdDemux {
+  fn next(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader) -> Result<Option<Packet>, Error> {
+    const pos = io.position()
+    if (pos >= self.dataEnd) return .Ok(.None)
+    const left = self.dataEnd - pos
+    const want = left < 1024 ? @cast<usize>(left) : 1024
+    return readRaw(env, io, want)
+  }
+  fn seek(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader, stream: u32, time: i64, mode: SeekMode) -> Result<Option<i64>, Error> {
+    return .Err(.NotSeekable)
+  }
+}
+
+pub const DTSHD_DEMUXER: DemuxerDesc = {
+  .name = "dtshd", .license = 0, .flags = DEMUXER_GENERIC_INDEX,
+  .extensions = "dtshd", .probe = .Some(dtshdProbe), .open = openDtshd,
+}

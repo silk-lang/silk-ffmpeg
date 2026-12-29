@@ -1,0 +1,401 @@
+/*
+ * RTP muxer
+ * Copyright (c) 2002 Fabrice Bellard
+ * (c) 2007 Luca Abeni
+ * Copyright (c) 2008 Luca Abeni
+ * Copyright (c) 2011 Martin Storsjo
+ * Copyright (c) 2014 Thomas Volkert <thomas@homer-conferencing.com>
+ * Copyright (c) 2015 Thomas Volkert
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software
+ you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation
+ either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY
+ without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg
+ if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/rtpenc.c, libavformat/rtpenc_h264_hevc.c, libavformat/rtpenc_aac.c,
+// and libavformat/rtpenc_mpegts.c (FFmpeg 9.1).
+//! `rtp` and `rtp_mpegts`: RFC 3550 RTP packetizer muxers.
+import av_core {
+  AnyMuxer, AnyOutput, CodecId, Container, Dictionary, Env, Error, Fifo, findMuxer, Linked, linkedSets, MediaKind, Muxer,
+  MUXER_NO_FILE, MuxerDesc, MuxerOpening, OptionDesc, Packet, Rational, rescaleTime, Rounding, setOptions,
+  Stream, WriteBuffer, Writer
+}
+import common {
+  applyChildCheck, cloneStr, drainBsfs, initBsfs, MemOutput, openChildMuxer, pushBytes, StreamBsf, wb16, wb32
+}
+import sdp { rtpClockRate, staticPayloadType }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+
+owned struct RtpMuxOpts {
+  payloadType: i32,
+  ssrc: i32,
+  seq: i32,
+}
+
+const RTP_OPTIONS: [3]OptionDesc = {
+  {
+    .name = "payload_type", .field = "payloadType", .kind = .Int, .usual = .Number(-1), .min = -1.0, .max = 127.0
+  },
+  {
+    .name = "ssrc", .field = "ssrc", .kind = .Int, .usual = .Number(0), .min = -2147483648.0, .max = 2147483647.0
+  },
+  {
+    .name = "seq", .field = "seq", .kind = .Int, .usual = .Number(-1), .min = -1.0, .max = 65535.0
+  },
+}
+
+pub const RTP_MUXER: MuxerDesc = {
+  .name = "rtp",
+  .extensions = "",
+  .license = 0,
+  .flags = 0,
+  .videoCodec = .Mpeg4,
+  .audioCodec = .PcmMulaw,
+  .subtitleCodec = .None,
+  .options = RTP_OPTIONS[..],
+  .open = openRtp,
+}
+
+pub const RTP_MPEGTS_MUXER: MuxerDesc = {
+  .name = "rtp_mpegts",
+  .extensions = "",
+  .license = 0,
+  .flags = 0,
+  .videoCodec = .Mpeg2video,
+  .audioCodec = .Mp2,
+  .subtitleCodec = .None,
+  .options = {},
+  .open = openRtpMpegts,
+}
+
+owned struct RtpMuxer {
+  alloc: SyncAllocRef,
+  codec: CodecId,
+  payloadType: u8,
+  ssrc: u32,
+  seq: u16,
+  maxPayload: usize,
+  clockRate: u32,
+  srcUnit: Rational,
+  isH264: bool,
+  isHevc: bool,
+  isAac: bool,
+}
+
+fn openRtp(m: &mut MuxerOpening) -> Result<AnyMuxer, Error> {
+  if (m.file.streams.len() != 1) return .Err(.InvalidArgument)
+  var o: RtpMuxOpts = { -1, 0, -1 }
+  try setOptions(m.alloc, &mut o, RTP_OPTIONS[..], m.options)
+  const st = &mut m.file.streams.asMutSlice()[0]
+  const clk = rtpClockRate(st.params.codec, st.params.sampleRate)
+  const srcUnit = st.timeUnit
+  st.timeUnit = { 1, @cast<i32>(clk) }
+  const pt = o.payloadType >= 0 ? @cast<u8>(o.payloadType) : @cast<u8>(staticPayloadType(st.params.codec, st.params.sampleRate, st.params.layout.channels))
+  const ssrc: u32 = o.ssrc != 0 ? @cast<u32>(o.ssrc) : @cast<u32>(m.seed & 0xFFFFFFFF)
+  const seq: u16 = o.seq >= 0 ? @cast<u16>(o.seq) : @cast<u16>((m.seed >> 32) & 0xFFFF)
+  return AnyMuxer.new<RtpMuxer>(m.alloc, {
+    .alloc = m.alloc, .codec = st.params.codec, .payloadType = pt, .ssrc = ssrc, .seq = seq,
+    .maxPayload = 1460, .clockRate = clk, .srcUnit = srcUnit,
+    .isH264 = st.params.codec == .H264, .isHevc = st.params.codec == .Hevc, .isAac = st.params.codec == .Aac,
+  })
+}
+
+fn sendRtpPacket(self: &mut RtpMuxer, out: &mut Writer, payload: &[u8], ts: u32, marker: bool) {
+  var dgram: [1500]u8 = {}
+  const maxPay = 1500 - 12
+  const n = payload.len < maxPay ? payload.len : maxPay
+  dgram[0] = 0x80
+  dgram[1] = self.payloadType | (marker ? 0x80u8 : 0u8)
+  wb16(dgram[..], 2, @cast<u32>(self.seq))
+  wb32(dgram[..], 4, ts)
+  wb32(dgram[..], 8, self.ssrc)
+  for (var i: usize = 0; i < n; i++) dgram[12 + i] = payload[i]
+  out.write(dgram[..12 + n])
+  out.flush()
+  self.seq++
+}
+
+fn sendNalH264(self: &mut RtpMuxer, out: &mut Writer, nal: &[u8], ts: u32, last: bool) {
+  if (nal.len == 0) return
+  if (nal.len <= self.maxPayload) {
+    sendRtpPacket(self, out, nal, ts, last)
+    return
+  }
+  const flagByte = nal[0]
+  const nalType = flagByte & 0x1F
+  const nri = flagByte & 0x60
+  const maxChunk = self.maxPayload - 2
+  var pos: usize = 1
+  var first = true
+  var pkt: [1500]u8 = {}
+  while (pos < nal.len) {
+    const rem = nal.len - pos
+    const n = rem < maxChunk ? rem : maxChunk
+    const isEnd = (pos + n) >= nal.len
+    pkt[0] = nri | 28 // FU-A
+    pkt[1] = nalType | (first ? 0x80u8 : 0u8) | (isEnd ? 0x40u8 : 0u8)
+    for (var i: usize = 0; i < n; i++) pkt[2 + i] = nal[pos + i]
+    sendRtpPacket(self, out, pkt[..2 + n], ts, isEnd && last)
+    pos += n
+    first = false
+  }
+}
+
+fn sendNalHevc(self: &mut RtpMuxer, out: &mut Writer, nal: &[u8], ts: u32, last: bool) {
+  if (nal.len < 2) return
+  if (nal.len <= self.maxPayload) {
+    sendRtpPacket(self, out, nal, ts, last)
+    return
+  }
+  const nalType = (nal[0] >> 1) & 0x3F
+  const maxChunk = self.maxPayload - 3
+  var pos: usize = 2
+  var first = true
+  var pkt: [1500]u8 = {}
+  while (pos < nal.len) {
+    const rem = nal.len - pos
+    const n = rem < maxChunk ? rem : maxChunk
+    const isEnd = (pos + n) >= nal.len
+    pkt[0] = (nal[0] & 0x81u8) | (49u8 << 1) // FU
+    pkt[1] = nal[1]
+    pkt[2] = nalType | (first ? 0x80u8 : 0u8) | (isEnd ? 0x40u8 : 0u8)
+    for (var i: usize = 0; i < n; i++) pkt[3 + i] = nal[pos + i]
+    sendRtpPacket(self, out, pkt[..3 + n], ts, isEnd && last)
+    pos += n
+    first = false
+  }
+}
+
+fn emitAnnexB(self: &mut RtpMuxer, out: &mut Writer, data: &[u8], ts: u32, isHevc: bool) {
+  var nals = Vec<usize>.new(self.alloc.asAllocRef())
+  var lens = Vec<usize>.new(self.alloc.asAllocRef())
+  var i: usize = 0
+  while (i + 3 <= data.len) {
+    var sc: usize = 0
+    if (i + 4 <= data.len && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1) sc = 4
+    else if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) sc = 3
+    if (sc > 0) {
+      const start = i + sc
+      var end = start
+      while (end + 3 <= data.len) {
+        if ((end + 4 <= data.len && data[end] == 0 && data[end + 1] == 0 && data[end + 2] == 0 && data[end + 3] == 1) ||
+          (data[end] == 0 && data[end + 1] == 0 && data[end + 2] == 1)) break
+        end++
+      }
+      if (end + 3 > data.len) end = data.len
+      if (end > start) {
+        _ = nals.push(start)
+        _ = lens.push(end - start)
+      }
+      i = end
+    } else {
+      i++
+    }
+  }
+  if (nals.len() == 0 && data.len > 0) {
+    if (isHevc) sendNalHevc(self, out, data, ts, true)
+    else sendNalH264(self, out, data, ts, true)
+    return
+  }
+  for (var k: usize = 0; k < nals.len(); k++) {
+    const s = nals.asSlice()[k]
+    const l = lens.asSlice()[k]
+    const last = k + 1 == nals.len()
+    if (isHevc) sendNalHevc(self, out, data[s..s + l], ts, last)
+    else sendNalH264(self, out, data[s..s + l], ts, last)
+  }
+}
+
+impl Muxer for RtpMuxer {
+  fn begin(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    _ = env
+    _ = file
+    _ = out
+    _ = self.srcUnit
+    return .Ok()
+  }
+
+  fn packet(self: &mut Self, env: &Env, file: &Container, pkt: &Packet, out: &mut Writer) -> Result<void, Error> {
+    _ = env
+    _ = file
+    const data = pkt.bytes()
+    const ts = @cast<u32>((pkt.pts |> Option.unwrapOr(pkt.dts |> Option.unwrapOr(0i64))) & 0xFFFFFFFF)
+    if (self.isH264) {
+      emitAnnexB(self, out, data, ts, false)
+      return .Ok()
+    }
+    if (self.isHevc) {
+      emitAnnexB(self, out, data, ts, true)
+      return .Ok()
+    }
+    if (self.isAac) {
+      var buf: [1500]u8 = {}
+      const n = data.len < 1456 ? data.len : 1456
+      buf[0] = 0
+      buf[1] = 16
+      buf[2] = @cast<u8>((n >> 5) & 0xFF)
+      buf[3] = @cast<u8>((n & 0x1F) << 3)
+      for (var i: usize = 0; i < n; i++) buf[4 + i] = data[i]
+      sendRtpPacket(self, out, buf[..4 + n], ts, true)
+      return .Ok()
+    }
+    if (data.len <= self.maxPayload) {
+      sendRtpPacket(self, out, data, ts, self.codec == .Mpegts)
+      return .Ok()
+    }
+    var pos: usize = 0
+    while (pos < data.len) {
+      const rem = data.len - pos
+      const n = rem < self.maxPayload ? rem : self.maxPayload
+      sendRtpPacket(self, out, data[pos..pos + n], ts, (pos + n) >= data.len)
+      pos += n
+    }
+    return .Ok()
+  }
+
+  fn end(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    _ = env
+    _ = file
+    _ = out
+    return .Ok()
+  }
+}
+
+owned struct RtpMpegtsMuxer {
+  alloc: SyncAllocRef,
+  linked: Linked,
+  tsDesc: &'static MuxerDesc,
+  tsMux: AnyMuxer,
+  tsFile: Container,
+  bsfs: Vec<StreamBsf>,
+  parentUnits: Vec<Rational>,
+  mem: MemOutput,
+  wb: WriteBuffer,
+  seq: u16,
+  ssrc: u32,
+  dstUrl: Vec<u8>,
+  rtpOut: Option<AnyOutput>,
+}
+
+fn openRtpMpegts(m: &mut MuxerOpening) -> Result<AnyMuxer, Error> {
+  const tsDesc = match findMuxer(linkedSets(m.linked), "mpegts") {
+    .Some(d) => d,
+    .None => { return .Err(.NotFound) },
+  }
+  var cf = Container.new(m.alloc)
+  var pu = Vec<Rational>.new(m.alloc.asAllocRef())
+  for (var i: usize = 0; i < m.file.streams.len(); i++) {
+    const src = &m.file.streams.asSlice()[i]
+    var st = Stream.new(src.params.share(), src.timeUnit)
+    st.id = src.id
+    _ = try (pu.push(src.timeUnit) |> Result.mapErr(|_| Error.OutOfMemory))
+    _ = try cf.add(st)
+  }
+  var opts = Dictionary.new()
+  var tsMux = try openChildMuxer(m.alloc, tsDesc, &mut cf, &mut opts, m.isBitexact, m.compliance, m.maxDelay, m.now, m.seed, m.linked)
+  const bsfs = try initBsfs(m.alloc, cf.streams.len())
+  const a = m.alloc.asAllocRef()
+  return AnyMuxer.new<RtpMpegtsMuxer>(m.alloc, {
+    .alloc = m.alloc, .linked = m.linked, .tsDesc = tsDesc, .tsMux = move tsMux, .tsFile = move cf,
+    .bsfs = move bsfs, .parentUnits = move pu,
+    .mem = { .buf = Vec<u8>.new(a), .pos = 0 }, .wb = WriteBuffer.new(a),
+    .seq = 0, .ssrc = @cast<u32>(m.seed & 0xFFFFFFFF),
+    .dstUrl = try cloneStr(a, m.file.name.asSlice()), .rtpOut = .None,
+  })
+}
+
+fn flushMpegtsPackets(self: &mut RtpMpegtsMuxer, out: &mut Writer, ts: u32) -> Result<void, Error> {
+  const raw = self.mem.buf.asSlice()
+  const chunk: usize = 7 * 188 // 1316 bytes (standard RTP/MPEG-TS)
+  var pos: usize = 0
+  var dgram: [1328]u8 = {}
+  while (pos + 188 <= raw.len) {
+    const rem = raw.len - pos
+    const n = rem < chunk ? ((rem / 188) * 188) : chunk
+    dgram[0] = 0x80
+    dgram[1] = 33 // MP2T
+    wb16(dgram[..], 2, @cast<u32>(self.seq))
+    wb32(dgram[..], 4, ts)
+    wb32(dgram[..], 8, self.ssrc)
+    for (var i: usize = 0; i < n; i++) dgram[12 + i] = raw[pos + i]
+    self.seq++
+    if let .Some(ro) = &mut self.rtpOut {
+      try ro.get().write(dgram[..12 + n])
+    } else {
+      out.write(dgram[..12 + n])
+      out.flush()
+    }
+    pos += n
+  }
+  self.mem.buf.clear()
+  self.mem.pos = 0
+  return .Ok()
+}
+
+impl Muxer for RtpMpegtsMuxer {
+  fn begin(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    _ = file
+    _ = out
+    var w = Writer.new(&mut self.wb, &mut self.mem)
+    try self.tsMux.get().begin(env, &self.tsFile, &mut w)
+    w.flush()
+    return .Ok()
+  }
+
+  fn packet(self: &mut Self, env: &Env, file: &Container, pkt: &Packet, out: &mut Writer) -> Result<void, Error> {
+    var p = pkt.share()
+    const si = @cast<usize>(p.stream)
+    if (si < file.streams.len() && si < self.tsFile.streams.len()) {
+      const srcTb = file.streams.asSlice()[si].timeUnit
+      const dstTb = self.tsFile.streams.asSlice()[si].timeUnit
+      if (srcTb.num != dstTb.num || srcTb.den != dstTb.den) {
+        p.changeUnit(srcTb, dstTb)
+      }
+    }
+    const ts = @cast<u32>((p.pts |> Option.unwrapOr(p.dts |> Option.unwrapOr(0i64))) & 0xFFFFFFFF)
+    var q = Fifo<Packet>.new(env.alloc)
+    if (si < self.tsFile.streams.len()) {
+      try applyChildCheck(env, self.linked, self.tsDesc, &self.tsFile.streams.asSlice()[si], p.stream, &mut self.bsfs, p, &mut q)
+    } else {
+      try q.push(p)
+    }
+    while let .Some(fp) = q.pop() {
+      var w = Writer.new(&mut self.wb, &mut self.mem)
+      try self.tsMux.get().packet(env, &self.tsFile, &fp, &mut w)
+      w.flush()
+    }
+    return flushMpegtsPackets(self, out, ts)
+  }
+
+  fn end(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    _ = file
+    var drained = Fifo<Packet>.new(env.alloc)
+    try drainBsfs(env, &self.tsFile, &mut self.bsfs, &mut drained)
+    while let .Some(fp) = drained.pop() {
+      var w = Writer.new(&mut self.wb, &mut self.mem)
+      try self.tsMux.get().packet(env, &self.tsFile, &fp, &mut w)
+      w.flush()
+    }
+    var w = Writer.new(&mut self.wb, &mut self.mem)
+    try self.tsMux.get().end(env, &self.tsFile, &mut w)
+    w.flush()
+    return flushMpegtsPackets(self, out, 0)
+  }
+}
