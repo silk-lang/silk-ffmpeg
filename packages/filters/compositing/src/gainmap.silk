@@ -1,0 +1,639 @@
+/*
+ * Copyright (c) 2026 Niklas Haas
+ * Copyright (c) 2015 Kevin Wheatley <kevin.j.wheatley@gmail.com>
+ * Copyright (c) 2016 Ronald S. Bultje <rsbultje@gmail.com>
+ * Copyright (c) 2023 Leo Izen <leo.izen@gmail.com>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavfilter/vf_gainmap.c and EOTF/primaries helpers from libavutil/csp.c and libavfilter/colorspace.c (FFmpeg 9.1).
+//! `gainmap`: compute an ISO 21496-1 gain map from base and alternate renditions.
+import av_core {
+  addFrameSide, AnyFilter, Buffer, ColorPrimaries, ColorRange, ColorSpace, ColorTransfer, Dictionary, Env, Error, Filter, FilterCreation, sameText,
+  FilterDesc, FilterSetup, FormatQuery, FrameSide, GainMap, Link, MasteringDisplay, MediaKind, OptionDesc, Pads, PixelFormat, Rational,
+  reduce, setOptions, SideAdd, VideoFrame
+}
+import av_graph { Beyond, FrameSync, SyncInput, SyncOptions }
+import common { allocLike }
+import std.math { ceil, exp, floor, log, log10, log2, pow, roundEven }
+import std.math.single { log2 as log2f, pow as powf }
+import std.mem.ops { take }
+
+const SDR_DIFFUSE_WHITE: f64 = 203.0
+const GAINMAP_LUT_SIZE: usize = 1025
+const MEASURE_MIN: u32 = 1
+const MEASURE_MAX: u32 = 2
+const MEASURE_GAMMA: u32 = 4
+
+const TWO_IN: [2]MediaKind = { .Video, .Video }
+const ONE_OUT: [1]MediaKind = { .Video }
+
+struct GainMapOpts {
+  mode: i32,
+  colorspace: i32,
+  min: Rational,
+  max: Rational,
+  gamma: Rational,
+  baseOffset: Rational,
+  altOffset: Rational,
+  baseNits: Rational,
+  altNits: Rational,
+}
+
+const OPTIONS: [14]OptionDesc = {
+  {
+    .name = "mode", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 2.0, .help = "quantity the gain is computed over", .unit = "mode"
+  },
+  { .name = "rgb", .kind = .Constant, .usual = .Number(0), .unit = "mode" },
+  { .name = "luma", .kind = .Constant, .usual = .Number(1), .unit = "mode" },
+  { .name = "maxrgb", .kind = .Constant, .usual = .Number(2), .unit = "mode" },
+  {
+    .name = "colorspace", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 1.0, .help = "rendition whose colour space the map is applied in", .unit = "colorspace"
+  },
+  { .name = "base", .kind = .Constant, .usual = .Number(0), .unit = "colorspace" },
+  { .name = "alternate", .kind = .Constant, .usual = .Number(1), .unit = "colorspace" },
+  {
+    .name = "min", .kind = .Ratio, .usual = .None, .min = -32.0, .max = 32.0, .help = "lower bound on encoded gain"
+  },
+  {
+    .name = "max", .kind = .Ratio, .usual = .None, .min = -32.0, .max = 32.0, .help = "upper bound on encoded gain"
+  },
+  {
+    .name = "gamma", .kind = .Ratio, .usual = .None, .min = 0.0001, .max = 100.0, .help = "encoding gamma of stored map"
+  },
+  {
+    .name = "base_offset", .field = "baseOffset", .kind = .Ratio, .usual = .Real(0.015625), .min = 0.000001, .max = 1.0, .help = "constant added to base rendition"
+  },
+  {
+    .name = "alt_offset", .field = "altOffset", .kind = .Ratio, .usual = .Real(0.015625), .min = 0.000001, .max = 1.0, .help = "constant added to alternate rendition"
+  },
+  {
+    .name = "base_nits", .field = "baseNits", .kind = .Ratio, .usual = .None, .min = 1.0, .max = 10000.0, .help = "override input luminance of base rendition"
+  },
+  {
+    .name = "alt_nits", .field = "altNits", .kind = .Ratio, .usual = .None, .min = 1.0, .max = 10000.0, .help = "override input luminance of alternate rendition"
+  },
+}
+
+pub const GAINMAP_FILTER: FilterDesc = {
+  .name = "gainmap", .license = 0, .flags = 0, .inputs = TWO_IN[..], .outputs = ONE_OUT[..],
+  .options = OPTIONS[..], .inOrder = {}, .open = open,
+}
+
+const GBRPF32_FMT: [1]i32 = { @cast<i32>(PixelFormat.Gbrpf32le) }
+const GRAYF32_FMT: [1]i32 = { @cast<i32>(PixelFormat.Grayf32le) }
+
+struct PrimDesc {
+  wx: f64, wy: f64,
+  rx: f64, ry: f64,
+  gx: f64, gy: f64,
+  bx: f64, by: f64,
+}
+
+fn primariesOf(p: ColorPrimaries) -> Option<PrimDesc> {
+  return match p {
+    .Bt709 => .Some({ 0.3127, 0.3290, 0.640, 0.330, 0.300, 0.600, 0.150, 0.060 }),
+    .Bt470m => .Some({ 0.3100, 0.3160, 0.670, 0.330, 0.210, 0.710, 0.140, 0.080 }),
+    .Bt470bg => .Some({ 0.3127, 0.3290, 0.640, 0.330, 0.290, 0.600, 0.150, 0.060 }),
+    .Smpte170m => .Some({ 0.3127, 0.3290, 0.630, 0.340, 0.310, 0.595, 0.155, 0.070 }),
+    .Smpte240m => .Some({ 0.3127, 0.3290, 0.630, 0.340, 0.310, 0.595, 0.155, 0.070 }),
+    .Smpte428 => .Some({ 1.0 / 3.0, 1.0 / 3.0, 0.735, 0.265, 0.274, 0.718, 0.167, 0.009 }),
+    .Smpte431 => .Some({ 0.3140, 0.3510, 0.680, 0.320, 0.265, 0.690, 0.150, 0.060 }),
+    .Smpte432 => .Some({ 0.3127, 0.3290, 0.680, 0.320, 0.265, 0.690, 0.150, 0.060 }),
+    .Film => .Some({ 0.3100, 0.3160, 0.681, 0.319, 0.243, 0.692, 0.145, 0.049 }),
+    .Bt2020 => .Some({ 0.3127, 0.3290, 0.708, 0.292, 0.170, 0.797, 0.131, 0.046 }),
+    .Ebu3213 => .Some({ 0.3127, 0.3290, 0.630, 0.340, 0.295, 0.605, 0.155, 0.077 }),
+    _ => .None,
+  }
+}
+
+fn invert3x3(m: &[3][3]f64) -> [3][3]f64 {
+  var o: [3][3]f64 = {}
+  o[0][0] = m[1][1] * m[2][2] - m[2][1] * m[1][2]
+  o[0][1] = -(m[0][1] * m[2][2] - m[2][1] * m[0][2])
+  o[0][2] = m[0][1] * m[1][2] - m[1][1] * m[0][2]
+  o[1][0] = -(m[1][0] * m[2][2] - m[2][0] * m[1][2])
+  o[1][1] = m[0][0] * m[2][2] - m[2][0] * m[0][2]
+  o[1][2] = -(m[0][0] * m[1][2] - m[1][0] * m[0][2])
+  o[2][0] = m[1][0] * m[2][1] - m[2][0] * m[1][1]
+  o[2][1] = -(m[0][0] * m[2][1] - m[2][0] * m[0][1])
+  o[2][2] = m[0][0] * m[1][1] - m[1][0] * m[0][1]
+  const det = 1.0 / (m[0][0] * o[0][0] + m[1][0] * o[0][1] + m[2][0] * o[0][2])
+  for (var i: usize = 0; i < 3; i++) {
+    for (var j: usize = 0; j < 3; j++) o[i][j] *= det
+  }
+  return o
+}
+
+fn rgb2xyz(d: &PrimDesc) -> [3][3]f64 {
+  var m: [3][3]f64 = {}
+  m[0][0] = d.rx / d.ry
+  m[0][1] = d.gx / d.gy
+  m[0][2] = d.bx / d.by
+  m[1][0] = 1.0
+  m[1][1] = 1.0
+  m[1][2] = 1.0
+  m[2][0] = (1.0 - d.rx - d.ry) / d.ry
+  m[2][1] = (1.0 - d.gx - d.gy) / d.gy
+  m[2][2] = (1.0 - d.bx - d.by) / d.by
+  const inv = invert3x3(&m)
+  const zw = 1.0 - d.wx - d.wy
+  const s: [3]f64 = {
+    inv[0][0] * d.wx + inv[0][1] * d.wy + inv[0][2] * zw,
+    inv[1][0] * d.wx + inv[1][1] * d.wy + inv[1][2] * zw,
+    inv[2][0] * d.wx + inv[2][1] * d.wy + inv[2][2] * zw,
+  }
+  for (var i: usize = 0; i < 3; i++) {
+    for (var j: usize = 0; j < 3; j++) m[i][j] *= s[j]
+  }
+  return m
+}
+
+fn mul3x3(s1: &[3][3]f64, s2: &[3][3]f64) -> [3][3]f64 {
+  var dst: [3][3]f64 = {}
+  for (var m: usize = 0; m < 3; m++) {
+    for (var n: usize = 0; n < 3; n++) {
+      dst[m][n] = s2[m][0] * s1[0][n] + s2[m][1] * s1[1][n] + s2[m][2] * s1[2][n]
+    }
+  }
+  return dst
+}
+
+fn applyEotf(trc: ColorTransfer, lw: f64, e: &mut [3]f64) -> bool {
+  match trc {
+    .Linear => {
+      for (var i: usize = 0; i < 3; i++) e[i] = lw * e[i]
+      return true
+    },
+    .Gamma22 => {
+      for (var i: usize = 0; i < 3; i++) e[i] = (e[i] < 0.0 ? 0.0 : pow(e[i], 2.2)) * lw
+      return true
+    },
+    .Gamma28 => {
+      for (var i: usize = 0; i < 3; i++) e[i] = (e[i] < 0.0 ? 0.0 : pow(e[i], 2.8)) * lw
+      return true
+    },
+    .Iec6196621 => {
+      const b = 12.92 * 0.0031308
+      for (var i: usize = 0; i < 3; i++) {
+        const x = e[i]
+        const lin = x < 0.0 ? 0.0 : (x < b ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4))
+        e[i] = lin * lw
+      }
+      return true
+    },
+    .Bt709 | .Smpte170m | .Smpte240m | .Iec6196624 | .Bt1361Ecg | .Bt202010 | .Bt202012 => {
+      const a = pow(lw, 1.0 / 2.4)
+      const c = pow(a, 2.4)
+      for (var i: usize = 0; i < 3; i++) e[i] = e[i] < 0.0 ? 0.0 : c * pow(e[i], 2.4)
+      return true
+    },
+    .Smpte2084 => {
+      const c1 = 3424.0 / 4096.0
+      const c2 = 32.0 * 2413.0 / 4096.0
+      const c3 = 32.0 * 2392.0 / 4096.0
+      const m = 128.0 * 2523.0 / 4096.0
+      const n = 0.25 * 2610.0 / 4096.0
+      for (var i: usize = 0; i < 3; i++) {
+        const em = e[i] < 0.0 ? 0.0 : pow(e[i], 1.0 / m)
+        e[i] = em < c1 ? 0.0 : 10000.0 * pow((em - c1) / (c2 - c3 * em), 1.0 / n)
+      }
+      return true
+    },
+    .Smpte428 => {
+      const dciL = 48.0
+      const dciP = 52.37
+      const scales: [3]f64 = { (42.94 / dciL) * lw, lw, (45.82 / dciL) * lw }
+      for (var i: usize = 0; i < 3; i++) {
+        e[i] = (e[i] < 0.0 ? 0.0 : pow(e[i], 2.6) * dciP / dciL) * scales[i]
+      }
+      return true
+    },
+    .AribStdB67 => {
+      const a = 0.17883277
+      const b = 0.28466892
+      const c = 0.55991073
+      var g = 1.2 + 0.42 * log10(lw / 1000.0)
+      if (g < 1.0) g = 1.0
+      for (var i: usize = 0; i < 3; i++) {
+        const ev = e[i]
+        e[i] = ev < 0.0 ? 0.0 : (ev <= 0.5 ? ev * ev / 3.0 : (exp((ev - c) / a) + b) / 12.0)
+      }
+      var luma = 0.2627 * e[0] + 0.6780 * e[1] + 0.0593 * e[2]
+      if (luma < 0.0) luma = 0.0
+      luma = pow(luma, g - 1.0)
+      for (var i: usize = 0; i < 3; i++) e[i] *= lw * luma
+      return true
+    },
+    _ => { return false },
+  }
+}
+
+fn isValidEotf(trc: ColorTransfer) -> bool {
+  return match trc {
+    .Linear | .Gamma22 | .Gamma28 | .Iec6196621 | .Bt709 | .Smpte170m | .Smpte240m |
+      .Iec6196624 | .Bt1361Ecg | .Bt202010 | .Bt202012 | .Smpte2084 | .Smpte428 | .AribStdB67 => true,
+    _ => false,
+  }
+}
+
+fn isLutEotf(trc: ColorTransfer) -> bool { return trc != .AribStdB67 && trc != .Smpte428 }
+
+fn frameLum(f: &VideoFrame) -> f64 {
+  if let .Some(raw) = f.side.get(FrameSide.MasteringDisplayMetadata) {
+    if let .Some(md) = MasteringDisplay.fromBytes(raw) {
+      if (md.hasLuminance && md.maxLuminance.num > 0 && md.maxLuminance.den != 0) {
+        return @cast<f64>(md.maxLuminance.num) / @cast<f64>(md.maxLuminance.den)
+      }
+    }
+  }
+  return match f.color.transfer {
+    .Smpte2084 => 10000.0,
+    .AribStdB67 => 1000.0,
+    _ => SDR_DIFFUSE_WHITE,
+  }
+}
+
+fn qToF64(q: Rational) -> f64 { return q.den == 0 ? 0.0 : @cast<f64>(q.num) / @cast<f64>(q.den) }
+
+fn cmpQ(a: Rational, b: Rational) -> i32 {
+  const lhs = @cast<i64>(a.num) * @cast<i64>(b.den)
+  const rhs = @cast<i64>(b.num) * @cast<i64>(a.den)
+  if (lhs < rhs) return -1
+  if (lhs > rhs) return 1
+  return 0
+}
+
+fn quantQ(xIn: f64, mode: i32) -> Rational {
+  const scale: f64 = 4194304.0
+  var x = xIn * scale
+  if (mode == 0) x = floor(x)
+  else if (mode == 1) x = ceil(x)
+  else x = roundEven(x)
+  return reduce(@cast<i64>(x), 4194304, 2147483647).value
+}
+
+fn clipF32(v: f32, lo: f32, hi: f32) -> f32 { return v < lo ? lo : v > hi ? hi : v }
+fn clipF64(v: f64, lo: f64, hi: f64) -> f64 { return v < lo ? lo : v > hi ? hi : v }
+
+struct EotfLut {
+  trc: ColorTransfer,
+  lw: f64,
+  useFn: bool,
+  lut: [1026]f32,
+}
+
+owned struct GainMapFilter {
+  mode: i32,
+  colorspace: i32,
+  gainMin: Rational,
+  gainMax: Rational,
+  gamma: Rational,
+  baseOffset: Rational,
+  altOffset: Rational,
+  baseNits: Rational,
+  altNits: Rational,
+  nbChannels: usize,
+  measure: u32,
+  convert: bool,
+  sign: i32,
+  baseEotf: EotfLut,
+  altEotf: EotfLut,
+  rgb2y: [3]f32,
+  rgb2rgb: [3][3]f32,
+  quantScale: [3]f32,
+  quantOffset: [3]f32,
+  quantGamma: [3]f32,
+  params: GainMap,
+  sync: Option<FrameSync>,
+}
+
+fn setupRange(s: &mut GainMapFilter, ch: usize, minIn: Rational, maxIn: Rational) {
+  var mx = maxIn
+  if (cmpQ(mx, minIn) <= 0) {
+    s.quantScale[ch] = 0.0f
+    s.quantOffset[ch] = 0.0f
+    mx = minIn
+  } else {
+    const minf = @cast<f32>(qToF64(minIn))
+    const maxf = @cast<f32>(qToF64(mx))
+    s.quantScale[ch] = 1.0f / (maxf - minf)
+    s.quantOffset[ch] = -minf * s.quantScale[ch]
+  }
+  s.params.channels[ch].min = minIn
+  s.params.channels[ch].max = mx
+}
+
+fn setupGamma(s: &mut GainMapFilter, ch: usize, g: Rational) {
+  s.quantGamma[ch] = @cast<f32>(qToF64(g))
+  s.params.channels[ch].gamma = g
+}
+
+fn hasKey(opts: &Dictionary, key: &[u8]) -> bool {
+  for (var i: usize = 0; i < opts.len(); i++) {
+    if (sameText(opts.at(i).key, key)) return true
+  }
+  return false
+}
+
+fn open(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
+  const hasMin = hasKey(c.options, "min")
+  const hasMax = hasKey(c.options, "max")
+  const hasGam = hasKey(c.options, "gamma")
+  const hasBn = hasKey(c.options, "base_nits")
+  const hasAn = hasKey(c.options, "alt_nits")
+  var o: GainMapOpts = { 0, 0, { 0, 0 }, { 0, 0 }, { 0, 0 }, { 1, 64 }, { 1, 64 }, { 0, 0 }, { 0, 0 } }
+  try setOptions(c.alloc, &mut o, OPTIONS[..], c.options)
+  if (!hasMin) o.min = { 0, 0 }
+  if (!hasMax) o.max = { 0, 0 }
+  if (!hasGam) o.gamma = { 0, 0 }
+  if (!hasBn) o.baseNits = { 0, 0 }
+  if (!hasAn) o.altNits = { 0, 0 }
+  if (o.min.den != 0 && o.max.den != 0 && cmpQ(o.min, o.max) >= 0) return .Err(.InvalidArgument)
+  const nbCh: usize = o.mode == 0 ? 3 : 1
+  var meas: u32 = 0
+  if (o.min.den == 0) meas |= MEASURE_MIN
+  if (o.max.den == 0) meas |= MEASURE_MAX
+  if (o.gamma.den == 0) meas |= MEASURE_GAMMA
+  var gm: GainMap = {}
+  gm.version = 0
+  gm.count = @cast<i32>(nbCh)
+  gm.usesBaseColors = o.colorspace == 0
+  var s: GainMapFilter = {
+    .mode = o.mode, .colorspace = o.colorspace, .gainMin = o.min, .gainMax = o.max, .gamma = o.gamma,
+    .baseOffset = o.baseOffset, .altOffset = o.altOffset, .baseNits = o.baseNits, .altNits = o.altNits,
+    .nbChannels = nbCh, .measure = meas, .convert = false, .sign = 0,
+    .baseEotf = { .trc = .Reserved0, .lw = 0.0, .useFn = false, .lut = {} },
+    .altEotf = { .trc = .Reserved0, .lw = 0.0, .useFn = false, .lut = {} },
+    .rgb2y = {}, .rgb2rgb = {}, .quantScale = {}, .quantOffset = {}, .quantGamma = {},
+    .params = gm, .sync = .None,
+  }
+  for (var ch: usize = 0; ch < nbCh; ch++) {
+    s.params.channels[ch].baseOffset = o.baseOffset
+    s.params.channels[ch].otherOffset = o.altOffset
+    if ((meas & (MEASURE_MIN | MEASURE_MAX)) == 0) setupRange(&mut s, ch, o.min, o.max)
+    if ((meas & MEASURE_GAMMA) == 0) setupGamma(&mut s, ch, o.gamma)
+  }
+  return AnyFilter.active<GainMapFilter>(c.alloc, s)
+}
+
+fn updateEotf(tf: &mut EotfLut, trc: ColorTransfer, lw: f64) {
+  if (tf.trc == trc && tf.lw == lw) return
+  tf.trc = trc
+  tf.lw = lw
+  if (isLutEotf(trc)) {
+    tf.useFn = false
+    for (var i: usize = 0; i < GAINMAP_LUT_SIZE; i++) {
+      var x: [3]f64 = { @cast<f64>(i) / 1024.0, 0.0, 0.0 }
+      _ = applyEotf(trc, lw, &mut x)
+      tf.lut[i] = @cast<f32>(x[0] / SDR_DIFFUSE_WHITE)
+    }
+    tf.lut[GAINMAP_LUT_SIZE] = tf.lut[GAINMAP_LUT_SIZE - 1]
+  } else {
+    tf.useFn = true
+  }
+}
+
+fn samplePixel(s: &GainMapFilter, src0: &[f32], src1: &[f32], src2: &[f32], x: usize, isAlt: bool) -> [3]f32 {
+  const tf = isAlt ? &s.altEotf : &s.baseEotf
+  var rgb: [3]f32 = {}
+  const vals: [3]f32 = { src0[x], src1[x], src2[x] }
+  if (tf.useFn) {
+    var d: [3]f64 = { vals[0], vals[1], vals[2] }
+    _ = applyEotf(tf.trc, tf.lw, &mut d)
+    for (var i: usize = 0; i < 3; i++) rgb[i] = @cast<f32>(d[i] / SDR_DIFFUSE_WHITE)
+  } else {
+    for (var i: usize = 0; i < 3; i++) {
+      const fx = clipF32(vals[i], 0.0f, 1.0f) * 1024.0f
+      const ix = @cast<usize>(fx)
+      const lo = tf.lut[ix]
+      const hi = tf.lut[ix + 1]
+      rgb[i] = lo + (fx - @cast<f32>(ix)) * (hi - lo)
+    }
+  }
+  var dst: [3]f32 = {}
+  if (s.convert && (s.colorspace == 1) != isAlt) {
+    for (var i: usize = 0; i < 3; i++) {
+      const v = rgb[0] * s.rgb2rgb[i][0] + rgb[1] * s.rgb2rgb[i][1] + rgb[2] * s.rgb2rgb[i][2]
+      dst[i] = v < 0.0f ? 0.0f : v
+    }
+  } else {
+    for (var i: usize = 0; i < 3; i++) dst[i] = rgb[i] < 0.0f ? 0.0f : rgb[i]
+  }
+  return dst
+}
+
+fn quantizeVal(gain: f32, scale: f32, offset: f32, gamma: f32) -> f32 {
+  const norm = clipF32(scale * gain + offset, 0.0f, 1.0f)
+  return gamma == 1.0f ? norm : powf(norm, gamma)
+}
+
+impl GainMapFilter {
+  fn setupCsp(self: &mut Self, base: &VideoFrame, alt: &VideoFrame) -> Result<void, Error> {
+    if (!isValidEotf(base.color.transfer) || !isValidEotf(alt.color.transfer)) return .Err(.InvalidArgument)
+    var bd = match primariesOf(base.color.primaries) { .Some(d) => d, .None => { return .Err(.InvalidArgument) }, }
+    var ad = match primariesOf(alt.color.primaries) { .Some(d) => d, .None => { return .Err(.InvalidArgument) }, }
+    const baseLw = self.baseNits.den != 0 ? qToF64(self.baseNits) : frameLum(base)
+    const altLw = self.altNits.den != 0 ? qToF64(self.altNits) : frameLum(alt)
+    var bh = log2(baseLw / SDR_DIFFUSE_WHITE)
+    if (bh < 0.0) bh = 0.0
+    var ah = log2(altLw / SDR_DIFFUSE_WHITE)
+    if (ah < 0.0) ah = 0.0
+    self.params.baseHeadroom = quantQ(bh, 2)
+    self.params.otherHeadroom = quantQ(ah, 2)
+    self.sign = ah > bh ? 1 : (ah < bh ? -1 : 0)
+    if (self.sign == 0) {
+      for (var i: usize = 0; i < self.nbChannels; i++) {
+        setupRange(self, i, { 0, 1 }, { 0, 1 })
+        setupGamma(self, i, { 1, 1 })
+      }
+      return .Ok()
+    }
+    updateEotf(&mut self.baseEotf, base.color.transfer, baseLw)
+    updateEotf(&mut self.altEotf, alt.color.transfer, altLw)
+    if (self.colorspace == 1) {
+      const tmp = bd
+      bd = ad
+      ad = tmp
+    }
+    const r2x = rgb2xyz(&bd)
+    for (var i: usize = 0; i < 3; i++) self.rgb2y[i] = @cast<f32>(r2x[1][i] / bd.wy)
+    self.convert = base.color.primaries != alt.color.primaries
+    if (self.convert) {
+      const x2r = invert3x3(&r2x)
+      const ar2x = rgb2xyz(&ad)
+      const r2r = mul3x3(&ar2x, &x2r)
+      for (var i: usize = 0; i < 3; i++) {
+        for (var j: usize = 0; j < 3; j++) self.rgb2rgb[i][j] = @cast<f32>(r2r[i][j])
+      }
+    } else {
+      self.rgb2rgb = {}
+      for (var i: usize = 0; i < 3; i++) self.rgb2rgb[i][i] = 1.0f
+    }
+    return .Ok()
+  }
+
+  fn step(self: &mut Self, env: &Env, sync: &mut FrameSync, pads: &mut dyn Pads) -> Result<void, Error> {
+    if (!sync.advance(pads)) return .Ok()
+    const base = match sync.takeFrame(0) {
+      .Some(f) => match f { .Video(v) => v, _ => { return .Err(.InvalidArgument) }, }, .None => { return .Err(.InvalidArgument) },
+    }
+    const alt = match sync.takeFrame(1) {
+      .Some(f) => match f { .Video(v) => v, _ => { return .Err(.InvalidArgument) }, }, .None => { return .Err(.InvalidArgument) },
+    }
+    try self.setupCsp(&base, &alt)
+    var out = try allocLike(env.alloc, pads.output(0), &base)
+    out.pts = sync.outTime(pads.output(0).timeUnit)
+    out.color.transfer = ColorTransfer.Unspecified
+    out.color.primaries = ColorPrimaries.Unspecified
+    out.color.space = ColorSpace.Unspecified
+    out.color.range = ColorRange.Jpeg
+    if (self.sign == 0) {
+      for (var ch: usize = 0; ch < self.nbChannels; ch++) {
+        var dp = match out.planeMut<f32>(@cast<u32>(ch)) { .Some(v) => v, .None => { continue }, }
+        for (var y: usize = 0; y < dp.height(); y++) {
+          var row = dp.row(y)
+          for (var x: usize = 0; x < row.len; x++) row[x] = 0.0f
+        }
+      }
+    } else {
+      const gbrOrder: [3]u32 = { 2, 0, 1 }
+      const bOff = @cast<f32>(qToF64(self.baseOffset))
+      const aOff = @cast<f32>(qToF64(self.altOffset))
+      const sgn = @cast<f32>(self.sign)
+      const doQuantNow = self.measure == 0
+      var fMin: [3]f32 = { 3.4e38f, 3.4e38f, 3.4e38f }
+      var fMax: [3]f32 = { -3.4e38f, -3.4e38f, -3.4e38f }
+      var fSum: [3]f64 = { 0.0, 0.0, 0.0 }
+      const bp0 = match base.plane<f32>(2) { .Some(v) => v, .None => { return .Err(.InvalidArgument) }, }
+      const bp1 = match base.plane<f32>(0) { .Some(v) => v, .None => { return .Err(.InvalidArgument) }, }
+      const bp2 = match base.plane<f32>(1) { .Some(v) => v, .None => { return .Err(.InvalidArgument) }, }
+      const ap0 = match alt.plane<f32>(2) { .Some(v) => v, .None => { return .Err(.InvalidArgument) }, }
+      const ap1 = match alt.plane<f32>(0) { .Some(v) => v, .None => { return .Err(.InvalidArgument) }, }
+      const ap2 = match alt.plane<f32>(1) { .Some(v) => v, .None => { return .Err(.InvalidArgument) }, }
+      const h = @cast<usize>(out.height)
+      const w = @cast<usize>(out.width)
+      for (var y: usize = 0; y < h; y++) {
+        const br0 = bp0.row(y)
+        const br1 = bp1.row(y)
+        const br2 = bp2.row(y)
+        const ar0 = ap0.row(y)
+        const ar1 = ap1.row(y)
+        const ar2 = ap2.row(y)
+        for (var x: usize = 0; x < w; x++) {
+          const b = samplePixel(self, br0, br1, br2, x, false)
+          const a = samplePixel(self, ar0, ar1, ar2, x, true)
+          var gain: [3]f32 = {}
+          if (self.mode == 2) {
+            var ma = a[0] > a[1] ? a[0] : a[1]
+            if (a[2] > ma) ma = a[2]
+            var mb = b[0] > b[1] ? b[0] : b[1]
+            if (b[2] > mb) mb = b[2]
+            gain[0] = sgn * log2f((ma + aOff) / (mb + bOff))
+          } else if (self.mode == 1) {
+            const ya = self.rgb2y[0] * a[0] + self.rgb2y[1] * a[1] + self.rgb2y[2] * a[2]
+            const yb = self.rgb2y[0] * b[0] + self.rgb2y[1] * b[1] + self.rgb2y[2] * b[2]
+            gain[0] = sgn * log2f((ya + aOff) / (yb + bOff))
+          } else {
+            for (var c: usize = 0; c < 3; c++) {
+              gain[c] = sgn * log2f((a[c] + aOff) / (b[c] + bOff))
+            }
+          }
+          for (var c: usize = 0; c < self.nbChannels; c++) {
+            const p = self.nbChannels == 1 ? 0u32 : gbrOrder[c]
+            var dp = match out.planeMut<f32>(p) { .Some(v) => v, .None => { continue }, }
+            if (doQuantNow) {
+              dp.row(y)[x] = quantizeVal(gain[c], self.quantScale[c], self.quantOffset[c], self.quantGamma[c])
+            } else {
+              dp.row(y)[x] = gain[c]
+              if (gain[c] < fMin[c]) fMin[c] = gain[c]
+              if (gain[c] > fMax[c]) fMax[c] = gain[c]
+              fSum[c] += @cast<f64>(gain[c])
+            }
+          }
+        }
+      }
+      if (!doQuantNow) {
+        const nbPx = @cast<f64>(w * h)
+        for (var c: usize = 0; c < self.nbChannels; c++) {
+          const mn = (self.measure & MEASURE_MIN) != 0 ? quantQ(@cast<f64>(fMin[c]), 0) : self.gainMin
+          const mx = (self.measure & MEASURE_MAX) != 0 ? quantQ(@cast<f64>(fMax[c]), 1) : self.gainMax
+          if ((self.measure & (MEASURE_MIN | MEASURE_MAX)) != 0) setupRange(self, c, mn, mx)
+          if ((self.measure & MEASURE_GAMMA) != 0) {
+            const mean = fSum[c] / nbPx
+            const mq = @cast<f64>(self.quantScale[c]) * mean + @cast<f64>(self.quantOffset[c])
+            const g = log(0.5) / log(clipF64(mq, 0.01, 0.99))
+            setupGamma(self, c, quantQ(clipF64(g, 0.125, 8.0), 2))
+          }
+        }
+        for (var c: usize = 0; c < self.nbChannels; c++) {
+          const p = self.nbChannels == 1 ? 0u32 : gbrOrder[c]
+          var dp = match out.planeMut<f32>(p) { .Some(v) => v, .None => { continue }, }
+          for (var y: usize = 0; y < h; y++) {
+            var row = dp.row(y)
+            for (var x: usize = 0; x < w; x++) {
+              row[x] = quantizeVal(row[x], self.quantScale[c], self.quantOffset[c], self.quantGamma[c])
+            }
+          }
+        }
+      }
+    }
+    const writer = self.params.toBytes()
+    try addFrameSide(&mut out.side, env.alloc, FrameSide.GainMapParams, try Buffer.from(env.alloc, writer.asBytes()), SideAdd.Unique)
+    sync.done()
+    return pads.give(0, .Video(move out))
+  }
+}
+
+impl Filter for GainMapFilter {
+  fn formats(self: &mut Self, q: &mut dyn FormatQuery) -> Result<bool, Error> {
+    try q.allow(.Input(0), .Pixels, GBRPF32_FMT[..])
+    try q.allow(.Input(1), .Pixels, GBRPF32_FMT[..])
+    try q.allow(.Output(0), .Pixels, self.nbChannels == 1 ? GRAYF32_FMT[..] : GBRPF32_FMT[..])
+    return .Ok(true)
+  }
+
+  fn configure(self: &mut Self, env: &Env, i: u32, links: &mut dyn FilterSetup) -> Result<void, Error> {
+    _ = i
+    const b = *links.input(0)
+    const a = *links.input(1)
+    if (b.width != a.width || b.height != a.height) return .Err(.InvalidArgument)
+    var ol = *links.output(0)
+    ol.width = b.width
+    ol.height = b.height
+    ol.color.space = ColorSpace.Unspecified
+    ol.color.range = ColorRange.Jpeg
+    ol.color.transfer = ColorTransfer.Unspecified
+    ol.color.primaries = ColorPrimaries.Unspecified
+    *links.output(0) = ol
+    const rules: [2]SyncInput = {
+      { .before = Beyond.Stop, .after = Beyond.Repeat, .sync = 1 },
+      { .before = Beyond.Stop, .after = Beyond.Repeat, .sync = 1 },
+    }
+    const units: [2]Rational = { b.timeUnit, a.timeUnit }
+    self.sync = .Some(try FrameSync.new(env.alloc, rules[..], units[..], {}, &SyncOptions { 0, false, true, 0 }))
+    return .Ok()
+  }
+
+  fn activate(self: &mut Self, env: &Env, pads: &mut dyn Pads) -> Result<void, Error> {
+    var sync = match take(&mut self.sync) { .Some(s) => s, .None => { return .Err(.InvalidArgument) }, }
+    const r = self.step(env, &mut sync, pads)
+    self.sync = .Some(sync)
+    return r
+  }
+}
