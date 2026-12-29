@@ -159,6 +159,16 @@ COMMANDS = [
     # `telecine` holds its pictures, so `fieldorder` copies the first ones and works in place on those that `copy` makes.
     "-f lavfi -i testsrc2=s=64x48:r=5:d=1 -vf "
     "format=yuv422p,noise=alls=40,telecine=pattern=32,fieldorder=bff,copy,setfield=bff,fieldorder=tff -f md5 -",
+    # The time of the end: in the unit of the output behind a filter without `activate`, and otherwise as the filter says.
+    "-f lavfi -i testsrc2=s=64x48:r=5:d=2 -vf decimate=cycle=2,tpad=stop=2,weave,tpad=stop=2,yadif,fps=7,tpad=stop=2 -bitexact -f framecrc -",
+    "-f lavfi -i testsrc2=s=64x48:r=5:d=1 -vf untile=2x2,tpad=stop=2 -bitexact -f framecrc -",
+    "-f lavfi -i testsrc2=s=64x48:r=5:d=1 -vf zoompan=z=1.5:d=2:s=32x24,tpad=stop=2 -bitexact -f framecrc -",
+    # `framerate` leaves the last row of chroma out when the height is odd, and blends more than 8 bits with 15 bits.
+    "-f lavfi -i testsrc2=s=64x48:r=5:d=1 -vf scale=61:45,framerate=30000/1001,format=yuv420p10,framerate=7 -bitexact -f framecrc -",
+    # With odd sizes the second picture covers the last row or column of the first one.
+    "-f lavfi -i testsrc2=s=64x48:r=5:d=1 -vf scale=61:45,split[a][b];[b]hflip[c];[a][c]framepack=tab,split[d][e];[d][e]framepack=sbs -f md5 -",
+    # The frames go on as they came, without `metadata`.
+    "-f lavfi -i sine=d=0.35 -af ebur128 -bitexact -f framecrc -",
 ]
 with open(f"{out}/commands", "w") as commands:
     for c in COMMANDS:
