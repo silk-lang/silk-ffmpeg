@@ -38,6 +38,12 @@ milestone of [ROADMAP.md](ROADMAP.md) cannot do without, then speed, then comfor
 | `mut_reload` | On LLVM, what is behind one `&mut` is loaded again after a store through another. Direct does it once | speed | bit readers are copied to a local in hot loops |
 | `const_rows` | A `const` array of rows is refused as a slice of rows, `&[[2]u8]`, with a message that names the same type twice | bug | the codes of SBR and PS in `av_aac` are two tables |
 | `wasm_pixel_loop` | Direct for wasm leaves a filter between eight rows scalar. It makes vectors of it on x86-64, and of the same filter along a row on both | speed | `_mixSamples` of `av_vp9` takes the most time of VP9 in the default module |
+| `vector_copy` | Direct copies a vector of 128 bits from one place in memory to another in two halves. The next load of all of it waits for both | speed | `take`, `put`, `loadInto` and `storeFrom` of `av_core` |
+| `float_vectors` | Direct loads and stores a vector of `f32` number by number, and takes one apart that a loop keeps from round to round. The same bits as `i32` stay in a register | speed | `load` and `store` of `av_core`; loops of `av_aac_enc` and `av_resample` keep `f32` as `i32` |
+| `wasm_word_load` | Direct for wasm loads a vector of numbers of 32 bits one by one, but not one of 16 bits | speed | `load`, `store`, `takeWide` and `putWide` of `av_core` |
+| `wasm_widen_load` | Direct for wasm loads 8 bytes that become numbers of 16 bits one by one | speed | `loadWords` of `av_core` |
+| `wasm_vector_shift` | Direct for wasm shifts by a count that is no constant lane by lane | speed | `shiftBy` of `av_core` multiplies; kernels have a constant count where they can |
+| `wasm_float_to_int` | Direct for wasm turns 4 floats into whole numbers one by one | speed | `wholeOf` of `av_aac_enc` adds 2^23 |
 | `inline_instance` | An `always_inline` function without type parameters stays a call: on Direct where an instance of a generic function of another module calls it, on Direct wasm where it is large or reads a table (320 values for all of a caller, `wasm_inline.silk`), on wasm with LLVM from every other module unless `-flto` is given | speed | such functions have a type that they do not need: `CabacDecoder.read` of `av_bits`, `edges.silk`, `filter.silk` and `idct.silk` of `av_h264`. The LLVM module of `apps/web` has `-flto` |
 
 ## 8. CPU target for one function
