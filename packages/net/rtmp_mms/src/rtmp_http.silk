@@ -1,0 +1,320 @@
+/*
+ * RTMP HTTP network protocol
+ * Copyright (c) 2012 Samuel Pitoiset
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/rtmphttp.c (FFmpeg 9.1).
+//! HTTP/HTTPS tunneling protocol (`ffrtmphttp`) for `rtmpt`/`rtmpts`/`rtmpte`.
+import av_core {
+  AnyInput, AnyOutput, AnyStream, copyBytes, Dictionary, Error, Finish, Input, noMemory, OptionDesc, Output, ProtocolDesc,
+  ProtocolOpening, setDefaults, setGiven, STREAM_READ_WRITE, StreamIo
+}
+import common {
+  bytesEqCi, findSub, findSubCi, joinUrl, optBool, parseU64, pushByte, pushBytes, pushDec, splitUrl, writeAll
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+
+const RTMPT_DEFAULT_PORT: i32 = 80
+const RTMPTS_DEFAULT_PORT: i32 = 443
+
+struct HttpOpts { ffrtmphttp_tls: bool }
+pub const FFRTMPHTTP_OPTIONS: [1]OptionDesc = {
+  optBool("ffrtmphttp_tls", "Use a HTTPS tunneling connection (RTMPTS).", 0),
+}
+
+owned struct RtmpHttpStream {
+  alloc: SyncAllocRef,
+  conn: AnyStream,
+  host: Vec<u8>,
+  port: i32,
+  clientId: Vec<u8>,
+  seq: u64,
+  outBuf: Vec<u8>,
+  inBuf: Vec<u8>,
+  inOff: usize,
+  readPos: usize,
+  contentLen: Option<usize>,
+  isChunked: bool,
+  chunkLeft: usize,
+  eofBody: bool,
+  initialized: bool,
+  finishing: bool,
+  bytesReadSinceReq: usize,
+}
+
+fn readLine(conn: &mut AnyStream, line: &mut Vec<u8>) -> Result<bool, Error> {
+  line.clear()
+  var b: [1]u8 = {}
+  while (line.len() < 8192) {
+    const n = try conn.get().read(b[..])
+    if (n == 0) return .Ok(line.len() > 0)
+    if (b[0] == '\n') {
+      if (line.len() > 0 && line.asSlice()[line.len() - 1] == '\r') {
+        _ = line.pop()
+      }
+      return .Ok(true)
+    }
+    try pushByte(line, b[0])
+  }
+  return .Err(.InvalidData)
+}
+
+impl RtmpHttpStream {
+  fn doPost(self: &mut Self, path: &[u8], body: &[u8]) -> Result<void, Error> {
+    var req = Vec<u8>.new(self.alloc.asAllocRef())
+    try pushBytes(&mut req, "POST ")
+    try pushBytes(&mut req, path)
+    try pushBytes(&mut req, " HTTP/1.1\r\nHost: ")
+    try pushBytes(&mut req, self.host.asSlice())
+    try pushByte(&mut req, ':')
+    try pushDec(&mut req, @cast<u64>(self.port))
+    try pushBytes(&mut req, "\r\nCache-Control: no-cache\r\nContent-type: application/x-fcs\r\nUser-Agent: Shockwave Flash\r\nContent-Length: ")
+    try pushDec(&mut req, @cast<u64>(body.len))
+    try pushBytes(&mut req, "\r\nConnection: keep-alive\r\n\r\n")
+    try writeAll(&mut self.conn, req.asSlice())
+    if (body.len > 0) try writeAll(&mut self.conn, body)
+
+    var line = Vec<u8>.new(self.alloc.asAllocRef())
+    if (!(try readLine(&mut self.conn, &mut line))) return .Err(.Io(5))
+    const sl = line.asSlice()
+    if (sl.len < 12 || sl[9] != '2') return .Err(.Io(5))
+    self.contentLen = .None
+    self.isChunked = false
+    self.chunkLeft = 0
+    self.readPos = 0
+    self.eofBody = false
+    self.inBuf.clear()
+    self.inOff = 0
+    while (true) {
+      if (!(try readLine(&mut self.conn, &mut line))) break
+      const hl = line.asSlice()
+      if (hl.len == 0) break
+      if (hl.len > 15 && bytesEqCi(hl[..15], "content-length:")) {
+        var vi: usize = 15
+        while (vi < hl.len && hl[vi] == ' ') vi++
+        if let .Some(cl) = parseU64(hl[vi..]) {
+          self.contentLen = .Some(@cast<usize>(cl))
+        }
+      } else if (hl.len > 18 && bytesEqCi(hl[..18], "transfer-encoding:")) {
+        if let .Some(_) = findSubCi(hl[18..], "chunked") {
+          self.isChunked = true
+        }
+      }
+    }
+    return .Ok()
+  }
+
+  fn readBodyChunk(self: &mut Self, out: &mut [u8]) -> Result<usize, Error> {
+    if (self.eofBody) return .Ok(0)
+    if (self.isChunked) {
+      if (self.chunkLeft == 0) {
+        var line = Vec<u8>.new(self.alloc.asAllocRef())
+        if (!(try readLine(&mut self.conn, &mut line))) {
+          self.eofBody = true
+          return .Ok(0)
+        }
+        var hs = line.asSlice()
+        var cl: usize = 0
+        for (var i: usize = 0; i < hs.len; i++) {
+          const c = hs[i]
+          if (c >= '0' && c <= '9') {
+            cl = cl * 16 + @cast<usize>(c - '0')
+          } else if (c >= 'a' && c <= 'f') {
+            cl = cl * 16 + @cast<usize>(c - 'a' + 10)
+          } else if (c >= 'A' && c <= 'F') {
+            cl = cl * 16 + @cast<usize>(c - 'A' + 10)
+          } else {
+            break
+          }
+        }
+        if (cl == 0) {
+          _ = try readLine(&mut self.conn, &mut line)
+          self.eofBody = true
+          return .Ok(0)
+        }
+        self.chunkLeft = cl
+      }
+      const want = out.len < self.chunkLeft ? out.len : self.chunkLeft
+      const n = try self.conn.get().read(out[..want])
+      if (n == 0) {
+        self.eofBody = true
+        return .Ok(0)
+      }
+      self.chunkLeft -= n
+      if (self.chunkLeft == 0) {
+        var crlf = Vec<u8>.new(self.alloc.asAllocRef())
+        _ = try readLine(&mut self.conn, &mut crlf)
+      }
+      return .Ok(n)
+    }
+    if let .Some(cl) = self.contentLen {
+      if (self.readPos >= cl) {
+        self.eofBody = true
+        return .Ok(0)
+      }
+      const rem = cl - self.readPos
+      const want = out.len < rem ? out.len : rem
+      const n = try self.conn.get().read(out[..want])
+      if (n == 0) {
+        self.eofBody = true
+        return .Ok(0)
+      }
+      self.readPos += n
+      if (self.readPos >= cl) self.eofBody = true
+      return .Ok(n)
+    }
+    const n = try self.conn.get().read(out)
+    if (n == 0) self.eofBody = true
+    return .Ok(n)
+  }
+
+  fn sendCmd(self: &mut Self, cmd: &[u8]) -> Result<void, Error> {
+    var path = Vec<u8>.new(self.alloc.asAllocRef())
+    try pushByte(&mut path, '/')
+    try pushBytes(&mut path, cmd)
+    try pushByte(&mut path, '/')
+    try pushBytes(&mut path, self.clientId.asSlice())
+    try pushByte(&mut path, '/')
+    try pushDec(&mut path, self.seq)
+    self.seq++
+    var bodyCopy = Vec<u8>.new(self.alloc.asAllocRef())
+    try pushBytes(&mut bodyCopy, self.outBuf.asSlice())
+    self.outBuf.clear()
+    try self.doPost(path.asSlice(), bodyCopy.asSlice())
+    var pollByte: [1]u8 = {}
+    _ = try self.readBodyChunk(pollByte[..])
+    self.bytesReadSinceReq = 0
+    return .Ok()
+  }
+}
+
+impl StreamIo for RtmpHttpStream {
+  fn read(self: &mut Self, out: &mut [u8]) -> Result<usize, Error> {
+    while (true) {
+      const n = try self.readBodyChunk(out)
+      if (n > 0) {
+        self.bytesReadSinceReq += n
+        return .Ok(n)
+      }
+      if (self.finishing) return .Err(.Io(11))
+      if (self.outBuf.len() > 0) {
+        try self.sendCmd("send")
+      } else {
+        try pushByte(&mut self.outBuf, 0)
+        try self.sendCmd("idle")
+      }
+    }
+    return .Ok(0)
+  }
+  fn write(self: &mut Self, bytes: &[u8]) -> Result<usize, Error> {
+    try pushBytes(&mut self.outBuf, bytes)
+    return .Ok(bytes.len)
+  }
+  fn shutdown(self: &mut Self, how: u32) -> Result<void, Error> {
+    if (self.initialized && !self.finishing) {
+      self.finishing = true
+      if (self.outBuf.len() > 0) {
+        _ = self.sendCmd("send")
+      }
+      self.outBuf.clear()
+      try pushByte(&mut self.outBuf, 0)
+      _ = self.sendCmd("close")
+    }
+    return self.conn.get().shutdown(how)
+  }
+  fn windowSize(self: &Self) -> i32 { return 0 }
+  fn setTimeout(self: &mut Self, timeoutUs: i64) { self.conn.get().setTimeout(timeoutUs) }
+}
+
+pub fn openRtmpHttpStream(o: &mut ProtocolOpening, flags: u32) -> Result<AnyStream, Error> {
+  var opts: HttpOpts = { false }
+  try setDefaults<HttpOpts>(o.alloc, &mut opts, FFRTMPHTTP_OPTIONS[..])
+  try setGiven<HttpOpts>(o.alloc, &mut opts, FFRTMPHTTP_OPTIONS[..], o.options)
+  const u = splitUrl(o.name)
+  if (u.host.len == 0) return .Err(.InvalidArgument)
+  const useTls = opts.ffrtmphttp_tls
+  const port = u.port >= 0 ? u.port : (useTls ? RTMPTS_DEFAULT_PORT : RTMPT_DEFAULT_PORT)
+  const lowerUrl = try joinUrl(o.alloc, useTls ? "tls" : "tcp", u.host, port, "")
+  const conn = try o.others.openStreamWith(lowerUrl.asSlice(), o.options, STREAM_READ_WRITE)
+  var hostVec = Vec<u8>.new(o.alloc.asAllocRef())
+  try pushBytes(&mut hostVec, u.host)
+  var st: RtmpHttpStream = {
+    .alloc = o.alloc, .conn = conn, .host = hostVec, .port = port,
+    .clientId = Vec<u8>.new(o.alloc.asAllocRef()), .seq = 0,
+    .outBuf = Vec<u8>.new(o.alloc.asAllocRef()), .inBuf = Vec<u8>.new(o.alloc.asAllocRef()),
+    .inOff = 0, .readPos = 0, .contentLen = .None, .isChunked = false, .chunkLeft = 0,
+    .eofBody = false, .initialized = false, .finishing = false, .bytesReadSinceReq = 0,
+  }
+  const oneZero: [1]u8 = { 0 }
+  try st.doPost("/open/1", oneZero[..])
+  var tmp: [64]u8 = {}
+  while (true) {
+    const n = try st.readBodyChunk(tmp[..])
+    if (n == 0) break
+    if (st.clientId.len() + n >= 64) return .Err(.Io(5))
+    try pushBytes(&mut st.clientId, tmp[..n])
+  }
+  while (st.clientId.len() > 0) {
+    const last = st.clientId.asSlice()[st.clientId.len() - 1]
+    if (last == ' ' || last == '\r' || last == '\n' || last == '\t') {
+      _ = st.clientId.pop()
+    } else {
+      break
+    }
+  }
+  st.initialized = true
+  return AnyStream.new<RtmpHttpStream>(o.alloc, st)
+}
+
+owned struct HttpInputWrap { s: AnyStream, at: u64 }
+impl Input for HttpInputWrap {
+  fn size(self: &mut Self) -> Option<u64> { return .None }
+  fn readAt(self: &mut Self, off: u64, out: &mut [u8]) -> Result<usize, Error> {
+    if (off != self.at) return .Err(.NotSeekable)
+    const n = try self.s.get().read(out)
+    self.at += n
+    return .Ok(n)
+  }
+}
+
+owned struct HttpOutputWrap { s: AnyStream }
+impl Output for HttpOutputWrap {
+  fn create(self: &mut Self) -> Result<void, Error> { return .Ok() }
+  fn write(self: &mut Self, b: &[u8]) -> Result<void, Error> { return writeAll(&mut self.s, b) }
+  fn rewrite(self: &mut Self, _: u64, _: &[u8]) -> Result<void, Error> { return .Err(.NotSeekable) }
+  fn isSeekable(self: &Self) -> bool { return false }
+  fn readBack(self: &mut Self, _: u64, _: &mut [u8]) -> Result<usize, Error> { return .Err(.NotSeekable) }
+}
+impl Finish for HttpOutputWrap {
+  fn finish(self: &mut Self) -> Result<void, Error> { return self.s.get().shutdown(2) }
+}
+
+fn openRtmpHttp(o: &mut ProtocolOpening) -> Result<AnyInput, Error> {
+  return AnyInput.new<HttpInputWrap>(o.alloc, { try openRtmpHttpStream(o, STREAM_READ_WRITE), 0 })
+}
+fn createRtmpHttp(o: &mut ProtocolOpening) -> Result<AnyOutput, Error> {
+  return AnyOutput.new<HttpOutputWrap>(o.alloc, { try openRtmpHttpStream(o, STREAM_READ_WRITE) })
+}
+
+pub const FFRTMPHTTP_PROTOCOL: ProtocolDesc = {
+  .name = "ffrtmphttp", .license = 0, .flags = 0, .options = FFRTMPHTTP_OPTIONS[..],
+  .mayOpen = "https,http,tcp,tls", .open = .Some(openRtmpHttp), .create = .Some(createRtmpHttp),
+  .openStream = .Some(openRtmpHttpStream),
+}
