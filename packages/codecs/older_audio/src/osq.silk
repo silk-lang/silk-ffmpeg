@@ -1,0 +1,376 @@
+/*
+ * OSQ audio decoder
+ * Copyright (c) 2023 Paul B Mahol
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/osq.c (FFmpeg 9.1).
+import av_core {
+  AnyDecoder, AudioFrame, ChannelLayout, CodecParams, Decoder, DECODER_CHANNEL_CONF, DecoderDesc, DecoderOpening, Env, Error,
+  FrameSink, noMemory, Packet, Padded
+}
+import std.collections.vec { Vec }
+import std.math { ceil, floor, log2 }
+
+const OSQ_OFFSET: usize = 5
+
+fn readU16Le(b: &[u8], off: usize) -> usize { return @cast<usize>(b[off]) | (@cast<usize>(b[off + 1]) << 8) }
+fn readU32Le(b: &[u8], off: usize) -> u32 {
+  return @cast<u32>(b[off]) | (@cast<u32>(b[off + 1]) << 8) | (@cast<u32>(b[off + 2]) << 16) | (@cast<u32>(b[off + 3]) << 24)
+}
+fn readU64Le(b: &[u8], off: usize) -> u64 {
+  return @cast<u64>(readU32Le(b, off)) | (@cast<u64>(readU32Le(b, off + 4)) << 32)
+}
+fn clipU8(v: i64) -> u8 {
+  if (v < 0) return 0
+  if (v > 255) return 255
+  return @cast<u8>(v)
+}
+
+struct OsqBits { pos: usize, totalBits: usize }
+impl OsqBits {
+  fn overread(self: &Self) -> bool { return self.pos > self.totalBits }
+  fn bit1(self: &mut Self, b: &[u8]) -> u32 {
+    const p = self.pos
+    self.pos = p + 1
+    if (p >= self.totalBits || (p >> 3) >= b.len) return 0
+    return (@cast<u32>(b[p >> 3]) >> @cast<u32>(p & 7)) & 1u32
+  }
+  fn bitsLong(self: &mut Self, b: &[u8], n: u32) -> u32 {
+    if (n == 0) return 0
+    var v: u32 = 0
+    for (var i: u32 = 0; i < n; i++) v |= self.bit1(b) << i
+    return v
+  }
+  fn sbitsLong(self: &mut Self, b: &[u8], n: u32) -> i32 {
+    if (n == 0) return 0
+    const u = self.bitsLong(b, n)
+    const sh = 32u32 - n
+    return @cast<i32>(u << sh) >> sh
+  }
+  fn unary1(self: &mut Self, b: &[u8], maxLen: u32) -> u32 {
+    var i: u32 = 0
+    while (i < maxLen) {
+      if (self.bit1(b) != 0) break
+      i++
+    }
+    return i
+  }
+  fn urice(self: &mut Self, b: &[u8], k: u32) -> u32 {
+    const x = self.unary1(b, 512)
+    const lo = self.bitsLong(b, k)
+    return lo | (x << k)
+  }
+  fn srice(self: &mut Self, b: &[u8], k: u32) -> i32 {
+    const y = self.urice(b, k)
+    return self.bit1(b) != 0 ? -@cast<i32>(y) : @cast<i32>(y)
+  }
+  fn alignByte(self: &mut Self) {
+    const r = self.pos & 7
+    if (r != 0) self.pos += 8 - r
+  }
+}
+
+struct OsqCh {
+  prediction: u32,
+  codingMode: u32,
+  resParam: u32,
+  resBits: u32,
+  history: [3]u32,
+  pos: usize,
+  count: u32,
+  sum: f64,
+  prev: i32,
+}
+
+owned struct OsqDec {
+  params: CodecParams,
+  ch: [2]OsqCh,
+  bitstream: Vec<u8>,
+  maxFrameSize: usize,
+  factor: i32,
+  decorrelate: i32,
+  frameSamples: usize,
+  nbSamples: u64,
+  decBuf: [2]Vec<i32>,
+  eof: bool,
+}
+
+fn openOsqDec(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  const ed = o.params.extra().bytes()
+  if (ed.len < 48) return .Err(.InvalidArgument)
+  if (ed[0] != 1) return .Err(.InvalidData)
+  const sr = readU32Le(ed, 4)
+  if (sr < 1) return .Err(.InvalidData)
+  const nch = @cast<usize>(ed[3])
+  if (nch < 1 || nch > 2) return .Err(.InvalidData)
+  var p = o.params.share()
+  p.sampleRate = sr
+  p.layout = { .order = .Unspecified, .channels = @cast<u32>(nch) }
+  var factor: i32 = 1
+  const bps = ed[2]
+  if (bps == 8) { p.sampleFormat = .U8p }
+  else if (bps == 16) { p.sampleFormat = .S16p }
+  else if (bps == 20 || bps == 24) {
+    factor = 256
+    p.sampleFormat = .S32p
+  }
+  else { return .Err(.InvalidData) }
+  p.bitsPerRawSample = @cast<i32>(bps)
+  const nbSamples = readU64Le(ed, 16)
+  const frameSamples = readU16Le(ed, 8)
+  const maxFs = (frameSamples * 16 + 1024) * nch
+  var bs = Vec<u8>.new(o.alloc.asAllocRef())
+  var d0 = Vec<i32>.new(o.alloc.asAllocRef())
+  var d1 = Vec<i32>.new(o.alloc.asAllocRef())
+  _ = try (d0.pushRepeated(0i32, frameSamples + OSQ_OFFSET) |> Result.mapErr(noMemory))
+  if (nch > 1) {
+    _ = try (d1.pushRepeated(0i32, frameSamples + OSQ_OFFSET) |> Result.mapErr(noMemory))
+  }
+  return AnyDecoder.new<OsqDec>(o.alloc, { p, {}, bs, maxFs, factor, 0, frameSamples, nbSamples, { d0, d1 }, false })
+}
+
+fn readOsqChannelParams(cb: &mut OsqCh, b: &[u8], gb: &mut OsqBits) -> Result<void, Error> {
+  cb.prev = 0
+  cb.prediction = gb.urice(b, 5)
+  cb.codingMode = gb.urice(b, 3)
+  if (cb.prediction >= 15) return .Err(.InvalidData)
+  if (cb.codingMode > 0 && cb.codingMode < 3) {
+    cb.resParam = gb.urice(b, 4)
+    if (cb.resParam == 0 || cb.resParam >= 31) return .Err(.InvalidData)
+  } else if (cb.codingMode == 3) {
+    cb.resBits = gb.urice(b, 4)
+    if (cb.resBits == 0 || cb.resBits >= 31) return .Err(.InvalidData)
+  } else if (cb.codingMode != 0) {
+    return .Err(.InvalidData)
+  }
+  if (cb.codingMode == 2) {
+    cb.history = { 0, 0, 0 }
+    cb.pos = 0
+    cb.count = 0
+    cb.sum = 0.0
+  }
+  return .Ok()
+}
+impl OsqDec {
+  fn decodeBlock(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> {
+    const nch = @cast<usize>(self.params.layout.channels)
+    const ns = (@cast<u64>(self.frameSamples) < self.nbSamples) ? self.frameSamples : @cast<usize>(self.nbSamples)
+    if (ns == 0) return .Ok()
+    const bLen = self.bitstream.len()
+    const b = self.bitstream.asSlice()
+    var gb: OsqBits = { 0, b.len * 8 }
+    _ = gb.bit1(b)
+    const decor = @cast<i32>(gb.bit1(b))
+    const down = gb.bit1(b) != 0
+    for (var ci: usize = 0; ci < nch; ci++) try readOsqChannelParams(&mut self.ch[ci], b, &mut gb)
+    for (var n: usize = 0; n < ns; n++) {
+      for (var ci: usize = 0; ci < nch; ci++) {
+        if (nch == 2 && ci == 1 && decor != self.decorrelate) {
+          var s0_0: i32 = 0
+          var s0_1: i32 = 0
+          var s0_2: i32 = 0
+          var s0_3: i32 = 0
+          {
+            const s0t = self.decBuf[0].asSlice()
+            s0_0 = s0t[0]
+            s0_1 = s0t[1]
+            s0_2 = s0t[2]
+            s0_3 = s0t[3]
+          }
+          var s1 = self.decBuf[1].asMutSlice()
+          if (decor == 0) {
+            s1[4] = @cast<i32>(@cast<u32>(s1[4]) + @cast<u32>(s0_3))
+            s1[3] = @cast<i32>(@cast<u32>(s1[3]) + @cast<u32>(s0_2))
+            s1[2] = @cast<i32>(@cast<u32>(s1[2]) + @cast<u32>(s0_1))
+            s1[1] = @cast<i32>(@cast<u32>(s1[1]) + @cast<u32>(s0_0))
+          } else {
+            s1[4] = @cast<i32>(@cast<u32>(s1[4]) - @cast<u32>(s0_3))
+            s1[3] = @cast<i32>(@cast<u32>(s1[3]) - @cast<u32>(s0_2))
+            s1[2] = @cast<i32>(@cast<u32>(s1[2]) - @cast<u32>(s0_1))
+            s1[1] = @cast<i32>(@cast<u32>(s1[1]) - @cast<u32>(s0_0))
+          }
+          self.decorrelate = decor
+        }
+        var cb = &mut self.ch[ci]
+        var val: i32 = 0
+        if (cb.codingMode == 3) val = gb.sbitsLong(b, cb.resBits)
+        else if (cb.codingMode != 0) val = gb.srice(b, cb.resParam)
+        if (gb.overread()) return .Err(.InvalidData)
+        const p = cb.prev / 2
+        cb.prev = val
+        const d = self.decBuf[ci].asSlice()
+        const a = @cast<u32>(d[4])
+        const bb = @cast<u32>(d[3])
+        const c = @cast<u32>(d[2])
+        const dd = @cast<u32>(d[1])
+        const p2 = @cast<i32>((a + a) - bb)
+        const p3 = @cast<i32>((a - bb) * 3u32 + c)
+        var uv = @cast<u32>(val)
+        match cb.prediction {
+          0 => {},
+          1 => { uv += a },
+          2 => { uv += a + @cast<u32>(p) },
+          3 => { uv += @cast<u32>(p2) },
+          4 => { uv += @cast<u32>(p2) + @cast<u32>(p) },
+          5 => { uv += @cast<u32>(p3) },
+          6 => { uv += @cast<u32>(p3) + @cast<u32>(p) },
+          7 => {
+            uv += @cast<u32>(@cast<i32>(@cast<u32>(p2) + @cast<u32>(p3)) / 2) + @cast<u32>(p)
+          },
+          8 => { uv += @cast<u32>(@cast<i32>(@cast<u32>(p2) + @cast<u32>(p3)) / 2) },
+          9 => {
+            uv += @cast<u32>(@cast<i32>(@cast<u32>(p2) * 2u32 + @cast<u32>(p3)) / 3) + @cast<u32>(p)
+          },
+          10 => {
+            uv += @cast<u32>(@cast<i32>(@cast<u32>(p2) + @cast<u32>(p3) * 2u32) / 3) + @cast<u32>(p)
+          },
+          11 => { uv += @cast<u32>(@cast<i32>(a + bb) / 2) },
+          12 => { uv += bb },
+          13 => { uv += @cast<u32>(@cast<i32>(dd + bb) / 2) },
+          14 => { uv += @cast<u32>(@cast<i32>(@cast<u32>(p2) + a) / 2) + @cast<u32>(p) },
+          _ => { return .Err(.InvalidData) },
+        }
+        var res = @cast<i32>(uv)
+        if (down) res = @cast<i32>(@cast<u32>(res) * 256u32)
+        var dm = self.decBuf[ci].asMutSlice()
+        dm[OSQ_OFFSET + n] = res
+        dm[0] = dm[1]
+        dm[1] = dm[2]
+        dm[2] = dm[3]
+        dm[3] = dm[4]
+        dm[4] = res
+        if (cb.codingMode == 2) {
+          const av: i64 = res < 0 ? -@cast<i64>(res) : @cast<i64>(res)
+          cb.sum += @cast<f64>(av) - @cast<f64>(cb.history[cb.pos])
+          cb.history[cb.pos] = @cast<u32>(av)
+          cb.pos = (cb.pos + 1) % 3
+          cb.count++
+          if (cb.sum == 0.0) {
+            cb.resParam = 0
+          } else {
+            const x = cb.sum / @cast<f64>(cb.count)
+            const xi = @cast<i32>(x)
+            var rk = xi <= 1 ? 0 : @cast<i32>(ceil(log2(@cast<f64>(xi))))
+            if (rk >= 30) {
+              const ff = floor(cb.sum / 1.4426952 + 0.5)
+              if (ff <= 1.0) rk = 1
+              else if (ff >= 31.0) rk = 31
+              else rk = @cast<i32>(ff)
+            }
+            cb.resParam = @cast<u32>(rk < 0 ? 0 : rk)
+          }
+        }
+        if (nch == 2 && ci == 1 && decor != 0) {
+          const ch0v = self.decBuf[0].asSlice()[OSQ_OFFSET + n]
+          var dm1 = self.decBuf[1].asMutSlice()
+          dm1[OSQ_OFFSET + n] = @cast<i32>(@cast<u32>(res) + @cast<u32>(ch0v))
+        }
+        if (down) {
+          self.decBuf[ci].asMutSlice()[4] = res / 256
+        }
+      }
+    }
+    gb.alignByte()
+    const consumed = gb.pos / 8
+    if (consumed > bLen) return .Err(.InvalidData)
+    var f = try AudioFrame.new(env.alloc, self.params.sampleFormat, self.params.layout, self.params.sampleRate, @cast<u32>(ns))
+    if (self.params.sampleFormat == .U8p) {
+      if let .Some(dst0) = f.samplePlanesMut<u8>() {
+        var dst = dst0
+        for (var ci: usize = 0; ci < nch; ci++) {
+          const dr = dst.row(ci)
+          const src = self.decBuf[ci].asSlice()
+          for (var n: usize = 0; n < ns; n++) dr[n] = clipU8(@cast<i64>(src[OSQ_OFFSET + n]) + 0x80i64)
+        }
+      }
+    } else if (self.params.sampleFormat == .S16p) {
+      if let .Some(dst0) = f.samplePlanesMut<i16>() {
+        var dst = dst0
+        for (var ci: usize = 0; ci < nch; ci++) {
+          const dr = dst.row(ci)
+          const src = self.decBuf[ci].asSlice()
+          for (var n: usize = 0; n < ns; n++) dr[n] = @cast<i16>(src[OSQ_OFFSET + n])
+        }
+      }
+    } else {
+      if let .Some(dst0) = f.samplePlanesMut<i32>() {
+        var dst = dst0
+        for (var ci: usize = 0; ci < nch; ci++) {
+          const dr = dst.row(ci)
+          const src = self.decBuf[ci].asSlice()
+          for (var n: usize = 0; n < ns; n++) dr[n] = src[OSQ_OFFSET + n] * self.factor
+        }
+      }
+    }
+    self.nbSamples -= @cast<u64>(ns)
+    const rem = self.bitstream.len() - consumed
+    if (rem > 0) {
+      var bsMut = self.bitstream.asMutSlice()
+      for (var i: usize = 0; i < rem; i++) bsMut[i] = bsMut[consumed + i]
+    }
+    self.bitstream.truncate(rem)
+    try out.frame(.Audio(f))
+    return .Ok()
+  }
+}
+
+impl Decoder for OsqDec {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn decode(self: &mut Self, env: &Env, _: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    if (self.eof || self.nbSamples == 0) return .Ok(data.bytes().len)
+    const b = data.bytes()
+    var off: usize = 0
+    while (off < b.len) {
+      const space = self.maxFrameSize > self.bitstream.len() ? (self.maxFrameSize - self.bitstream.len()) : 0
+      if (space > 0) {
+        const take = (b.len - off) < space ? (b.len - off) : space
+        for (var k: usize = 0; k < take; k++) {
+          try (self.bitstream.push(b[off + k]) |> Result.mapErr(noMemory))
+        }
+        off += take
+      }
+      if (self.bitstream.len() >= self.maxFrameSize) {
+        try self.decodeBlock(env, out)
+        if (self.nbSamples == 0) return .Ok(b.len)
+      }
+    }
+    return .Ok(b.len)
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> {
+    while (self.bitstream.len() > 0 && self.nbSamples > 0) {
+      match self.decodeBlock(env, out) {
+        .Ok(_) => {},
+        .Err(e) => {
+          self.bitstream.clear()
+          return .Err(e)
+        },
+      }
+    }
+    self.eof = true
+    return .Ok()
+  }
+  fn flush(self: &mut Self) {
+    self.bitstream.clear()
+    self.eof = false
+  }
+}
+
+pub const OSQ_DECODER: DecoderDesc = {
+  .name = "osq", .codec = .Osq, .license = 0, .flags = DECODER_CHANNEL_CONF, .open = openOsqDec,
+}
