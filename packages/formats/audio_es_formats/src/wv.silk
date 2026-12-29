@@ -1,0 +1,292 @@
+/*
+ * WavPack demuxer
+ * Copyright (c) 2006,2011 Konstantin Shishkov
+ *
+ * WavPack muxer
+ * Copyright (c) 2013 Konstantin Shishkov <kostya.shishkov@gmail.com>
+ * Copyright (c) 2012 Paul B Mahol
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavformat/wv.c, wvdec.c, and wvenc.c (FFmpeg 9.1).
+import av_core {
+  AnyDemuxer, AnyMuxer, Buffer, ChannelLayout, CodecParams, Container, Demuxer, DEMUXER_GENERIC_INDEX,
+  DemuxerDesc, Env, Error, FileOpening, Muxer, MuxerDesc, MuxerOpening, noMemory, Packet, Probing, Reader,
+  SeekMode, Stream, Writer
+}
+import av_tags { readApeTag, readId3v1, writeApeTag }
+import std.collections.vec { Vec }
+
+const WV_HEADER_SIZE: usize = 32
+const WV_BLOCK_LIMIT: u32 = 1048576
+const WV_FLAG_INITIAL_BLOCK: u32 = 1 << 11
+const WV_FLAG_FINAL_BLOCK: u32 = 1 << 12
+const WV_MONO: u32 = 0x00000004
+const WV_DSD: u32 = 0x80000000
+
+const WV_RATES: [16]i32 = {
+  6000, 8000, 9600, 11025, 12000, 16000, 22050, 24000,
+  32000, 44100, 48000, 64000, 88200, 96000, 192000, -1
+}
+
+struct WvHeader {
+  blockSize: u32,
+  version: u16,
+  totalSamples: u32,
+  blockIdx: u32,
+  samples: u32,
+  flags: u32,
+  crc: u32,
+  initial: bool,
+  finalBlock: bool,
+}
+
+fn rl16(b: &[u8], o: usize) -> u16 { return @cast<u16>(b[o]) | (@cast<u16>(b[o + 1]) << 8) }
+fn rl32(b: &[u8], o: usize) -> u32 {
+  return @cast<u32>(b[o]) | (@cast<u32>(b[o + 1]) << 8) | (@cast<u32>(b[o + 2]) << 16) | (@cast<u32>(b[o + 3]) << 24)
+}
+
+fn parseWvHeader(data: &[u8]) -> Result<WvHeader, Error> {
+  if (data.len < WV_HEADER_SIZE) return .Err(.InvalidData)
+  if (data[0] != 'w' || data[1] != 'v' || data[2] != 'p' || data[3] != 'k') return .Err(.InvalidData)
+  const rawSize = rl32(data, 4)
+  if (rawSize < 24 || rawSize > WV_BLOCK_LIMIT) return .Err(.InvalidData)
+  const flags = rl32(data, 24)
+  return .Ok({
+    .blockSize = rawSize - 24,
+    .version = rl16(data, 8),
+    .totalSamples = rl32(data, 12),
+    .blockIdx = rl32(data, 16),
+    .samples = rl32(data, 20),
+    .flags = flags,
+    .crc = rl32(data, 28),
+    .initial = (flags & WV_FLAG_INITIAL_BLOCK) != 0,
+    .finalBlock = (flags & WV_FLAG_FINAL_BLOCK) != 0,
+  })
+}
+
+fn wvProbe(p: &Probing) -> u32 {
+  const b = p.head
+  if (b.len <= 32) return 0
+  if (b[0] == 'w' && b[1] == 'v' && b[2] == 'p' && b[3] == 'k') {
+    const bsz = rl32(b, 4)
+    const ver = rl16(b, 8)
+    if (bsz >= 24 && bsz <= WV_BLOCK_LIMIT && ver >= 0x402 && ver <= 0x410) return 100
+  }
+  return 0
+}
+
+struct WvDemux {
+  blockHeader: [WV_HEADER_SIZE]u8,
+  header: WvHeader,
+  rate: u32,
+  chan: u32,
+  bpp: u32,
+  chmask: u32,
+  multichannel: bool,
+  blockParsed: bool,
+  pos: u64,
+  apeTagStart: Option<u64>,
+}
+
+impl WvDemux {
+  fn readBlockHeader(self: &mut Self, io: &mut Reader) -> Result<bool, Error> {
+    self.pos = io.position()
+    if let .Some(stop) = self.apeTagStart {
+      if (stop != 0 && self.pos >= stop) return .Ok(false)
+    }
+    const got = io.read(self.blockHeader[..])
+    if (got != WV_HEADER_SIZE) return .Ok(false)
+    const h = try parseWvHeader(self.blockHeader[..])
+    self.header = h
+    if (h.version < 0x402 || h.version > 0x410) return .Err(.PatchWelcome)
+    if (h.samples == 0) return .Ok(true)
+    const flags = h.flags
+    var rateX: u64 = (flags & WV_DSD) != 0 ? 4 : 1
+    const bpp: u32 = (flags & WV_DSD) != 0 ? 0 : ((flags & 3) + 1) << 3
+    var chan: u32 = 1 + ((flags & WV_MONO) == 0 ? 1 : 0)
+    var chmask: u32 = (flags & WV_MONO) != 0 ? 0x4 : 0x3
+    var rate: i32 = WV_RATES[@cast<usize>((flags >> 23) & 0xF)]
+    self.multichannel = !(h.initial && h.finalBlock)
+    if (self.multichannel) {
+      chan = self.chan
+      chmask = self.chmask
+    }
+    if ((rate == -1 || chan == 0 || (flags & WV_DSD) != 0) && !self.blockParsed) {
+      const start = io.position()
+      const blockEnd = start + @cast<u64>(h.blockSize)
+      if (!io.isSeekable()) return .Err(.InvalidData)
+      while (io.position() < blockEnd && !io.isEnd()) {
+        const id = io.byte()
+        var sz: i64 = (id & 0x80) != 0 ? @cast<i64>(io.le24()) : @cast<i64>(io.byte())
+        sz <<= 1
+        if ((id & 0x40) != 0) sz -= 1
+        if (sz < 0) return .Err(.InvalidData)
+        const subId = id & 0x3F
+        if (subId == 0x0D) {
+          if (sz <= 1) return .Err(.InvalidData)
+          chan = @cast<u32>(io.byte())
+          const rem = sz - 2
+          if (rem == 0) chmask = @cast<u32>(io.byte())
+          else if (rem == 1) chmask = @cast<u32>(io.le16())
+          else if (rem == 2) chmask = io.le24()
+          else if (rem == 3) chmask = io.le32()
+          else if (rem == 4) {
+            io.skip(1)
+            chan |= @cast<u32>(io.byte() & 0xF) << 8
+            chan += 1
+            chmask = io.le24()
+          } else if (rem == 5) {
+            io.skip(1)
+            chan |= @cast<u32>(io.byte() & 0xF) << 8
+            chan += 1
+            chmask = io.le32()
+          } else return .Err(.InvalidData)
+        } else if (subId == 0x0E) {
+          if (sz <= 1) return .Err(.InvalidData)
+          rateX = 1u64 << @cast<u64>(io.byte() & 0x1F)
+          io.skip(@cast<u64>(sz - 1))
+        } else if (subId == 0x27) {
+          if (sz < 3) return .Err(.InvalidData)
+          rate = @cast<i32>(io.le24())
+          if (sz > 3) io.skip(@cast<u64>(sz - 3))
+        } else {
+          io.skip(@cast<u64>(sz))
+        }
+        if ((id & 0x40) != 0) io.skip(1)
+      }
+      if (rate < 0 || @cast<u64>(rate) * rateX >= 0x7FFFFFFF) return .Err(.InvalidData)
+      io.seek(start)
+    }
+    const effRate = @cast<u32>(@cast<u64>(rate) * rateX)
+    if (self.bpp == 0) self.bpp = bpp
+    if (self.chan == 0) self.chan = chan
+    if (self.chmask == 0) self.chmask = chmask
+    if (self.rate == 0) self.rate = effRate
+    if (flags != 0 && bpp != self.bpp) return .Err(.InvalidData)
+    if (flags != 0 && !self.multichannel && chan != self.chan) return .Err(.InvalidData)
+    if (flags != 0 && rate != -1 && (flags & WV_DSD) == 0 && effRate != self.rate) return .Err(.InvalidData)
+    return .Ok(true)
+  }
+}
+
+fn openWv(env: &Env, io: &mut Reader, o: &mut FileOpening) -> Result<AnyDemuxer, Error> {
+  var wc: WvDemux = {
+    .blockHeader = {},
+    .header = { 0, 0, 0, 0, 0, 0, 0, false, false },
+    .rate = 0, .chan = 0, .bpp = 0, .chmask = 0,
+    .multichannel = false, .blockParsed = false, .pos = 0, .apeTagStart = .None,
+  }
+  while (true) {
+    if (!try wc.readBlockHeader(io)) return .Err(.EndOfFile)
+    if (wc.header.samples == 0) io.skip(@cast<u64>(wc.header.blockSize))
+    else break
+  }
+  var p = CodecParams.new(.Wavpack)
+  var ed: [2]u8 = { @cast<u8>(wc.header.version & 0xFF), @cast<u8>(wc.header.version >> 8) }
+  p.extradata = .Some(try Buffer.from(env.alloc, ed[..]))
+  p.layout = match ChannelLayout.fromMask(@cast<u64>(wc.chmask)) { .Some(l) => l, .None => ChannelLayout.unspecified(wc.chan), }
+  p.sampleRate = wc.rate
+  p.bitsPerCodedSample = wc.bpp
+  var st = Stream.new(p, { 1, @cast<i32>(wc.rate != 0 ? wc.rate : 1) })
+  st.start = .Some(0)
+  if (wc.header.totalSamples != 0xFFFFFFFF) st.duration = .Some(@cast<i64>(wc.header.totalSamples))
+  _ = try o.file.add(st)
+  if (io.isSeekable()) {
+    const cur = io.position()
+    wc.apeTagStart = try readApeTag(env.alloc, o.file, io)
+    if (o.file.metadata.len() == 0) _ = readId3v1(env.alloc, io, &mut o.file.metadata)
+    io.seek(cur)
+  }
+  return AnyDemuxer.new<WvDemux>(env.alloc, wc)
+}
+
+impl Demuxer for WvDemux {
+  fn next(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader) -> Result<Option<Packet>, Error> {
+    if (io.isEnd()) return .Ok(.None)
+    if (self.blockParsed) {
+      if (!try self.readBlockHeader(io)) return .Ok(.None)
+    }
+    const pos = self.pos
+    var data = Vec<u8>.new(env.alloc.asAllocRef())
+    _ = try (data.pushSlice(self.blockHeader[..]) |> Result.mapErr(noMemory))
+    const bsz = @cast<usize>(self.header.blockSize)
+    _ = try (data.pushRepeated(0, bsz) |> Result.mapErr(noMemory))
+    if (io.read(data.asMutSlice()[WV_HEADER_SIZE..]) != bsz) return .Ok(.None)
+    while ((self.header.flags & WV_FLAG_FINAL_BLOCK) == 0) {
+      if (!try self.readBlockHeader(io)) return .Ok(.None)
+      const off = data.len()
+      _ = try (data.pushSlice(self.blockHeader[..]) |> Result.mapErr(noMemory))
+      const nsz = @cast<usize>(self.header.blockSize)
+      _ = try (data.pushRepeated(0, nsz) |> Result.mapErr(noMemory))
+      if (io.read(data.asMutSlice()[off + WV_HEADER_SIZE..]) != nsz) return .Ok(.None)
+    }
+    self.blockParsed = true
+    var pkt = Packet.over(try Buffer.from(env.alloc, data.asSlice()))
+    pkt.position = .Some(pos)
+    pkt.pts = .Some(@cast<i64>(self.header.blockIdx))
+    if (self.header.samples <= 0x7FFFFFFF) pkt.duration = @cast<i64>(self.header.samples)
+    return .Ok(.Some(pkt))
+  }
+  fn seek(self: &mut Self, env: &Env, file: &mut Container, io: &mut Reader, stream: u32, time: i64, mode: SeekMode) -> Result<Option<i64>, Error> {
+    return .Err(.NotSeekable)
+  }
+}
+
+pub const WV_DEMUXER: DemuxerDesc = {
+  .name = "wv", .license = 0, .flags = DEMUXER_GENERIC_INDEX,
+  .extensions = "wv", .probe = .Some(wvProbe), .open = openWv,
+}
+
+struct WvMux { samples: u64 }
+
+fn openWvMux(o: &mut MuxerOpening) -> Result<AnyMuxer, Error> {
+  if (o.file.streams.len() != 1 || o.file.streams.asSlice()[0].params.codec != .Wavpack) return .Err(.InvalidArgument)
+  return AnyMuxer.new<WvMux>(o.alloc, { 0 })
+}
+
+impl Muxer for WvMux {
+  fn begin(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> { return .Ok() }
+  fn packet(self: &mut Self, env: &Env, file: &Container, pkt: &Packet, out: &mut Writer) -> Result<void, Error> {
+    const b = pkt.data.bytes()
+    const h = try parseWvHeader(b)
+    self.samples += @cast<u64>(h.samples)
+    out.write(b)
+    return .Ok()
+  }
+  fn end(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    if (out.isSeekable() && self.samples > 0 && self.samples < 0xFFFFFFFF) {
+      const endPos = out.position()
+      var sb: [4]u8 = {
+        @cast<u8>(self.samples & 0xFF),
+        @cast<u8>((self.samples >> 8) & 0xFF),
+        @cast<u8>((self.samples >> 16) & 0xFF),
+        @cast<u8>((self.samples >> 24) & 0xFF),
+      }
+      out.seek(12)
+      out.write(sb[..])
+      out.seek(endPos)
+    }
+    return writeApeTag(env.alloc, &file.metadata, out)
+  }
+}
+
+pub const WV_MUXER: MuxerDesc = {
+  .name = "wv", .license = 0, .flags = 0,
+  .extensions = "wv", .audioCodec = .Wavpack, .open = openWvMux,
+}

@@ -3,8 +3,8 @@
 
 Writes small WAV files, ordinary ones and odd ones, and what the reference FFmpeg makes of them: NAME.decoded and NAME.copied are the
 framecrc text without and with "-c copy", and "index" has a line with NAME and the exit codes of both. "written" has lines with NAME, an
-encoder and the MD5 sum of the WAV file that comes out. The files are the same on every
-run. The tests in tests/conformance and apps/web read them, so nobody needs FFmpeg or Python to run a test.
+encoder and the MD5 sum of the WAV file that comes out. "commands" has lines with the MD5 sum of the output and a command line that needs no
+file. The files are the same on every run. The tests in tests/conformance and apps/web read them, so nobody needs FFmpeg or Python to run a test.
 """
 
 import hashlib, math, os, random, struct, subprocess, sys
@@ -145,3 +145,47 @@ with open(f"{out}/written", "w") as written:
             )
             written.write(f"{name} {codec} {hashlib.md5(open(path, 'rb').read()).hexdigest()}\n")
             os.remove(path)
+# What no case of FATE shows, one line for each. C must give the same on every run.
+COMMANDS = [
+    # `pad` in the memory of the picture in front of it: the bar covers the last row of a height that is odd.
+    "-f lavfi -i testsrc2=s=64x48:d=0.1 -vf scale=61:45,pad=72:60:3:3 -bitexact -f framecrc -",
+    # The encoder takes one place for chroma, so another one needs the scaler. The packets have `Quality stats`.
+    "-f lavfi -i testsrc2=s=64x48:d=0.1,format=yuv420p,setparams=chroma_location=center -c:v mpeg4 -threads 1 -bitexact -f framecrc -",
+    # A filter behind `xfade`, which has to hear that its output has ended.
+    "-f lavfi -i testsrc2=s=64x48:r=5:d=1 -f lavfi -i testsrc=s=64x48:r=5:d=2 -filter_complex "
+    "[0]format=yuv420p[a];[1]format=yuv420p[b];[a][b]xfade=duration=0.4:offset=0.4,pad=70:51:2:2 -f md5 -",
+    # `deblock` smooths the last edge of a row with what the memory has behind it, and that shows in the dark.
+    "-f lavfi -i color=black:s=65x49 -vf format=yuv422p,noise=alls=20,deblock -frames:v 1 -f md5 -",
+    # `telecine` holds its pictures, so `fieldorder` copies the first ones and works in place on those that `copy` makes.
+    "-f lavfi -i testsrc2=s=64x48:r=5:d=1 -vf "
+    "format=yuv422p,noise=alls=40,telecine=pattern=32,fieldorder=bff,copy,setfield=bff,fieldorder=tff -f md5 -",
+    # The time of the end: in the unit of the output behind a filter without `activate`, and otherwise as the filter says.
+    "-f lavfi -i testsrc2=s=64x48:r=5:d=2 -vf decimate=cycle=2,tpad=stop=2,weave,tpad=stop=2,yadif,fps=7,tpad=stop=2 -bitexact -f framecrc -",
+    "-f lavfi -i testsrc2=s=64x48:r=5:d=1 -vf untile=2x2,tpad=stop=2 -bitexact -f framecrc -",
+    "-f lavfi -i testsrc2=s=64x48:r=5:d=1 -vf zoompan=z=1.5:d=2:s=32x24,tpad=stop=2 -bitexact -f framecrc -",
+    # `framerate` leaves the last row of chroma out when the height is odd, and blends more than 8 bits with 15 bits.
+    "-f lavfi -i testsrc2=s=64x48:r=5:d=1 -vf scale=61:45,framerate=30000/1001,format=yuv420p10,framerate=7 -bitexact -f framecrc -",
+    # With odd sizes the second picture covers the last row or column of the first one.
+    "-f lavfi -i testsrc2=s=64x48:r=5:d=1 -vf scale=61:45,split[a][b];[b]hflip[c];[a][c]framepack=tab,split[d][e];[d][e]framepack=sbs -f md5 -",
+    # The frames go on as they came, without `metadata`.
+    "-f lavfi -i sine=d=0.35 -af ebur128 -bitexact -f framecrc -",
+    # The names and values of `showvolume`, and square pixels.
+    "-f lavfi -i sine=d=0.3,aformat=channel_layouts=stereo,showvolume=w=80:h=9 -bitexact -f framecrc -",
+    # `avectorscope` gives no picture for the end.
+    "-f lavfi -i sine=d=0.3,aformat=channel_layouts=stereo,avectorscope=s=40x40:draw=line,tpad=stop=2 -bitexact -f framecrc -",
+    # Formats that go through without a conversion, and the last picture of `yadif=deint=1`, which is not changed.
+    "-f lavfi -i testsrc2=s=70x52:r=5:d=1 -vf "
+    "format=yuv440p,unsharp,format=yuva422p10,noise=alls=20,format=gbrap12,tmix,format=yuv410p,yadif=deint=1,format=gray10,idet,field,format=ya16,separatefields,format=pal8,qp=qp+1,format=rgb565,freezedetect,format=ya8,alphaextract -bitexact -f framecrc -",
+    "-f lavfi -i testsrc2=s=70x52:r=5:d=1 -vf "
+    "format=yuv422p12,waveform=c=3:d=overlay:i=1,format=rgb565,datascope=s=99x99:mode=color2,format=monob,oscilloscope,mestimate -f md5 -",
+    # Blocks of different size in `minterpolate`, with chroma as large as luma and with alpha.
+    "-f lavfi -i testsrc2=s=64x48:r=5:d=1.2 -vf "
+    "format=yuva444p,minterpolate=fps=12:mb_size=8:me=umh:mc_mode=aobmc:vsbmc=1:scd=none -bitexact -f framecrc -",
+    # The unit of time of filters with several inputs is the one that both have in common.
+    "-f lavfi -i testsrc2=s=64x48:r=5:d=1 -f lavfi -i testsrc=s=64x48:r=7:d=1.4 -filter_complex "
+    "[1]format=yuv420p,split=3[b][c][d];[0][b]mix[e];[e][c][d]maskedmerge,tpad=stop=2 -bitexact -f framecrc -",
+]
+with open(f"{out}/commands", "w") as commands:
+    for c in COMMANDS:
+        r = subprocess.run([reference, "-nostdin", "-v", "error", *c.split()], stdout=subprocess.PIPE, check=True)
+        commands.write(f"{hashlib.md5(r.stdout).hexdigest()} {c}\n")

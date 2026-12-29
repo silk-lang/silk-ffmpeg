@@ -115,6 +115,12 @@ silk fmt "$here/../../packages/codecs/h263_h261/src/data_tables.silk"
 python3 -I "$here/nut.py" "$1" "$here/../../packages/core/base/src/codec_id.silk" "$here/../../packages/formats/nut_gxf/src/nut_tables.silk"
 silk fmt "$here/../../packages/formats/nut_gxf/src/nut_tables.silk"
 
+# These come from the scalar transforms of the package itself.
+python3 -I "$here/av1_transforms.py"
+silk fmt "$here/../../packages/codecs/av1/src/itx_vectors.silk"
+python3 -I "$here/vp9_transforms.py"
+silk fmt "$here/../../packages/codecs/vp9/src/transform_vectors.silk"
+
 python3 -I "$here/dnxhd.py" "$1/libavcodec/dnxhddata.c" "$here/../../packages/codecs/dnxhd/src/data.silk"
 silk fmt "$here/../../packages/codecs/dnxhd/src/data.silk"
 
@@ -141,3 +147,6 @@ silk fmt "$here/../../packages/filters/video_measure/src/xga_font.silk"
 
 (cd "$here/../.." && python3 -I tools/tables/audio_visual.py "$1")
 silk fmt "$here/../../packages/filters/audio_visual/src/fonts.silk"
+
+python3 -I "$here/canopus.py" "$1" "$here/../../packages/codecs/packed_canopus_speedhq/src/canopus_tables.silk"
+silk fmt "$here/../../packages/codecs/packed_canopus_speedhq/src/canopus_tables.silk"
