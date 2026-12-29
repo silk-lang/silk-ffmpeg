@@ -138,3 +138,6 @@ silk fmt "$here/../../packages/filters/audio_measure/src/replaygain_tables.silk"
 
 python3 -I "$here/xga_font.py" "$1" "$here/../../packages/filters/video_measure/src/xga_font.silk"
 silk fmt "$here/../../packages/filters/video_measure/src/xga_font.silk"
+
+(cd "$here/../.." && python3 -I tools/tables/audio_visual.py "$1")
+silk fmt "$here/../../packages/filters/audio_visual/src/fonts.silk"
