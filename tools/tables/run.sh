@@ -165,3 +165,18 @@ silk fmt "$here/../../packages/codecs/snow/src/tables.silk"
 
 python3 -I "$here/lossless_audio.py" "$1" "$here/../../packages/codecs/lossless_audio_other/src/tables.silk"
 silk fmt "$here/../../packages/codecs/lossless_audio_other/src/tables.silk"
+
+python3 -I "$here/telephony.py" "$1"
+silk fmt "$here"/../../packages/codecs/telephony_speech/src/{telephony_tables,g729_ilbc_tables}.silk
+
+(cd "$here/../.." && python3 -I tools/tables/realaudio.py "$1")
+silk fmt "$here/../../packages/codecs/realaudio_qdm/src/tables.silk"
+
+python3 -I "$here/vc1.py" "$1" "$here/../../packages/codecs/vc1/src/tables.silk"
+silk fmt "$here/../../packages/codecs/vc1/src/tables.silk"
+
+python3 -I "$here/wma.py" "$1"
+silk fmt "$here/../../packages/codecs/wma/src/wmadata.silk"
+
+python3 -I "$here/vp56.py" "$1" "$here/../../packages/codecs/vp5_vp6/src/tables.silk"
+silk fmt "$here/../../packages/codecs/vp5_vp6/src/tables.silk"
