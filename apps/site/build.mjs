@@ -28,6 +28,7 @@ cpSync(
 )
 const credits = [
   'Dolomites footage by Zlatin Georgiev, edited for this demo. Wind sound synthesized locally.',
+  'Moraine Lake by Joshua Woroniecki (https://www.pexels.com/video/20600550/) and Sunset by Rhys Abel (https://www.pexels.com/video/17694508/). Edited excerpts with synthesized wind. Alpine instrumental generated with OpenAI Sound.',
   'https://www.pexels.com/video/15708456/ — https://www.pexels.com/license/',
   'Mediabunny source: https://www.npmjs.com/package/mediabunny/v/1.66.8',
   'gifenc\n' + readFileSync('node_modules/gifenc/LICENSE.md', 'utf8'),
