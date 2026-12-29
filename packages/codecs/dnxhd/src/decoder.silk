@@ -1,0 +1,465 @@
+/*
+ * VC3/DNxHD decoder.
+ * Copyright (c) 2007 SmartJog S.A., Baptiste Coudurier <baptiste dot coudurier at smartjog dot com>
+ * Copyright (c) 2011 MirriAd Ltd
+ * Copyright (c) 2015 Christophe Gisquet
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/dnxhddec.c (FFmpeg 9.1).
+//! VC3/DNxHD and DNxHR decoder (8-bit, 10-bit, 12-bit, 4:2:2 and 4:4:4, progressive, interlaced, and MBAFF).
+import av_bits { BigEndian, BitReader, Column, Vlc }
+import av_core {
+  AnyDecoder, CodecParams, ColorSpace, Decoder, DecoderDesc, DecoderOpening, DECODER_SKIP_FILLS_PARAMS, Env, Error,
+  FrameSink, Packet, Padded, PixelFormat, Rational, reduce, VideoFrame
+}
+import av_dsp {
+  Idct10, Idct12, Idct8, simpleIdct, ZIGZAG
+}
+import data { checkHeaderPrefixHr, CidEntry, getCidEntry, parseHeaderPrefix }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+
+const DNXHD_VLC_BITS: u32 = 9
+const DNXHD_DC_VLC_BITS: u32 = 7
+
+const PROFILE_DNXHD: i32 = 0
+const PROFILE_DNXHR_LB: i32 = 1
+const PROFILE_DNXHR_SQ: i32 = 2
+const PROFILE_DNXHR_HQ: i32 = 3
+const PROFILE_DNXHR_HQX: i32 = 4
+const PROFILE_DNXHR_444: i32 = 5
+
+fn profileOfCid(cid: i32) -> i32 {
+  return match cid {
+    1270 => PROFILE_DNXHR_444,
+    1271 => PROFILE_DNXHR_HQX,
+    1272 => PROFILE_DNXHR_HQ,
+    1273 => PROFILE_DNXHR_SQ,
+    1274 => PROFILE_DNXHR_LB,
+    _ => PROFILE_DNXHD,
+  }
+}
+
+fn be16(b: &[u8], o: usize) -> u32 { return (@cast<u32>(b[o]) << 8) | @cast<u32>(b[o + 1]) }
+fn be32(b: &[u8], o: usize) -> u32 {
+  return (@cast<u32>(b[o]) << 24) | (@cast<u32>(b[o + 1]) << 16) | (@cast<u32>(b[o + 2]) << 8) | @cast<u32>(b[o + 3])
+}
+
+owned struct DnxhdDecoder {
+  alloc: SyncAllocRef,
+  params: CodecParams,
+  cid: i32,
+  cidEntry: Option<&'static CidEntry>,
+  acVlc: Option<Vlc>,
+  dcVlc: Option<Vlc>,
+  runVlc: Option<Vlc>,
+  width: u32,
+  height: u32,
+  mbWidth: u32,
+  mbHeight: u32,
+  bitDepth: i32,
+  is444: bool,
+  act: bool,
+  mbaff: bool,
+  interlaced: bool,
+  topFieldFirst: bool,
+  curField: u32,
+  pixFmt: PixelFormat,
+  colorSpace: ColorSpace,
+  sarNum: i32,
+  sarDen: i32,
+  profile: i32,
+  dataOffset: usize,
+  mbScanIndex: Vec<u32>,
+  blocks: [12][64]i16,
+  lastDc: [3]i32,
+  lastQscale: i32,
+  lumaScale: [64]i32,
+  chromaScale: [64]i32,
+  actFormat: i32,
+}
+
+fn dnxhdOpen(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  return AnyDecoder.new<DnxhdDecoder>(o.alloc, {
+    .alloc = o.alloc, .params = o.params.share(), .cid = -1, .cidEntry = .None, .acVlc = .None, .dcVlc = .None, .runVlc = .None,
+    .width = o.params.width, .height = o.params.height, .mbWidth = 0, .mbHeight = 0,
+    .bitDepth = 0, .is444 = false, .act = false, .mbaff = false, .interlaced = false,
+    .topFieldFirst = false, .curField = 0, .pixFmt = PixelFormat.Yuv422p,
+    .colorSpace = ColorSpace.Unspecified, .sarNum = 0, .sarDen = 1, .profile = 0,
+    .dataOffset = 0, .mbScanIndex = Vec<u32>.new(o.alloc.asAllocRef()),
+    .blocks = {}, .lastDc = {}, .lastQscale = -1, .lumaScale = {}, .chromaScale = {}, .actFormat = -1,
+  })
+}
+
+impl DnxhdDecoder {
+  fn initVlc(self: &mut Self, cid: i32, bitDepth: i32) -> Result<void, Error> {
+    if (cid == self.cid) return .Ok()
+    const entry = match getCidEntry(cid) {
+      .Some(e) => e,
+      .None => { return .Err(.PatchWelcome) },
+    }
+    if (entry.bitDepth != 0 && entry.bitDepth != bitDepth) return .Err(.InvalidData)
+    const dcLen: usize = bitDepth > 8 ? 14 : 12
+    const acVlc = try Vlc.fromCodes(
+      self.alloc, DNXHD_VLC_BITS, Column.of<u8>(entry.acBits), Column.of<u16>(entry.acCodes), Column.counted(), 0
+    )
+    const dcVlc = try Vlc.fromCodes(
+      self.alloc, DNXHD_DC_VLC_BITS, Column.of<u8>(entry.dcBits[..dcLen]), Column.of<u8>(entry.dcCodes[..dcLen]), Column.counted(), 0
+    )
+    const runVlc = try Vlc.fromCodes(
+      self.alloc, DNXHD_VLC_BITS, Column.of<u8>(entry.runBits), Column.of<u16>(entry.runCodes), Column.of<u8>(entry.run), 0
+    )
+    self.cidEntry = .Some(entry)
+    self.acVlc = .Some(acVlc)
+    self.dcVlc = .Some(dcVlc)
+    self.runVlc = .Some(runVlc)
+    self.cid = cid
+    return .Ok()
+  }
+
+  fn decodeHeader(self: &mut Self, buf: &[u8], firstField: bool) -> Result<void, Error> {
+    if (buf.len < 0x280) return .Err(.InvalidData)
+    const prefix = parseHeaderPrefix(buf)
+    if (prefix == 0) return .Err(.InvalidData)
+    if ((buf[5] & 2) != 0) {
+      self.curField = firstField ? @cast<u32>(buf[5] & 1) : (self.curField == 0 ? 1 : 0)
+      self.interlaced = true
+      self.topFieldFirst = (@cast<u32>(firstField ? 1 : 0) ^ self.curField) != 0
+    } else {
+      self.curField = 0
+      self.interlaced = false
+      self.topFieldFirst = false
+    }
+    self.mbaff = ((buf[6] >> 5) & 1) != 0
+    var h = be16(buf, 0x18)
+    var w = be16(buf, 0x1a)
+    const bd: i32 = match (buf[0x21] >> 5) {
+      1 => 8,
+      2 => 10,
+      3 => 12,
+      _ => { return .Err(.InvalidData) },
+    }
+    const cid = @cast<i32>(be32(buf, 0x28))
+    self.profile = profileOfCid(cid)
+    try self.initVlc(cid, bd)
+    const entry = match self.cidEntry { .Some(e) => e, .None => { return .Err(.InvalidData) }, }
+    self.colorSpace = match ((buf[0x2C] >> 1) & 3) {
+      0 => ColorSpace.Bt709,
+      1 => ColorSpace.Bt2020Ncl,
+      2 => ColorSpace.Bt2020Cl,
+      _ => ColorSpace.Unspecified,
+    }
+    self.act = (buf[0x2C] & 1) != 0
+    self.is444 = ((buf[0x2C] >> 6) & 1) != 0
+    if (self.is444) {
+      if (bd == 8) return .Err(.InvalidData)
+      if (bd == 10) self.pixFmt = self.act ? PixelFormat.Yuv444p10le : PixelFormat.Gbrp10le
+      else self.pixFmt = self.act ? PixelFormat.Yuv444p12le : PixelFormat.Gbrp12le
+    } else if (bd == 12) {
+      self.pixFmt = PixelFormat.Yuv422p12le
+    } else if (bd == 10) {
+      self.pixFmt = PixelFormat.Yuv422p10le
+    } else {
+      self.pixFmt = PixelFormat.Yuv422p
+    }
+    self.bitDepth = bd
+    if (entry.width != 0 && w != entry.width) {
+      const r = reduce(@cast<i64>(w), @cast<i64>(entry.width), 255).value
+      self.sarNum = r.num
+      self.sarDen = r.den
+      w = entry.width
+    } else {
+      self.sarNum = 0
+      self.sarDen = 1
+    }
+    if (buf.len < @cast<usize>(entry.codingUnitSize)) return .Err(.InvalidData)
+    self.width = w
+    self.height = h
+    self.mbWidth = (w + 15) >> 4
+    self.mbHeight = be16(buf, 0x16c)
+    if (((h + 15) >> 4) == self.mbHeight && self.interlaced) self.height = h << 1
+    if (self.mbHeight > 68 && checkHeaderPrefixHr(prefix) != 0) {
+      self.dataOffset = 0x170 + @cast<usize>(self.mbHeight << 2)
+    } else {
+      if (self.mbHeight > 68) return .Err(.InvalidData)
+      self.dataOffset = 0x280
+    }
+    const maxRows = self.mbHeight << (self.interlaced ? 1u32 : 0u32)
+    if (maxRows > ((self.height + 15) >> 4)) return .Err(.InvalidData)
+    if (buf.len < self.dataOffset) return .Err(.InvalidData)
+    if (self.mbHeight > 256) return .Err(.InvalidData)
+    self.mbScanIndex.clear()
+    const payload = buf.len - self.dataOffset
+    for (var i: u32 = 0; i < self.mbHeight; i++) {
+      const off = be32(buf, 0x170 + @cast<usize>(i << 2))
+      if (@cast<usize>(off) > payload) return .Err(.InvalidData)
+      _ = self.mbScanIndex.push(off)
+    }
+    return .Ok()
+  }
+
+  fn decodeBlock(
+    self: &mut Self, br: &mut BitReader<BigEndian>, n: usize, indexBits: u32,
+    levelBias: i32, levelShift: u32, dcShift: u32
+  ) -> Result<void, Error> {
+    const entry = match self.cidEntry { .Some(e) => e, .None => { return .Err(.InvalidData) }, }
+    const acTable = match &self.acVlc { .Some(v) => v.table(), .None => { return .Err(.InvalidData) }, }
+    const dcTable = match &self.dcVlc { .Some(v) => v.table(), .None => { return .Err(.InvalidData) }, }
+    const runTable = match &self.runVlc { .Some(v) => v.table(), .None => { return .Err(.InvalidData) }, }
+    for (var k: usize = 0; k < 64; k++) self.blocks[n][k] = 0
+    var comp: usize = 0
+    if (!self.is444) comp = (n & 2) != 0 ? (1 + (n & 1)) : 0
+    else comp = (n >> 1) % 3
+    const weight = comp != 0 ? entry.chromaWeight : entry.lumaWeight
+    const dcLen = br.readVlc(dcTable, DNXHD_DC_VLC_BITS, 1)
+    if (dcLen < 0) return .Err(.InvalidData)
+    if (dcLen > 0) {
+      const bits = @cast<u32>(dcLen)
+      const raw = br.show(bits)
+      br.skip(bits)
+      const mask: u32 = (1u32 << bits) - 1
+      const sign: i32 = (raw & (1u32 << (bits - 1))) != 0 ? 0 : -1
+      var lv: i32 = @cast<i32>(raw & mask)
+      if (sign != 0) lv = lv - @cast<i32>(mask)
+      self.lastDc[comp] += lv * (1i32 << dcShift)
+    }
+    self.blocks[n][0] = @cast<i16>(self.lastDc[comp])
+    var i: usize = 0
+    var idx = br.readVlc(acTable, DNXHD_VLC_BITS, 2)
+    while (idx != entry.eobIndex) {
+      if (idx < 0 || @cast<usize>(idx) >= 257) return .Err(.InvalidData)
+      var level: i32 = entry.acInfo[@cast<usize>(idx) * 2]
+      const flags = entry.acInfo[@cast<usize>(idx) * 2 + 1]
+      const neg = br.read(1) != 0
+      if ((flags & 1) != 0) {
+        level += @cast<i32>(br.read(indexBits)) << 7
+      }
+      if ((flags & 2) != 0) {
+        const run = br.readVlc(runTable, DNXHD_VLC_BITS, 2)
+        if (run < 0) return .Err(.InvalidData)
+        i += @cast<usize>(run)
+      }
+      i++
+      if (i > 63) return .Err(.InvalidData)
+      const j = @cast<usize>(ZIGZAG[i])
+      const sc = comp != 0 ? self.chromaScale[i] : self.lumaScale[i]
+      level *= sc
+      level += sc >> 1
+      if (levelBias < 32 || @cast<i32>(weight[i]) != levelBias) level += levelBias
+      level >>= levelShift
+      self.blocks[n][j] = @cast<i16>(neg ? -level : level)
+      idx = br.readVlc(acTable, DNXHD_VLC_BITS, 2)
+    }
+    return .Ok()
+  }
+
+  fn putBlock(self: &mut Self, frame: &mut VideoFrame, plane: u32, px: usize, py: usize, rowStep: usize, blkIdx: usize) {
+    if (self.bitDepth <= 8) {
+      simpleIdct<Idct8>(&mut self.blocks[blkIdx])
+      var dp = match frame.planeMut<u8>(plane) { .Some(v) => v, .None => { return }, }
+      for (var r: usize = 0; r < 8; r++) {
+        const y = py + r * rowStep
+        if (y >= dp.height()) break
+        var row = dp.row(y)
+        for (var c: usize = 0; c < 8; c++) {
+          if (px + c >= row.len) break
+          var v: i32 = self.blocks[blkIdx][r * 8 + c]
+          if (v < 0) v = 0
+          if (v > 255) v = 255
+          row[px + c] = @cast<u8>(v)
+        }
+      }
+    } else if (self.bitDepth == 10) {
+      simpleIdct<Idct10>(&mut self.blocks[blkIdx])
+      var dp = match frame.planeMut<u16>(plane) { .Some(v) => v, .None => { return }, }
+      for (var r: usize = 0; r < 8; r++) {
+        const y = py + r * rowStep
+        if (y >= dp.height()) break
+        var row = dp.row(y)
+        for (var c: usize = 0; c < 8; c++) {
+          if (px + c >= row.len) break
+          var v: i32 = self.blocks[blkIdx][r * 8 + c]
+          if (v < 0) v = 0
+          if (v > 1023) v = 1023
+          row[px + c] = @cast<u16>(v)
+        }
+      }
+    } else {
+      simpleIdct<Idct12>(&mut self.blocks[blkIdx])
+      var dp = match frame.planeMut<u16>(plane) { .Some(v) => v, .None => { return }, }
+      for (var r: usize = 0; r < 8; r++) {
+        const y = py + r * rowStep
+        if (y >= dp.height()) break
+        var row = dp.row(y)
+        for (var c: usize = 0; c < 8; c++) {
+          if (px + c >= row.len) break
+          var v: i32 = self.blocks[blkIdx][r * 8 + c]
+          if (v < 0) v = 0
+          if (v > 4095) v = 4095
+          row[px + c] = @cast<u16>(v)
+        }
+      }
+    }
+  }
+
+  fn decodeMb(self: &mut Self, br: &mut BitReader<BigEndian>, frame: &mut VideoFrame, mbX: u32, mbY: u32) -> Result<void, Error> {
+    var ilaceMb = false
+    var qscale: i32 = 0
+    if (self.mbaff) {
+      ilaceMb = br.read(1) != 0
+      qscale = @cast<i32>(br.read(10))
+    } else {
+      qscale = @cast<i32>(br.read(11))
+    }
+    const act = br.read(1) != 0
+    if (act && self.act) {
+      if (self.actFormat == -1) self.actFormat = 1
+      else if (self.actFormat != 1) self.actFormat = 2
+    }
+    if (qscale != self.lastQscale) {
+      const entry = match self.cidEntry { .Some(e) => e, .None => { return .Err(.InvalidData) }, }
+      for (var i: usize = 0; i < 64; i++) {
+        self.lumaScale[i] = qscale * @cast<i32>(entry.lumaWeight[i])
+        self.chromaScale[i] = qscale * @cast<i32>(entry.chromaWeight[i])
+      }
+      self.lastQscale = qscale
+    }
+    const nBlocks: usize = self.is444 ? 12 : 8
+    for (var i: usize = 0; i < nBlocks; i++) {
+      if (self.is444) {
+        if (self.bitDepth == 10) try self.decodeBlock(br, i, 6, 32, 6, 0)
+        else try self.decodeBlock(br, i, 6, 32, 4, 2)
+      } else if (self.bitDepth == 12) {
+        try self.decodeBlock(br, i, 6, 8, 4, 2)
+      } else if (self.bitDepth == 10) {
+        if (self.profile == PROFILE_DNXHR_HQX) try self.decodeBlock(br, i, 6, 32, 6, 0)
+        else try self.decodeBlock(br, i, 6, 8, 4, 0)
+      } else {
+        try self.decodeBlock(br, i, 4, 32, 6, 0)
+      }
+    }
+    const fieldMul: usize = self.interlaced ? 2 : 1
+    const mbMul: usize = ilaceMb ? 2 : 1
+    const strideY = fieldMul * mbMul
+    const strideC = fieldMul * mbMul
+    const fieldRow: usize = (self.interlaced && self.curField != 0) ? 1 : 0
+    const yOff: usize = ilaceMb ? @cast<usize>(fieldMul) : (@cast<usize>(fieldMul) * 8)
+    const py = @cast<usize>(mbY) * 16 * @cast<usize>(fieldMul) + fieldRow
+    const pxY = @cast<usize>(mbX) * 16
+    const pxC = @cast<usize>(mbX) * (self.is444 ? 16 : 8)
+    if (!self.is444) {
+      self.putBlock(frame, 0, pxY, py, strideY, 0)
+      self.putBlock(frame, 0, pxY + 8, py, strideY, 1)
+      self.putBlock(frame, 0, pxY, py + yOff, strideY, 4)
+      self.putBlock(frame, 0, pxY + 8, py + yOff, strideY, 5)
+      self.putBlock(frame, 1, pxC, py, strideC, 2)
+      self.putBlock(frame, 2, pxC, py, strideC, 3)
+      self.putBlock(frame, 1, pxC, py + yOff, strideC, 6)
+      self.putBlock(frame, 2, pxC, py + yOff, strideC, 7)
+    } else {
+      self.putBlock(frame, 0, pxY, py, strideY, 0)
+      self.putBlock(frame, 0, pxY + 8, py, strideY, 1)
+      self.putBlock(frame, 0, pxY, py + yOff, strideY, 6)
+      self.putBlock(frame, 0, pxY + 8, py + yOff, strideY, 7)
+      self.putBlock(frame, 1, pxC, py, strideC, 2)
+      self.putBlock(frame, 1, pxC + 8, py, strideC, 3)
+      self.putBlock(frame, 1, pxC, py + yOff, strideC, 8)
+      self.putBlock(frame, 1, pxC + 8, py + yOff, strideC, 9)
+      self.putBlock(frame, 2, pxC, py, strideC, 4)
+      self.putBlock(frame, 2, pxC + 8, py, strideC, 5)
+      self.putBlock(frame, 2, pxC, py + yOff, strideC, 10)
+      self.putBlock(frame, 2, pxC + 8, py + yOff, strideC, 11)
+    }
+    return .Ok()
+  }
+}
+
+impl Decoder for DnxhdDecoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+
+  fn decode(self: &mut Self, env: &Env, pkt: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    _ = env
+    const total = data.len()
+    var buf = data.bytes()
+    var firstField = true
+    var frameOpt: Option<VideoFrame> = .None
+    while (true) {
+      try self.decodeHeader(buf, firstField)
+      if (firstField) {
+        var f = try VideoFrame.new(self.alloc, self.pixFmt, self.width, self.height)
+        f.pts = pkt.pts
+        f.color.space = self.colorSpace
+        f.isKey = true
+        f.isInterlaced = self.interlaced
+        f.isTopFieldFirst = self.topFieldFirst
+        if (self.sarNum > 0 && self.sarDen > 0) f.sampleAspect = { self.sarNum, self.sarDen }
+        frameOpt = .Some(move f)
+      }
+      var frame = match frameOpt { .Some(v) => v, .None => { return .Err(.InvalidData) }, }
+      const payloadLen = buf.len - self.dataOffset
+      const baseOff = total - buf.len + self.dataOffset
+      self.lastQscale = -1
+      for (var row: u32 = 0; row < self.mbHeight; row++) {
+        const off = @cast<usize>(self.mbScanIndex.asSlice()[@cast<usize>(row)])
+        if (off > payloadLen) return .Err(.InvalidData)
+        var br = try BitReader<BigEndian>.new(data)
+        br.skip(@cast<u32>((baseOff + off) * 8))
+        const initDc: i32 = 1i32 << @cast<u32>(self.bitDepth + 2)
+        self.lastDc = { initDc, initDc, initDc }
+        self.lastQscale = -1
+        for (var mbX: u32 = 0; mbX < self.mbWidth; mbX++) {
+          try self.decodeMb(&mut br, &mut frame, mbX, row)
+        }
+      }
+      if (firstField && self.interlaced) {
+        const entry = match self.cidEntry { .Some(e) => e, .None => { return .Err(.InvalidData) }, }
+        const cus = @cast<usize>(entry.codingUnitSize)
+        if (cus >= buf.len) return .Err(.InvalidData)
+        buf = buf[cus..]
+        firstField = false
+        frameOpt = .Some(move frame)
+        continue
+      }
+      self.params.width = self.width
+      self.params.height = self.height
+      self.params.pixelFormat = self.pixFmt
+      self.params.bitsPerRawSample = @cast<u32>(self.bitDepth)
+      self.params.profile = .Some(self.profile)
+      if (self.sarNum > 0 && self.sarDen > 0) self.params.sampleAspect = .Some(Rational { self.sarNum, self.sarDen })
+      try out.frame(.Video(move frame))
+      return .Ok(total)
+    }
+  }
+
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> {
+    _ = env
+    _ = out
+    return .Ok()
+  }
+
+  fn flush(self: &mut Self) {
+    self.curField = 0
+    self.lastQscale = -1
+  }
+}
+
+pub const DNXHD_DECODER: DecoderDesc = {
+  .name = "dnxhd", .codec = .Dnxhd, .license = 0, .flags = DECODER_SKIP_FILLS_PARAMS,
+  .options = {}, .filters = "", .open = dnxhdOpen,
+}
