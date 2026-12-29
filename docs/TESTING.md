@@ -69,6 +69,31 @@ python3 -I tools/bench/run.py --inputs DIR --lanes 2 --rounds 4 C=PATH/TO/ffmpeg
 - After the work FATE gave 2,000 of 2,004 on the native program with bounds checks and on the module, and `cases-av1.json` 18 of 18 on both. The 4 are `vsynth_lena-mov-bgr24`, `-mov-bpp15`, `-mov-bpp16` and `vsynth_lena-v410`, which failed
   before it, too. About 28,000 damaged files (AV1, VP9, HEVC, H.264) gave what they gave before (AV1 with the limit for chroma from luma repaired), with bounds checks and without.
 
+**The module from LLVM** (`web_llvm`) runs 19 of the 34 jobs, and the others fail or say something wrong, for its stack of 64 KiB (`wasm_llvm_stack` in [COMPILER.md](COMPILER.md)). With a stack of 1 MiB, tried by changing the
+finished module, all 34 give what the native program gives. That one against the default module, measured together, 4 rounds:
+
+| | wasm, Direct | wasm, LLVM with 1 MiB |
+| --- | -: | -: |
+| h264 decode 1080p | 1.75 | 1.46 |
+| h264+aac film decode | 4.89 | 4.00 |
+| hevc decode 1080p | 1.95 | 1.63 |
+| vp9 decode 1080p | 1.40 | 1.13 |
+| av1 decode 1080p | 2.93 | 2.51 |
+| prores decode 1080p | 1.21 | 0.99 |
+| mjpeg decode 1080p | 0.55 | 0.60 |
+| aac decode | 0.54 | 0.55 |
+| opus decode | 0.82 | 0.81 |
+| flac decode | 0.46 | 0.55 |
+| aac encode | 1.48 | 1.37 |
+| opus encode | 3.44 | 2.91 |
+| mjpeg encode 1080p | 1.51 | 1.39 |
+| scale 1080p to 720p | 0.70 | 0.66 |
+| yuv420p to rgb24 | 0.60 | 0.62 |
+| remux mp4 to mkv | 0.25 | 0.35 |
+| film to mpeg4+aac 480p | 4.48 | 3.83 |
+
+The mean of all is 4.5 % in favour of LLVM. It is worth it for decoding video; short jobs pay for a module that takes longer to start.
+
 What is left, by profiles: waiting for the picture that a block comes from (VP9), entropy coding, which has no vectors in C either, and the scaler, where the assembly has twice or four times the width.
 
 ## Results of milestone 3

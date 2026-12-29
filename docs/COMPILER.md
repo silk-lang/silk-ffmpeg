@@ -43,6 +43,7 @@ milestone of [ROADMAP.md](ROADMAP.md) cannot do without, then speed, then comfor
 | `wasm_word_load` | Direct for wasm loads a vector of numbers of 32 bits one by one, but not one of 16 bits | speed | `load`, `store`, `takeWide` and `putWide` of `av_core` |
 | `wasm_widen_load` | Direct for wasm loads 8 bytes that become numbers of 16 bits one by one | speed | `loadWords` of `av_core` |
 | `wasm_vector_shift` | Direct for wasm shifts by a count that is no constant lane by lane | speed | `shiftBy` of `av_core` multiplies; kernels have a constant count where they can |
+| `wasm_multiply_high` | LLVM for wasm ends at `multiplyHigh` of numbers that were bytes with a factor that is no constant: "Do not know how to widen the result of this operator!". It names no file, and comes after minutes in a large module | bug, no module | `multiplyByteHigh` of `av_core` |
 | `wasm_float_to_int` | Direct for wasm turns 4 floats into whole numbers one by one | speed | `wholeOf` of `av_aac_enc` adds 2^23 |
 | `inline_instance` | An `always_inline` function without type parameters stays a call: on Direct where an instance of a generic function of another module calls it, on Direct wasm where it is large or reads a table (320 values for all of a caller, `wasm_inline.silk`), on wasm with LLVM from every other module unless `-flto` is given | speed | such functions have a type that they do not need: `CabacDecoder.read` of `av_bits`, `edges.silk`, `filter.silk` and `idct.silk` of `av_h264`. The LLVM module of `apps/web` has `-flto` |
 
