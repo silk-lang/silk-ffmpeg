@@ -1,0 +1,336 @@
+/*
+ * WMA compatible encoder
+ * Copyright (c) 2002-2007 The FFmpeg Project
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Verbatim port of libavcodec/wmaenc.c (FFmpeg 9.1).
+import av_bits { BigEndian, BitWriter }
+import av_core {
+  AnyEncoder, AudioFrame, Buffer, CodecId, CodecParams, Encoder, EncoderDesc,
+  EncoderOpening, Env, Error, Frame, noMemory, Packet, PacketSink, Rational,
+  rescale, SampleFormat
+}
+import av_tx { Transform }
+import std.collections.vec { Vec }
+import std.math
+import std.mem.allocator { SyncAllocRef }
+import std.num { f32FromBits }
+import wma_common {
+  BLOCK_MAX_SIZE, initWmaCommon, MAX_CHANNELS, MAX_CODED_SUPERFRAME_SIZE,
+  totalGainToBits, WmaCommon
+}
+import wmadata {
+  AAC_SCALEFACTOR_BITS, AAC_SCALEFACTOR_CODE, COEF_HUFFBITS, COEF_HUFFCODES, COEF_LEVELS
+}
+
+const WMA_FMTS: [1]SampleFormat = { .Fltp }
+const FIXED_EXP: [25]i32 = {
+  20, 20, 20, 20, 20, 20, 20, 20, 20, 20,
+  20, 20, 20, 20, 20, 20, 20, 20, 20, 20,
+  20, 20, 20, 20, 20,
+}
+
+fn readF32Le(b: &[u8], off: usize) -> f32 {
+  const u: u32 = @cast<u32>(b[off]) | (@cast<u32>(b[off + 1]) << 8) |
+    (@cast<u32>(b[off + 2]) << 16) | (@cast<u32>(b[off + 3]) << 24)
+  return f32FromBits(u)
+}
+
+fn exp10F64(x: f64) -> f32 {
+  return @cast<f32>(math.pow(10.0, x))
+}
+
+fn lrintF64(x: f64) -> i32 {
+  // Round half to even matching C lrint()!
+  const fl = math.floor(x)
+  const fr = x - fl
+  if (fr < 0.5) return @cast<i32>(fl)
+  if (fr > 0.5) return @cast<i32>(fl) + 1
+  const r = @cast<i64>(fl)
+  return (r & 1) != 0 ? @cast<i32>(r + 1) : @cast<i32>(r)
+}
+
+owned struct WmaEncoder {
+  alloc: SyncAllocRef,
+  params: CodecParams,
+  common: WmaCommon,
+  mdct: Transform<f32>,
+  msStereo: bool,
+  exponents: [MAX_CHANNELS][BLOCK_MAX_SIZE]f32,
+  maxExponent: [MAX_CHANNELS]f32,
+  coefs1: [MAX_CHANNELS][BLOCK_MAX_SIZE]i32,
+  coefs: [MAX_CHANNELS][BLOCK_MAX_SIZE]f32,
+  output: [BLOCK_MAX_SIZE * 2]f32,
+  frameOut: [MAX_CHANNELS][BLOCK_MAX_SIZE * 2]f32,
+  pktBuf: Vec<u8>,
+}
+
+fn initExp(self: &mut WmaEncoder, ch: usize) {
+  const fl = self.common.frameLen
+  var q: usize = 0
+  var bi: usize = 0
+  var maxScale: f32 = 0.0f32
+  while (q < fl) {
+    const v = exp10F64(@cast<f64>(FIXED_EXP[bi]) * (1.0 / 16.0))
+    if (v > maxScale) maxScale = v
+    const n = @cast<usize>(self.common.exponentBands[0][bi])
+    bi++
+    for (var i: usize = 0; i < n && q < fl; i++) {
+      self.exponents[ch][q] = v
+      q++
+    }
+  }
+  self.maxExponent[ch] = maxScale
+}
+
+fn encodeExpVlc(self: &mut WmaEncoder, pb: &mut BitWriter<BigEndian>) {
+  const fl = self.common.frameLen
+  var q: usize = 0
+  var bi: usize = 0
+  var lastExp: i32 = 0
+  if (self.common.version == 1) {
+    lastExp = FIXED_EXP[bi]
+    bi++
+    pb.put(5, @cast<u64>(lastExp - 10))
+    q += @cast<usize>(self.common.exponentBands[0][0])
+  } else {
+    lastExp = 36
+  }
+  var bIdx: usize = self.common.version == 1 ? 1 : 0
+  while (q < fl) {
+    const exp = FIXED_EXP[bi]
+    bi++
+    const code = @cast<usize>(exp - lastExp + 60)
+    pb.put(@cast<u32>(AAC_SCALEFACTOR_BITS[code]), @cast<u64>(AAC_SCALEFACTOR_CODE[code]))
+    q += @cast<usize>(self.common.exponentBands[0][bIdx])
+    bIdx++
+    lastExp = exp
+  }
+}
+
+fn encodeBlock(self: &mut WmaEncoder, pb: &mut BitWriter<BigEndian>, totalGain: i32) -> i32 {
+  const channels = self.common.channels
+  const fl = self.common.frameLen
+  const nbCoefs = self.common.coefsEnd[0] - self.common.coefsStart
+  const n4 = fl / 2
+  var mdctNorm: f32 = 1.0f32 / @cast<f32>(n4)
+  if (self.common.version == 1) mdctNorm *= @cast<f32>(math.sqrt(@cast<f64>(n4)))
+  if (channels == 2) pb.put(1, self.msStereo ? 1 : 0)
+  for (var ch: usize = 0; ch < channels; ch++) initExp(self, ch)
+  for (var ch: usize = 0; ch < channels; ch++) {
+    const mult = exp10F64(@cast<f64>(totalGain) * 0.05) / self.maxExponent[ch] * mdctNorm
+    for (var i: usize = 0; i < nbCoefs; i++) {
+      const t = @cast<f64>(self.coefs[ch][self.common.coefsStart + i]) / @cast<f64>(self.exponents[ch][i] * mult)
+      if (t < -32768.0 || t > 32767.0) return -1
+      self.coefs1[ch][i] = lrintF64(t)
+    }
+  }
+  for (var ch: usize = 0; ch < channels; ch++) pb.put(1, 1)
+  var v = totalGain - 1
+  while (v >= 127) {
+    pb.put(7, 127)
+    v -= 127
+  }
+  pb.put(7, @cast<u64>(v))
+  const coefNbBits = totalGainToBits(totalGain)
+  if (self.common.useNoiseCoding) {
+    const nh = self.common.exponentHighSizes[0]
+    for (var ch: usize = 0; ch < channels; ch++) {
+      for (var i: usize = 0; i < nh; i++) pb.put(1, 0)
+    }
+  }
+  for (var ch: usize = 0; ch < channels; ch++) encodeExpVlc(self, pb)
+  for (var ch: usize = 0; ch < channels; ch++) {
+    const tindex: usize = (ch == 1 && self.msStereo) ? 1 : 0
+    const tab = &self.common.coefTabs[tindex]
+    var run: usize = 0
+    for (var i: usize = 0; i < nbCoefs; i++) {
+      const level = self.coefs1[ch][i]
+      if (level != 0) {
+        const absLev = level < 0 ? -level : level
+        var code: usize = 0
+        if (@cast<usize>(absLev) <= tab.maxLevel) {
+          const lvCnt = @cast<usize>(COEF_LEVELS[tab.levOff + @cast<usize>(absLev - 1)])
+          if (run < lvCnt) {
+            code = run + @cast<usize>(tab.intTab.asSlice()[@cast<usize>(absLev - 1)])
+          }
+        }
+        pb.put(@cast<u32>(COEF_HUFFBITS[tab.codeOff + code]), @cast<u64>(COEF_HUFFCODES[tab.codeOff + code]))
+        if (code == 0) {
+          if ((1i32 << coefNbBits) <= absLev) return -1
+          pb.put(coefNbBits, @cast<u64>(absLev))
+          pb.put(@cast<u32>(self.common.frameLenBits), @cast<u64>(run))
+        }
+        pb.put(1, level < 0 ? 1 : 0)
+        run = 0
+      } else {
+        run++
+      }
+    }
+    if (run > 0) {
+      pb.put(@cast<u32>(COEF_HUFFBITS[tab.codeOff + 1]), @cast<u64>(COEF_HUFFCODES[tab.codeOff + 1]))
+    }
+    if (self.common.version == 1 && channels >= 2) {
+      pb.align()
+    }
+  }
+  return 0
+}
+
+fn tryEncode(self: &mut WmaEncoder, totalGain: i32) -> i32 {
+  var tmp = Vec<u8>.new(self.alloc.asAllocRef())
+  if let .Err(_) = tmp.pushRepeated(0, 2 * MAX_CODED_SUPERFRAME_SIZE) { return 0x7FFFFFFF }
+  var pb = BitWriter<BigEndian>.new(tmp.asMutSlice())
+  if (encodeBlock(self, &mut pb, totalGain) < 0) return 0x7FFFFFFF
+  pb.align()
+  return @cast<i32>(pb.count() / 8) - @cast<i32>(self.common.blockAlign)
+}
+
+fn openWmaEnc(codec: CodecId, o: &mut EncoderOpening) -> Result<AnyEncoder, Error> {
+  const a = o.alloc
+  const ch = @cast<usize>(o.params.layout.channels)
+  const sr = @cast<i32>(o.params.sampleRate)
+  const br = o.params.bitRate > 0 ? o.params.bitRate : 128000
+  if (ch == 0 || ch > MAX_CHANNELS || sr <= 0 || sr > 48000 || br < 24000) {
+    return .Err(.InvalidArgument)
+  }
+  const version: i32 = codec == .Wmav1 ? 1 : 2
+  const flags2: u32 = 1
+  const common = try initWmaCommon(a, version, ch, sr, br, 0, flags2)
+  const fl = common.frameLen
+  var ba = @cast<usize>((br * @cast<i64>(fl)) / (@cast<i64>(sr) * 8))
+  if (ba > MAX_CODED_SUPERFRAME_SIZE) ba = MAX_CODED_SUPERFRAME_SIZE
+  var c = move common
+  c.blockAlign = ba
+  const mdct = try Transform<f32>.new(a, .Mdct, false, fl, 1.0, 0)
+  var p = o.params.share()
+  p.bitRate = br
+  p.blockAlign = @cast<u32>(ba)
+  p.frameSize = @cast<u32>(fl)
+  p.sampleFormat = .Fltp
+  if (codec == .Wmav1) {
+    const ext: [4]u8 = { 0, 0, 1, 0 }
+    p.extradata = .Some(try Buffer.from(a, ext[..]))
+  } else {
+    const ext: [10]u8 = { 0, 0, 0, 0, 1, 0, 0, 0, 0, 0 }
+    p.extradata = .Some(try Buffer.from(a, ext[..]))
+  }
+  var pktBuf = Vec<u8>.new(a.asAllocRef())
+  _ = try (pktBuf.pushRepeated(0, 2 * MAX_CODED_SUPERFRAME_SIZE) |> Result.mapErr(noMemory))
+  return AnyEncoder.new<WmaEncoder>(a, {
+    .alloc = a, .params = move p, .common = move c, .mdct = move mdct,
+    .msStereo = ch == 2,
+    .exponents = {}, .maxExponent = {}, .coefs1 = {}, .coefs = {},
+    .output = {}, .frameOut = {}, .pktBuf = move pktBuf,
+  })
+}
+
+fn wmav1EncOpen(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> { return openWmaEnc(.Wmav1, o) }
+fn wmav2EncOpen(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> { return openWmaEnc(.Wmav2, o) }
+
+impl Encoder for WmaEncoder {
+  fn params(self: &Self) -> &CodecParams { return &self.params }
+
+  fn encode(self: &mut Self, env: &Env, f: &Frame, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const af: &AudioFrame = match f { .Audio(af) => af, _ => { return .Err(.InvalidArgument) }, }
+    const fl = self.common.frameLen
+    const ns = @cast<usize>(af.samples)
+    const chs = self.common.channels
+    const win = self.common.windows[0].asSlice()
+    const scale: f32 = 2.0f32 * 32768.0f32 / @cast<f32>(fl)
+    const raw = af.data.bytes()
+    for (var ch: usize = 0; ch < chs; ch++) {
+      for (var i: usize = 0; i < fl; i++) self.output[i] = self.frameOut[ch][i]
+      const base = ch * af.planeSize
+      for (var i: usize = 0; i < fl; i++) {
+        const s = i < ns ? readF32Le(raw, base + i * 4) : 0.0f32
+        self.frameOut[ch][i] = s * scale
+      }
+      for (var i: usize = 0; i < fl; i++) {
+        self.output[fl + i] = self.frameOut[ch][i] * win[fl - 1 - i]
+        self.frameOut[ch][i] = self.frameOut[ch][i] * win[i]
+      }
+      try self.mdct.run(self.coefs[ch][..fl], self.output[..fl * 2], 1)
+      const c0 = self.coefs[ch][0]
+      if (!(c0 == c0 && (c0 - c0) == 0.0f32)) return .Err(.InvalidArgument)
+    }
+    if (self.msStereo) {
+      for (var i: usize = 0; i < fl; i++) {
+        const a = self.coefs[0][i] * 0.5f32
+        const b = self.coefs[1][i] * 0.5f32
+        self.coefs[0][i] = a + b
+        self.coefs[1][i] = a - b
+      }
+    }
+    var totalGain: i32 = 128
+    var err: i32 = 0
+    var step: i32 = 64
+    while (step > 0) {
+      err = tryEncode(self, totalGain - step)
+      if (err <= 0) totalGain -= step
+      step >>= 1
+    }
+    var finalGain = totalGain
+    while (finalGain <= 128 && err > 0) {
+      err = tryEncode(self, finalGain)
+      if (err <= 0) break
+      finalGain++
+    }
+    if (err > 0) return .Err(.InvalidArgument)
+    const ba = self.common.blockAlign
+    var outBuf = Vec<u8>.new(self.alloc.asAllocRef())
+    _ = try (outBuf.pushRepeated(0, 2 * MAX_CODED_SUPERFRAME_SIZE) |> Result.mapErr(noMemory))
+    var pb = BitWriter<BigEndian>.new(outBuf.asMutSlice())
+    _ = encodeBlock(self, &mut pb, finalGain)
+    pb.align()
+    pb.flush()
+    const used = @cast<usize>(pb.count() / 8)
+    for (var i = used; i < ba; i++) {
+      outBuf.asMutSlice()[i] = 'N'
+    }
+    const buf = try Buffer.from(env.alloc, outBuf.asSlice()[..ba])
+    var pkt = Packet.over(buf)
+    pkt.flags = 1
+    pkt.duration = @cast<i64>(fl)
+    if let .Some(pt) = af.pts {
+      const off = rescale(@cast<i64>(fl), 1, @cast<i64>(self.common.sampleRate), .NearInf)
+      pkt.pts = .Some(pt - (off |> Option.unwrapOr(@cast<i64>(fl))))
+      pkt.dts = pkt.pts
+    }
+    try out.packet(pkt)
+    return .Ok()
+  }
+
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> {
+    _ = self
+    _ = env
+    _ = out
+    return .Ok()
+  }
+}
+
+pub const WMAV1_ENCODER: EncoderDesc = {
+  .name = "wmav1", .codec = .Wmav1, .license = 0, .flags = 0, .options = {},
+  .sampleFormats = WMA_FMTS[..], .open = wmav1EncOpen,
+}
+
+pub const WMAV2_ENCODER: EncoderDesc = {
+  .name = "wmav2", .codec = .Wmav2, .license = 0, .flags = 0, .options = {},
+  .sampleFormats = WMA_FMTS[..], .open = wmav2EncOpen,
+}
