@@ -1,0 +1,375 @@
+/*
+ * Copyright (C) 2017 Paul B Mahol
+ * Copyright (C) 2013-2015 Andreas Fuchs, Wolfgang Hrauda
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavfilter/af_headphone.c (FFmpeg 9.1).
+//! `headphone` binaural HRTF spatialization filter (`flt`, time & freq domain, `stereo`/`multich` HRIR).
+import av_core {
+  AnyFilter, ChannelLayout, channelNamed, Env, Error, Filter, FilterCreation, FilterDesc, FilterSetup, FormatQuery,
+  MediaKind, NO_TIME, noMemory, OptionDesc, Pads, setOptions
+}
+import av_graph { newSound, ONE_AUDIO }
+import av_tx { Transform, TransformKind }
+import common { InterleavedFifoF, M_LN10, optConst, optF32, optInt, rawPts, soundOf }
+import std.collections.vec { Vec }
+import std.math
+
+struct HpOpts {
+  map: Option<Vec<u8>>,
+  gain: f32,
+  lfe: f32,
+  kind: i32,
+  size: i32,
+  hrir: i32,
+}
+const OPTIONS: [10]OptionDesc = {
+  { .name = "map", .help = "set channels convolution mappings", .kind = .Text, .field = "map" },
+  optF32("gain", "set gain in dB", 0.0, -20.0, 40.0, false),
+  optF32("lfe", "set lfe gain in dB", 0.0, -20.0, 40.0, false),
+  {
+    .name = "type", .help = "set processing", .kind = .Int, .usual = .Number(1), .min = 0.0, .max = 1.0, .unit = "type", .field = "kind"
+  },
+  optConst("time", 0, "type"),
+  optConst("freq", 1, "type"),
+  optInt("size", "set frame size", 1024, 1024.0, 96000.0, "", false),
+  optInt("hrir", "set hrir format", 0, 0.0, 1.0, "hrir", false),
+  optConst("stereo", 0, "hrir"),
+  optConst("multich", 1, "hrir"),
+}
+
+const HP_INPUTS: [2]MediaKind = { .Audio, .Audio }
+
+fn nextPow2Strict(n: usize) -> usize {
+  var p: usize = 1
+  while (p <= n) p <<= 1
+  return p
+}
+
+fn parseMapInto(mapStr: &[u8], mapping: &mut [64]i64, maskOut: &mut u64) -> usize {
+  var used: u64 = 0
+  var cnt: usize = 0
+  var p: usize = 0
+  while (p < mapStr.len && cnt < 64) {
+    while (p < mapStr.len && mapStr[p] == '|') p++
+    if (p >= mapStr.len) break
+    var e = p
+    while (e < mapStr.len && mapStr[e] != '|') e++
+    const ch = channelNamed(mapStr[p..e])
+    if (ch >= 0 && ch < 64) {
+      const bit = 1u64 << @cast<u64>(ch)
+      if ((used & bit) == 0) {
+        used |= bit
+        mapping[cnt] = ch
+        cnt++
+      }
+    }
+    p = e
+  }
+  *maskOut = used
+  return cnt
+}
+
+owned struct Headphone {
+  opts: HpOpts,
+  mapping: [64]i64,
+  hrirMap: [64]usize,
+  mapMask: u64,
+  nbIrs: usize,
+  nchIn: usize,
+  lfeCh: i32,
+  gainLfe: f32,
+  irLen: usize,
+  airLen: usize,
+  bufLen: usize,
+  nFft: usize,
+  haveHrirs: bool,
+  eofHrir: bool,
+  inFifo: InterleavedFifoF,
+  hrirFifo: InterleavedFifoF,
+  inBlk: Vec<f32>,
+  hrirBlk: Vec<f32>,
+  dataIr: [2]Vec<f32>,
+  ring: [2]Vec<f32>,
+  wr: [2]usize,
+  hrtf: [2]Vec<f32>, // interleaved re, im
+  fftIn: Vec<f32>,
+  fftOut: Vec<f32>,
+  fftAcc: Vec<f32>,
+  fft: Option<Transform<f32>>,
+  ifft: Option<Transform<f32>>,
+  pts: i64,
+}
+
+impl Headphone {
+  fn buildCoeffs(self: &mut Self, env: &Env, inLayout: ChannelLayout, hrirCh: usize) -> Result<void, Error> {
+    const irLen = self.hrirFifo.len()
+    if (irLen == 0 || irLen > 65536) return .Err(.InvalidData)
+    self.irLen = irLen
+    const gainLin = @cast<f32>(math.exp((@cast<f64>(self.opts.gain) - 3.0 * @cast<f64>(self.nchIn)) / 20.0 * M_LN10))
+    var airLen = nextPow2Strict(irLen)
+    if (self.opts.kind == 0) airLen = (airLen + 31) & ~31usize
+    self.airLen = airLen
+    self.bufLen = nextPow2Strict(airLen)
+    const sz = @cast<usize>(self.opts.size)
+    self.nFft = nextPow2Strict(irLen + sz)
+    const nFft = self.nFft
+    self.hrirBlk.clear()
+    _ = try (self.hrirBlk.pushRepeated(0.0f32, irLen * hrirCh) |> Result.mapErr(noMemory))
+    self.hrirFifo.popTo(self.hrirBlk.asMutSlice(), irLen)
+    const ptr = self.hrirBlk.asSlice()
+
+    if (self.opts.kind == 0) {
+      for (var o: usize = 0; o < 2; o++) {
+        self.ring[o].clear()
+        self.dataIr[o].clear()
+        _ = try (self.ring[o].pushRepeated(0.0f32, self.bufLen * self.nchIn) |> Result.mapErr(noMemory))
+        _ = try (self.dataIr[o].pushRepeated(0.0f32, hrirCh * airLen) |> Result.mapErr(noMemory))
+      }
+    } else {
+      self.fft = .Some(try Transform<f32>.new(env.alloc, .Fft, false, nFft, 1.0, 0))
+      self.ifft = .Some(try Transform<f32>.new(env.alloc, .Fft, true, nFft, 1.0, 0))
+      for (var o: usize = 0; o < 2; o++) {
+        self.ring[o].clear()
+        self.hrtf[o].clear()
+        _ = try (self.ring[o].pushRepeated(0.0f32, self.bufLen) |> Result.mapErr(noMemory))
+        _ = try (self.hrtf[o].pushRepeated(0.0f32, nFft * 2 * hrirCh) |> Result.mapErr(noMemory))
+      }
+      self.fftIn.clear()
+      self.fftOut.clear()
+      self.fftAcc.clear()
+      _ = try (self.fftIn.pushRepeated(0.0f32, nFft * 2) |> Result.mapErr(noMemory))
+      _ = try (self.fftOut.pushRepeated(0.0f32, nFft * 2) |> Result.mapErr(noMemory))
+      _ = try (self.fftAcc.pushRepeated(0.0f32, nFft * 2) |> Result.mapErr(noMemory))
+    }
+
+    for (var k: usize = 0; k < hrirCh / 2; k++) {
+      const idxOpt = inLayout.indexOf(self.mapping[k])
+      const idx = match idxOpt { .Some(v) => @cast<usize>(v), .None => { continue }, }
+      self.hrirMap[k] = idx
+      const ci = k * 2
+      if (self.opts.kind == 0) {
+        for (var ear: usize = 0; ear < 2; ear++) {
+          const de = self.dataIr[ear].asMutSlice()
+          for (var j: usize = 0; j < irLen; j++) {
+            de[idx * airLen + j] = ptr[irLen * hrirCh - j * hrirCh - hrirCh + ci + ear] * gainLin
+          }
+        }
+      } else {
+        for (var ear: usize = 0; ear < 2; ear++) {
+          const fi = self.fftIn.asMutSlice()
+          for (var j: usize = 0; j < nFft * 2; j++) fi[j] = 0.0f32
+          for (var j: usize = 0; j < irLen; j++) fi[j * 2] = ptr[j * hrirCh + ci + ear] * gainLin
+          if let .Some(tx) = &mut self.fft {
+            try tx.run(self.fftOut.asMutSlice(), self.fftIn.asSlice(), 1)
+          }
+          const fo = self.fftOut.asSlice()
+          const dst = self.hrtf[ear].asMutSlice()
+          const base = idx * nFft * 2
+          for (var j: usize = 0; j < nFft * 2; j++) dst[base + j] = fo[j]
+        }
+      }
+    }
+    self.haveHrirs = true
+    return .Ok()
+  }
+}
+
+impl Filter for Headphone {
+  fn formats(self: &mut Self, q: &mut dyn FormatQuery) -> Result<bool, Error> {
+    const fmts: [1]i32 = { 3 }
+    const stereo: [1]ChannelLayout = { { .order = .Native, .channels = 2, .mask = 3 } }
+    try q.allow(.Common, .Samples, fmts[..])
+    try q.allowAll(.Input(0), .Layouts)
+    try q.allowLayouts(.Output(0), stereo[..])
+    try q.allowAll(.Input(1), .Layouts)
+    return .Ok(true)
+  }
+  fn configure(self: &mut Self, env: &Env, _: u32, links: &mut dyn FilterSetup) -> Result<void, Error> {
+    const l0 = links.input(0)
+    const l1 = links.input(1)
+    self.nchIn = @cast<usize>(l0.layout.channels)
+    if (self.nbIrs < self.nchIn) return .Err(.InvalidArgument)
+    if (@cast<usize>(l1.layout.channels) < self.nchIn * 2) return .Err(.InvalidArgument)
+    self.lfeCh = match l0.layout.indexOf(3) { .Some(v) => @cast<i32>(v), .None => -1, }
+    self.gainLfe = @cast<f32>(math.exp((@cast<f64>(self.opts.gain) - 3.0 * @cast<f64>(self.nchIn) + @cast<f64>(self.opts.lfe)) / 20.0 * M_LN10))
+    self.inFifo = InterleavedFifoF.new(env.alloc, self.nchIn)
+    self.hrirFifo = InterleavedFifoF.new(env.alloc, @cast<usize>(l1.layout.channels))
+    self.inBlk.clear()
+    _ = try (self.inBlk.pushRepeated(0.0f32, @cast<usize>(self.opts.size) * self.nchIn) |> Result.mapErr(noMemory))
+    const tb = l0.timeUnit
+    links.output(0).timeUnit = tb
+    return .Ok()
+  }
+  fn activate(self: &mut Self, env: &Env, pads: &mut dyn Pads) -> Result<void, Error> {
+    if let .Some(e) = pads.refused(0) {
+      pads.refuse(0, e)
+      pads.refuse(1, e)
+      return .Ok()
+    }
+    if (!self.eofHrir) {
+      if let .Some(s1) = soundOf(pads.take(1)) {
+        try self.hrirFifo.pushAudio(&s1)
+        if (self.hrirFifo.len() > 65536) return .Err(.InvalidArgument)
+      }
+      if let .Some(e1) = pads.ended(1) {
+        if (e1.reason.isKind(.EndOfFile)) {
+          self.eofHrir = true
+          const inLayout = pads.input(0).layout
+          const hrirCh = @cast<usize>(pads.input(1).layout.channels)
+          try self.buildCoeffs(env, inLayout, hrirCh)
+        }
+      } else {
+        pads.ask(1)
+        return .Ok()
+      }
+    }
+    if (!self.haveHrirs) {
+      pads.end(0, { .EndOfFile, .None })
+      return .Ok()
+    }
+    if let .Some(s0) = soundOf(pads.take(0)) {
+      if (self.pts == NO_TIME) self.pts = rawPts(s0.pts)
+      try self.inFifo.pushAudio(&s0)
+    }
+    const sz = @cast<usize>(self.opts.size)
+    const eofIn = match pads.ended(0) { .Some(_) => true, .None => false, }
+    const availIn = self.inFifo.len()
+    const outN = availIn >= sz ? sz : (eofIn && availIn > 0 ? availIn : 0)
+    if (outN > 0) {
+      const ib = self.inBlk.asMutSlice()
+      for (var i: usize = 0; i < sz * self.nchIn; i++) ib[i] = 0.0f32
+      self.inFifo.popTo(ib, outN)
+      const src = self.inBlk.asSlice()
+      const nch = self.nchIn
+      const irLen = self.irLen
+      const airLen = self.airLen
+      const bufLen = self.bufLen
+      const modMask = bufLen - 1
+      var out = try newSound(env.alloc, pads.output(0), @cast<u32>(outN))
+      out.pts = .Some(self.pts)
+      self.pts += @cast<i64>(outN)
+      if let .Some(dp0) = out.samplePlanesMut<f32>() {
+        var dp = dp0
+        const dst = dp.row(0)
+        for (var ear: usize = 0; ear < 2; ear++) {
+          var wr = self.wr[ear]
+          if (self.opts.kind == 0) {
+            const rb = self.ring[ear].asMutSlice()
+            const ir = self.dataIr[ear].asSlice()
+            for (var i: usize = 0; i < outN; i++) {
+              var acc: f32 = 0.0f32
+              for (var l: usize = 0; l < nch; l++) rb[l * bufLen + wr] = src[i * nch + l]
+              for (var l: usize = 0; l < nch; l++) {
+                if (@cast<i32>(l) == self.lfeCh) {
+                  acc += rb[l * bufLen + wr] * self.gainLfe
+                  continue
+                }
+                const rd0 = (wr + bufLen - (irLen - 1)) & modMask
+                var dot: f32 = 0.0f32
+                for (var j: usize = 0; j < irLen; j++) {
+                  dot += ir[l * airLen + j] * rb[l * bufLen + ((rd0 + j) & modMask)]
+                }
+                acc += dot
+              }
+              dst[i * 2 + ear] = acc
+              wr = (wr + 1) & modMask
+            }
+          } else {
+            const nFft = self.nFft
+            const scale = 1.0f32 / @cast<f32>(nFft)
+            const rb = self.ring[ear].asMutSlice()
+            const nRead = irLen < outN ? irLen : outN
+            for (var j: usize = 0; j < nRead; j++) {
+              dst[j * 2 + ear] = rb[wr]
+              rb[wr] = 0.0f32
+              wr = (wr + 1) & modMask
+            }
+            for (var j = nRead; j < outN; j++) dst[j * 2 + ear] = 0.0f32
+            const acc = self.fftAcc.asMutSlice()
+            for (var j: usize = 0; j < nFft * 2; j++) acc[j] = 0.0f32
+            const hrtf = self.hrtf[ear].asSlice()
+            for (var l: usize = 0; l < nch; l++) {
+              if (@cast<i32>(l) == self.lfeCh) {
+                for (var j: usize = 0; j < outN; j++) dst[j * 2 + ear] += src[j * nch + l] * self.gainLfe
+                continue
+              }
+              const fi = self.fftIn.asMutSlice()
+              for (var j: usize = 0; j < nFft * 2; j++) fi[j] = 0.0f32
+              for (var j: usize = 0; j < sz; j++) fi[j * 2] = src[j * nch + l]
+              if let .Some(tx) = &mut self.fft {
+                try tx.run(self.fftOut.asMutSlice(), self.fftIn.asSlice(), 1)
+              }
+              const fo = self.fftOut.asSlice()
+              const hBase = self.hrirMap[l] * nFft * 2
+              for (var j: usize = 0; j < nFft; j++) {
+                const re = fo[j * 2]
+                const im = fo[j * 2 + 1]
+                const hr = hrtf[hBase + j * 2]
+                const hi = hrtf[hBase + j * 2 + 1]
+                acc[j * 2] += re * hr - im * hi
+                acc[j * 2 + 1] += re * hi + im * hr
+              }
+            }
+            if let .Some(itx) = &mut self.ifft {
+              try itx.run(self.fftOut.asMutSlice(), self.fftAcc.asSlice(), 1)
+            }
+            const fo = self.fftOut.asSlice()
+            for (var j: usize = 0; j < outN; j++) dst[j * 2 + ear] += fo[j * 2] * scale
+            for (var j: usize = 0; j + 1 < irLen; j++) {
+              rb[(wr + j) & modMask] += fo[(sz + j) * 2] * scale
+            }
+          }
+          self.wr[ear] = wr
+        }
+      }
+      return pads.give(0, .Audio(out))
+    }
+    if let .Some(e0) = pads.ended(0) {
+      pads.end(0, e0)
+      return .Ok()
+    }
+    if (pads.isWanted(0)) pads.ask(0)
+    return .Ok()
+  }
+}
+
+fn openHeadphone(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
+  var opts: HpOpts = { .None, 0.0f32, 0.0f32, 1, 1024, 0 }
+  try setOptions<HpOpts>(c.alloc, &mut opts, OPTIONS[..], c.options)
+  if (opts.hrir != 1) return .Err(.PatchWelcome)
+  const mapVec = match &opts.map { .Some(v) => v, .None => { return .Err(.InvalidArgument) }, }
+  var mapping: [64]i64 = {}
+  var mask: u64 = 0
+  const nb = parseMapInto(mapVec.asSlice(), &mut mapping, &mut mask)
+  if (nb == 0) return .Err(.InvalidArgument)
+  const a = c.alloc.asAllocRef()
+  return AnyFilter.active<Headphone>(c.alloc, {
+    opts, mapping, {}, mask, nb, 0, -1, 1.0f32, 0, 0, 0, 0, false, false,
+    InterleavedFifoF.new(c.alloc, 1), InterleavedFifoF.new(c.alloc, 2),
+    Vec<f32>.new(a), Vec<f32>.new(a),
+    { Vec<f32>.new(a), Vec<f32>.new(a) }, { Vec<f32>.new(a), Vec<f32>.new(a) }, { 0, 0 },
+    { Vec<f32>.new(a), Vec<f32>.new(a) },
+    Vec<f32>.new(a), Vec<f32>.new(a), Vec<f32>.new(a), .None, .None, NO_TIME,
+  })
+}
+
+pub const HEADPHONE_FILTER: FilterDesc = {
+  .name = "headphone", .license = 0, .flags = 0, .options = OPTIONS[..],
+  .inputs = HP_INPUTS[..], .outputs = ONE_AUDIO[..], .open = openHeadphone,
+}
