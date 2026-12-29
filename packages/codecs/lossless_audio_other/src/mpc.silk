@@ -1,0 +1,698 @@
+/*
+ * Musepack SV7 and SV8 decoders
+ * Copyright (c) 2006 Konstantin Shishkov
+ * Copyright (c) 2007 Konstantin Shishkov
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/mpc.c, mpc7.c, and mpc8.c (FFmpeg 9.1).
+import av_bits { BigEndian, BitReader, Column, Vlc }
+import av_core {
+  AnyDecoder, AudioFrame, ChannelLayout, CodecParams, Decoder, DecoderDesc, DecoderOpening,
+  Env, Error, Frame, FrameSink, noMemory, Packet, Padded, SampleFormat
+}
+import mpc_synth { mpaSynthFilterFixed }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import tables {
+  MPC7_DSCF, MPC7_HDR, MPC7_IDX30, MPC7_IDX31, MPC7_IDX32, MPC7_IDX50, MPC7_IDX51,
+  MPC7_QUANT_VLC_OFF, MPC7_QUANT_VLC_SIZES, MPC7_QUANT_VLCS, MPC7_SCFI,
+  MPC8_BANDS_LEN_COUNTS, MPC8_BANDS_SYMS, MPC8_CNK, MPC8_CNK_LEN, MPC8_CNK_LOST,
+  MPC8_DSCF_LEN_COUNTS, MPC8_DSCF_SYMS, MPC8_HUFFQ2, MPC8_IDX50, MPC8_IDX51, MPC8_IDX52,
+  MPC8_Q_SYMS, MPC8_Q1_LEN_COUNTS, MPC8_Q2_LEN_COUNTS, MPC8_Q34_LEN_COUNTS,
+  MPC8_Q5_8_LEN_COUNTS, MPC8_Q9UP_LEN_COUNTS, MPC8_RES_LEN_COUNTS, MPC8_RES_SYMS,
+  MPC8_SCFI_LEN_COUNTS, MPC8_SCFI_SYMS, MPC8_THRES, MPC_CC, MPC_LFG_DEADBEEF, MPC_SCF
+}
+
+const BANDS: usize = 32
+const SAMPLES_PER_BAND: usize = 36
+const MPC_FRAME_SIZE: usize = BANDS * SAMPLES_PER_BAND
+
+// Lagged Fibonacci PRNG matching libavutil/lfg.c
+struct AvLfg {
+  state: [64]u32,
+  index: usize,
+}
+
+fn lfgInit(l: &mut AvLfg, seed: u32) {
+  _ = seed
+  for (var i: usize = 0; i < 64; i++) l.state[i] = MPC_LFG_DEADBEEF[i]
+  l.index = 0
+}
+
+fn lfgGet(l: &mut AvLfg) -> u32 {
+  const i = l.index & 63
+  l.state[i] = l.state[(l.index - 24) & 63] + l.state[(l.index - 55) & 63]
+  l.index = (l.index + 1) & 63
+  return l.state[i]
+}
+
+fn clipF32ToI32(v: f32) -> i32 {
+  if (v <= -2147483648.0f32) return -2147483648
+  if (v >= 2147483520.0f32) return 2147483520
+  return @cast<i32>(v)
+}
+
+fn signExt4(v: i32) -> i32 {
+  return (v << 28) >> 28
+}
+
+struct Band {
+  res: [2]i32,
+  msf: bool,
+  scfi: [2]i32,
+  scfIdx: [2][3]i32,
+}
+
+fn dequantAndSynth(
+  bands: &[32]Band, q: &[2][MPC_FRAME_SIZE]i32, maxband: i32,
+  synthBuf: &mut [2][1024]i32, synthOff: &mut [2]u32,
+  af: &mut AudioFrame, channels: usize,
+) {
+  var sb: [2][SAMPLES_PER_BAND][32]i32 = {}
+  if (maxband >= 0) {
+    const mb = @cast<usize>(maxband)
+    var off: usize = 0
+    for (var i: usize = 0; i <= mb; i++) {
+      for (var ch: usize = 0; ch < 2; ch++) {
+        const res = bands[i].res[ch]
+        if (res != 0) {
+          const cc = MPC_CC[@cast<usize>(res + 1)]
+          const m0 = cc * MPC_SCF[@cast<usize>(bands[i].scfIdx[ch][0] & 0xFF)]
+          for (var j: usize = 0; j < 12; j++) sb[ch][j][i] = clipF32ToI32(m0 * @cast<f32>(q[ch][j + off]))
+          const m1 = cc * MPC_SCF[@cast<usize>(bands[i].scfIdx[ch][1] & 0xFF)]
+          for (var j: usize = 12; j < 24; j++) sb[ch][j][i] = clipF32ToI32(m1 * @cast<f32>(q[ch][j + off]))
+          const m2 = cc * MPC_SCF[@cast<usize>(bands[i].scfIdx[ch][2] & 0xFF)]
+          for (var j: usize = 24; j < 36; j++) sb[ch][j][i] = clipF32ToI32(m2 * @cast<f32>(q[ch][j + off]))
+        }
+      }
+      if (bands[i].msf) {
+        for (var j: usize = 0; j < SAMPLES_PER_BAND; j++) {
+          const t1 = @cast<u32>(sb[0][j][i])
+          const t2 = @cast<u32>(sb[1][j][i])
+          sb[0][j][i] = @cast<i32>(t1 + t2)
+          sb[1][j][i] = @cast<i32>(t1 - t2)
+        }
+      }
+      off += SAMPLES_PER_BAND
+    }
+  }
+  var dither: i32 = 0
+  for (var ch: usize = 0; ch < channels; ch++) {
+    var pcm: [MPC_FRAME_SIZE]i16 = {}
+    for (var i: usize = 0; i < SAMPLES_PER_BAND; i++) {
+      mpaSynthFilterFixed(synthBuf[ch][..], &mut synthOff[ch], &mut dither, pcm[i * 32..], sb[ch][i][..])
+    }
+    if let .Some(dst) = af.planeMut(@cast<u32>(ch)) {
+      for (var i: usize = 0; i < MPC_FRAME_SIZE; i++) {
+        const u = @cast<u16>(pcm[i])
+        dst[i * 2] = @cast<u8>(u & 0xFF)
+        dst[i * 2 + 1] = @cast<u8>(u >> 8)
+      }
+    }
+  }
+}
+
+fn bswap32Copy(a: SyncAllocRef, src: &[u8], out: &mut Vec<u8>) -> Result<void, Error> {
+  out.clear()
+  const n = src.len & ~3usize
+  for (var i: usize = 0; i < n; i += 4) {
+    _ = try (out.push(src[i + 3]) |> Result.mapErr(noMemory))
+    _ = try (out.push(src[i + 2]) |> Result.mapErr(noMemory))
+    _ = try (out.push(src[i + 1]) |> Result.mapErr(noMemory))
+    _ = try (out.push(src[i]) |> Result.mapErr(noMemory))
+  }
+  _ = try (out.pushRepeated(0, 64) |> Result.mapErr(noMemory))
+  return .Ok()
+}
+
+fn buildPairLenVlc(a: SyncAllocRef, bits: u32, pairs: &[u8], n: usize, off: i32) -> Result<Vlc, Error> {
+  var lens = Vec<u8>.new(a.asAllocRef())
+  var syms = Vec<i16>.new(a.asAllocRef())
+  for (var i: usize = 0; i < n; i++) {
+    _ = try (lens.push(pairs[i * 2 + 1]) |> Result.mapErr(noMemory))
+    _ = try (syms.push(@cast<i16>(pairs[i * 2])) |> Result.mapErr(noMemory))
+  }
+  return Vlc.fromLengths(a, bits, Column.of(lens.asSlice()), Column.of(syms.asSlice()), off, 0)
+}
+
+fn buildMpc8Vlc(a: SyncAllocRef, counts: &[16]u8, symsSrc: &[u8], symOff: &mut usize, off: i32) -> Result<Vlc, Error> {
+  var lens = Vec<u8>.new(a.asAllocRef())
+  var syms = Vec<i16>.new(a.asAllocRef())
+  var firstLen: u32 = 0
+  for (var i: usize = 16; i > 0; i--) {
+    const cnt = @cast<usize>(counts[i - 1])
+    if (cnt > 0 && firstLen == 0) firstLen = @cast<u32>(i)
+    for (var j: usize = 0; j < cnt; j++) {
+      _ = try (lens.push(@cast<u8>(i)) |> Result.mapErr(noMemory))
+      _ = try (syms.push(@cast<i16>(symsSrc[*symOff])) |> Result.mapErr(noMemory))
+      *symOff = *symOff + 1
+    }
+  }
+  const bits = firstLen > 0 && firstLen < 9 ? firstLen : 9
+  return Vlc.fromLengths(a, bits, Column.of(lens.asSlice()), Column.of(syms.asSlice()), off, 0)
+}
+
+// =========================================================================
+// Musepack SV7
+// =========================================================================
+owned struct Mpc7Decoder {
+  outParams: CodecParams,
+  is: bool,
+  mss: bool,
+  maxbands: usize,
+  gapless: bool,
+  lastframelen: usize,
+  framesToSkip: u32,
+  oldDscf: [2][BANDS]i32,
+  bands: [BANDS]Band,
+  q: [2][MPC_FRAME_SIZE]i32,
+  synthBuf: [2][1024]i32,
+  synthOff: [2]u32,
+  rnd: AvLfg,
+  scfiVlc: Vlc,
+  dscfVlc: Vlc,
+  hdrVlc: Vlc,
+  quantVlc: [7][2]Vlc,
+  swapBuf: Vec<u8>,
+}
+
+fn mpc7GetScale(dscf: &Vlc, gb: &mut BitReader<BigEndian>, r: i32) -> i32 {
+  const t = gb.readVlc(dscf.table(), 6, 1)
+  if (t == 8) return @cast<i32>(gb.read(6))
+  return r + t
+}
+
+fn mpc7IdxToQuant(q: &mut [2][MPC_FRAME_SIZE]i32, rnd: &mut AvLfg, qv: &[7][2]Vlc, gb: &mut BitReader<BigEndian>, idx: i32, ch: usize, off: usize) {
+  if (idx == -1) {
+    for (var i: usize = 0; i < SAMPLES_PER_BAND; i++) q[ch][off + i] = @cast<i32>(lfgGet(rnd) & 0x3FC) - 510
+  } else if (idx == 1) {
+    const tblSel = @cast<usize>(gb.read(1))
+    const vt = qv[0][tblSel].table()
+    for (var i: usize = 0; i < SAMPLES_PER_BAND / 3; i++) {
+      const t = @cast<usize>(gb.readVlc(vt, 9, 2))
+      q[ch][off + i * 3] = @cast<i32>(MPC7_IDX30[t])
+      q[ch][off + i * 3 + 1] = @cast<i32>(MPC7_IDX31[t])
+      q[ch][off + i * 3 + 2] = @cast<i32>(MPC7_IDX32[t])
+    }
+  } else if (idx == 2) {
+    const tblSel = @cast<usize>(gb.read(1))
+    const vt = qv[1][tblSel].table()
+    for (var i: usize = 0; i < SAMPLES_PER_BAND / 2; i++) {
+      const t = @cast<usize>(gb.readVlc(vt, 9, 2))
+      q[ch][off + i * 2] = @cast<i32>(MPC7_IDX50[t])
+      q[ch][off + i * 2 + 1] = @cast<i32>(MPC7_IDX51[t])
+    }
+  } else if (idx >= 3 && idx <= 7) {
+    const tblSel = @cast<usize>(gb.read(1))
+    const vt = qv[@cast<usize>(idx - 1)][tblSel].table()
+    for (var i: usize = 0; i < SAMPLES_PER_BAND; i++) q[ch][off + i] = gb.readVlc(vt, 9, 2)
+  } else if (idx >= 8 && idx <= 17) {
+    const t = (1i32 << @cast<u32>(idx - 2)) - 1
+    const nb = @cast<u32>(idx - 1)
+    for (var i: usize = 0; i < SAMPLES_PER_BAND; i++) q[ch][off + i] = @cast<i32>(gb.read(nb)) - t
+  }
+}
+
+impl Decoder for Mpc7Decoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.outParams }
+
+  fn decode(self: &mut Self, env: &Env, p: &Packet, dataIn: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const raw = dataIn.bytes()
+    const bsz = raw.len & ~3usize
+    if (bsz <= 0) return .Err(.InvalidData)
+    const skip = @cast<u32>(raw[0])
+    const lastFrame = raw[1] != 0
+    const payLen = bsz - 4
+    try bswap32Copy(env.alloc, raw[4..bsz], &mut self.swapBuf)
+    const pd = match Padded.from(self.swapBuf.asSlice(), payLen) { .Some(v) => v, .None => { return .Err(.InvalidData) }, }
+    var gb = try BitReader<BigEndian>.ofBits(pd, @cast<u32>(payLen * 8))
+    gb.skip(skip)
+
+    for (var i: usize = 0; i <= self.maxbands; i++) self.bands[i] = { { 0, 0 }, false, { 0, 0 }, { { 0, 0, 0 }, { 0, 0, 0 } } }
+    var mb: i32 = -1
+    for (var i: usize = 0; i <= self.maxbands; i++) {
+      for (var ch: usize = 0; ch < 2; ch++) {
+        const t = i != 0 ? gb.readVlc(self.hdrVlc.table(), 9, 1) : 4
+        if (t == 4) self.bands[i].res[ch] = @cast<i32>(gb.read(4))
+        else self.bands[i].res[ch] = self.bands[i - 1].res[ch] + t
+        if (self.bands[i].res[ch] < -1 || self.bands[i].res[ch] > 17) return .Err(.InvalidData)
+      }
+      if (self.bands[i].res[0] != 0 || self.bands[i].res[1] != 0) {
+        mb = @cast<i32>(i)
+        if (self.mss) self.bands[i].msf = gb.read(1) != 0
+      }
+    }
+    if (mb >= 0) {
+      const mbu = @cast<usize>(mb)
+      for (var i: usize = 0; i <= mbu; i++) {
+        for (var ch: usize = 0; ch < 2; ch++) {
+          if (self.bands[i].res[ch] != 0) self.bands[i].scfi[ch] = gb.readVlc(self.scfiVlc.table(), 3, 1)
+        }
+      }
+      for (var i: usize = 0; i <= mbu; i++) {
+        for (var ch: usize = 0; ch < 2; ch++) {
+          if (self.bands[i].res[ch] != 0) {
+            self.bands[i].scfIdx[ch][2] = self.oldDscf[ch][i]
+            self.bands[i].scfIdx[ch][0] = mpc7GetScale(&self.dscfVlc, &mut gb, self.bands[i].scfIdx[ch][2])
+            const sf = self.bands[i].scfi[ch]
+            if (sf == 0) {
+              self.bands[i].scfIdx[ch][1] = mpc7GetScale(&self.dscfVlc, &mut gb, self.bands[i].scfIdx[ch][0])
+              self.bands[i].scfIdx[ch][2] = mpc7GetScale(&self.dscfVlc, &mut gb, self.bands[i].scfIdx[ch][1])
+            } else if (sf == 1) {
+              self.bands[i].scfIdx[ch][1] = mpc7GetScale(&self.dscfVlc, &mut gb, self.bands[i].scfIdx[ch][0])
+              self.bands[i].scfIdx[ch][2] = self.bands[i].scfIdx[ch][1]
+            } else if (sf == 2) {
+              self.bands[i].scfIdx[ch][1] = self.bands[i].scfIdx[ch][0]
+              self.bands[i].scfIdx[ch][2] = mpc7GetScale(&self.dscfVlc, &mut gb, self.bands[i].scfIdx[ch][1])
+            } else {
+              self.bands[i].scfIdx[ch][1] = self.bands[i].scfIdx[ch][0]
+              self.bands[i].scfIdx[ch][2] = self.bands[i].scfIdx[ch][0]
+            }
+            self.oldDscf[ch][i] = self.bands[i].scfIdx[ch][2]
+          }
+        }
+      }
+    }
+    self.q = {}
+    for (var i: usize = 0; i < BANDS; i++) {
+      for (var ch: usize = 0; ch < 2; ch++) mpc7IdxToQuant(&mut self.q, &mut self.rnd, &self.quantVlc, &mut gb, self.bands[i].res[ch], ch, i * SAMPLES_PER_BAND)
+    }
+    const nbs = lastFrame ? self.lastframelen : MPC_FRAME_SIZE
+    var af = try AudioFrame.new(env.alloc, .S16p, ChannelLayout.usual(2), self.outParams.sampleRate, @cast<u32>(MPC_FRAME_SIZE))
+    af.pts = p.pts
+    dequantAndSynth(&self.bands, &self.q, mb, &mut self.synthBuf, &mut self.synthOff, &mut af, 2)
+    af.samples = @cast<u32>(nbs)
+    const used = @cast<i32>(gb.position())
+    const avail = @cast<i32>(payLen * 8)
+    if (!lastFrame && (avail < used || used + 32 <= avail)) return .Err(.InvalidData)
+    if (self.framesToSkip > 0) {
+      self.framesToSkip--
+      return .Ok(raw.len)
+    }
+    try out.frame(.Audio(af))
+    return .Ok(raw.len)
+  }
+
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn flush(self: &mut Self) {
+    self.oldDscf = {}
+    self.framesToSkip = 32
+  }
+}
+
+fn openMpc7(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  const a = o.alloc
+  if (o.params.layout.channels != 2) return .Err(.PatchWelcome)
+  const ed = o.params.extra().bytes()
+  if (ed.len < 16) return .Err(.InvalidData)
+  var sb = Vec<u8>.new(a.asAllocRef())
+  try bswap32Copy(a, ed[..16], &mut sb)
+  const pd = match Padded.from(sb.asSlice(), 16) { .Some(v) => v, .None => { return .Err(.InvalidData) }, }
+  var gb = try BitReader<BigEndian>.ofBits(pd, 128)
+  const is = gb.read(1) != 0
+  const mss = gb.read(1) != 0
+  const mb = @cast<usize>(gb.read(6))
+  if (mb >= BANDS) return .Err(.InvalidData)
+  gb.skip(88)
+  const gapless = gb.read(1) != 0
+  const lfl = @cast<usize>(gb.read(11))
+  if (lfl > MPC_FRAME_SIZE) return .Err(.InvalidData)
+
+  const scfiVlc = try buildPairLenVlc(a, 3, MPC7_SCFI[..], 4, 0)
+  const dscfVlc = try buildPairLenVlc(a, 6, MPC7_DSCF[..], 16, -7)
+  const hdrVlc = try buildPairLenVlc(a, 9, MPC7_HDR[..], 10, -5)
+  var qv: [7][2]Vlc = {
+    {
+      try buildPairLenVlc(a, 9, MPC7_QUANT_VLCS[0..], 1, 0), try buildPairLenVlc(a, 9, MPC7_QUANT_VLCS[0..], 1, 0)
+    },
+    {
+      try buildPairLenVlc(a, 9, MPC7_QUANT_VLCS[0..], 1, 0), try buildPairLenVlc(a, 9, MPC7_QUANT_VLCS[0..], 1, 0)
+    },
+    {
+      try buildPairLenVlc(a, 9, MPC7_QUANT_VLCS[0..], 1, 0), try buildPairLenVlc(a, 9, MPC7_QUANT_VLCS[0..], 1, 0)
+    },
+    {
+      try buildPairLenVlc(a, 9, MPC7_QUANT_VLCS[0..], 1, 0), try buildPairLenVlc(a, 9, MPC7_QUANT_VLCS[0..], 1, 0)
+    },
+    {
+      try buildPairLenVlc(a, 9, MPC7_QUANT_VLCS[0..], 1, 0), try buildPairLenVlc(a, 9, MPC7_QUANT_VLCS[0..], 1, 0)
+    },
+    {
+      try buildPairLenVlc(a, 9, MPC7_QUANT_VLCS[0..], 1, 0), try buildPairLenVlc(a, 9, MPC7_QUANT_VLCS[0..], 1, 0)
+    },
+    {
+      try buildPairLenVlc(a, 9, MPC7_QUANT_VLCS[0..], 1, 0), try buildPairLenVlc(a, 9, MPC7_QUANT_VLCS[0..], 1, 0)
+    },
+  }
+  var qOff: usize = 0
+  for (var i: usize = 0; i < 7; i++) {
+    const sz = @cast<usize>(MPC7_QUANT_VLC_SIZES[i])
+    const off = @cast<i32>(MPC7_QUANT_VLC_OFF[i])
+    for (var j: usize = 0; j < 2; j++) {
+      qv[i][j] = try buildPairLenVlc(a, 9, MPC7_QUANT_VLCS[qOff..], sz, off)
+      qOff += sz * 2
+    }
+  }
+  var rnd: AvLfg = { {}, 0 }
+  lfgInit(&mut rnd, 0xDEADBEEF)
+  var outP = o.params.share()
+  outP.sampleFormat = .S16p
+  outP.layout = ChannelLayout.usual(2)
+  return AnyDecoder.new<Mpc7Decoder>(a, {
+    .outParams = outP, .is = is, .mss = mss, .maxbands = mb, .gapless = gapless,
+    .lastframelen = lfl, .framesToSkip = 0, .oldDscf = {},
+    .bands = {}, .q = {}, .synthBuf = {}, .synthOff = {}, .rnd = rnd,
+    .scfiVlc = scfiVlc, .dscfVlc = dscfVlc, .hdrVlc = hdrVlc, .quantVlc = qv,
+    .swapBuf = sb,
+  })
+}
+
+// =========================================================================
+// Musepack SV8
+// =========================================================================
+fn mpc8DecBase(gb: &mut BitReader<BigEndian>, k: usize, n: usize) -> u32 {
+  const len = @cast<u32>(MPC8_CNK_LEN[k - 1][n - 1] - 1)
+  var code: u32 = len != 0 ? gb.read(len) : 0
+  const lost = MPC8_CNK_LOST[k - 1][n - 1]
+  if (code >= lost) code = ((code << 1) | gb.read(1)) - lost
+  return code
+}
+
+fn mpc8DecEnum(gb: &mut BitReader<BigEndian>, kIn: usize, nIn: usize) -> u32 {
+  var bits: u32 = 0
+  var k = kIn
+  var n = nIn
+  var code = mpc8DecBase(gb, k, n)
+  while (k > 0) {
+    n--
+    const c = MPC8_CNK[k - 1][n]
+    if (code >= c) {
+      bits |= 1u32 << @cast<u32>(n)
+      code -= c
+      k--
+    }
+  }
+  return bits
+}
+
+fn mpc8ModGolomb(gb: &mut BitReader<BigEndian>, m: usize) -> u32 {
+  if (MPC8_CNK_LEN[0][m] < 1) return 0
+  return mpc8DecBase(gb, 1, m + 1)
+}
+
+fn mpc8GetMask(gb: &mut BitReader<BigEndian>, size: usize, t: usize) -> u32 {
+  var mask: u32 = 0
+  if (t != 0 && t != size) {
+    const k = t < size - t ? t : size - t
+    mask = mpc8DecEnum(gb, k, size)
+  }
+  if ((t << 1) > size) mask = ~mask
+  return mask
+}
+
+owned struct Mpc8Decoder {
+  outParams: CodecParams,
+  channels: usize,
+  maxbands: usize,
+  mss: bool,
+  frames: u32,
+  curFrame: u32,
+  lastBitsUsed: u32,
+  lastMaxBand: usize,
+  oldDscf: [2][BANDS]i32,
+  bands: [BANDS]Band,
+  q: [2][MPC_FRAME_SIZE]i32,
+  synthBuf: [2][1024]i32,
+  synthOff: [2]u32,
+  rnd: AvLfg,
+  bandVlc: Vlc,
+  scfiVlc: [2]Vlc,
+  dscfVlc: [2]Vlc,
+  resVlc: [2]Vlc,
+  q1Vlc: Vlc,
+  q2Vlc: [2]Vlc,
+  q3Vlc: [2]Vlc,
+  quantVlc: [4][2]Vlc,
+  q9upVlc: Vlc,
+}
+
+impl Decoder for Mpc8Decoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.outParams }
+
+  fn decode(self: &mut Self, env: &Env, p: &Packet, dataIn: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const raw = dataIn.bytes()
+    if (raw.len == 0) return .Ok(0)
+    const keyframe = self.curFrame == 0
+    if (keyframe) {
+      self.q = {}
+      self.lastBitsUsed = 0
+    }
+    var gb = try BitReader<BigEndian>.new(dataIn)
+    gb.skip(self.lastBitsUsed & 7)
+    var maxband: usize = 0
+    if (keyframe) {
+      maxband = @cast<usize>(mpc8ModGolomb(&mut gb, self.maxbands + 1))
+    } else {
+      var mb = @cast<i32>(self.lastMaxBand) + gb.readVlc(self.bandVlc.table(), self.bandVlc.bits(), 2)
+      if (mb > 32) mb -= 33
+      if (mb < 0) return .Err(.InvalidData)
+      maxband = @cast<usize>(mb)
+    }
+    if (gb.left() < 0) return .Ok(raw.len)
+    if (maxband > self.maxbands + 1) return .Err(.InvalidData)
+    self.lastMaxBand = maxband
+
+    if (maxband > 0) {
+      var last: [2]i32 = { 0, 0 }
+      var i = maxband
+      while (i > 0) {
+        i--
+        for (var ch: usize = 0; ch < 2; ch++) {
+          const vt = last[ch] > 2 ? self.resVlc[1].table() : self.resVlc[0].table()
+          var v = gb.readVlc(vt, self.resVlc[0].bits(), 2) + last[ch]
+          if (v > 15) v -= 17
+          last[ch] = v
+          self.bands[i].res[ch] = v
+        }
+      }
+      if (self.mss) {
+        var cnt: usize = 0
+        for (var bi: usize = 0; bi < maxband; bi++) {
+          if (self.bands[bi].res[0] != 0 || self.bands[bi].res[1] != 0) cnt++
+        }
+        const t = @cast<usize>(mpc8ModGolomb(&mut gb, cnt))
+        var mask = mpc8GetMask(&mut gb, cnt, t)
+        var bi = maxband
+        while (bi > 0) {
+          bi--
+          if (self.bands[bi].res[0] != 0 || self.bands[bi].res[1] != 0) {
+            self.bands[bi].msf = (mask & 1) != 0
+            mask >>= 1
+          }
+        }
+      }
+    }
+    for (var i = maxband; i < self.maxbands; i++) {
+      self.bands[i].res[0] = 0
+      self.bands[i].res[1] = 0
+    }
+    if (keyframe) {
+      for (var i: usize = 0; i < 32; i++) {
+        self.oldDscf[0][i] = 1
+        self.oldDscf[1][i] = 1
+      }
+    }
+    for (var i: usize = 0; i < maxband; i++) {
+      const r0: i32 = self.bands[i].res[0] != 0 ? 1 : 0
+      const r1: i32 = self.bands[i].res[1] != 0 ? 1 : 0
+      const cnt = r0 + r1 - 1
+      if (cnt >= 0) {
+        const cu = @cast<usize>(cnt)
+        const t = gb.readVlc(self.scfiVlc[cu].table(), self.scfiVlc[cu].bits(), 1)
+        if (self.bands[i].res[0] != 0) self.bands[i].scfi[0] = t >> @cast<u32>(2 * cnt)
+        if (self.bands[i].res[1] != 0) self.bands[i].scfi[1] = t & 3
+      }
+    }
+    for (var i: usize = 0; i < maxband; i++) {
+      for (var ch: usize = 0; ch < 2; ch++) {
+        if (self.bands[i].res[ch] == 0) continue
+        if (self.oldDscf[ch][i] != 0) {
+          self.bands[i].scfIdx[ch][0] = @cast<i32>(gb.read(7)) - 6
+          self.oldDscf[ch][i] = 0
+        } else {
+          var t = gb.readVlc(self.dscfVlc[1].table(), 9, 2)
+          if (t == 64) t += @cast<i32>(gb.read(6))
+          self.bands[i].scfIdx[ch][0] = ((self.bands[i].scfIdx[ch][2] + t - 25) & 0x7F) - 6
+        }
+        for (var j: usize = 0; j < 2; j++) {
+          if (((self.bands[i].scfi[ch] << @cast<u32>(j)) & 2) != 0) {
+            self.bands[i].scfIdx[ch][j + 1] = self.bands[i].scfIdx[ch][j]
+          } else {
+            var t = gb.readVlc(self.dscfVlc[0].table(), 9, 2)
+            if (t == 31) t = 64 + @cast<i32>(gb.read(6))
+            self.bands[i].scfIdx[ch][j + 1] = ((self.bands[i].scfIdx[ch][j] + t - 25) & 0x7F) - 6
+          }
+        }
+      }
+    }
+    for (var i: usize = 0; i < maxband; i++) {
+      const off = i * SAMPLES_PER_BAND
+      for (var ch: usize = 0; ch < 2; ch++) {
+        const res = self.bands[i].res[ch]
+        if (res == -1) {
+          for (var j: usize = 0; j < SAMPLES_PER_BAND; j++) self.q[ch][off + j] = @cast<i32>(lfgGet(&mut self.rnd) & 0x3FC) - 510
+        } else if (res == 1) {
+          for (var j: usize = 0; j < SAMPLES_PER_BAND; j += 18) {
+            const cnt = @cast<usize>(gb.readVlc(self.q1Vlc.table(), 9, 2))
+            const mask = mpc8GetMask(&mut gb, 18, cnt)
+            for (var k: usize = 0; k < 18; k++) {
+              self.q[ch][off + j + k] = (mask & (1u32 << @cast<u32>(17 - k))) != 0 ? @cast<i32>((gb.read(1) << 1) - 1) : 0
+            }
+          }
+        } else if (res == 2) {
+          var cnt: i32 = 6
+          for (var j: usize = 0; j < SAMPLES_PER_BAND; j += 3) {
+            const vt = cnt > 3 ? self.q2Vlc[1].table() : self.q2Vlc[0].table()
+            const t = @cast<usize>(gb.readVlc(vt, 9, 2))
+            self.q[ch][off + j] = @cast<i32>(MPC8_IDX50[t])
+            self.q[ch][off + j + 1] = @cast<i32>(MPC8_IDX51[t])
+            self.q[ch][off + j + 2] = @cast<i32>(MPC8_IDX52[t])
+            cnt = (cnt >> 1) + @cast<i32>(MPC8_HUFFQ2[t])
+          }
+        } else if (res == 3 || res == 4) {
+          const vt = self.q3Vlc[@cast<usize>(res - 3)].table()
+          for (var j: usize = 0; j < SAMPLES_PER_BAND; j += 2) {
+            const t = gb.readVlc(vt, 9, 2)
+            self.q[ch][off + j + 1] = t >> 4
+            self.q[ch][off + j] = signExt4(t)
+          }
+        } else if (res >= 5 && res <= 8) {
+          const ru = @cast<usize>(res)
+          var cnt = @cast<i32>(2 * MPC8_THRES[ru])
+          for (var j: usize = 0; j < SAMPLES_PER_BAND; j++) {
+            const ti: usize = cnt > @cast<i32>(MPC8_THRES[ru]) ? 1 : 0
+            const v = gb.readVlc(self.quantVlc[ru - 5][ti].table(), self.quantVlc[ru - 5][ti].bits(), 2)
+            self.q[ch][off + j] = v
+            const av = v < 0 ? -v : v
+            cnt = (cnt >> 1) + av
+          }
+        } else if (res >= 9) {
+          const nb = @cast<u32>(res - 9)
+          const bias = (1i32 << @cast<u32>(res - 2)) - 1
+          for (var j: usize = 0; j < SAMPLES_PER_BAND; j++) {
+            var v = gb.readVlc(self.q9upVlc.table(), 9, 2)
+            if (nb != 0) v = (v << nb) | @cast<i32>(gb.read(nb))
+            self.q[ch][off + j] = v - bias
+          }
+        }
+      }
+    }
+
+    const layout = self.channels == 2 ? ChannelLayout.usual(2) : ChannelLayout.usual(1)
+    var af = try AudioFrame.new(env.alloc, .S16p, layout, self.outParams.sampleRate, @cast<u32>(MPC_FRAME_SIZE))
+    af.pts = p.pts
+    dequantAndSynth(&self.bands, &self.q, @cast<i32>(maxband) - 1, &mut self.synthBuf, &mut self.synthOff, &mut af, self.channels)
+    try out.frame(.Audio(af))
+
+    self.curFrame++
+    self.lastBitsUsed = gb.position()
+    if (self.curFrame >= self.frames) self.curFrame = 0
+    if (gb.left() < 0) self.lastBitsUsed = @cast<u32>(raw.len << 3)
+    else if (self.curFrame == 0 && gb.left() < 8) self.lastBitsUsed = @cast<u32>(raw.len << 3)
+    if (self.curFrame == 0) return .Ok(raw.len)
+    const used = @cast<usize>(self.lastBitsUsed >> 3)
+    return .Ok(used <= raw.len ? used : raw.len)
+  }
+
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn flush(self: &mut Self) { self.curFrame = 0 }
+}
+
+fn openMpc8(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  const a = o.alloc
+  const ed = o.params.extra().bytes()
+  if (ed.len < 2) return .Err(.InvalidData)
+  var gb = try BitReader<BigEndian>.new(o.params.extra())
+  const sri = @cast<usize>(gb.read(3))
+  const srs: [4]u32 = { 44100, 48000, 37800, 32000 }
+  if (sri >= 4) return .Err(.InvalidData)
+  const sr = srs[sri]
+  const mb = @cast<usize>(gb.read(5)) + 1
+  if (mb >= BANDS) return .Err(.InvalidData)
+  const chs = @cast<usize>(gb.read(4)) + 1
+  if (chs > 2) return .Err(.PatchWelcome)
+  const mss = gb.read(1) != 0
+  const frames = 1u32 << (gb.read(3) * 2)
+
+  var bo: usize = 0
+  var qo: usize = 0
+  var ro: usize = 0
+  var so: usize = 0
+  var dso: usize = 0
+  const bandVlc = try buildMpc8Vlc(a, &MPC8_BANDS_LEN_COUNTS, MPC8_BANDS_SYMS[..], &mut bo, 0)
+  const q1Vlc = try buildMpc8Vlc(a, &MPC8_Q1_LEN_COUNTS, MPC8_Q_SYMS[..], &mut qo, 0)
+  const q9Vlc = try buildMpc8Vlc(a, &MPC8_Q9UP_LEN_COUNTS, MPC8_Q_SYMS[..], &mut qo, 0)
+  const scfi0 = try buildMpc8Vlc(a, &MPC8_SCFI_LEN_COUNTS[0], MPC8_SCFI_SYMS[..], &mut so, 0)
+  const dscf0 = try buildMpc8Vlc(a, &MPC8_DSCF_LEN_COUNTS[0], MPC8_DSCF_SYMS[..], &mut dso, 0)
+  const res0 = try buildMpc8Vlc(a, &MPC8_RES_LEN_COUNTS[0], MPC8_RES_SYMS[..], &mut ro, 0)
+  const q20 = try buildMpc8Vlc(a, &MPC8_Q2_LEN_COUNTS[0], MPC8_Q_SYMS[..], &mut qo, 0)
+  const q30 = try buildMpc8Vlc(a, &MPC8_Q34_LEN_COUNTS[0], MPC8_Q_SYMS[..], &mut qo, -48)
+  const q50 = try buildMpc8Vlc(a, &MPC8_Q5_8_LEN_COUNTS[0][0], MPC8_Q_SYMS[..], &mut qo, -7)
+  const q60 = try buildMpc8Vlc(a, &MPC8_Q5_8_LEN_COUNTS[0][1], MPC8_Q_SYMS[..], &mut qo, -15)
+  const q70 = try buildMpc8Vlc(a, &MPC8_Q5_8_LEN_COUNTS[0][2], MPC8_Q_SYMS[..], &mut qo, -31)
+  const q80 = try buildMpc8Vlc(a, &MPC8_Q5_8_LEN_COUNTS[0][3], MPC8_Q_SYMS[..], &mut qo, -63)
+  const scfi1 = try buildMpc8Vlc(a, &MPC8_SCFI_LEN_COUNTS[1], MPC8_SCFI_SYMS[..], &mut so, 0)
+  const dscf1 = try buildMpc8Vlc(a, &MPC8_DSCF_LEN_COUNTS[1], MPC8_DSCF_SYMS[..], &mut dso, 0)
+  const res1 = try buildMpc8Vlc(a, &MPC8_RES_LEN_COUNTS[1], MPC8_RES_SYMS[..], &mut ro, 0)
+  const q21 = try buildMpc8Vlc(a, &MPC8_Q2_LEN_COUNTS[1], MPC8_Q_SYMS[..], &mut qo, 0)
+  const q31 = try buildMpc8Vlc(a, &MPC8_Q34_LEN_COUNTS[1], MPC8_Q_SYMS[..], &mut qo, -64)
+  const q51 = try buildMpc8Vlc(a, &MPC8_Q5_8_LEN_COUNTS[1][0], MPC8_Q_SYMS[..], &mut qo, -7)
+  const q61 = try buildMpc8Vlc(a, &MPC8_Q5_8_LEN_COUNTS[1][1], MPC8_Q_SYMS[..], &mut qo, -15)
+  const q71 = try buildMpc8Vlc(a, &MPC8_Q5_8_LEN_COUNTS[1][2], MPC8_Q_SYMS[..], &mut qo, -31)
+  const q81 = try buildMpc8Vlc(a, &MPC8_Q5_8_LEN_COUNTS[1][3], MPC8_Q_SYMS[..], &mut qo, -63)
+  const scfiV: [2]Vlc = { scfi0, scfi1 }
+  const dscfV: [2]Vlc = { dscf0, dscf1 }
+  const resV: [2]Vlc = { res0, res1 }
+  const q2V: [2]Vlc = { q20, q21 }
+  const q3V: [2]Vlc = { q30, q31 }
+  const q58V: [4][2]Vlc = { { q50, q51 }, { q60, q61 }, { q70, q71 }, { q80, q81 } }
+  var rnd: AvLfg = { {}, 0 }
+  lfgInit(&mut rnd, 0xDEADBEEF)
+  var outP = o.params.share()
+  outP.sampleFormat = .S16p
+  outP.sampleRate = sr
+  outP.layout = chs == 2 ? ChannelLayout.usual(2) : ChannelLayout.usual(1)
+  return AnyDecoder.new<Mpc8Decoder>(a, {
+    .outParams = outP, .channels = chs, .maxbands = mb, .mss = mss,
+    .frames = frames, .curFrame = 0, .lastBitsUsed = 0, .lastMaxBand = 0,
+    .oldDscf = {}, .bands = {}, .q = {}, .synthBuf = {}, .synthOff = {}, .rnd = rnd,
+    .bandVlc = bandVlc, .scfiVlc = scfiV, .dscfVlc = dscfV, .resVlc = resV,
+    .q1Vlc = q1Vlc, .q2Vlc = q2V, .q3Vlc = q3V, .quantVlc = q58V, .q9upVlc = q9Vlc,
+  })
+}
+
+pub const MPC7_DECODER: DecoderDesc = {
+  .name = "mpc7", .codec = .Musepack7, .license = 0, .flags = 0,
+  .options = {}, .filters = "", .open = openMpc7,
+}
+
+pub const MPC8_DECODER: DecoderDesc = {
+  .name = "mpc8", .codec = .Musepack8, .license = 0, .flags = 0,
+  .options = {}, .filters = "", .open = openMpc8,
+}
