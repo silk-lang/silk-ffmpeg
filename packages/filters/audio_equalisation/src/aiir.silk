@@ -1,0 +1,355 @@
+/*
+ * Copyright (c) 2018 Paul B Mahol
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavfilter/af_aiir.c (FFmpeg 9.1): arbitrary IIR filter (`tf`, `zp`, `pr`, `pd`
+// direct processing; `ll`/`sf`/`sp`, `serial`/`parallel`, and `response=1` return PatchWelcome).
+import av_core {
+  AnyFilter, AudioFrame, clipI16, Env, Error, Filter, FilterCreation, FilterDesc, FilterSetup,
+  FormatQuery, isSome, noMemory, OptionDesc, Pads, parseDouble, setOptions
+}
+import av_graph { ONE_AUDIO }
+import std.collections.vec { Vec }
+import std.math
+import std.num { f32FromBits, f32ToBits, f64FromBits, f64ToBits }
+import std.mem.allocator { AllocRef }
+
+const PI: f64 = 3.14159265358979323846
+const FLT_EPS: f64 = 1.1920929e-7
+
+fn readI16Le(b: &[u8], off: usize) -> i16 {
+  const u: u16 = @cast<u16>(b[off]) | (@cast<u16>(b[off + 1]) << 8)
+  return @cast<i16>(u)
+}
+fn writeI16Le(b: &mut [u8], off: usize, v: i16) {
+  const u = @cast<u16>(v)
+  b[off] = @cast<u8>(u & 255)
+  b[off + 1] = @cast<u8>((u >> 8) & 255)
+}
+fn readI32Le(b: &[u8], off: usize) -> i32 {
+  const u: u32 = @cast<u32>(b[off]) | (@cast<u32>(b[off + 1]) << 8) |
+    (@cast<u32>(b[off + 2]) << 16) | (@cast<u32>(b[off + 3]) << 24)
+  return @cast<i32>(u)
+}
+fn writeI32Le(b: &mut [u8], off: usize, v: i32) {
+  const u = @cast<u32>(v)
+  b[off] = @cast<u8>(u & 255)
+  b[off + 1] = @cast<u8>((u >> 8) & 255)
+  b[off + 2] = @cast<u8>((u >> 16) & 255)
+  b[off + 3] = @cast<u8>((u >> 24) & 255)
+}
+fn readF32Le(b: &[u8], off: usize) -> f32 { return f32FromBits(@cast<u32>(readI32Le(b, off))) }
+fn writeF32Le(b: &mut [u8], off: usize, v: f32) { writeI32Le(b, off, @cast<i32>(f32ToBits(v))) }
+fn readF64Le(b: &[u8], off: usize) -> f64 {
+  var u: u64 = 0
+  for (var i: usize = 0; i < 8; i++) u |= @cast<u64>(b[off + i]) << @cast<u32>(i * 8)
+  return f64FromBits(u)
+}
+fn writeF64Le(b: &mut [u8], off: usize, v: f64) {
+  const u = f64ToBits(v)
+  for (var i: usize = 0; i < 8; i++) b[off + i] = @cast<u8>((u >> @cast<u32>(i * 8)) & 255)
+}
+fn clipI32FromF64(v: f64) -> i32 {
+  if (v <= -2147483648.0) return -2147483647 - 1
+  if (v >= 2147483647.0) return 2147483647
+  return @cast<i32>(v)
+}
+
+fn parseRealList(a: AllocRef, s: &[u8]) -> Result<Vec<f64>, Error> {
+  var out = Vec<f64>.new(a)
+  var pos: usize = 0
+  while (pos < s.len) {
+    while (pos < s.len && s[pos] == 32) pos++
+    if (pos >= s.len) break
+    const pd = parseDouble(s[pos..])
+    if (pd.used == 0) return .Err(.InvalidArgument)
+    _ = try (out.push(pd.value) |> Result.mapErr(noMemory))
+    pos += pd.used
+  }
+  return .Ok(out)
+}
+
+fn parseComplexList(a: AllocRef, s: &[u8], fmt: i32) -> Result<Vec<f64>, Error> {
+  var out = Vec<f64>.new(a)
+  var pos: usize = 0
+  while (pos < s.len) {
+    while (pos < s.len && s[pos] == 32) pos++
+    if (pos >= s.len) break
+    const p0 = parseDouble(s[pos..])
+    if (p0.used == 0) return .Err(.InvalidArgument)
+    var v0 = p0.value
+    pos += p0.used
+    var v1: f64 = 0.0
+    if (pos < s.len && s[pos] != 32) {
+      const p1 = parseDouble(s[pos..])
+      if (p1.used > 0) {
+        v1 = p1.value
+        pos += p1.used
+      }
+      if (pos < s.len && (s[pos] == 105 || s[pos] == 114 || s[pos] == 100)) pos++
+    }
+    var re = v0
+    var im = v1
+    if (fmt == 2) {
+      re = v0 * math.cos(v1)
+      im = v0 * math.sin(v1)
+    } else if (fmt == 3) {
+      const rad = v1 * PI / 180.0
+      re = v0 * math.cos(rad)
+      im = v0 * math.sin(rad)
+    }
+    _ = try (out.push(re) |> Result.mapErr(noMemory))
+    _ = try (out.push(im) |> Result.mapErr(noMemory))
+  }
+  return .Ok(out)
+}
+
+fn expandRoots(a: AllocRef, pz: &[f64]) -> Result<Vec<f64>, Error> {
+  const n = pz.len / 2
+  var c = Vec<f64>.new(a)
+  for (var i: usize = 0; i < (n + 1) * 2; i++) _ = try (c.push(0.0) |> Result.mapErr(noMemory))
+  c.asMutSlice()[2 * n] = 1.0
+  for (var i: usize = 1; i <= n; i++) {
+    for (var j: usize = n - i; j < n; j++) {
+      const ar = c.asSlice()[2 * (j + 1)]
+      const ai = c.asSlice()[2 * (j + 1) + 1]
+      const br = pz[2 * (i - 1)]
+      const bi = pz[2 * (i - 1) + 1]
+      c.asMutSlice()[2 * j] -= ar * br - ai * bi
+      c.asMutSlice()[2 * j + 1] -= ar * bi + ai * br
+    }
+  }
+  var real = Vec<f64>.new(a)
+  var i: usize = n + 1
+  while (i > 0) {
+    i--
+    if (math.abs(c.asSlice()[2 * i + 1]) > FLT_EPS) return .Err(.InvalidArgument)
+    _ = try (real.push(c.asSlice()[2 * i]) |> Result.mapErr(noMemory))
+  }
+  return .Ok(real)
+}
+
+struct AiirOptions {
+  zeros: Option<Vec<u8>>,
+  poles: Option<Vec<u8>>,
+  gains: Option<Vec<u8>>,
+  dry: f64,
+  wet: f64,
+  mix: f64,
+  format: i32,
+  process: i32,
+  precision: i32,
+  normalize: bool,
+  response: bool,
+}
+
+const OPTIONS: [28]OptionDesc = {
+  { .name = "zeros", .kind = .Text, .usual = .Text("1+0i 1-0i") },
+  { .name = "z", .field = "zeros", .kind = .Text, .usual = .Text("1+0i 1-0i") },
+  { .name = "poles", .kind = .Text, .usual = .Text("1+0i 1-0i") },
+  { .name = "p", .field = "poles", .kind = .Text, .usual = .Text("1+0i 1-0i") },
+  { .name = "gains", .kind = .Text, .usual = .Text("1|1") },
+  { .name = "k", .field = "gains", .kind = .Text, .usual = .Text("1|1") },
+  { .name = "dry", .kind = .Double, .usual = .Real(1.0), .min = 0.0, .max = 1.0 },
+  { .name = "wet", .kind = .Double, .usual = .Real(1.0), .min = 0.0, .max = 1.0 },
+  { .name = "mix", .kind = .Double, .usual = .Real(1.0), .min = 0.0, .max = 1.0 },
+  {
+    .name = "format", .kind = .Int, .usual = .Number(1), .min = -2.0, .max = 4.0, .unit = "fmt"
+  },
+  {
+    .name = "f", .field = "format", .kind = .Int, .usual = .Number(1), .min = -2.0, .max = 4.0, .unit = "fmt"
+  },
+  { .name = "ll", .kind = .Constant, .usual = .Number(-2), .unit = "fmt" },
+  { .name = "sf", .kind = .Constant, .usual = .Number(-1), .unit = "fmt" },
+  { .name = "tf", .kind = .Constant, .usual = .Number(0), .unit = "fmt" },
+  { .name = "zp", .kind = .Constant, .usual = .Number(1), .unit = "fmt" },
+  { .name = "pr", .kind = .Constant, .usual = .Number(2), .unit = "fmt" },
+  { .name = "pd", .kind = .Constant, .usual = .Number(3), .unit = "fmt" },
+  { .name = "sp", .kind = .Constant, .usual = .Number(4), .unit = "fmt" },
+  {
+    .name = "process", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 2.0, .unit = "proc"
+  },
+  {
+    .name = "r", .field = "process", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 2.0, .unit = "proc"
+  },
+  { .name = "d", .kind = .Constant, .usual = .Number(0), .unit = "proc" },
+  { .name = "s", .kind = .Constant, .usual = .Number(1), .unit = "proc" },
+  {
+    .name = "precision", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 3.0, .unit = "prec"
+  },
+  { .name = "dbl", .kind = .Constant, .usual = .Number(0), .unit = "prec" },
+  { .name = "flt", .kind = .Constant, .usual = .Number(1), .unit = "prec" },
+  { .name = "i32", .kind = .Constant, .usual = .Number(2), .unit = "prec" },
+  { .name = "i16", .kind = .Constant, .usual = .Number(3), .unit = "prec" },
+  { .name = "normalize", .kind = .Bool, .usual = .Number(1) },
+}
+
+owned struct IirCh {
+  a: Vec<f64>,
+  b: Vec<f64>,
+  g: f64,
+  oc: Vec<f64>,
+  ic: Vec<f64>,
+}
+
+owned struct Aiir {
+  opts: AiirOptions,
+  chs: Vec<IirCh>,
+}
+
+fn open(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
+  var o: AiirOptions = {
+    .dry = 1.0, .wet = 1.0, .mix = 1.0, .format = 1, .process = 0, .precision = 0, .normalize = true, .response = false
+  }
+  if let .Err(_) = setOptions<AiirOptions>(c.alloc, &mut o, OPTIONS[..], c.options) { return .Err(.NoSuchOption) }
+  if (o.format < 0 || o.format == 4 || o.process != 0 || o.response) return .Err(.PatchWelcome)
+  return AnyFilter.active<Aiir>(c.alloc, { .opts = o, .chs = Vec<IirCh>.new(c.alloc.asAllocRef()) })
+}
+
+fn splitBar(s: &[u8], idx: usize) -> &[u8] {
+  var cur: usize = 0
+  var start: usize = 0
+  var last: &[u8] = s
+  for (var i: usize = 0; i <= s.len; i++) {
+    if (i == s.len || s[i] == 124) {
+      last = s[start..i]
+      if (cur == idx) return last
+      cur++
+      start = i + 1
+    }
+  }
+  return last
+}
+
+impl Filter for Aiir {
+  fn formats(self: &mut Self, q: &mut dyn FormatQuery) -> Result<bool, Error> {
+    const f: i32 = match self.opts.precision { 1 => 8, 2 => 7, 3 => 6, _ => 9 }
+    const fmts: [1]i32 = { f }
+    try q.allow(.Common, .Samples, fmts[..])
+    return .Ok(true)
+  }
+  fn configure(self: &mut Self, env: &Env, idxIn: u32, links: &mut dyn FilterSetup) -> Result<void, Error> {
+    const inp = links.input(0)
+    const nCh = @cast<usize>(inp.layout.channels)
+    const aRef = env.alloc.asAllocRef()
+    self.chs.clear()
+    const zStr: &[u8] = match &self.opts.zeros { .Some(v) => v.asSlice(), .None => "1+0i 1-0i", }
+    const pStr: &[u8] = match &self.opts.poles { .Some(v) => v.asSlice(), .None => "1+0i 1-0i", }
+    const gStr: &[u8] = match &self.opts.gains { .Some(v) => v.asSlice(), .None => "1|1", }
+    for (var ch: usize = 0; ch < nCh; ch++) {
+      var aCoefs = Vec<f64>.new(aRef)
+      var bCoefs = Vec<f64>.new(aRef)
+      if (self.opts.format == 0) {
+        bCoefs = match parseRealList(aRef, splitBar(zStr, ch)) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfRange) }, }
+        aCoefs = try parseRealList(aRef, splitBar(pStr, ch))
+      } else {
+        const zp = try parseComplexList(aRef, splitBar(zStr, ch), self.opts.format)
+        const pp = try parseComplexList(aRef, splitBar(pStr, ch), self.opts.format)
+        bCoefs = try expandRoots(aRef, zp.asSlice())
+        aCoefs = try expandRoots(aRef, pp.asSlice())
+      }
+      if (aCoefs.len() == 0 || bCoefs.len() == 0) return .Err(.InvalidData)
+      if (self.opts.normalize) {
+        var sumB: f64 = 0.0
+        var sumA: f64 = 0.0
+        for (var i: usize = 0; i < bCoefs.len(); i++) sumB += bCoefs.asSlice()[i]
+        for (var i: usize = 0; i < aCoefs.len(); i++) sumA += aCoefs.asSlice()[i]
+        if (sumB > 1e-6) {
+          const fac = sumA / sumB
+          for (var i: usize = 0; i < bCoefs.len(); i++) bCoefs.asMutSlice()[i] *= fac
+        }
+      }
+      const gTok = splitBar(gStr, ch)
+      const gp = parseDouble(gTok)
+      const gVal = gp.used > 0 ? gp.value : 1.0
+      var oc = Vec<f64>.new(aRef)
+      var ic = Vec<f64>.new(aRef)
+      for (var i: usize = 0; i < aCoefs.len(); i++) _ = try (oc.push(0.0) |> Result.mapErr(noMemory))
+      for (var i: usize = 0; i < bCoefs.len(); i++) _ = try (ic.push(0.0) |> Result.mapErr(noMemory))
+      _ = try (self.chs.push({ .a = aCoefs, .b = bCoefs, .g = gVal, .oc = oc, .ic = ic }) |> Result.mapErr(noMemory))
+    }
+    return .Ok()
+  }
+  fn activate(self: &mut Self, env: &Env, pads: &mut dyn Pads) -> Result<void, Error> {
+    if let .Some(e) = pads.refused(0) {
+      pads.refuse(0, e)
+      return .Ok()
+    }
+    if let .Some(f) = pads.take(0) {
+      const fr = match f { .Audio(s) => s, _ => { return .Err(.InvalidArgument) }, }
+      var out = try AudioFrame.new(env.alloc, fr.format, fr.layout, fr.sampleRate, fr.samples)
+      out.pts = fr.pts
+      out.duration = fr.duration
+      const nSamp = @cast<usize>(fr.samples)
+      for (var ch: usize = 0; ch < @cast<usize>(fr.layout.channels); ch++) {
+        const src = fr.plane(@cast<u32>(ch))
+        const dst = match out.planeMut(@cast<u32>(ch)) { .Some(b) => b, .None => { return .Err(.OutOfMemory) }, }
+        const st = &mut self.chs.asMutSlice()[ch]
+        const nbA = st.a.len()
+        const nbB = st.b.len()
+        for (var n: usize = 0; n < nSamp; n++) {
+          var k: usize = nbB - 1
+          while (k > 0) {
+            const v = st.ic.asSlice()[k - 1]
+            st.ic.asMutSlice()[k] = v
+            k--
+          }
+          k = nbA - 1
+          while (k > 0) {
+            const v = st.oc.asSlice()[k - 1]
+            st.oc.asMutSlice()[k] = v
+            k--
+          }
+          const xRaw: f64 = match fr.format {
+            .S16p => @cast<f64>(readI16Le(src, n * 2)),
+            .S32p => @cast<f64>(readI32Le(src, n * 4)),
+            .Fltp => @cast<f64>(readF32Le(src, n * 4)),
+            _ => readF64Le(src, n * 8),
+          }
+          const x = xRaw * self.opts.dry
+          st.ic.asMutSlice()[0] = x
+          var y: f64 = 0.0
+          for (var i: usize = 0; i < nbB; i++) y += st.b.asSlice()[i] * st.ic.asSlice()[i]
+          for (var i: usize = 1; i < nbA; i++) y -= st.a.asSlice()[i] * st.oc.asSlice()[i]
+          st.oc.asMutSlice()[0] = y
+          y = y * self.opts.wet * st.g
+          y = y * self.opts.mix + x * (1.0 - self.opts.mix)
+          match fr.format {
+            .S16p => writeI16Le(dst, n * 2, clipI16(@cast<i32>(y))),
+            .S32p => writeI32Le(dst, n * 4, clipI32FromF64(y)),
+            .Fltp => writeF32Le(dst, n * 4, @cast<f32>(y)),
+            _ => writeF64Le(dst, n * 8, y),
+          }
+        }
+      }
+      return pads.give(0, .Audio(out))
+    }
+    if let .Some(e) = pads.ended(0) {
+      if (!isSome(&pads.refused(0))) pads.end(0, e)
+      return .Ok()
+    }
+    if (pads.isWanted(0)) pads.ask(0)
+    return .Ok()
+  }
+}
+
+pub const AIIR_FILTER: FilterDesc = {
+  .name = "aiir", .license = 0, .flags = 0, .inputs = ONE_AUDIO[..], .outputs = ONE_AUDIO[..],
+  .options = OPTIONS[..], .inOrder = {}, .open = open,
+}
