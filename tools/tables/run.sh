@@ -114,3 +114,15 @@ silk fmt "$here/../../packages/codecs/h263_h261/src/data_tables.silk"
 
 python3 -I "$here/nut.py" "$1" "$here/../../packages/core/base/src/codec_id.silk" "$here/../../packages/formats/nut_gxf/src/nut_tables.silk"
 silk fmt "$here/../../packages/formats/nut_gxf/src/nut_tables.silk"
+
+python3 -I "$here/dnxhd.py" "$1/libavcodec/dnxhddata.c" "$here/../../packages/codecs/dnxhd/src/data.silk"
+silk fmt "$here/../../packages/codecs/dnxhd/src/data.silk"
+
+python3 -I "$here/cfhd.py" "$1" "$here/../../packages/codecs/cfhd_apv/src/cfhd_tables.silk"
+silk fmt "$here/../../packages/codecs/cfhd_apv/src/cfhd_tables.silk"
+
+python3 -I "$here/mxf.py" "$1" "$here/../../packages/formats/mxf_mux/src/tables.silk"
+silk fmt "$here/../../packages/formats/mxf_mux/src/tables.silk"
+
+python3 -I "$here/ac3_dec.py" "$1" "$here/../../packages/codecs/ac3_eac3_dec/src/tables.silk"
+silk fmt "$here/../../packages/codecs/ac3_eac3_dec/src/tables.silk"

@@ -11,13 +11,13 @@ What works gives what FFmpeg gives, bit for bit; [docs/TESTING.md](docs/TESTING.
 
 | | |
 | --- | --- |
-| Demuxers | 126: MP4 and MOV with HEIF and AVIF, Matroska and WebM, MPEG-TS, Ogg, IAMF, WAV, FLAC, MP3, ADTS and LOAS, AC-3, TTA, DSF, APNG, GIF, WebP, 30 kinds of pictures one by one or as a sequence, Y4M, IVF, raw AV1/OBU, raw PCM, raw H.264, HEVC, VVC and other raw video, 23 formats of subtitles. What has no decoder can be copied. Seeking where FFmpeg has it |
+| Demuxers | 126: MP4 and MOV with HEIF and AVIF, Matroska and WebM, MPEG-TS, Ogg, IAMF, WAV, FLAC, MP3, ADTS and LOAS, AC-3, TTA, DSF, APNG, GIF, WebP, 30 kinds of pictures one by one or as a sequence, Y4M, IVF, raw AV1/OBU, raw PCM, raw H.264, HEVC, VVC and other raw video, `concat`, 23 formats of subtitles. What has no decoder can be copied. Seeking where FFmpeg has it |
 | Muxers | 114: MP4, MOV and their relatives with fragments, Matroska and WebM with chunks for DASH, MPEG-TS, Ogg, IAMF, WAV, FLAC, MP3, ADTS, LATM, TTA, pictures and sequences, APNG, GIF, WebP, Y4M, IVF, OBU, raw streams, 11 formats of subtitles; `framecrc`, `crc`, `md5`, `framemd5`, `framehash`, `hash`, `streamhash`, `uncodedframecrc` |
 | Decoders | 110: H.264, HEVC, VP8, VP9, AV1 (single-threaded, from `dav1d` 1.5.3), VVC (single-layer), FFV1, JPEG, JPEG-LS, PNG, APNG, GIF, WebP and other pictures, raw video; AAC with HE-AAC, xHE-AAC and LATM, MP1, MP2, MP3, Opus, Vorbis, FLAC, ALAC, TTA, DSD, 36 PCM formats; text and bitmap subtitles, closed captions |
 | Encoders | 76: FFV1, JPEG, lossless JPEG, JPEG-LS, PNG, APNG, GIF and other pictures, raw video; AAC, MP2, Opus, Vorbis, FLAC, ALAC, TTA, PCM; text and bitmap subtitles. **None for H.264, HEVC, VP8, VP9, MP3 and WebP**: FFmpeg takes those from other libraries |
 | Parsers, bitstream filters | 27 parsers (incl. AV1, VVC) and 58 filters, among them `h264_mp4toannexb`, `hevc_mp4toannexb`, `h264_metadata`, `hevc_metadata`, `av1_metadata`, `av1_frame_merge`, `av1_frame_split`, `vp9_superframe`, `aac_adtstoasc`, `trace_headers`, `setts`, `trim`, `dts2pts` |
 | Filters | 92: `scale`, `aresample`, `rotate`, `transpose`, cutting and joining, times and rates, `crop`, `pad`, `overlay`, `blend`, stacks and tiles, boxes and fades, flips, `split`, `concat`, `select`, `loop`, `pan`, `amix`, `volume`, `atempo`, `movie`, commands, test sources |
-| Protocols | 17 (plus `file` and `pipe` in the host): `http`, `https`, `tcp`, `udp`, `tls`, `concat`, `concatf`, `subfile`, `crypto`, `cache`, `async`, `data`, `md5`, `fd` and related schemes |
+| Protocols | 17 registered (including `file` and `pipe` in the host): `http`, `https`, `tcp`, `udp`, `tls`, `concat`, `concatf`, `subfile`, `crypto`, `cache`, `async`, `data`, `md5`, `fd` and related schemes |
 | Programs | `ffmpeg` and `ffprobe` (incl. `-print_graphs` / `-print_graphs_file`), a module for browsers and node (`mp4.wasm` and `webm.wasm`), a player as a small module |
 
 72 of 153 packages have code (reported by `python3 -I tools/scaffold/scaffold.py --status`). The others are stubs: they have a name, their dependencies and nothing else. [docs/PACKAGES.md](docs/PACKAGES.md) lists all.
