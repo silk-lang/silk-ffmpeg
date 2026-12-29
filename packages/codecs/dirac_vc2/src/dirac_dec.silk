@@ -1,0 +1,1463 @@
+/*
+ * Copyright (C) 2007 Marco Gerards <marco@gnu.org>
+ * Copyright (C) 2009 David Conrad
+ * Copyright (C) 2011 Jordi Ortiz
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/diracdec.c (FFmpeg 9.1).
+// Uses av_dsp.wavelet.{InverseWavelet, WaveletKind} for all 7 Dirac wavelets and direct
+// interleaved exp-Golomb decoding for HQ slices (exact match to dirac_vlc.c LUT).
+import av_core {
+  AnyDecoder, CodecParams, Decoder, DECODER_DELAY, DecoderDesc, DecoderOpening, Env, Error, FrameSink, noMemory, Packet, Padded,
+  PictureType, VideoFrame
+}
+import av_dsp { InverseWavelet, waveletDsp16, waveletDsp8, WaveletKind }
+import dirac_arith { DiracArith }
+import dirac_dsp { addRectClamped8, drawEdges8, hpelFilter8, putSignedRectClamped16, putSignedRectClamped8 }
+import dirac_parse { BitGet, DiracSeqHeader, parseSeqHeader }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import tables {
+  clipI32, clipU8, CTX_COEFF_DATA, CTX_DC_DATA, CTX_DC_F1, CTX_DELTA_Q_DATA, CTX_DELTA_Q_F, CTX_GLOBAL_BLOCK, CTX_MV_DATA, CTX_MV_F1,
+  CTX_PMODE_REF1, CTX_PMODE_REF2, CTX_SB_DATA, CTX_SB_F1, CTX_SIGN_ZERO, CTX_ZERO_BLOCK, CTX_ZPZN_F1, DIRAC_DEFAULT_QMAT,
+  DIRAC_MAX_QUANT_INDEX, DIRAC_PCODE_AUX, DIRAC_PCODE_END_SEQ, DIRAC_PCODE_SEQ_HEADER, DIRAC_QOFFSET_INTER_TAB,
+  DIRAC_QOFFSET_INTRA_TAB, DIRAC_QSCALE_TAB, EPEL_WEIGHTS, log2U32, MAX_DWT_LEVELS, rdBe32
+}
+
+const EDGE_WIDTH: usize = 16
+const MAX_REFERENCE_FRAMES: usize = 8
+const MAX_DELAY: usize = 5
+const MAX_FRAMES: usize = MAX_REFERENCE_FRAMES + MAX_DELAY + 1
+const MAX_BLOCKSIZE: usize = 32
+const DATA_UNIT_HEADER_SIZE: usize = 13
+const DELAYED_PIC_REF: u32 = 4
+const DIRAC_REF_MASK_REF1: u8 = 1
+const DIRAC_REF_MASK_REF2: u8 = 2
+const DIRAC_REF_MASK_GLOBAL: u8 = 4
+
+fn calcPadding(size: usize, depth: usize) -> usize {
+  return (((size + (1usize << depth) - 1) >> depth) << depth)
+}
+fn divRndUp(a: usize, b: usize) -> usize { return (a + b - 1) / b }
+fn divide3(x: i32) -> i32 {
+  return @cast<i32>(((@cast<u32>(x + 1) * 21845u32) + 10922u32) >> 16)
+}
+fn midPred(a: i32, b: i32, c: i32) -> i32 {
+  if (a > b) {
+    if (b > c) return b
+    if (a > c) return c
+    return a
+  }
+  if (a > c) return a
+  if (b > c) return c
+  return b
+}
+fn waveletOfIdx(idx: u32) -> WaveletKind {
+  if (idx == 0) return .Dd9_7
+  if (idx == 1) return .Legall5_3
+  if (idx == 2) return .Dd13_7
+  if (idx == 3) return .Haar0
+  if (idx == 4) return .Haar1
+  if (idx == 5) return .Fidelity
+  return .Daub9_7
+}
+
+owned struct DiracFrame {
+  used: bool,
+  isKey: bool,
+  picType: PictureType,
+  reference: u32,
+  picNum: u32,
+  planes: [3]Vec<u8>,
+  hpel: [3][4]Vec<u8>,
+  hpelValid: [3]bool,
+  stride: [3]usize,
+  origin: [3]usize,
+}
+struct DiracBlock { mv0: [2]i16, mv1: [2]i16, dc: [3]i16, refFlags: u8 }
+struct SubBand {
+  level: usize,
+  ori: usize,
+  stride: usize,
+  width: usize,
+  height: usize,
+  origin: usize,
+  parentOrigin: usize,
+  parentStride: usize,
+  hasParent: bool,
+  quant: i32,
+  coeffStart: usize,
+  coeffLen: usize,
+}
+owned struct DecPlane {
+  buf16: Vec<i16>,
+  tmp16: Vec<i16>,
+  buf32: Vec<i32>,
+  tmp32: Vec<i32>,
+  origin: usize,
+  dwtW: usize,
+  dwtH: usize,
+  dwtStride: usize,
+  width: usize,
+  height: usize,
+  xblen: usize,
+  yblen: usize,
+  xbsep: usize,
+  ybsep: usize,
+  xoff: usize,
+  yoff: usize,
+  band: [5][4]SubBand,
+}
+struct GlobalMc { panTilt: [2]i32, zrs: [2][2]i32, persp: [2]i32, zrsExp: u32, perspExp: u32 }
+
+fn emptyDiracFrame(e: AllocRef) -> DiracFrame {
+  return {
+    false, false, .I, 0, 0,
+    { Vec<u8>.new(e), Vec<u8>.new(e), Vec<u8>.new(e) },
+    {
+      { Vec<u8>.new(e), Vec<u8>.new(e), Vec<u8>.new(e), Vec<u8>.new(e) },
+      { Vec<u8>.new(e), Vec<u8>.new(e), Vec<u8>.new(e), Vec<u8>.new(e) },
+      { Vec<u8>.new(e), Vec<u8>.new(e), Vec<u8>.new(e), Vec<u8>.new(e) },
+    },
+    { false, false, false }, {}, {},
+  }
+}
+fn emptyDecPlane(e: AllocRef) -> DecPlane {
+  return {
+    Vec<i16>.new(e), Vec<i16>.new(e), Vec<i32>.new(e), Vec<i32>.new(e), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {}
+  }
+}
+
+owned struct DiracDec {
+  params: CodecParams,
+  seq: DiracSeqHeader,
+  seenSeq: bool,
+  frameNum: i64,
+  plane: [3]DecPlane,
+  cxs: u32,
+  cys: u32,
+  bitDepth: u32,
+  is16: bool,
+  zeroRes: bool,
+  isArith: bool,
+  lowDelay: bool,
+  hqPic: bool,
+  ldPic: bool,
+  dcPred: bool,
+  globalmcFlag: bool,
+  numRefs: u32,
+  wDepth: usize,
+  wIdx: u32,
+  oldDeltaQ: bool,
+  cbMode: u32,
+  numX: usize,
+  numY: usize,
+  cbW: [6]usize,
+  cbH: [6]usize,
+  ldBytesNum: i64,
+  ldBytesDen: i64,
+  ldQuant: [5][4]u8,
+  hqPrefix: usize,
+  hqScaler: usize,
+  gmc: [2]GlobalMc,
+  mvPrec: u32,
+  weight: [2]i32,
+  weightLog2Denom: u32,
+  blW: usize,
+  blH: usize,
+  sbW: usize,
+  sbH: usize,
+  sbsplit: Vec<u8>,
+  blmotion: Vec<DiracBlock>,
+  mctmp: Vec<u16>,
+  mcscratch: Vec<u8>,
+  obmcW: [3][1024]u8,
+  curPic: usize,
+  refPics: [2]usize,
+  refList: [9]i32,
+  delayList: [6]i32,
+  frames: [14]DiracFrame,
+}
+
+fn openDiracDec(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  var refList: [9]i32 = { -1, -1, -1, -1, -1, -1, -1, -1, -1 }
+  var delayList: [6]i32 = { -1, -1, -1, -1, -1, -1 }
+  return AnyDecoder.new<DiracDec>(o.alloc, {
+    o.params.share(), {}, false, -1, {
+      emptyDecPlane(o.alloc.asAllocRef()), emptyDecPlane(o.alloc.asAllocRef()), emptyDecPlane(o.alloc.asAllocRef())
+    },
+    0, 0, 8, false, false, false, false, false, false, false, false, 0, 0, 0, false, 0, 0, 0, {}, {},
+    0, 1, {}, 0, 1, {}, 0, { 1, 1 }, 1, 0, 0, 0, 0,
+    Vec<u8>.new(o.alloc.asAllocRef()), Vec<DiracBlock>.new(o.alloc.asAllocRef()),
+    Vec<u16>.new(o.alloc.asAllocRef()), Vec<u8>.new(o.alloc.asAllocRef()),
+    {}, 0, { 0, 0 }, refList, delayList,
+    {
+      emptyDiracFrame(o.alloc.asAllocRef()), emptyDiracFrame(o.alloc.asAllocRef()), emptyDiracFrame(o.alloc.asAllocRef()), emptyDiracFrame(o.alloc.asAllocRef()), emptyDiracFrame(o.alloc.asAllocRef()),
+      emptyDiracFrame(o.alloc.asAllocRef()), emptyDiracFrame(o.alloc.asAllocRef()), emptyDiracFrame(o.alloc.asAllocRef()), emptyDiracFrame(o.alloc.asAllocRef()), emptyDiracFrame(o.alloc.asAllocRef()),
+      emptyDiracFrame(o.alloc.asAllocRef()), emptyDiracFrame(o.alloc.asAllocRef()), emptyDiracFrame(o.alloc.asAllocRef()), emptyDiracFrame(o.alloc.asAllocRef()),
+    },
+  })
+}
+
+fn removeFromList(list: &mut [i32], picNum: u32, frames: &[DiracFrame]) -> i32 {
+  var idx: isize = -1
+  var found: i32 = -1
+  var i: usize = 0
+  while (i < list.len && list[i] >= 0) {
+    const fi = list[i]
+    if (frames[@cast<usize>(fi)].picNum == picNum) {
+      found = fi
+      idx = @cast<isize>(i)
+    }
+    i++
+  }
+  if (idx >= 0) {
+    var k = @cast<usize>(idx)
+    while (k + 1 < list.len && list[k] >= 0) {
+      list[k] = list[k + 1]
+      k++
+    }
+    list[list.len - 1] = -1
+  }
+  return found
+}
+
+fn addToList(list: &mut [i32], maxLen: usize, fi: i32) -> bool {
+  for (var i: usize = 0; i < maxLen; i++) {
+    if (list[i] < 0) {
+      list[i] = fi
+      return true
+    }
+  }
+  return false
+}
+
+fn obmcRoll(i: usize, blen: usize, off: usize) -> u8 {
+  if (off == 1) return i != 0 ? 5 : 3
+  return @cast<u8>(1 + (6 * i + off - 1) / (2 * off - 1))
+}
+fn obmcWeightFn(i: usize, blen: usize, off: usize) -> u8 {
+  if (i < 2 * off) return obmcRoll(i, blen, off)
+  if (i > blen - 1 - 2 * off) return obmcRoll(blen - 1 - i, blen, off)
+  return 8
+}
+
+impl DiracDec {
+  fn freeSeq(self: &mut Self) {
+    for (var i: usize = 0; i < MAX_FRAMES; i++) {
+      self.frames[i].used = false
+      self.frames[i].reference = 0
+      self.frames[i].hpelValid = { false, false, false }
+    }
+    self.refList = { -1, -1, -1, -1, -1, -1, -1, -1, -1 }
+    self.delayList = { -1, -1, -1, -1, -1, -1 }
+    self.seenSeq = false
+  }
+  fn allocSeq(self: &mut Self, env: &Env) -> Result<void, Error> {
+    const a = env.alloc.asAllocRef()
+    const sbW = divRndUp(@cast<usize>(self.seq.width), 4)
+    const sbH = divRndUp(@cast<usize>(self.seq.height), 4)
+    for (var i: usize = 0; i < 3; i++) {
+      const mx = MAX_BLOCKSIZE >> (i == 0 ? 0u32 : self.cxs)
+      const my = MAX_BLOCKSIZE >> (i == 0 ? 0u32 : self.cys)
+      const pw = @cast<usize>(self.seq.width >> (i == 0 ? 0u32 : self.cxs))
+      const ph = @cast<usize>(self.seq.height >> (i == 0 ? 0u32 : self.cys))
+      const topPad = (1usize << MAX_DWT_LEVELS) > (my / 2) ? (1usize << MAX_DWT_LEVELS) : (my / 2)
+      const cw = (calcPadding(pw, MAX_DWT_LEVELS) + 7) & ~7usize
+      const ch = topPad + calcPadding(ph, MAX_DWT_LEVELS) + my / 2
+      const stride = cw + mx
+      var dp = emptyDecPlane(a)
+      dp.origin = topPad * stride
+      if (self.is16) {
+        dp.buf32 = Vec<i32>.new(a)
+        _ = try (dp.buf32.pushRepeated(0i32, stride * ch) |> Result.mapErr(noMemory))
+        dp.tmp32 = Vec<i32>.new(a)
+        _ = try (dp.tmp32.pushRepeated(0i32, cw + 16) |> Result.mapErr(noMemory))
+      } else {
+        dp.buf16 = Vec<i16>.new(a)
+        _ = try (dp.buf16.pushRepeated(0i16, stride * ch) |> Result.mapErr(noMemory))
+        dp.tmp16 = Vec<i16>.new(a)
+        _ = try (dp.tmp16.pushRepeated(0i16, cw + 16) |> Result.mapErr(noMemory))
+      }
+      self.plane[i] = dp
+    }
+    self.sbsplit = Vec<u8>.new(a)
+    _ = try (self.sbsplit.pushRepeated(0u8, sbW * sbH) |> Result.mapErr(noMemory))
+    self.blmotion = Vec<DiracBlock>.new(a)
+    _ = try (self.blmotion.pushRepeated({ { 0, 0 }, { 0, 0 }, { 0, 0, 0 }, 0 }, sbW * sbH * 16) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+  fn ensureFrameBuf(self: &mut Self, env: &Env, fi: usize) -> Result<void, Error> {
+    const a = env.alloc.asAllocRef()
+    const edge = EDGE_WIDTH
+    const bpp: usize = self.is16 ? 2 : 1
+    var fr = &mut self.frames[fi]
+    for (var pl: usize = 0; pl < 3; pl++) {
+      const pw = @cast<usize>(self.seq.width >> (pl == 0 ? 0u32 : self.cxs))
+      const ph = @cast<usize>(self.seq.height >> (pl == 0 ? 0u32 : self.cys))
+      const stride = ((pw + 2 * edge + 31) & ~15usize) * bpp
+      const need = (ph + 2 * edge + 4) * stride
+      if (fr.planes[pl].len() < need) {
+        fr.planes[pl] = Vec<u8>.new(a)
+        _ = try (fr.planes[pl].pushRepeated(0u8, need) |> Result.mapErr(noMemory))
+      } else {
+        const s = fr.planes[pl].asMutSlice()
+        for (var i: usize = 0; i < need; i++) s[i] = 0
+      }
+      fr.stride[pl] = stride
+      fr.origin[pl] = edge * stride + edge * bpp
+      fr.hpelValid[pl] = false
+    }
+    fr.used = true
+    return .Ok()
+  }
+  fn emitFrame(self: &Self, env: &Env, fi: usize, out: &mut dyn FrameSink) -> Result<void, Error> {
+    const fr = &self.frames[fi]
+    var vf = try VideoFrame.new(env.alloc, self.params.pixelFormat, self.seq.width, self.seq.height)
+    const bpp: usize = self.is16 ? 2 : 1
+    for (var pl: usize = 0; pl < 3; pl++) {
+      const pw = @cast<usize>(self.seq.width >> (pl == 0 ? 0u32 : self.cxs))
+      const ph = @cast<usize>(self.seq.height >> (pl == 0 ? 0u32 : self.cys))
+      const src = fr.planes[pl].asSlice()
+      const ss = fr.stride[pl]
+      const so = fr.origin[pl]
+      const ds = @cast<usize>(vf.planes[pl].stride)
+      if let .Some(dstAll) = vf.data.bytesMut() {
+        const base = vf.planes[pl].first
+        const rb = pw * bpp
+        for (var y: usize = 0; y < ph; y++) {
+          for (var x: usize = 0; x < rb; x++) dstAll[base + y * ds + x] = src[so + y * ss + x]
+        }
+      }
+    }
+    vf.isKey = fr.isKey
+    vf.kind = fr.picType
+    return out.frame(.Video(vf))
+  }
+  fn initPlanes(self: &mut Self) {
+    const xb0 = self.plane[0].xblen
+    const yb0 = self.plane[0].yblen
+    const xs0 = self.plane[0].xbsep
+    const ys0 = self.plane[0].ybsep
+    for (var i: usize = 0; i < 3; i++) {
+      var p = &mut self.plane[i]
+      p.width = @cast<usize>(self.seq.width >> (i == 0 ? 0u32 : self.cxs))
+      p.height = @cast<usize>(self.seq.height >> (i == 0 ? 0u32 : self.cys))
+      var w = calcPadding(p.width, self.wDepth)
+      var h = calcPadding(p.height, self.wDepth)
+      p.dwtW = w
+      p.dwtH = h
+      p.dwtStride = (w + 7) & ~7usize
+      var lv = self.wDepth
+      while (lv > 0) {
+        lv--
+        w >>= 1
+        h >>= 1
+        const ori0: usize = lv == 0 ? 0 : 1
+        for (var ori = ori0; ori < 4; ori++) {
+          const st = p.dwtStride << (self.wDepth - lv)
+          var orig = p.origin
+          if ((ori & 1) != 0) orig += w
+          if (ori > 1) orig += st >> 1
+          const hasP = lv > 0
+          const pOrig = hasP ? p.band[lv - 1][ori].origin : 0usize
+          const pStr = hasP ? p.band[lv - 1][ori].stride : 0usize
+          p.band[lv][ori] = { lv, ori, st, w, h, orig, pOrig, pStr, hasP, 0, 0, 0 }
+        }
+      }
+      if (i > 0) {
+        p.xblen = xb0 >> self.cxs
+        p.yblen = yb0 >> self.cys
+        p.xbsep = xs0 >> self.cxs
+        p.ybsep = ys0 >> self.cys
+      }
+      p.xoff = (p.xblen - p.xbsep) / 2
+      p.yoff = (p.yblen - p.ybsep) / 2
+    }
+  }
+  fn intraDcPred(self: &mut Self, comp: usize) {
+    const b = self.plane[comp].band[0][0]
+    if (self.is16) {
+      var buf = self.plane[comp].buf32.asMutSlice()
+      for (var x: usize = 1; x < b.width; x++) buf[b.origin + x] += buf[b.origin + x - 1]
+      for (var y: usize = 1; y < b.height; y++) {
+        const r = b.origin + y * b.stride
+        const pr = r - b.stride
+        buf[r] += buf[pr]
+        for (var x: usize = 1; x < b.width; x++) {
+          buf[r + x] += divide3(buf[r + x - 1] + buf[pr + x] + buf[pr + x - 1])
+        }
+      }
+    } else {
+      var buf = self.plane[comp].buf16.asMutSlice()
+      for (var x: usize = 1; x < b.width; x++) buf[b.origin + x] = @cast<i16>(@cast<i32>(buf[b.origin + x]) + @cast<i32>(buf[b.origin + x - 1]))
+      for (var y: usize = 1; y < b.height; y++) {
+        const r = b.origin + y * b.stride
+        const pr = r - b.stride
+        buf[r] = @cast<i16>(@cast<i32>(buf[r]) + @cast<i32>(buf[pr]))
+        for (var x: usize = 1; x < b.width; x++) {
+          const pred = @cast<i32>(buf[r + x - 1]) + @cast<i32>(buf[pr + x]) + @cast<i32>(buf[pr + x - 1])
+          buf[r + x] = @cast<i16>(@cast<i32>(buf[r + x]) + divide3(pred))
+        }
+      }
+    }
+  }
+  fn unpackPredParams(self: &mut Self, buf: &[u8], gb: &mut BitGet) -> Result<void, Error> {
+    const defBlen: [4]usize = { 4, 12, 16, 24 }
+    gb.align()
+    const idx = gb.ue(buf)
+    if (idx > 4) return .Err(.InvalidData)
+    if (idx == 0) {
+      self.plane[0].xblen = @cast<usize>(gb.ue(buf))
+      self.plane[0].yblen = @cast<usize>(gb.ue(buf))
+      self.plane[0].xbsep = @cast<usize>(gb.ue(buf))
+      self.plane[0].ybsep = @cast<usize>(gb.ue(buf))
+    } else {
+      const i = @cast<usize>(idx - 1)
+      self.plane[0].xblen = defBlen[i]
+      self.plane[0].yblen = defBlen[i]
+      self.plane[0].xbsep = 4 * @cast<usize>(idx)
+      self.plane[0].ybsep = 4 * @cast<usize>(idx)
+    }
+    const xb = self.plane[0].xblen
+    const yb = self.plane[0].yblen
+    const xs = self.plane[0].xbsep
+    const ys = self.plane[0].ybsep
+    if (xb == 0 || yb == 0 || (xb & ((1usize << self.cxs) - 1)) != 0 || (yb & ((1usize << self.cys) - 1)) != 0) return .Err(.InvalidData)
+    if (xs == 0 || ys == 0 || xs < xb / 2 || ys < yb / 2 || xs > xb || ys > yb) return .Err(.InvalidData)
+    if (xb > MAX_BLOCKSIZE || yb > MAX_BLOCKSIZE) return .Err(.PatchWelcome)
+    self.mvPrec = gb.ue(buf)
+    if (self.mvPrec > 3) return .Err(.InvalidData)
+    self.globalmcFlag = gb.bit(buf) != 0
+    if (self.globalmcFlag) {
+      self.gmc = {}
+      for (var r: usize = 0; r < @cast<usize>(self.numRefs); r++) {
+        if (gb.bit(buf) != 0) {
+          self.gmc[r].panTilt[0] = gb.se(buf)
+          self.gmc[r].panTilt[1] = gb.se(buf)
+        }
+        if (gb.bit(buf) != 0) {
+          self.gmc[r].zrsExp = gb.ue(buf)
+          self.gmc[r].zrs[0][0] = gb.se(buf)
+          self.gmc[r].zrs[0][1] = gb.se(buf)
+          self.gmc[r].zrs[1][0] = gb.se(buf)
+          self.gmc[r].zrs[1][1] = gb.se(buf)
+        } else {
+          self.gmc[r].zrs[0][0] = 1
+          self.gmc[r].zrs[1][1] = 1
+        }
+        if (gb.bit(buf) != 0) {
+          self.gmc[r].perspExp = gb.ue(buf)
+          self.gmc[r].persp[0] = gb.se(buf)
+          self.gmc[r].persp[1] = gb.se(buf)
+        }
+        if (@cast<u64>(self.gmc[r].perspExp) + @cast<u64>(self.gmc[r].zrsExp) > 30) return .Err(.InvalidData)
+      }
+    }
+    if (gb.ue(buf) != 0) return .Err(.InvalidData)
+    self.weightLog2Denom = 1
+    self.weight[0] = 1
+    self.weight[1] = 1
+    if (gb.bit(buf) != 0) {
+      self.weightLog2Denom = gb.ue(buf)
+      if (self.weightLog2Denom < 1 || self.weightLog2Denom > 8) return .Err(.InvalidData)
+      self.weight[0] = gb.se(buf)
+      if (self.numRefs == 2) self.weight[1] = gb.se(buf)
+    }
+    return .Ok()
+  }
+  fn unpackMotion(self: &mut Self, buf: &[u8], gb: &mut BitGet) -> Result<void, Error> {
+    gb.align()
+    self.sbW = divRndUp(@cast<usize>(self.seq.width), 4 * self.plane[0].xbsep)
+    self.sbH = divRndUp(@cast<usize>(self.seq.height), 4 * self.plane[0].ybsep)
+    self.blW = 4 * self.sbW
+    self.blH = 4 * self.sbH
+    var arith: [8]DiracArith = {}
+    const sbLen = @cast<usize>(gb.ue(buf))
+    const sbStart = gb.pos >> 3
+    gb.skip(@cast<isize>(sbLen * 8))
+    arith[0] = DiracArith.init(buf, sbStart, sbLen)
+    const avgSplit: [7]u8 = { 0, 0, 1, 1, 1, 2, 2 }
+    var sb = self.sbsplit.asMutSlice()
+    for (var y: usize = 0; y < self.sbH; y++) {
+      for (var x: usize = 0; x < self.sbW; x++) {
+        const sp = arith[0].getUint(buf, CTX_SB_F1, CTX_SB_DATA)
+        if (sp < 0 || sp > 2) return .Err(.InvalidData)
+        var pred: u32 = 0
+        if (x == 0 && y == 0) pred = 0
+        else if (y == 0) pred = @cast<u32>(sb[y * self.sbW + x - 1])
+        else if (x == 0) pred = @cast<u32>(sb[(y - 1) * self.sbW + x])
+        else {
+          const sum = @cast<usize>(sb[y * self.sbW + x - 1]) + @cast<usize>(sb[(y - 1) * self.sbW + x]) + @cast<usize>(sb[(y - 1) * self.sbW + x - 1])
+          pred = @cast<u32>(avgSplit[sum])
+        }
+        sb[y * self.sbW + x] = @cast<u8>((@cast<u32>(sp) + pred) % 3)
+      }
+    }
+    const pmLen = @cast<usize>(gb.ue(buf))
+    const pmStart = gb.pos >> 3
+    gb.skip(@cast<isize>(pmLen * 8))
+    arith[0] = DiracArith.init(buf, pmStart, pmLen)
+    for (var r: usize = 0; r < @cast<usize>(self.numRefs); r++) {
+      const lx = @cast<usize>(gb.ue(buf))
+      const sx = gb.pos >> 3
+      gb.skip(@cast<isize>(lx * 8))
+      arith[4 + 2 * r] = DiracArith.init(buf, sx, lx)
+      const ly = @cast<usize>(gb.ue(buf))
+      const sy = gb.pos >> 3
+      gb.skip(@cast<isize>(ly * 8))
+      arith[5 + 2 * r] = DiracArith.init(buf, sy, ly)
+    }
+    for (var c: usize = 0; c < 3; c++) {
+      const ld = @cast<usize>(gb.ue(buf))
+      const sd = gb.pos >> 3
+      gb.skip(@cast<isize>(ld * 8))
+      arith[1 + c] = DiracArith.init(buf, sd, ld)
+    }
+    var blm = self.blmotion.asMutSlice()
+    for (var sy: usize = 0; sy < self.sbH; sy++) {
+      for (var sx: usize = 0; sx < self.sbW; sx++) {
+        const sps = self.sbsplit.asSlice()[sy * self.sbW + sx]
+        const blkCnt = 1usize << @cast<u32>(sps)
+        const step = 4usize >> @cast<u32>(sps)
+        for (var q: usize = 0; q < blkCnt; q++) {
+          for (var p: usize = 0; p < blkCnt; p++) {
+            const bx = 4 * sx + p * step
+            const by = 4 * sy + q * step
+            const bi = by * self.blW + bx
+            var rf = predBlockMode(blm, self.blW, bx, by, DIRAC_REF_MASK_REF1)
+            rf ^= @cast<u8>(arith[0].bit(buf, CTX_PMODE_REF1))
+            if (self.numRefs == 2) {
+              rf |= predBlockMode(blm, self.blW, bx, by, DIRAC_REF_MASK_REF2)
+              rf ^= @cast<u8>(arith[0].bit(buf, CTX_PMODE_REF2) << 1)
+            }
+            var blk: DiracBlock = { { 0, 0 }, { 0, 0 }, { 0, 0, 0 }, rf }
+            if (rf == 0) {
+              blk.dc = predBlockDc(blm, self.blW, bx, by)
+              for (var c: usize = 0; c < 3; c++) {
+                blk.dc[c] = @cast<i16>(@cast<i32>(blk.dc[c]) + arith[1 + c].getSint(buf, CTX_DC_F1, CTX_DC_DATA))
+              }
+            } else {
+              if (self.globalmcFlag) {
+                blk.refFlags |= predBlockMode(blm, self.blW, bx, by, DIRAC_REF_MASK_GLOBAL)
+                blk.refFlags ^= @cast<u8>(arith[0].bit(buf, CTX_GLOBAL_BLOCK) << 2)
+              }
+              for (var r: usize = 0; r < @cast<usize>(self.numRefs); r++) {
+                if ((blk.refFlags & @cast<u8>(r + 1)) != 0) {
+                  var mv: [2]i16 = { 0, 0 }
+                  if ((blk.refFlags & DIRAC_REF_MASK_GLOBAL) != 0) {
+                    const gm = self.gmc[r]
+                    const ez = gm.zrsExp
+                    const ep = gm.perspExp
+                    const xi = @cast<i64>(bx)
+                    const yi = @cast<i64>(by)
+                    const m = (1i64 << ep) - (@cast<i64>(gm.persp[0]) * xi + @cast<i64>(gm.persp[1]) * yi)
+                    const mx = m * (@cast<i64>(gm.zrs[0][0]) * xi + @cast<i64>(gm.zrs[0][1]) * yi + (1i64 << ez) * @cast<i64>(gm.panTilt[0]))
+                    const my = m * (@cast<i64>(gm.zrs[1][0]) * xi + @cast<i64>(gm.zrs[1][1]) * yi + (1i64 << ez) * @cast<i64>(gm.panTilt[1]))
+                    mv[0] = @cast<i16>((mx + (1i64 << (ez + ep))) >> (ez + ep))
+                    mv[1] = @cast<i16>((my + (1i64 << (ez + ep))) >> (ez + ep))
+                  } else {
+                    mv = predMv(blm, self.blW, bx, by, r)
+                    mv[0] = @cast<i16>(@cast<i32>(mv[0]) + arith[4 + 2 * r].getSint(buf, CTX_MV_F1, CTX_MV_DATA))
+                    mv[1] = @cast<i16>(@cast<i32>(mv[1]) + arith[5 + 2 * r].getSint(buf, CTX_MV_F1, CTX_MV_DATA))
+                  }
+                  if (r == 0) blk.mv0 = mv
+                  else blk.mv1 = mv
+                }
+              }
+            }
+            for (var dy: usize = 0; dy < step; dy++) {
+              for (var dx: usize = 0; dx < step; dx++) blm[(by + dy) * self.blW + bx + dx] = blk
+            }
+          }
+        }
+      }
+    }
+    const nArith: usize = 4 + 2 * @cast<usize>(self.numRefs)
+    for (var i: usize = 0; i < nArith; i++) {
+      if let .Some(e) = arith[i].err { return .Err(e) }
+    }
+    return .Ok()
+  }
+  fn unpackIdwtParams(self: &mut Self, buf: &[u8], gb: &mut BitGet) -> Result<void, Error> {
+    gb.align()
+    self.zeroRes = self.numRefs != 0 && gb.bit(buf) != 0
+    if (self.zeroRes) return .Ok()
+    const wi = gb.ue(buf)
+    if (wi > 6) return .Err(.InvalidData)
+    self.wIdx = wi
+    const wd = gb.ue(buf)
+    if (wd < 1 || wd > @cast<u32>(MAX_DWT_LEVELS)) return .Err(.InvalidData)
+    self.wDepth = @cast<usize>(wd)
+    if (!self.lowDelay) {
+      if (gb.bit(buf) != 0) {
+        for (var i: usize = 0; i <= self.wDepth; i++) {
+          const cw = gb.ue(buf)
+          if (cw < 1 || cw > (self.seq.width >> @cast<u32>(self.wDepth - i))) return .Err(.InvalidData)
+          const ch = gb.ue(buf)
+          if (ch < 1 || ch > (self.seq.height >> @cast<u32>(self.wDepth - i))) return .Err(.InvalidData)
+          self.cbW[i] = @cast<usize>(cw)
+          self.cbH[i] = @cast<usize>(ch)
+        }
+        self.cbMode = gb.ue(buf)
+        if (self.cbMode > 1) return .Err(.InvalidData)
+      } else {
+        for (var i: usize = 0; i <= self.wDepth; i++) {
+          self.cbW[i] = 1
+          self.cbH[i] = 1
+        }
+      }
+    } else {
+      const nx = @cast<usize>(gb.ue(buf))
+      const ny = @cast<usize>(gb.ue(buf))
+      if (nx == 0 || ny == 0 || nx > @cast<usize>(self.seq.width) || ny > @cast<usize>(self.seq.height)) return .Err(.InvalidData)
+      self.numX = nx
+      self.numY = ny
+      if (self.ldPic) {
+        self.ldBytesNum = @cast<i64>(gb.ue(buf))
+        self.ldBytesDen = @cast<i64>(gb.ue(buf))
+        if (self.ldBytesDen <= 0) return .Err(.InvalidData)
+      } else if (self.hqPic) {
+        self.hqPrefix = @cast<usize>(gb.ue(buf))
+        self.hqScaler = @cast<usize>(gb.ue(buf))
+        if (self.hqPrefix >= 0x0FFFFFFF) return .Err(.InvalidData)
+      }
+      if (gb.bit(buf) != 0) {
+        for (var lv: usize = 0; lv < self.wDepth; lv++) {
+          const ori0: usize = lv == 0 ? 0 : 1
+          for (var ori = ori0; ori < 4; ori++) self.ldQuant[lv][ori] = @cast<u8>(gb.ue(buf))
+        }
+      } else {
+        if (self.wDepth > 4) return .Err(.InvalidData)
+        for (var lv: usize = 0; lv < self.wDepth; lv++) {
+          for (var ori: usize = 0; ori < 4; ori++) {
+            var q = DIRAC_DEFAULT_QMAT[@cast<usize>(self.wIdx)][lv][ori]
+            if (self.wIdx == 3) q = @cast<u8>(@cast<u32>(q) + 4 * @cast<u32>(self.wDepth - 1 - lv))
+            self.ldQuant[lv][ori] = q
+          }
+        }
+      }
+    }
+    return .Ok()
+  }
+  fn decodeCoreBand(self: &mut Self, comp: usize, lv: usize, ori: usize, buf: &[u8]) -> Result<void, Error> {
+    var b = self.plane[comp].band[lv][ori]
+    if (b.coeffLen == 0) return .Ok()
+    var gb = BitGet.new(b.coeffStart, b.coeffStart + b.coeffLen)
+    var arith = self.isArith ? DiracArith.init(buf, b.coeffStart, b.coeffLen) : DiracArith {}
+    const cbIdx = lv + (ori != 0 ? 1usize : 0usize)
+    const cbW = self.cbW[cbIdx]
+    const cbH = self.cbH[cbIdx]
+    const oneBlock = (cbW + cbH) == 2
+    for (var cby: usize = 0; cby < cbH; cby++) {
+      const top = b.height * cby / cbH
+      const bot = b.height * (cby + 1) / cbH
+      for (var cbx: usize = 0; cbx < cbW; cbx++) {
+        const left = b.width * cbx / cbW
+        const right = b.width * (cbx + 1) / cbW
+        if (!oneBlock) {
+          const z = self.isArith ? arith.bit(buf, CTX_ZERO_BLOCK) : gb.bit(buf)
+          if (z != 0) continue
+        }
+        if (self.cbMode != 0 && !(self.oldDeltaQ && oneBlock)) {
+          const dq = self.isArith ? arith.getSint(buf, CTX_DELTA_Q_F, CTX_DELTA_Q_DATA) : gb.se(buf)
+          if (b.quant + dq < 0) return .Err(.InvalidData)
+          b.quant += dq
+        }
+        if (b.quant >= @cast<i32>(DIRAC_MAX_QUANT_INDEX)) return .Err(.InvalidData)
+        const qi = @cast<usize>(b.quant)
+        const qf = DIRAC_QSCALE_TAB[qi]
+        const qo = (self.numRefs == 0 ? DIRAC_QOFFSET_INTRA_TAB[qi] : DIRAC_QOFFSET_INTER_TAB[qi]) + 2
+        for (var y = top; y < bot; y++) {
+          if (self.isArith) {
+            if let .Some(e) = arith.err { return .Err(e) }
+          }
+          for (var x = left; x < right; x++) {
+            var val: i32 = 0
+            if (self.isArith) {
+              var predCtx = CTX_ZPZN_F1
+              var signPred: i32 = 0
+              const idx = b.origin + y * b.stride + x
+              const upIdx = idx - b.stride
+              if (b.hasParent) {
+                const pidx = b.parentOrigin + (y >> 1) * b.parentStride + (x >> 1)
+                const pv: i32 = self.is16 ? self.plane[comp].buf32.asSlice()[pidx] : @cast<i32>(self.plane[comp].buf16.asSlice()[pidx])
+                if (pv != 0) predCtx += 2
+              }
+              const upV: i32 = self.is16 ? self.plane[comp].buf32.asSlice()[upIdx] : @cast<i32>(self.plane[comp].buf16.asSlice()[upIdx])
+              if (ori == 1) signPred = upV
+              if (x != 0) {
+                const lfV: i32 = self.is16 ? self.plane[comp].buf32.asSlice()[idx - 1] : @cast<i32>(self.plane[comp].buf16.asSlice()[idx - 1])
+                const ulV: i32 = self.is16 ? self.plane[comp].buf32.asSlice()[upIdx - 1] : @cast<i32>(self.plane[comp].buf16.asSlice()[upIdx - 1])
+                if ((lfV | upV | ulV) == 0) predCtx += 1
+                if (ori == 2) signPred = lfV
+              } else if (upV == 0) {
+                predCtx += 1
+              }
+              const mag = arith.getUint(buf, predCtx, CTX_COEFF_DATA)
+              if (mag > 0) {
+                val = @cast<i32>((@cast<i64>(mag) * @cast<i64>(qf) + @cast<i64>(qo)) >> 2)
+                const sctx = CTX_SIGN_ZERO + (signPred > 0 ? 1usize : 0usize) - (signPred < 0 ? 1usize : 0usize)
+                if (arith.bit(buf, sctx) != 0) val = -val
+              }
+            } else {
+              val = deqGolomb(gb.se(buf), qf, qo)
+            }
+            if (self.is16) self.plane[comp].buf32.asMutSlice()[b.origin + y * b.stride + x] = val
+            else self.plane[comp].buf16.asMutSlice()[b.origin + y * b.stride + x] = @cast<i16>(val)
+          }
+        }
+      }
+    }
+    if (ori == 0 && self.numRefs == 0) self.intraDcPred(comp)
+    return .Ok()
+  }
+  fn decodeLowDelay(self: &mut Self, buf: &[u8], gb: &mut BitGet) -> Result<void, Error> {
+    gb.align()
+    var cur = gb.pos >> 3
+    var avail = cur < buf.len ? (buf.len - cur) : 0usize
+    var sliceNum: usize = 0
+    for (var sy: usize = 0; avail > 0 && sy < self.numY; sy++) {
+      for (var sx: usize = 0; avail > 0 && sx < self.numX; sx++) {
+        if (self.hqPic) {
+          var bytes = self.hqPrefix + 1
+          for (var p: usize = 0; p < 3; p++) {
+            if (cur + bytes < buf.len) bytes += @cast<usize>(buf[cur + bytes]) * self.hqScaler + 1
+          }
+          if (bytes > avail) return .Err(.InvalidData)
+          var sgb = BitGet.new(cur + self.hqPrefix, cur + bytes)
+          const qBase = @cast<i32>(sgb.bits(buf, 8))
+          if (qBase >= @cast<i32>(DIRAC_MAX_QUANT_INDEX)) return .Err(.InvalidData)
+          for (var pl: usize = 0; pl < 3; pl++) {
+            const pLen = @cast<usize>(sgb.bits(buf, 8)) * self.hqScaler
+            sgb.align()
+            const pStart = sgb.pos >> 3
+            if (pStart + pLen > cur + bytes) return .Err(.InvalidData)
+            var pgb = BitGet.new(pStart, pStart + pLen)
+            for (var lv: usize = 0; lv < self.wDepth; lv++) {
+              const ori0: usize = lv == 0 ? 0 : 1
+              for (var ori = ori0; ori < 4; ori++) {
+                const qm = @cast<i32>(self.ldQuant[lv][ori])
+                const qi = @cast<usize>(qBase > qm ? (qBase - qm) : 0)
+                const qf = DIRAC_QSCALE_TAB[qi]
+                const qo = DIRAC_QOFFSET_INTRA_TAB[qi] + 2
+                const b = self.plane[pl].band[lv][ori]
+                const left = b.width * sx / self.numX
+                const right = b.width * (sx + 1) / self.numX
+                const top = b.height * sy / self.numY
+                const bot = b.height * (sy + 1) / self.numY
+                for (var y = top; y < bot; y++) {
+                  for (var x = left; x < right; x++) {
+                    const c = pgb.pos < pgb.end ? deqGolomb(pgb.se(buf), qf, qo) : 0
+                    if (self.is16) self.plane[pl].buf32.asMutSlice()[b.origin + y * b.stride + x] = c
+                    else self.plane[pl].buf16.asMutSlice()[b.origin + y * b.stride + x] = @cast<i16>(c)
+                  }
+                }
+              }
+            }
+            sgb.pos = (pStart + pLen) * 8
+          }
+          cur += bytes
+          avail -= bytes
+          sliceNum++
+        } else {
+          const sn = @cast<i64>(sliceNum)
+          const bytes = @cast<usize>(((sn + 1) * self.ldBytesNum / self.ldBytesDen) - (sn * self.ldBytesNum / self.ldBytesDen))
+          if (bytes > avail) return .Err(.InvalidData)
+          var sgb = BitGet.new(cur, cur + bytes)
+          const qBase = @cast<i32>(sgb.bits(buf, 7))
+          const lenBits = log2U32(@cast<u32>(8 * bytes)) + 1
+          const lumaBits = @cast<usize>(sgb.bits(buf, lenBits))
+          const lumaEnd = sgb.pos + (lumaBits < @cast<usize>(sgb.left()) ? lumaBits : @cast<usize>(sgb.left()))
+          for (var lv: usize = 0; lv < self.wDepth; lv++) {
+            const ori0: usize = lv == 0 ? 0 : 1
+            for (var ori = ori0; ori < 4; ori++) {
+              const qm = @cast<i32>(self.ldQuant[lv][ori])
+              const qi = @cast<usize>(qBase > qm ? (qBase - qm) : 0)
+              const qf = DIRAC_QSCALE_TAB[qi]
+              const qo = DIRAC_QOFFSET_INTRA_TAB[qi] + 2
+              const b = self.plane[0].band[lv][ori]
+              const left = b.width * sx / self.numX
+              const right = b.width * (sx + 1) / self.numX
+              const top = b.height * sy / self.numY
+              const bot = b.height * (sy + 1) / self.numY
+              for (var y = top; y < bot && sgb.pos < lumaEnd; y++) {
+                for (var x = left; x < right && sgb.pos < lumaEnd; x++) {
+                  const c = deqGolomb(sgb.se(buf), qf, qo)
+                  if (self.is16) self.plane[0].buf32.asMutSlice()[b.origin + y * b.stride + x] = c
+                  else self.plane[0].buf16.asMutSlice()[b.origin + y * b.stride + x] = @cast<i16>(c)
+                }
+              }
+            }
+          }
+          sgb.pos = lumaEnd
+          const chromaEnd = (cur + bytes) * 8
+          for (var lv: usize = 0; lv < self.wDepth; lv++) {
+            const ori0: usize = lv == 0 ? 0 : 1
+            for (var ori = ori0; ori < 4; ori++) {
+              const qm = @cast<i32>(self.ldQuant[lv][ori])
+              const qi = @cast<usize>(qBase > qm ? (qBase - qm) : 0)
+              const qf = DIRAC_QSCALE_TAB[qi]
+              const qo = DIRAC_QOFFSET_INTRA_TAB[qi] + 2
+              const b1 = self.plane[1].band[lv][ori]
+              const b2 = self.plane[2].band[lv][ori]
+              const left = b1.width * sx / self.numX
+              const right = b1.width * (sx + 1) / self.numX
+              const top = b1.height * sy / self.numY
+              const bot = b1.height * (sy + 1) / self.numY
+              for (var y = top; y < bot && sgb.pos < chromaEnd; y++) {
+                for (var x = left; x < right && sgb.pos < chromaEnd; x++) {
+                  const c1 = deqGolomb(sgb.se(buf), qf, qo)
+                  if (self.is16) self.plane[1].buf32.asMutSlice()[b1.origin + y * b1.stride + x] = c1
+                  else self.plane[1].buf16.asMutSlice()[b1.origin + y * b1.stride + x] = @cast<i16>(c1)
+                  if (sgb.pos >= chromaEnd) break
+                  const c2 = deqGolomb(sgb.se(buf), qf, qo)
+                  if (self.is16) self.plane[2].buf32.asMutSlice()[b2.origin + y * b2.stride + x] = c2
+                  else self.plane[2].buf16.asMutSlice()[b2.origin + y * b2.stride + x] = @cast<i16>(c2)
+                }
+              }
+            }
+          }
+          cur += bytes
+          avail -= bytes
+          sliceNum++
+        }
+      }
+    }
+    if (self.hqPic && sliceNum != self.numX * self.numY) return .Err(.InvalidData)
+    if (self.dcPred) {
+      self.intraDcPred(0)
+      self.intraDcPred(1)
+      self.intraDcPred(2)
+    }
+    return .Ok()
+  }
+  fn ensureHpel(self: &mut Self, env: &Env, fi: usize, comp: usize) -> Result<void, Error> {
+    const pw = self.plane[comp].width
+    const ph = self.plane[comp].height
+    const edge = EDGE_WIDTH / 2
+    const ss = self.frames[fi].stride[comp]
+    const orig = self.frames[fi].origin[comp]
+    drawEdges8(self.frames[fi].planes[comp].asMutSlice(), orig, ss, pw, ph, edge)
+    if (self.mvPrec == 0 || self.frames[fi].hpelValid[comp]) return .Ok()
+    const need = self.frames[fi].planes[comp].len()
+    for (var k: usize = 1; k < 4; k++) {
+      if (self.frames[fi].hpel[comp][k].len() < need) {
+        self.frames[fi].hpel[comp][k] = Vec<u8>.new(env.alloc.asAllocRef())
+        _ = try (self.frames[fi].hpel[comp][k].pushRepeated(0u8, need) |> Result.mapErr(noMemory))
+      }
+    }
+    var h1 = Vec<u8>.new(env.alloc.asAllocRef())
+    var h2 = Vec<u8>.new(env.alloc.asAllocRef())
+    var h3 = Vec<u8>.new(env.alloc.asAllocRef())
+    _ = try (h1.pushRepeated(0u8, need) |> Result.mapErr(noMemory))
+    _ = try (h2.pushRepeated(0u8, need) |> Result.mapErr(noMemory))
+    _ = try (h3.pushRepeated(0u8, need) |> Result.mapErr(noMemory))
+    hpelFilter8(self.frames[fi].planes[comp].asSlice(), h1.asMutSlice(), h2.asMutSlice(), h3.asMutSlice(), orig, ss, pw, ph)
+    self.frames[fi].hpel[comp][1] = h1
+    self.frames[fi].hpel[comp][2] = h2
+    self.frames[fi].hpel[comp][3] = h3
+    for (var k: usize = 1; k < 4; k++) {
+      drawEdges8(self.frames[fi].hpel[comp][k].asMutSlice(), orig, ss, pw, ph, edge)
+    }
+    self.frames[fi].hpelValid[comp] = true
+    return .Ok()
+  }
+  fn sampleRef(self: &Self, fi: usize, comp: usize, hIdx: usize, x: i32, y: i32) -> i32 {
+    const pw = @cast<i32>(self.plane[comp].width)
+    const ph = @cast<i32>(self.plane[comp].height)
+    const cx = clipI32(x, -@cast<i32>(EDGE_WIDTH / 2), pw + @cast<i32>(EDGE_WIDTH / 2) - 1)
+    const cy = clipI32(y, -@cast<i32>(EDGE_WIDTH / 2), ph + @cast<i32>(EDGE_WIDTH / 2) - 1)
+    const orig = @cast<i32>(self.frames[fi].origin[comp])
+    const ss = @cast<i32>(self.frames[fi].stride[comp])
+    const idx = @cast<usize>(orig + cy * ss + cx)
+    return @cast<i32>(hIdx == 0 ? self.frames[fi].planes[comp].asSlice()[idx] : self.frames[fi].hpel[comp][hIdx].asSlice()[idx])
+  }
+  fn fetchMc(self: &Self, blk: DiracBlock, refIdx: usize, comp: usize, dstX: i32, dstY: i32, xblen: usize, yblen: usize, out: &mut [u8], outOff: usize, stride: usize) {
+    const fi = self.refPics[refIdx]
+    const rawMx = @cast<i32>(refIdx == 0 ? blk.mv0[0] : blk.mv1[0])
+    const rawMy = @cast<i32>(refIdx == 0 ? blk.mv0[1] : blk.mv1[1])
+    var mx = comp == 0 ? rawMx : (rawMx >> self.cxs)
+    var my = comp == 0 ? rawMy : (rawMy >> self.cys)
+    const mask = (1i32 << self.mvPrec) - 1
+    var sx = (mx & mask) << (3 - self.mvPrec)
+    var sy = (my & mask) << (3 - self.mvPrec)
+    const bx = dstX + (mx >> self.mvPrec)
+    const by = dstY + (my >> self.mvPrec)
+    const isEpel = ((sx | sy) & 1) != 0
+    if (((sx | sy) & 3) == 0) {
+      const hi = @cast<usize>((sy >> 1) + (sx >> 2))
+      for (var y: usize = 0; y < yblen; y++) {
+        for (var x: usize = 0; x < xblen; x++) {
+          out[outOff + y * stride + x] = @cast<u8>(self.sampleRef(fi, comp, hi, bx + @cast<i32>(x), by + @cast<i32>(y)))
+        }
+      }
+      return
+    }
+    const ox: i32 = sx > 4 ? 1 : 0
+    const oy: i32 = sy > 4 ? 1 : 0
+    if (!isEpel) {
+      if ((sx & 3) == 0) {
+        const h0: usize = sx == 0 ? 0 : 1
+        const h1: usize = sx == 0 ? 2 : 3
+        for (var y: usize = 0; y < yblen; y++) {
+          for (var x: usize = 0; x < xblen; x++) {
+            const p0 = self.sampleRef(fi, comp, h0, bx + ox + @cast<i32>(x), by + oy + @cast<i32>(y))
+            const p1 = self.sampleRef(fi, comp, h1, bx + ox + @cast<i32>(x), by + @cast<i32>(y))
+            out[outOff + y * stride + x] = @cast<u8>((p0 + p1 + 1) >> 1)
+          }
+        }
+      } else {
+        const h0: usize = @cast<usize>(sy >> 1)
+        const h1: usize = h0 + 1
+        for (var y: usize = 0; y < yblen; y++) {
+          for (var x: usize = 0; x < xblen; x++) {
+            const p0 = self.sampleRef(fi, comp, h0, bx + ox + @cast<i32>(x), by + oy + @cast<i32>(y))
+            const p1 = self.sampleRef(fi, comp, h1, bx + ox + @cast<i32>(x), by + oy + @cast<i32>(y))
+            out[outOff + y * stride + x] = @cast<u8>((p0 + p1 + 1) >> 1)
+          }
+        }
+      }
+    } else {
+      const w = EPEL_WEIGHTS[@cast<usize>(sy & 3)][@cast<usize>(sx & 3)]
+      for (var y: usize = 0; y < yblen; y++) {
+        for (var x: usize = 0; x < xblen; x++) {
+          var s0 = self.sampleRef(fi, comp, 0, bx + ox + @cast<i32>(x), by + oy + @cast<i32>(y))
+          var s1 = self.sampleRef(fi, comp, 1, bx + @cast<i32>(x), by + oy + @cast<i32>(y))
+          var s2 = self.sampleRef(fi, comp, 2, bx + ox + @cast<i32>(x), by + @cast<i32>(y))
+          var s3 = self.sampleRef(fi, comp, 3, bx + @cast<i32>(x), by + @cast<i32>(y))
+          if (sx > 4) {
+            const t0 = s0
+            s0 = s1
+            s1 = t0
+            const t2 = s2
+            s2 = s3
+            s3 = t2
+          }
+          if (sy > 4) {
+            const t0 = s0
+            s0 = s2
+            s2 = t0
+            const t1 = s1
+            s1 = s3
+            s3 = t1
+          }
+          const v = (s0 * @cast<i32>(w[0]) + s1 * @cast<i32>(w[1]) + s2 * @cast<i32>(w[2]) + s3 * @cast<i32>(w[3]) + 8) >> 4
+          out[outOff + y * stride + x] = @cast<u8>(v)
+        }
+      }
+    }
+  }
+  fn decodeFrameInternal(self: &mut Self, env: &Env, buf: &[u8], gb: &mut BitGet) -> Result<void, Error> {
+    if (self.lowDelay) {
+      if (!self.hqPic) {
+        for (var c: usize = 0; c < 3; c++) {
+          if (self.is16) {
+            const s = self.plane[c].buf32.asMutSlice()
+            for (var i: usize = self.plane[c].origin; i < s.len; i++) s[i] = 0
+          } else {
+            const s = self.plane[c].buf16.asMutSlice()
+            for (var i: usize = self.plane[c].origin; i < s.len; i++) s[i] = 0
+          }
+        }
+      }
+      if (!self.zeroRes) try self.decodeLowDelay(buf, gb)
+    }
+    const wk = waveletOfIdx(self.wIdx)
+    for (var comp: usize = 0; comp < 3; comp++) {
+      if (!self.zeroRes && !self.lowDelay) {
+        if (self.is16) {
+          const s = self.plane[comp].buf32.asMutSlice()
+          for (var i: usize = self.plane[comp].origin; i < s.len; i++) s[i] = 0
+        } else {
+          const s = self.plane[comp].buf16.asMutSlice()
+          for (var i: usize = self.plane[comp].origin; i < s.len; i++) s[i] = 0
+        }
+        for (var lv: usize = 0; lv < self.wDepth; lv++) {
+          const ori0: usize = lv == 0 ? 0 : 1
+          for (var ori = ori0; ori < 4; ori++) {
+            gb.align()
+            const len = @cast<usize>(gb.ue(buf))
+            self.plane[comp].band[lv][ori].coeffLen = len
+            if (len > 0) {
+              const q = @cast<i32>(gb.ue(buf))
+              if (q >= @cast<i32>(DIRAC_MAX_QUANT_INDEX)) return .Err(.InvalidData)
+              gb.align()
+              const start = gb.pos >> 3
+              const left = start < buf.len ? (buf.len - start) : 0usize
+              const cl = len < left ? len : left
+              self.plane[comp].band[lv][ori].quant = q
+              self.plane[comp].band[lv][ori].coeffStart = start
+              self.plane[comp].band[lv][ori].coeffLen = cl
+              gb.skip(@cast<isize>(cl * 8))
+            }
+          }
+          if (self.isArith) {
+            for (var ori = ori0; ori < 4; ori++) try self.decodeCoreBand(comp, lv, ori, buf)
+          }
+        }
+        if (!self.isArith) {
+          for (var lv: usize = 0; lv < self.wDepth; lv++) {
+            const ori0: usize = lv == 0 ? 0 : 1
+            for (var ori = ori0; ori < 4; ori++) try self.decodeCoreBand(comp, lv, ori, buf)
+          }
+        }
+      }
+      const pw = self.plane[comp].width
+      const ph = self.plane[comp].height
+      const dwtW = self.plane[comp].dwtW
+      const dwtH = self.plane[comp].dwtH
+      const dwtS = self.plane[comp].dwtStride
+      const dwtO = self.plane[comp].origin
+      const fi = self.curPic
+      const dstOrig = self.frames[fi].origin[comp]
+      const dstStr = self.frames[fi].stride[comp]
+      if (self.numRefs == 0) {
+        if (self.is16) {
+          var idwt = InverseWavelet<i32>.start(waveletDsp16(wk), dwtW, dwtH, dwtO, dwtS, self.wDepth)
+          var y: usize = 0
+          while (y < ph) {
+            const h = y + 16 <= ph ? 16usize : (ph - y)
+            const dp = &mut self.plane[comp]
+            idwt.advance(dp.buf32.asMutSlice(), dp.tmp32.asMutSlice(), @cast<i32>(y + 16))
+            const bias = 1i32 << (self.bitDepth - 1)
+            const maxV = (1i32 << self.bitDepth) - 1
+            var dstB = self.frames[fi].planes[comp].asMutSlice()
+            const src = self.plane[comp].buf32.asSlice()
+            for (var ry: usize = 0; ry < h; ry++) {
+              for (var rx: usize = 0; rx < pw; rx++) {
+                const v = clipI32(src[dwtO + (y + ry) * dwtS + rx] + bias, 0, maxV)
+                const off = dstOrig + (y + ry) * dstStr + rx * 2
+                dstB[off] = @cast<u8>(v & 255)
+                dstB[off + 1] = @cast<u8>((v >> 8) & 255)
+              }
+            }
+            y += 16
+          }
+        } else {
+          var idwt = InverseWavelet<i16>.start(waveletDsp8(wk), dwtW, dwtH, dwtO, dwtS, self.wDepth)
+          var y: usize = 0
+          while (y < ph) {
+            const h = y + 16 <= ph ? 16usize : (ph - y)
+            const dp = &mut self.plane[comp]
+            idwt.advance(dp.buf16.asMutSlice(), dp.tmp16.asMutSlice(), @cast<i32>(y + 16))
+            var dstB = self.frames[fi].planes[comp].asMutSlice()
+            const src = self.plane[comp].buf16.asSlice()
+            for (var ry: usize = 0; ry < h; ry++) {
+              for (var rx: usize = 0; rx < pw; rx++) {
+                dstB[dstOrig + (y + ry) * dstStr + rx] = clipU8(@cast<i32>(src[dwtO + (y + ry) * dwtS + rx]) + 128)
+              }
+            }
+            y += 16
+          }
+        }
+      } else {
+        for (var r: usize = 0; r < @cast<usize>(self.numRefs); r++) {
+          const rf = self.refPics[r]
+          try self.ensureHpel(env, rf, comp)
+        }
+        const xblen = self.plane[comp].xblen
+        const yblen = self.plane[comp].yblen
+        const xbsep = self.plane[comp].xbsep
+        const ybsep = self.plane[comp].ybsep
+        const xoff = self.plane[comp].xoff
+        const yoff = self.plane[comp].yoff
+        const mcNeed = (dstStr + MAX_BLOCKSIZE) * (ph + 5 * MAX_BLOCKSIZE)
+        if (self.mctmp.len() < mcNeed) {
+          self.mctmp = Vec<u16>.new(env.alloc.asAllocRef())
+          _ = try (self.mctmp.pushRepeated(0u16, mcNeed) |> Result.mapErr(noMemory))
+        } else {
+          const ms = self.mctmp.asMutSlice()
+          for (var i: usize = 0; i < mcNeed; i++) ms[i] = 0
+        }
+        const scrStr: usize = 64
+        var tmpScr: [2048]u8 = {}
+        const scrNeed = dstStr * MAX_BLOCKSIZE
+        if (self.mcscratch.len() < scrNeed) {
+          self.mcscratch = Vec<u8>.new(env.alloc.asAllocRef())
+          _ = try (self.mcscratch.pushRepeated(0u8, scrNeed) |> Result.mapErr(noMemory))
+        }
+        const weighted = self.weightLog2Denom > 1 || self.weight[0] != 1 || self.weight[1] != 1
+        const wDenom = self.weightLog2Denom
+        const wHalf = 1i32 << (wDenom - 1)
+        var idwt = InverseWavelet<i16>.start(waveletDsp8(wk), dwtW, dwtH, dwtO, dwtS, self.wDepth)
+        var dsty: isize = -@cast<isize>(yoff)
+        for (var by: usize = 0; by < self.blH; by++) {
+          const top = by == 0
+          const bot = by + 1 == self.blH
+          if (top || bot || by == 1) {
+            for (var mode: usize = 0; mode < 3; mode++) {
+              const left = mode == 0
+              const right = mode == 2
+              for (var wy: usize = 0; wy < yblen; wy++) {
+                const yw: u8 = ((top && wy < yblen / 2) || (bot && wy >= yblen / 2)) ? 8 : obmcWeightFn(wy, yblen, yoff)
+                for (var wx: usize = 0; wx < xblen; wx++) {
+                  const xw: u8 = ((left && wx < xblen / 2) || (right && wx >= xblen / 2)) ? 8 : obmcWeightFn(wx, xblen, xoff)
+                  self.obmcW[mode][wy * MAX_BLOCKSIZE + wx] = @cast<u8>(@cast<u32>(yw) * @cast<u32>(xw))
+                }
+              }
+            }
+          }
+          const start: usize = dsty > 0 ? @cast<usize>(dsty) : 0usize
+          if (start >= ph) break
+          var h = (bot || start + ybsep > ph) ? (ph - start) : (ybsep - @cast<usize>(@cast<isize>(start) - dsty))
+          const rowBase = by * ybsep * dstStr
+          for (var bx: usize = 0; bx < self.blW; bx++) {
+            const blk = self.blmotion.asSlice()[by * self.blW + bx]
+            const mode: usize = bx == 0 ? 0 : (bx + 1 == self.blW ? 2 : 1)
+            const dstx = @cast<i32>(bx * xbsep) - @cast<i32>(xoff)
+            const mcBase = rowBase + bx * xbsep
+            const rf = blk.refFlags & 3
+            if (rf == 0) {
+              const dc = @cast<i32>(blk.dc[comp]) + 128
+              var mt = self.mctmp.asMutSlice()
+              for (var wy: usize = 0; wy < yblen; wy++) {
+                for (var wx: usize = 0; wx < xblen; wx++) {
+                  mt[mcBase + wy * dstStr + wx] = @cast<u16>(@cast<i32>(mt[mcBase + wy * dstStr + wx]) + dc * @cast<i32>(self.obmcW[mode][wy * MAX_BLOCKSIZE + wx]))
+                }
+              }
+            } else {
+              if (rf == 1 || rf == 2) {
+                self.fetchMc(blk, @cast<usize>(rf - 1), comp, dstx, @cast<i32>(dsty), xblen, yblen, tmpScr[..], 0, scrStr)
+                if (weighted) {
+                  const ws = self.weight[0] + self.weight[1]
+                  for (var wy: usize = 0; wy < yblen; wy++) {
+                    for (var wx: usize = 0; wx < xblen; wx++) {
+                      tmpScr[wy * scrStr + wx] = clipU8((@cast<i32>(tmpScr[wy * scrStr + wx]) * ws + wHalf) >> wDenom)
+                    }
+                  }
+                }
+              } else {
+                self.fetchMc(blk, 0, comp, dstx, @cast<i32>(dsty), xblen, yblen, tmpScr[..], 0, scrStr)
+                self.fetchMc(blk, 1, comp, dstx, @cast<i32>(dsty), xblen, yblen, tmpScr[..], 32, scrStr)
+                for (var wy: usize = 0; wy < yblen; wy++) {
+                  for (var wx: usize = 0; wx < xblen; wx++) {
+                    const p0 = @cast<i32>(tmpScr[wy * scrStr + wx])
+                    const p1 = @cast<i32>(tmpScr[wy * scrStr + 32 + wx])
+                    tmpScr[wy * scrStr + wx] = weighted ? clipU8((p1 * self.weight[1] + p0 * self.weight[0] + wHalf) >> wDenom) : @cast<u8>((p0 + p1 + 1) >> 1)
+                  }
+                }
+              }
+              var mt = self.mctmp.asMutSlice()
+              for (var wy: usize = 0; wy < yblen; wy++) {
+                for (var wx: usize = 0; wx < xblen; wx++) {
+                  mt[mcBase + wy * dstStr + wx] = @cast<u16>(@cast<i32>(mt[mcBase + wy * dstStr + wx]) + @cast<i32>(tmpScr[wy * scrStr + wx]) * @cast<i32>(self.obmcW[mode][wy * MAX_BLOCKSIZE + wx]))
+                }
+              }
+            }
+          }
+          const dp = &mut self.plane[comp]
+          idwt.advance(dp.buf16.asMutSlice(), dp.tmp16.asMutSlice(), @cast<i32>(start + h))
+          const mcOff = rowBase + (@cast<usize>(@cast<isize>(start) - dsty)) * dstStr + xoff
+          addRectClamped8(self.frames[fi].planes[comp].asMutSlice(), dstOrig + start * dstStr, self.mctmp.asSlice(), mcOff, dstStr, self.plane[comp].buf16.asSlice(), dwtO + start * dwtS, dwtS, pw, h)
+          dsty += @cast<isize>(ybsep)
+        }
+      }
+    }
+    return .Ok()
+  }
+  fn decodePicHeader(self: &mut Self, env: &Env, buf: &[u8], gb: &mut BitGet) -> Result<void, Error> {
+    const picNum = gb.bits(buf, 32)
+    self.frames[self.curPic].picNum = picNum
+    if (self.frameNum < 0) self.frameNum = @cast<i64>(picNum)
+    for (var r: usize = 0; r < @cast<usize>(self.numRefs); r++) {
+      const refNum = @cast<u32>((@cast<i64>(picNum) + @cast<i64>(gb.se(buf))) & 0xFFFFFFFFi64)
+      var bestDist: i64 = 0x7FFFFFFFFFFFFFFF
+      var found: isize = -1
+      for (var j: usize = 0; j < MAX_REFERENCE_FRAMES && bestDist > 0; j++) {
+        const fi = self.refList[j]
+        if (fi >= 0) {
+          const pn = @cast<i64>(self.frames[@cast<usize>(fi)].picNum)
+          const rn = @cast<i64>(refNum)
+          const d = pn >= rn ? (pn - rn) : (rn - pn)
+          if (d < bestDist) {
+            found = @cast<isize>(fi)
+            bestDist = d
+          }
+        }
+      }
+      if (found < 0) {
+        for (var j: usize = 0; j < MAX_FRAMES; j++) {
+          if (!self.frames[j].used) {
+            try self.ensureFrameBuf(env, j)
+            found = @cast<isize>(j)
+            break
+          }
+        }
+      }
+      if (found < 0) return .Err(.InvalidData)
+      self.refPics[r] = @cast<usize>(found)
+    }
+    if (self.frames[self.curPic].reference != 0) {
+      const retire = @cast<u32>((@cast<i64>(picNum) + @cast<i64>(gb.se(buf))) & 0xFFFFFFFFi64)
+      if (retire != picNum) {
+        const rfi = removeFromList(&mut self.refList, retire, self.frames[..])
+        if (rfi >= 0) self.frames[@cast<usize>(rfi)].reference &= DELAYED_PIC_REF
+      }
+      while (!addToList(&mut self.refList, MAX_REFERENCE_FRAMES, @cast<i32>(self.curPic))) {
+        const oldest = self.refList[0]
+        if (oldest < 0) break
+        const rfi = removeFromList(&mut self.refList, self.frames[@cast<usize>(oldest)].picNum, self.frames[..])
+        if (rfi >= 0) self.frames[@cast<usize>(rfi)].reference &= DELAYED_PIC_REF
+      }
+    }
+    if (self.numRefs != 0) {
+      try self.unpackPredParams(buf, gb)
+      try self.unpackMotion(buf, gb)
+    }
+    try self.unpackIdwtParams(buf, gb)
+    self.initPlanes()
+    return .Ok()
+  }
+  fn decodeDataUnit(self: &mut Self, env: &Env, buf: &[u8], start: usize, size: usize) -> Result<bool, Error> {
+    if (size < DATA_UNIT_HEADER_SIZE) return .Err(.InvalidData)
+    const pcode = @cast<u32>(buf[start + 4])
+    var gb = BitGet.new(start + DATA_UNIT_HEADER_SIZE, start + size)
+    if (pcode == DIRAC_PCODE_SEQ_HEADER) {
+      if (self.seenSeq) return .Ok(false)
+      const dsh = try parseSeqHeader(buf[start + DATA_UNIT_HEADER_SIZE..start + size])
+      self.seq = dsh
+      self.params.width = dsh.width
+      self.params.height = dsh.height
+      self.params.sampleAspect = .Some(dsh.sar)
+      self.params.pixelFormat = dsh.pixFmt
+      self.params.color.range = dsh.colorRange
+      self.params.color.transfer = dsh.colorTrc
+      self.params.color.primaries = dsh.colorPrimaries
+      self.params.color.space = dsh.colorSpace
+      self.params.profile = .Some(dsh.profile)
+      self.params.level = .Some(dsh.level)
+      self.params.frameRate = .Some(dsh.framerate)
+      self.bitDepth = dsh.bitDepth
+      self.is16 = dsh.bitDepth > 8
+      self.cxs = dsh.chromaFormat == 0 ? 0 : 1
+      self.cys = dsh.chromaFormat == 2 ? 1 : 0
+      try self.allocSeq(env)
+      self.seenSeq = true
+      return .Ok(false)
+    } else if (pcode == DIRAC_PCODE_END_SEQ) {
+      self.freeSeq()
+      return .Ok(false)
+    } else if (pcode == DIRAC_PCODE_AUX) {
+      return .Ok(false)
+    } else if ((pcode & 0x08) != 0) {
+      if (!self.seenSeq) return .Err(.InvalidData)
+      var picIdx: isize = -1
+      for (var i: usize = 0; i < MAX_FRAMES; i++) {
+        if (!self.frames[i].used) picIdx = @cast<isize>(i)
+      }
+      if (picIdx < 0) return .Err(.InvalidData)
+      const pi = @cast<usize>(picIdx)
+      const nr = pcode & 3
+      if (nr > 2) return .Err(.InvalidData)
+      self.numRefs = nr
+      self.isArith = (pcode & 0x48) == 0x08
+      self.lowDelay = (pcode & 0x88) == 0x88
+      self.ldPic = (pcode & 0xF8) == 0xC8
+      self.hqPic = (pcode & 0xF8) == 0xE8
+      self.dcPred = (pcode & 0x28) == 0x08
+      self.frames[pi].reference = (pcode & 0x0C) == 0x0C ? 1 : 0
+      self.frames[pi].isKey = nr == 0
+      self.frames[pi].picType = nr == 0 ? .I : (nr == 1 ? .P : .B)
+      if (self.seq.verMinor == 2 && pcode == 0x88) self.ldPic = true
+      if (self.lowDelay && !self.ldPic && !self.hqPic) return .Err(.InvalidData)
+      try self.ensureFrameBuf(env, pi)
+      self.curPic = pi
+      try self.decodePicHeader(env, buf, &mut gb)
+      try self.decodeFrameInternal(env, buf, &mut gb)
+      return .Ok(true)
+    }
+    return .Ok(false)
+  }
+}
+
+fn deqGolomb(c: i32, qf: i32, qo: i32) -> i32 {
+  if (c == 0) return 0
+  const ac: i64 = c < 0 ? -@cast<i64>(c) : @cast<i64>(c)
+  const v = @cast<i32>((ac * @cast<i64>(qf) + @cast<i64>(qo)) >> 2)
+  return c < 0 ? -v : v
+}
+fn predBlockMode(blm: &[DiracBlock], stride: usize, x: usize, y: usize, mask: u8) -> u8 {
+  if (x == 0 && y == 0) return 0
+  if (y == 0) return blm[x - 1].refFlags & mask
+  if (x == 0) return blm[(y - 1) * stride].refFlags & mask
+  const bi = y * stride + x
+  const s = @cast<u32>(blm[bi - 1].refFlags & mask) + @cast<u32>(blm[bi - stride].refFlags & mask) + @cast<u32>(blm[bi - stride - 1].refFlags & mask)
+  return @cast<u8>((s >> 1) & @cast<u32>(mask))
+}
+fn predBlockDc(blm: &[DiracBlock], stride: usize, x: usize, y: usize) -> [3]i16 {
+  var dc: [3]i32 = { 0, 0, 0 }
+  var n: u32 = 0
+  const bi = y * stride + x
+  if (x != 0 && (blm[bi - 1].refFlags & 3) == 0) {
+    for (var i: usize = 0; i < 3; i++) dc[i] += @cast<i32>(blm[bi - 1].dc[i])
+    n++
+  }
+  if (y != 0 && (blm[bi - stride].refFlags & 3) == 0) {
+    for (var i: usize = 0; i < 3; i++) dc[i] += @cast<i32>(blm[bi - stride].dc[i])
+    n++
+  }
+  if (x != 0 && y != 0 && (blm[bi - stride - 1].refFlags & 3) == 0) {
+    for (var i: usize = 0; i < 3; i++) dc[i] += @cast<i32>(blm[bi - stride - 1].dc[i])
+    n++
+  }
+  var out: [3]i16 = {}
+  for (var i: usize = 0; i < 3; i++) {
+    if (n == 2) out[i] = @cast<i16>((dc[i] + 1) >> 1)
+    else if (n == 3) out[i] = @cast<i16>(divide3(dc[i]))
+    else out[i] = @cast<i16>(dc[i])
+  }
+  return out
+}
+fn predMv(blm: &[DiracBlock], stride: usize, x: usize, y: usize, refIdx: usize) -> [2]i16 {
+  const refMask = @cast<u8>(refIdx + 1)
+  const mask = refMask | DIRAC_REF_MASK_GLOBAL
+  var px: [3]i32 = {}
+  var py: [3]i32 = {}
+  var n: usize = 0
+  const bi = y * stride + x
+  if (x != 0 && (blm[bi - 1].refFlags & mask) == refMask) {
+    if (refIdx == 0) {
+      px[n] = @cast<i32>(blm[bi - 1].mv0[0])
+      py[n] = @cast<i32>(blm[bi - 1].mv0[1])
+    } else {
+      px[n] = @cast<i32>(blm[bi - 1].mv1[0])
+      py[n] = @cast<i32>(blm[bi - 1].mv1[1])
+    }
+    n++
+  }
+  if (y != 0 && (blm[bi - stride].refFlags & mask) == refMask) {
+    if (refIdx == 0) {
+      px[n] = @cast<i32>(blm[bi - stride].mv0[0])
+      py[n] = @cast<i32>(blm[bi - stride].mv0[1])
+    } else {
+      px[n] = @cast<i32>(blm[bi - stride].mv1[0])
+      py[n] = @cast<i32>(blm[bi - stride].mv1[1])
+    }
+    n++
+  }
+  if (x != 0 && y != 0 && (blm[bi - stride - 1].refFlags & mask) == refMask) {
+    if (refIdx == 0) {
+      px[n] = @cast<i32>(blm[bi - stride - 1].mv0[0])
+      py[n] = @cast<i32>(blm[bi - stride - 1].mv0[1])
+    } else {
+      px[n] = @cast<i32>(blm[bi - stride - 1].mv1[0])
+      py[n] = @cast<i32>(blm[bi - stride - 1].mv1[1])
+    }
+    n++
+  }
+  if (n == 0) return { 0, 0 }
+  if (n == 1) return { @cast<i16>(px[0]), @cast<i16>(py[0]) }
+  if (n == 2) return {
+    @cast<i16>((px[0] + px[1] + 1) >> 1), @cast<i16>((py[0] + py[1] + 1) >> 1)
+  }
+  return {
+    @cast<i16>(midPred(px[0], px[1], px[2])), @cast<i16>(midPred(py[0], py[1], py[2]))
+  }
+}
+
+impl Decoder for DiracDec {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn decode(self: &mut Self, env: &Env, _: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    for (var i: usize = 0; i < MAX_FRAMES; i++) {
+      if (self.frames[i].used && self.frames[i].reference == 0) {
+        self.frames[i].used = false
+        self.frames[i].hpelValid = { false, false, false }
+      }
+    }
+    const buf = data.bytes()
+    if (buf.len == 0) return .Ok(0)
+    var idx: usize = 0
+    var gotPic = false
+    while (idx + DATA_UNIT_HEADER_SIZE < buf.len) {
+      while (idx + DATA_UNIT_HEADER_SIZE < buf.len) {
+        if (buf[idx] == 'B' && buf[idx + 1] == 'B' && buf[idx + 2] == 'C' && buf[idx + 3] == 'D') break
+        idx++
+      }
+      if (idx + DATA_UNIT_HEADER_SIZE >= buf.len) break
+      const duSize = @cast<usize>(rdBe32(buf, idx + 5))
+      if (duSize == 0 || duSize > buf.len - idx) {
+        idx += 4
+        continue
+      }
+      if (try self.decodeDataUnit(env, buf, idx, duSize)) gotPic = true
+      idx += duSize
+    }
+    if (!gotPic) return .Ok(buf.len)
+    const cp = self.curPic
+    const curNum = @cast<i64>(self.frames[cp].picNum)
+    if (curNum > self.frameNum) {
+      const target = @cast<u32>(self.frameNum & 0xFFFFFFFFi64)
+      var delayed = removeFromList(&mut self.delayList, target, self.frames[..])
+      self.frames[cp].reference |= DELAYED_PIC_REF
+      if (!addToList(&mut self.delayList, MAX_DELAY, @cast<i32>(cp))) {
+        var minNum: u32 = 0xFFFFFFFF
+        for (var i: usize = 0; i < MAX_DELAY; i++) {
+          const fi = self.delayList[i]
+          if (fi >= 0 && self.frames[@cast<usize>(fi)].picNum < minNum) minNum = self.frames[@cast<usize>(fi)].picNum
+        }
+        delayed = removeFromList(&mut self.delayList, minNum, self.frames[..])
+        _ = addToList(&mut self.delayList, MAX_DELAY, @cast<i32>(cp))
+      }
+      if (delayed >= 0) {
+        const df = @cast<usize>(delayed)
+        self.frames[df].reference ^= DELAYED_PIC_REF
+        try self.emitFrame(env, df, out)
+        self.frameNum = @cast<i64>(self.frames[df].picNum) + 1
+      }
+    } else if (curNum == self.frameNum) {
+      try self.emitFrame(env, cp, out)
+      self.frameNum = curNum + 1
+    }
+    return .Ok(idx)
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> {
+    while (self.delayList[0] >= 0) {
+      var minIdx: usize = 0
+      var minNum = self.frames[@cast<usize>(self.delayList[0])].picNum
+      var i: usize = 1
+      while (i < MAX_DELAY && self.delayList[i] >= 0) {
+        const pn = self.frames[@cast<usize>(self.delayList[i])].picNum
+        if (pn < minNum) {
+          minNum = pn
+          minIdx = i
+        }
+        i++
+      }
+      const df = @cast<usize>(self.delayList[minIdx])
+      var k = minIdx
+      while (k + 1 < self.delayList[..].len && self.delayList[k] >= 0) {
+        self.delayList[k] = self.delayList[k + 1]
+        k++
+      }
+      self.delayList[self.delayList[..].len - 1] = -1
+      self.frames[df].reference ^= DELAYED_PIC_REF
+      try self.emitFrame(env, df, out)
+    }
+    return .Ok()
+  }
+  fn flush(self: &mut Self) {
+    self.freeSeq()
+    self.frameNum = -1
+  }
+}
+
+pub const DIRAC_DECODER: DecoderDesc = {
+  .name = "dirac", .codec = .Dirac, .license = 0, .flags = DECODER_DELAY, .open = openDiracDec,
+}
