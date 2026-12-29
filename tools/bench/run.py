@@ -47,6 +47,19 @@ CASES = [
     ("remux mp4 to ts", "-i {d}/film.mp4", "-c copy", "mpegts"),
     ("thumbnail jpeg", "-ss 20 -i {d}/film.mp4", "-frames:v 1 -vf scale=320:-1 -c:v mjpeg", "image2pipe"),
     ("film to mpeg4+aac 480p", "-t 8 -i {d}/film.mp4", "-vf scale=854:480 -c:v mpeg4 -q:v 5 -c:a aac", "avi"),
+    ("mpeg2 decode 1080p", "-i {d}/mpeg2.ts", "", "null"),
+    ("mpeg4 decode 1080p", "-i {d}/mpeg4.mp4", "", "null"),
+    ("vp8 decode 1080p", "-i {d}/vp8.webm", "", "null"),
+    ("ac3 decode", "-i {d}/song.ac3", "", "null"),
+    ("ac3 encode", "-t 60 -i {d}/song.wav", "-c:a ac3 -b:a 192k", "ac3"),
+    ("prores encode 1080p", "-i {d}/raw.y4m", "-frames:v 10 -pix_fmt yuv422p10le -c:v prores", "mov"),
+    ("loudnorm", "-t 60 -i {d}/song.wav", "-af loudnorm", "null"),
+    ("equalizer", "-i {d}/song.wav", "-af equalizer=f=1000:t=q:w=1:g=5", "null"),
+    ("yadif 1080p", "-i {d}/raw.y4m", "-vf yadif", "null"),
+    ("gblur 1080p", "-i {d}/raw.y4m", "-frames:v 20 -vf gblur=sigma=5", "null"),
+    ("unsharp 1080p", "-i {d}/raw.y4m", "-vf unsharp", "null"),
+    ("xfade 1080p", "-i {d}/raw.y4m", "-filter_complex split[a][b];[a][b]xfade=duration=1:offset=1", "null"),
+    ("ssim 1080p", "-i {d}/raw.y4m", "-filter_complex split,ssim", "null"),
 ]
 
 ap = argparse.ArgumentParser()

@@ -24,6 +24,9 @@ f -i src/raw.y4m -frames:v 100 -c:v libvpx-vp9 -b:v 4M -deadline good -cpu-used 
 SVT_LOG=1 f -i src/raw.y4m -frames:v 100 -c:v libsvtav1 -preset 8 -b:v 3M av1.mp4
 f -i src/raw.y4m -frames:v 30 -c:v prores_ks -profile:v 3 -pix_fmt yuv422p10le prores.mov
 f -i src/raw.y4m -frames:v 60 -c:v mjpeg -q:v 3 mjpeg.mov
+f -i raw.y4m -c:v mpeg2video -b:v 12M -bf 2 -g 15 mpeg2.ts
+f -i raw.y4m -c:v mpeg4 -b:v 6M -bf 2 mpeg4.mp4
+f -i raw.y4m -c:v libvpx -b:v 5M -deadline realtime -cpu-used 5 vp8.webm
 f -stream_loop 3 -i film.mp4 -vn -t 180 -ac 2 -ar 48000 -c:a pcm_s16le song.wav
 f -i song.wav -ar 44100 song44.wav
 f -i song.wav -c:a aac -b:a 160k song.m4a
@@ -31,5 +34,6 @@ f -i song44.wav -c:a libmp3lame -b:a 192k song.mp3
 f -i song.wav -c:a libopus -b:a 128k song.opus
 f -i song.wav -c:a libvorbis -q:a 5 song.ogg
 f -i song.wav song.flac
+f -i song.wav -c:a ac3 -b:a 192k song.ac3
 f -i song.wav -t 0.1 blip.wav
 f -f lavfi -i testsrc2=s=640x360,format=rgba,colorchannelmixer=aa=0.6 -frames:v 1 logo.png
