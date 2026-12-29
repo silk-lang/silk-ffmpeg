@@ -114,3 +114,7 @@ silk fmt "$here/../../packages/codecs/h263_h261/src/data_tables.silk"
 
 python3 -I "$here/nut.py" "$1" "$here/../../packages/core/base/src/codec_id.silk" "$here/../../packages/formats/nut_gxf/src/nut_tables.silk"
 silk fmt "$here/../../packages/formats/nut_gxf/src/nut_tables.silk"
+
+# These come from the scalar transforms of the package itself.
+python3 -I "$here/av1_transforms.py"
+silk fmt "$here/../../packages/codecs/av1/src/itx_vectors.silk"
