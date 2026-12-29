@@ -48,6 +48,8 @@ export const fromUrlSync = (url) => {
 /** A file in memory that the module writes. */
 class Written {
   #bytes = new Uint8Array(1 << 12); #length = 0
+  /** What others write under the same name "-". On a computer they share the standard output; here each one's text stays in one piece. */
+  others = []
   write(b) {
     if (this.#length + b.length > this.#bytes.length) {
       const more = new Uint8Array(Math.max(this.#bytes.length * 2, this.#length + b.length))
@@ -58,6 +60,12 @@ class Written {
   rewrite(at, b) { this.#bytes.set(b, at) }
   read(at, n) { return this.bytes.subarray(at, at + n) }
   get bytes() { return this.#bytes.subarray(0, this.#length) }
+  get all() {
+    if (!this.others.length) return this.bytes
+    const parts = [this, ...this.others].map((f) => f.bytes), all = new Uint8Array(parts.reduce((n, b) => n + b.length, 0))
+    parts.reduce((n, b) => { all.set(b, n); return n + b.length }, 0)
+    return all
+  }
 }
 
 const compareBytes = (a, b) => {
@@ -86,7 +94,12 @@ export class Module {
       hostNow: () => Date.now(), hostSeed: () => crypto.getRandomValues(new BigInt64Array(1))[0],
       hostOpen: suspending((p, n, forWriting) => {
         const path = named(p, n)
-        if (forWriting) return m.#files.push(m.#paths[path] = new Written()) - 1
+        if (forWriting) {
+          const file = new Written(), first = path === '-' && Object.hasOwn(m.#paths, path) && m.#paths[path]
+          if (first instanceof Written) first.others.push(file)
+          else m.#paths[path] = file
+          return m.#files.push(file) - 1
+        }
         const look = () => (Object.hasOwn(m.#paths, path) ? m.#paths[path] : m.#find?.(path))
         const add = (f) => (f ? m.#files.push(f) - 1 : -2)
         return async ? Promise.resolve().then(look).then(add, (e) => { m.#error = e; return -5 }) : guard(() => add(look()))
@@ -133,7 +146,7 @@ export class Module {
     try {
       const code = await this.#call('av_command', p, bytes.length)
       if (this.#error) throw this.#error
-      const written = Object.fromEntries(Object.entries(this.#paths).filter(([, f]) => f instanceof Written).map(([k, f]) => [k, f.bytes]))
+      const written = Object.fromEntries(Object.entries(this.#paths).filter(([, f]) => f instanceof Written).map(([k, f]) => [k, f.all]))
       return { code, log: this.#log, files: written, text: written['-'] ? new TextDecoder().decode(written['-']) : '' }
     } finally { this.#x.av_free(p, bytes.length) }
   }
