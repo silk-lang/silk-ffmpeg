@@ -27,13 +27,14 @@
 // Port of libavfilter/vf_unsharp.c (FFmpeg 9.1).
 //! `unsharp`: finite-state-machine Gaussian sharpen / blur filter.
 import av_core {
-  AnyFilter, Env, Error, FILTER_TIMELINE, FilterCreation, FilterDesc, FilterSetup, FormatQuery, Frame, FrameFilter, noMemory, OptionDesc,
-  Pads, PixelFormat, setDefaults, setGiven, VideoFrame
+  AnyFilter, Env, Error, FILTER_TIMELINE, FilterCreation, FilterDesc, FilterSetup, FormatQuery, Frame, FrameFilter, FramePool, HAS_VECTORS, I16x8,
+  isZeroWords, load, loadSamples, noMemory, OptionDesc, Pads, Plane, PixelFormat, setDefaults, setGiven, shiftByUnsigned, store, storeSamples, U32x4, VideoFrame
 }
-import av_graph { newPicture, ONE_VIDEO }
-import common { clipI32, copyPlane, dimsOf, optFlt, optInt, PlaneDims, readU16Le, writeU16Le }
+import av_graph { ONE_VIDEO, pooledPicture }
+import common { clipI32, copyPlane, dimsOf, optFlt, optInt, PlaneDims }
 import std.collections.vec { Vec }
 import std.mem.allocator { SyncAllocRef }
+import std.simd.vector { SIMD_LSHR, Vector }
 
 const MAX_SCALEBITS: i32 = 25
 
@@ -72,11 +73,12 @@ const OPTIONS: [18]OptionDesc = {
   optFlt("aa", "set alpha effect strength", 0.0, -2.0, 5.0, "aamount", false),
 }
 
+struct Kernel { amount: i32, stepsX: usize, stepsY: usize, scalebits: u32, halfscale: i32 }
+
 owned struct Param {
-  msizeX: i32, msizeY: i32, amount: i32,
-  stepsX: usize, stepsY: usize,
-  scalebits: u32, halfscale: i32,
-  sr: Vec<u32>, sc: Vec<u32>, scStride: usize,
+  kernel: Kernel,
+  /// The sums of twice `stepsY` rows, and behind them the row that is being added. In 16 bits where they fit.
+  wide: Vec<u32>, small: Vec<u16>,
 }
 
 fn makeParam(a: SyncAllocRef, mx: i32, my: i32, amt: f32) -> Result<Param, Error> {
@@ -87,9 +89,10 @@ fn makeParam(a: SyncAllocRef, mx: i32, my: i32, amt: f32) -> Result<Param, Error
   if ((mx & my & 1) == 0) return .Err(.InvalidArgument)
   const hs = 1i32 << @cast<u32>(sb - 1)
   return .Ok({
-    mx, my, @cast<i32>(@cast<f64>(amt) * 65536.0),
-    @cast<usize>(sx), @cast<usize>(sy), @cast<u32>(sb), hs,
-    Vec<u32>.new(a.asAllocRef()), Vec<u32>.new(a.asAllocRef()), 0,
+    {
+      @cast<i32>(@cast<f64>(amt) * 65536.0), @cast<usize>(sx), @cast<usize>(sy), @cast<u32>(sb), hs
+    },
+    Vec<u32>.new(a.asAllocRef()), Vec<u16>.new(a.asAllocRef()),
   })
 }
 
@@ -99,6 +102,7 @@ owned struct Unsharp {
   luma: Param,
   chroma: Param,
   alpha: Param,
+  pool: FramePool,
 }
 
 fn open(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
@@ -108,90 +112,160 @@ fn open(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
   const luma = try makeParam(c.alloc, opts.lmsizeX, opts.lmsizeY, opts.lamount)
   const chroma = try makeParam(c.alloc, opts.cmsizeX, opts.cmsizeY, opts.camount)
   const alpha = try makeParam(c.alloc, opts.amsizeX, opts.amsizeY, opts.aamount)
-  return AnyFilter.new<Unsharp>(c.alloc, { opts, { 0, {}, {}, 8, 1, 255, false, 0, 0 }, luma, chroma, alpha })
+  return AnyFilter.new<Unsharp>(c.alloc, {
+    opts, { 0, {}, {}, 8, 1, 255, false, 0, 0 }, luma, chroma, alpha, FramePool.new()
+  })
 }
 
+/// A row with `beside` more of its first and last samples on both sides.
+fn spread<P, S>(line: &mut [S], row: &[P], beside: usize) {
+  var x: usize = 0
+  for (; x < beside; x++) line[x] = @cast<S>(@cast<u32>(row[0]))
+  for (x = 0; x < row.len; x++) line[beside + x] = @cast<S>(@cast<u32>(row[x]))
+  for (x = 0; x < beside; x++) line[beside + row.len + x] = @cast<S>(@cast<u32>(row[row.len - 1]))
+}
+
+/// Each of the first `n` numbers with twice the next one and the one behind that: two steps of `sr` in C, which does all of them for a number before
+/// it goes on to the next.
+[[gnu::noinline]]
+fn addBeside<S>(line: &mut [S], n: usize) {
+  var x: usize = 0
+  if (HAS_VECTORS) {
+    const lanes = 16 / Type.sizeOf<S>()
+    for (; x + lanes <= n; x += lanes) {
+      const b = load<S>(line, x + 1)
+      store<S>(load<S>(line, x).add(load<S>(line, x + 2)).add(b.add(b)), line, x)
+    }
+  }
+  for (; x < n; x++) line[x] = line[x] + line[x + 2] + line[x + 1] * 2
+}
+
+/// Two steps of `sc` in C: `all` has the sums of two rows at `at`, each `n` long, and the row that they are added to at `line`.
+[[gnu::noinline]]
+fn addAbove<S>(all: &mut [S], at: usize, line: usize, n: usize) {
+  var x: usize = 0
+  if (HAS_VECTORS) {
+    const lanes = 16 / Type.sizeOf<S>()
+    for (; x + lanes <= n; x += lanes) {
+      const one = load<S>(all, line + x)
+      const two = load<S>(all, at + x).add(one)
+      store<S>(one, all, at + x)
+      store<S>(load<S>(all, at + n + x).add(two), all, line + x)
+      store<S>(two, all, at + n + x)
+    }
+  }
+  for (; x < n; x++) {
+    const one = all[line + x]
+    const two = all[at + x] + one
+    all[at + x] = one
+    all[line + x] = all[at + n + x] + two
+    all[at + n + x] = two
+  }
+}
+
+/// 8 of the numbers `(sum + half) >> by`.
+[[gnu::always_inline]]
+fn meansAt<S>(sums: &[S], x: usize, half: u32, by: u32) -> I16x8 {
+  static if (Type.sizeOf<S>() == 2) {
+    return shiftByUnsigned(loadSamples<S>(sums, x).bitcast<u16>().add(Vector<u16, u128>.splat(@cast<u16>(half))), by).bitcast<i16>()
+  } else {
+    const add = U32x4.splat(half)
+    return shiftDown(load<S>(sums, x).bitcast<u32>().add(add), by).bitcast<i32>().narrowSaturate<i16>(shiftDown(load<S>(sums, x + 4).bitcast<u32>().add(add), by).bitcast<i32>())
+  }
+}
+
+[[gnu::always_inline]]
+fn shiftDown(v: U32x4, by: u32) -> U32x4 {
+  // A constant for the usual size, for WebAssembly: TODO(silk wasm_vector_shift).
+  const counts = by == 8 ? U32x4.splat(8) : U32x4.splat(by)
+  var out: U32x4 = {}
+  unsafe { @simd(SIMD_LSHR, &mut out.data, &v.data, &counts.data) }
+  return out
+}
+
+/// A row of the result. With `isNarrow` no sample is above 4095.
+[[gnu::noinline]]
+fn sharpen<P, S>(out: &mut [P], row: &[P], sums: &[S], fp: &Kernel, maxVal: i32, isNarrow: bool) {
+  const half = @cast<u32>(fp.halfscale)
+  const amount = fp.amount
+  var x: usize = 0
+  if (HAS_VECTORS && isNarrow) {
+    const low = @cast<i16>(amount)
+    const byLow = I16x8.splat(low)
+    const byHigh = I16x8.splat(@cast<i16>((amount - low) >> 16))
+    const zero = I16x8.splat(0)
+    const most = I16x8.splat(@cast<i16>(maxVal))
+    for (; x + 8 <= out.len; x += 8) {
+      const s = loadSamples<P>(row, x)
+      const d = s.subtract(meansAt<S>(sums, x, half, fp.scalebits))
+      storeSamples<P>(s.add(d.multiply(byHigh)).add(d.multiplyHigh(byLow)).maximum(zero).minimum(most), out, x)
+    }
+  }
+  for (; x < out.len; x++) {
+    const s = @cast<i32>(@cast<u32>(row[x]))
+    const blurred = @cast<i32>((@cast<u32>(sums[x]) + half) >> fp.scalebits)
+    out[x] = @cast<P>(@cast<u32>(clipI32(s + @cast<i32>((@cast<i64>(s - blurred) * @cast<i64>(amount)) >> 16), 0, maxVal)))
+  }
+}
+
+/// Whether the vectors of `sharpen` have enough bits. A sample can have more than the format says.
+fn isNarrowPlane<P>(src: &Plane<P>, w: usize, h: usize, maxVal: i32) -> bool {
+  static if (Type.sizeOf<P>() == 1) { return true }
+  else {
+    if (maxVal > 4095) return false
+    for (var y: usize = 0; y < h; y++) {
+      const row = src.row(y)[..w]
+      var x: usize = 0
+      if (HAS_VECTORS) {
+        var all = I16x8.splat(0)
+        for (; x + 8 <= w; x += 8) all = all.bitOr(loadSamples<P>(row, x))
+        if (!isZeroWords(all.bitAnd(I16x8.splat(-4096)))) return false
+      }
+      for (; x < w; x++) if (@cast<u32>(row[x]) > 4095) return false
+    }
+    return true
+  }
+}
+
+/// `unsharp_slice`, with whole rows in place of one sample after the other.
 fn applyPlane(fp: &mut Param, out: &mut VideoFrame, srcFrame: &VideoFrame, plane: u32, dims: &PlaneDims) {
-  const p = @cast<usize>(plane)
-  const w = dims.w[p]
-  const h = dims.h[p]
-  if (fp.amount == 0) {
+  const w = dims.w[@cast<usize>(plane)]
+  const h = dims.h[@cast<usize>(plane)]
+  const k = fp.kernel
+  if (k.amount == 0) {
     copyPlane(out, srcFrame, plane, w * dims.bpc, h)
     return
   }
-  const is16 = dims.depth > 8
+  if (dims.depth > 8) blurPlane<u16, u32>(&k, fp.wide.asMutSlice(), out, srcFrame, plane, w, h, dims.maxVal)
+  else if (k.scalebits > 8) blurPlane<u8, u32>(&k, fp.wide.asMutSlice(), out, srcFrame, plane, w, h, dims.maxVal)
+  else blurPlane<u8, u16>(&k, fp.small.asMutSlice(), out, srcFrame, plane, w, h, dims.maxVal)
+}
+
+fn blurPlane<P, S>(fp: &Kernel, all: &mut [S], out: &mut VideoFrame, srcFrame: &VideoFrame, plane: u32, w: usize, h: usize, maxVal: i32) {
+  const src = match srcFrame.plane<P>(plane) { .Some(p) => p, .None => { return }, }
+  var dst = match out.planeMut<P>(plane) { .Some(p) => p, .None => { return }, }
   const sx = fp.stepsX
   const sy = fp.stepsY
-  const scW = fp.scStride
-  const sr = fp.sr.asMutSlice()
-  const sc = fp.sc.asMutSlice()
-  for (var k: usize = 0; k < sc.len; k++) sc[k] = 0
-  const src = match srcFrame.plane<u8>(plane) { .Some(pl) => pl, .None => { return }, }
-  var dst = match out.planeMut<u8>(plane) { .Some(pl) => pl, .None => { return }, }
-  const sb = fp.scalebits
-  const hs = fp.halfscale
-  const amt = fp.amount
-  const maxVal = dims.maxVal
-
-  var srcRowIdx: usize = 0
-  var dstRowIdx: usize = 0
-  var y: isize = -@cast<isize>(sy)
-  const yEnd = @cast<isize>(h + sy)
-  while (y < yEnd) {
-    const rIdx = y < @cast<isize>(h) ? srcRowIdx : h - 1
-    const sRow = src.row(rIdx)
-    for (var k: usize = 0; k < sx * 2; k++) sr[k] = 0
-    var x: isize = -@cast<isize>(sx)
-    const xEnd = @cast<isize>(w + sx)
-    while (x < xEnd) {
-      const cx: usize = x <= 0 ? 0 : (x >= @cast<isize>(w) ? w - 1 : @cast<usize>(x))
-      var tmp1: u32 = is16 ? @cast<u32>(readU16Le(sRow, cx)) : @cast<u32>(sRow[cx])
-      var z: usize = 0
-      while (z < sx * 2) {
-        const tmp2 = sr[z] + tmp1
-        sr[z] = tmp1
-        tmp1 = sr[z + 1] + tmp2
-        sr[z + 1] = tmp2
-        z += 2
-      }
-      const scX = @cast<usize>(x + @cast<isize>(sx))
-      z = 0
-      while (z < sy * 2) {
-        const o0 = z * scW + scX
-        const o1 = (z + 1) * scW + scX
-        const tmp2 = sc[o0] + tmp1
-        sc[o0] = tmp1
-        tmp1 = sc[o1] + tmp2
-        sc[o1] = tmp2
-        z += 2
-      }
-      if (x >= @cast<isize>(sx) && y >= @cast<isize>(sy)) {
-        const ox = @cast<usize>(x - @cast<isize>(sx))
-        const oy = @cast<usize>(y - @cast<isize>(sy))
-        const srxRow = src.row(oy)
-        const dsxRow = dst.row(oy)
-        const srx: i32 = is16 ? @cast<i32>(readU16Le(srxRow, ox)) : @cast<i32>(srxRow[ox])
-        const blurred = @cast<i32>((tmp1 + @cast<u32>(hs)) >> sb)
-        const diff = @cast<i64>(srx - blurred) * @cast<i64>(amt)
-        const res = clipI32(srx + @cast<i32>(diff >> 16), 0, maxVal)
-        if (is16) { writeU16Le(dsxRow, ox, @cast<u16>(res)) } else { dsxRow[ox] = @cast<u8>(res) }
-      }
-      x++
-    }
-    if (y >= 0) {
-      if (srcRowIdx + 1 < h) srcRowIdx++
-      if (dstRowIdx + 1 < h) dstRowIdx++
-    }
-    y++
+  const line = 2 * sy * w
+  if (w == 0 || h == 0 || all.len < line + w + 2 * sx) return
+  const isNarrow = isNarrowPlane<P>(&src, w, h, maxVal)
+  for (var k: usize = 0; k < line; k++) all[k] = 0
+  // The row `y` of C is `i - sy`, and the sums belong to the row `i - 2 * sy`.
+  for (var i: usize = 0; i < h + 2 * sy; i++) {
+    const from = i < sy ? 0 : i - sy < h ? i - sy : h - 1
+    spread<P, S>(all[line..], src.row(from)[..w], sx)
+    for (var k = sx; k > 0; k--) addBeside<S>(all[line..], w + 2 * (k - 1))
+    for (var k: usize = 0; k < sy; k++) addAbove<S>(all, 2 * k * w, line, w)
+    if (i >= 2 * sy) sharpen<P, S>(dst.row(i - 2 * sy)[..w], src.row(i - 2 * sy)[..w], all[line..][..w], fp, maxVal, isNarrow)
   }
 }
 
-fn allocParam(fp: &mut Param, w: usize) -> Result<void, Error> {
-  fp.sr.clear()
-  fp.sc.clear()
-  fp.scStride = w + 2 * fp.stepsX
-  _ = try (fp.sr.pushRepeated(0u32, 64) |> Result.mapErr(noMemory))
-  _ = try (fp.sc.pushRepeated(0u32, 2 * fp.stepsY * fp.scStride) |> Result.mapErr(noMemory))
+fn allocParam(fp: &mut Param, w: usize, depth: i32) -> Result<void, Error> {
+  fp.wide.clear()
+  fp.small.clear()
+  const n = 2 * fp.kernel.stepsY * w + w + 2 * fp.kernel.stepsX
+  if (depth <= 8 && fp.kernel.scalebits <= 8) _ = try (fp.small.pushRepeated(0u16, n) |> Result.mapErr(noMemory))
+  else _ = try (fp.wide.pushRepeated(0u32, n) |> Result.mapErr(noMemory))
   return .Ok()
 }
 
@@ -205,14 +279,14 @@ impl FrameFilter for Unsharp {
   fn configure(self: &mut Self, env: &Env, i: u32, links: &mut dyn FilterSetup) -> Result<void, Error> {
     const inp = links.input(0)
     self.dims = dimsOf(inp.pixelFormat, inp.width, inp.height)
-    try allocParam(&mut self.luma, self.dims.w[0])
-    try allocParam(&mut self.chroma, self.dims.w[1])
-    try allocParam(&mut self.alpha, self.dims.w[0])
+    try allocParam(&mut self.luma, self.dims.w[0], self.dims.depth)
+    try allocParam(&mut self.chroma, self.dims.w[1], self.dims.depth)
+    try allocParam(&mut self.alpha, self.dims.w[0], self.dims.depth)
     return .Ok()
   }
   fn frame(self: &mut Self, env: &Env, input: u32, f: Frame, pads: &mut dyn Pads) -> Result<void, Error> {
     const v = match f { .Video(v) => v, _ => { return .Err(.InvalidArgument) }, }
-    var out = try newPicture(env.alloc, pads.output(0))
+    var out = try pooledPicture(&mut self.pool, env.alloc, pads.output(0))
     out.takeProperties(&v)
     for (var p: u32 = 0; p < @cast<u32>(self.dims.count); p++) {
       if (p == 0) applyPlane(&mut self.luma, &mut out, &v, p, &self.dims)
