@@ -151,6 +151,14 @@ COMMANDS = [
     "-f lavfi -i testsrc2=s=64x48:d=0.1 -vf scale=61:45,pad=72:60:3:3 -bitexact -f framecrc -",
     # The encoder takes one place for chroma, so another one needs the scaler. The packets have `Quality stats`.
     "-f lavfi -i testsrc2=s=64x48:d=0.1,format=yuv420p,setparams=chroma_location=center -c:v mpeg4 -threads 1 -bitexact -f framecrc -",
+    # A filter behind `xfade`, which has to hear that its output has ended.
+    "-f lavfi -i testsrc2=s=64x48:r=5:d=1 -f lavfi -i testsrc=s=64x48:r=5:d=2 -filter_complex "
+    "[0]format=yuv420p[a];[1]format=yuv420p[b];[a][b]xfade=duration=0.4:offset=0.4,pad=70:51:2:2 -f md5 -",
+    # `deblock` smooths the last edge of a row with what the memory has behind it, and that shows in the dark.
+    "-f lavfi -i color=black:s=65x49 -vf format=yuv422p,noise=alls=20,deblock -frames:v 1 -f md5 -",
+    # `telecine` holds its pictures, so `fieldorder` copies the first ones and works in place on those that `copy` makes.
+    "-f lavfi -i testsrc2=s=64x48:r=5:d=1 -vf "
+    "format=yuv422p,noise=alls=40,telecine=pattern=32,fieldorder=bff,copy,setfield=bff,fieldorder=tff -f md5 -",
 ]
 with open(f"{out}/commands", "w") as commands:
     for c in COMMANDS:
