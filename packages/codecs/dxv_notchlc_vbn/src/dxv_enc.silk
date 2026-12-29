@@ -1,0 +1,308 @@
+/*
+ * Resolume DXV encoder
+ * Copyright (C) 2024 Emma Worley <emma@emma.gg>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/dxvenc.c (FFmpeg 9.1).
+//! Resolume DXV video encoder (`DXT1`, `RGBA`).
+import av_core {
+  AnyEncoder, CodecParams, Encoder, EncoderDesc, EncoderOpening, Env, Error, Frame, noMemory, OptionDesc, Packet, PACKET_KEY, PacketSink,
+  PixelFormat, setOptions, tag
+}
+import dxtex { compressDxt1Block, rl32, rl64, wl32 }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+
+const DXV_FMT_DXT1: u32 = 0x44585431u32
+const LOOKBACK_WORDS: u32 = 0x20202
+const HT_SIZE: usize = 1 << 19
+
+struct EncOpts { format: i32 }
+const OPTIONS: [2]OptionDesc = {
+  {
+    .name = "format", .kind = .Int, .usual = .Number(@cast<i64>(DXV_FMT_DXT1)), .min = @cast<f64>(DXV_FMT_DXT1), .max = @cast<f64>(DXV_FMT_DXT1), .unit = "format", .field = "format"
+  },
+  {
+    .name = "dxt1", .help = "DXT1 (Normal Quality, No Alpha)", .kind = .Constant, .usual = .Number(@cast<i64>(DXV_FMT_DXT1)), .unit = "format"
+  },
+}
+
+const ENCODER_FMTS: [1]PixelFormat = { .Rgba }
+
+fn hash64(k: u64) -> usize {
+  var x = k
+  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9u64
+  x = (x ^ (x >> 27)) * 0x94D049BB133111EBu64
+  x = x ^ (x >> 31)
+  return @cast<usize>(x) & (HT_SIZE - 1)
+}
+
+owned struct U64Map {
+  keys: Vec<u64>,
+  vals: Vec<u32>,
+  used: Vec<u8>,
+}
+impl U64Map {
+  fn new(a: SyncAllocRef) -> Result<Self, Error> {
+    var keys = Vec<u64>.new(a.asAllocRef())
+    var vals = Vec<u32>.new(a.asAllocRef())
+    var used = Vec<u8>.new(a.asAllocRef())
+    _ = try (keys.pushRepeated(0u64, HT_SIZE) |> Result.mapErr(noMemory))
+    _ = try (vals.pushRepeated(0u32, HT_SIZE) |> Result.mapErr(noMemory))
+    _ = try (used.pushRepeated(0u8, HT_SIZE) |> Result.mapErr(noMemory))
+    return .Ok({ keys, vals, used })
+  }
+  fn clear(self: &mut Self) {
+    const u = self.used.asMutSlice()
+    for (var i: usize = 0; i < HT_SIZE; i++) u[i] = 0
+  }
+  fn get(self: &Self, k: u64, out: &mut u32) -> bool {
+    var h = hash64(k)
+    const u = self.used.asSlice()
+    const ks = self.keys.asSlice()
+    const vs = self.vals.asSlice()
+    while (u[h] != 0) {
+      if (u[h] == 1 && ks[h] == k) {
+        *out = vs[h]
+        return true
+      }
+      h = (h + 1) & (HT_SIZE - 1)
+    }
+    return false
+  }
+  fn set(self: &mut Self, k: u64, v: u32) {
+    var h = hash64(k)
+    var firstTomb: usize = HT_SIZE
+    const u = self.used.asMutSlice()
+    const ks = self.keys.asMutSlice()
+    const vs = self.vals.asMutSlice()
+    while (u[h] != 0) {
+      if (u[h] == 1 && ks[h] == k) {
+        vs[h] = v
+        return
+      }
+      if (u[h] == 2 && firstTomb == HT_SIZE) firstTomb = h
+      h = (h + 1) & (HT_SIZE - 1)
+    }
+    const slot = firstTomb != HT_SIZE ? firstTomb : h
+    u[slot] = 1
+    ks[slot] = k
+    vs[slot] = v
+  }
+  fn del(self: &mut Self, k: u64) {
+    var h = hash64(k)
+    const u = self.used.asMutSlice()
+    const ks = self.keys.asSlice()
+    while (u[h] != 0) {
+      if (u[h] == 1 && ks[h] == k) {
+        u[h] = 2
+        return
+      }
+      h = (h + 1) & (HT_SIZE - 1)
+    }
+  }
+}
+
+fn pushByte(buf: &mut Vec<u8>, b: u8) -> Result<void, Error> {
+  _ = try (buf.push(b) |> Result.mapErr(noMemory))
+  return .Ok()
+}
+fn pushLe16(buf: &mut Vec<u8>, v: u16) -> Result<void, Error> {
+  try pushByte(buf, @cast<u8>(v & 0xFF))
+  return pushByte(buf, @cast<u8>(v >> 8))
+}
+fn pushLe32(buf: &mut Vec<u8>, v: u32) -> Result<void, Error> {
+  try pushByte(buf, @cast<u8>(v & 0xFF))
+  try pushByte(buf, @cast<u8>((v >> 8) & 0xFF))
+  try pushByte(buf, @cast<u8>((v >> 16) & 0xFF))
+  return pushByte(buf, @cast<u8>((v >> 24) & 0xFF))
+}
+
+fn pushOp(buf: &mut Vec<u8>, valOff: &mut usize, state: &mut u32, idx: u32, x: u32) -> Result<void, Error> {
+  if (*state == 16) {
+    *valOff = buf.len()
+    try pushLe32(buf, 0)
+    *state = 0
+  }
+  var op: u32 = 0
+  if (idx >= 0x102 * x) {
+    op = 3
+    try pushLe16(buf, @cast<u16>((idx / x) - 0x102))
+  } else if (idx >= 2 * x) {
+    op = 2
+    try pushByte(buf, @cast<u8>((idx / x) - 2))
+  } else if (idx == x) {
+    op = 1
+  }
+  const cur = rl32(buf.asSlice(), *valOff)
+  wl32(buf.asMutSlice(), *valOff, cur | (op << (*state * 2)))
+  *state += 1
+  return .Ok()
+}
+
+owned struct DxvEncoder {
+  params: CodecParams,
+  tex: Vec<u8>,
+  colorHt: U64Map,
+  lutHt: U64Map,
+  comboHt: U64Map,
+  outBuf: Vec<u8>,
+}
+
+impl Encoder for DxvEncoder {
+  fn params(self: &Self) -> &CodecParams { return &self.params }
+  fn encode(self: &mut Self, env: &Env, f: &Frame, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const vf = match f { .Video(x) => x, _ => { return .Err(.InvalidArgument) }, }
+    const w = @cast<usize>(vf.width)
+    const h = @cast<usize>(vf.height)
+    const cw = (w + 15) & ~15usize
+    const ch = (h + 15) & ~15usize
+    const texSize = (cw / 4) * (ch / 4) * 8
+    self.tex.clear()
+    _ = try (self.tex.pushRepeated(0u8, texSize) |> Result.mapErr(noMemory))
+
+    if let .Some(p0) = vf.plane<u8>(0) {
+      var blk: [64]u8 = {}
+      const wb = cw / 4
+      const hb = ch / 4
+      for (var by: usize = 0; by < hb; by++) {
+        for (var bx: usize = 0; bx < wb; bx++) {
+          for (var y: usize = 0; y < 4; y++) {
+            const py = by * 4 + y
+            if (py < h) {
+              const row = p0.row(py)
+              for (var x: usize = 0; x < 4; x++) {
+                const px = bx * 4 + x
+                if (px < w) {
+                  for (var c: usize = 0; c < 4; c++) blk[y * 16 + x * 4 + c] = row[px * 4 + c]
+                } else {
+                  for (var c: usize = 0; c < 4; c++) blk[y * 16 + x * 4 + c] = 0
+                }
+              }
+            } else {
+              for (var x: usize = 0; x < 16; x++) blk[y * 16 + x] = 0
+            }
+          }
+          compressDxt1Block(&blk, self.tex.asMutSlice(), (by * wb + bx) * 8)
+        }
+      }
+    }
+
+    self.outBuf.clear()
+    try pushLe32(&mut self.outBuf, DXV_FMT_DXT1)
+    try pushByte(&mut self.outBuf, 4)
+    try pushByte(&mut self.outBuf, 0)
+    try pushByte(&mut self.outBuf, 0)
+    try pushByte(&mut self.outBuf, 0)
+    try pushLe32(&mut self.outBuf, 0)
+
+    self.colorHt.clear()
+    self.lutHt.clear()
+    self.comboHt.clear()
+    const td = self.tex.asSlice()
+    var pos: u32 = 0
+    var state: u32 = 16
+    var valOff: usize = 0
+    var prevPos: u32 = 0
+
+    self.comboHt.set(rl64(td, 0), pos)
+    try pushLe32(&mut self.outBuf, rl32(td, 0))
+    self.colorHt.set(@cast<u64>(rl32(td, 0)), pos)
+    pos++
+    try pushLe32(&mut self.outBuf, rl32(td, 4))
+    self.lutHt.set(@cast<u64>(rl32(td, 4)), pos)
+    pos++
+
+    const lim = @cast<u32>(texSize / 4)
+    while (pos + 2 <= lim) {
+      const ck = rl64(td, @cast<usize>(pos) * 4)
+      const comboIdx = self.comboHt.get(ck, &mut prevPos) ? (pos - prevPos) : 0u32
+      try pushOp(&mut self.outBuf, &mut valOff, &mut state, comboIdx, 2)
+      if (pos >= LOOKBACK_WORDS) {
+        const old = pos - LOOKBACK_WORDS
+        const ok = rl64(td, @cast<usize>(old) * 4)
+        if (self.comboHt.get(ok, &mut prevPos) && prevPos <= old) self.comboHt.del(ok)
+      }
+      self.comboHt.set(ck, pos)
+
+      if (comboIdx == 0) {
+        const k1 = @cast<u64>(rl32(td, @cast<usize>(pos) * 4))
+        const idx = self.colorHt.get(k1, &mut prevPos) ? (pos - prevPos) : 0u32
+        try pushOp(&mut self.outBuf, &mut valOff, &mut state, idx, 2)
+        if (idx == 0) try pushLe32(&mut self.outBuf, @cast<u32>(k1))
+      }
+      if (pos >= LOOKBACK_WORDS) {
+        const old = pos - LOOKBACK_WORDS
+        const ok = @cast<u64>(rl32(td, @cast<usize>(old) * 4))
+        if (self.colorHt.get(ok, &mut prevPos) && prevPos <= old) self.colorHt.del(ok)
+      }
+      self.colorHt.set(@cast<u64>(rl32(td, @cast<usize>(pos) * 4)), pos)
+      pos++
+
+      if (comboIdx == 0) {
+        const k2 = @cast<u64>(rl32(td, @cast<usize>(pos) * 4))
+        const idx = self.lutHt.get(k2, &mut prevPos) ? (pos - prevPos) : 0u32
+        try pushOp(&mut self.outBuf, &mut valOff, &mut state, idx, 2)
+        if (idx == 0) try pushLe32(&mut self.outBuf, @cast<u32>(k2))
+      }
+      if (pos >= LOOKBACK_WORDS) {
+        const old = pos - LOOKBACK_WORDS
+        const ok = @cast<u64>(rl32(td, @cast<usize>(old) * 4))
+        if (self.lutHt.get(ok, &mut prevPos) && prevPos <= old) self.lutHt.del(ok)
+      }
+      self.lutHt.set(@cast<u64>(rl32(td, @cast<usize>(pos) * 4)), pos)
+      pos++
+    }
+
+    const bodyLen = @cast<u32>(self.outBuf.len() - 12)
+    wl32(self.outBuf.asMutSlice(), 8, bodyLen)
+    const ob = self.outBuf.asSlice()
+    var pkt = try Packet.new(env.alloc, ob.len)
+    if let .Some(dst) = pkt.data.bytesMut() {
+      for (var i: usize = 0; i < ob.len; i++) dst[i] = ob[i]
+    }
+    pkt.pts = vf.pts
+    pkt.dts = vf.pts
+    pkt.duration = vf.duration
+    pkt.flags |= PACKET_KEY
+    return out.packet(pkt)
+  }
+  fn drain(self: &mut Self, _: &Env, _: &mut dyn PacketSink) -> Result<void, Error> { return .Ok() }
+}
+
+fn openDxvEnc(c: &mut EncoderOpening) -> Result<AnyEncoder, Error> {
+  var opts: EncOpts = { @cast<i32>(DXV_FMT_DXT1) }
+  try setOptions<EncOpts>(c.alloc, &mut opts, OPTIONS[..], c.options)
+  if (c.params.width == 0 || c.params.height == 0 || c.params.width > 32768 || c.params.height > 32768) {
+    return .Err(.InvalidArgument)
+  }
+  if (opts.format != @cast<i32>(DXV_FMT_DXT1)) return .Err(.InvalidData)
+  var p = c.params.share()
+  p.pixelFormat = .Rgba
+  const ch = try U64Map.new(c.alloc)
+  const lh = try U64Map.new(c.alloc)
+  const cbh = try U64Map.new(c.alloc)
+  return AnyEncoder.new<DxvEncoder>(c.alloc, {
+    p, Vec<u8>.new(c.alloc.asAllocRef()), ch, lh, cbh, Vec<u8>.new(c.alloc.asAllocRef())
+  })
+}
+
+pub const DXV_ENCODER: EncoderDesc = {
+  .name = "dxv", .codec = .Dxv, .license = 0, .flags = 0, .options = OPTIONS[..], .pixelFormats = ENCODER_FMTS[..], .open = openDxvEnc,
+}

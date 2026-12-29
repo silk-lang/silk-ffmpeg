@@ -1,0 +1,428 @@
+/*
+ * NotchLC decoder
+ * Copyright (c) 2020 Paul B Mahol
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/notchlc.c (FFmpeg 9.1).
+//! NotchLC video decoder (`YUVA444P12`, formats 0=LZF, 1=LZ4, 2=raw).
+import av_core {
+  AnyDecoder, CodecParams, ColorPrimaries, ColorRange, ColorSpace, ColorTransfer, Decoder, DecoderDesc, DecoderOpening,
+  Env, Error, FrameSink, noMemory, Packet, Padded, tag, VideoFrame
+}
+import dxtex { lzfUncompress, rl16, rl32, rl64 }
+import std.collections.vec { Vec }
+
+const NLC1_TAG: u32 = 0x4E4C4331u32
+const HISTORY_SIZE: usize = 65536
+
+struct LeBitReader<'a> {
+  data: &'a [u8],
+  bitPos: usize,
+}
+impl<'a> LeBitReader<'a> {
+  fn read(self: &mut Self, n: u32) -> u32 {
+    var v: u32 = 0
+    for (var i: u32 = 0; i < n; i++) {
+      const byteIdx = self.bitPos >> 3
+      const bitIdx = @cast<u32>(self.bitPos & 7)
+      self.bitPos++
+      if (byteIdx < self.data.len) {
+        const bit = @cast<u32>((self.data[byteIdx] >> bitIdx) & 1)
+        v |= bit << i
+      }
+    }
+    return v
+  }
+}
+
+fn lz4Decompress(src: &[u8], out: &mut Vec<u8>) -> Result<usize, Error> {
+  out.clear()
+  var hist: Vec<u8> = Vec<u8>.new(out.allocator())
+  _ = try (hist.pushRepeated(0u8, HISTORY_SIZE) |> Result.mapErr(noMemory))
+  const h = hist.asMutSlice()
+  var hPos: usize = 0
+  var sPos: usize = 0
+  while (sPos < src.len) {
+    const token = @cast<usize>(src[sPos])
+    sPos++
+    var numLit = token >> 4
+    if (numLit == 15) {
+      while (true) {
+        if (sPos >= src.len) return .Err(.InvalidData)
+        const cur = @cast<usize>(src[sPos])
+        sPos++
+        if (cur > 0x7FFFFFFF - numLit) return .Err(.InvalidData)
+        numLit += cur
+        if (cur != 255) break
+      }
+    }
+    if (sPos > src.len || src.len - sPos < numLit) return .Err(.InvalidData)
+    for (var i: usize = 0; i < numLit; i++) {
+      h[hPos] = src[sPos + i]
+      hPos++
+      if (hPos == HISTORY_SIZE) {
+        _ = try (out.pushSlice(h[..HISTORY_SIZE]) |> Result.mapErr(noMemory))
+        hPos = 0
+      }
+    }
+    sPos += numLit
+    if (sPos >= src.len) break
+    if (sPos > src.len || src.len - sPos < 2) return .Err(.InvalidData)
+    const delta = @cast<usize>(rl16(src, sPos))
+    sPos += 2
+    if (delta == 0) return .Ok(0)
+    var mLen = 4 + (token & 0x0F)
+    if (mLen == 19) {
+      while (true) {
+        if (sPos >= src.len) return .Err(.InvalidData)
+        const cur = @cast<usize>(src[sPos])
+        sPos++
+        if (cur > 0x7FFFFFFF - mLen) return .Err(.InvalidData)
+        mLen += cur
+        if (cur != 255) break
+      }
+    }
+    var refPos = hPos >= delta ? (hPos - delta) : (HISTORY_SIZE + hPos - delta)
+    for (var i: usize = 0; i < mLen; i++) {
+      const b = h[refPos]
+      refPos++
+      if (refPos == HISTORY_SIZE) refPos = 0
+      h[hPos] = b
+      hPos++
+      if (hPos == HISTORY_SIZE) {
+        _ = try (out.pushSlice(h[..HISTORY_SIZE]) |> Result.mapErr(noMemory))
+        hPos = 0
+      }
+    }
+  }
+  if (hPos > 0) _ = try (out.pushSlice(h[..hPos]) |> Result.mapErr(noMemory))
+  return .Ok(out.len())
+}
+
+fn clip12(v: i32) -> u16 { return @cast<u16>(v < 0 ? 0 : (v > 4095 ? 4095 : v)) }
+fn exp4(v: i32) -> i32 { return (v << 4) | (v & 0xF) }
+
+owned struct NotchLcDecoder {
+  params: CodecParams,
+  uncomp: Vec<u8>,
+  lzfBuf: Vec<u8>,
+}
+
+impl Decoder for NotchLcDecoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn decode(self: &mut Self, env: &Env, pkt: &Packet, padded: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const data = padded.bytes()
+    if (data.len <= 40) return .Err(.InvalidData)
+    if (rl32(data, 0) != NLC1_TAG) return .Err(.InvalidData)
+    const uncompSize = @cast<usize>(rl32(data, 4))
+    const fmt = rl32(data, 12)
+    if (fmt > 2) return .Err(.PatchWelcome)
+
+    var payload: &[u8] = data[16..]
+    if (fmt == 0) {
+      const got = try lzfUncompress(data[16..], &mut self.lzfBuf)
+      if (uncompSize > got) return .Err(.InvalidData)
+      payload = self.lzfBuf.asSlice()[..uncompSize]
+    } else if (fmt == 1) {
+      if (16 > data.len || data.len - 16 < uncompSize / 255) return .Err(.InvalidData)
+      const got = try lz4Decompress(data[16..], &mut self.uncomp)
+      if (got != uncompSize) return .Err(.InvalidData)
+      payload = self.uncomp.asSlice()[..uncompSize]
+    } else {
+      if (16 > data.len || data.len - 16 < uncompSize) return .Err(.InvalidData)
+      payload = data[16..16 + uncompSize]
+    }
+
+    if (payload.len < 40) return .Err(.InvalidData)
+    const w = @cast<usize>(rl32(payload, 0))
+    const h = @cast<usize>(rl32(payload, 4))
+    if (w == 0 || h == 0 || w > 32768 || h > 32768) return .Err(.InvalidArgument)
+
+    const uvOffData = @cast<usize>(rl32(payload, 8))
+    const yCtrlOff = @cast<usize>(rl32(payload, 12))
+    const aCtrlOff = @cast<usize>(rl32(payload, 16))
+    const uvDataOff = @cast<usize>(rl32(payload, 20))
+    const yDataSize = @cast<usize>(rl32(payload, 24))
+    const aDataOff = @cast<usize>(rl32(payload, 28))
+    const dataEnd = @cast<usize>(rl32(payload, 36))
+    if (uncompSize > 64 * 1024 * 1024 || uvOffData >= 0x3FFFFFFF || yCtrlOff >= 0x3FFFFFFF || aCtrlOff >= 0x3FFFFFFF || uvDataOff >= 0x3FFFFFFF || aDataOff >= 0x3FFFFFFF) {
+      return .Err(.InvalidData)
+    }
+    const uvOffB = uvOffData * 4
+    const yCtrlB = yCtrlOff * 4
+    const aCtrlB = aCtrlOff * 4
+    const uvDataB = uvDataOff * 4
+    const aDataB = aDataOff * 4
+    if (uvOffB >= uncompSize || yCtrlB >= uncompSize || aCtrlB >= uncompSize || uvDataB >= uncompSize || aDataB >= uncompSize || dataEnd > uncompSize) {
+      return .Err(.InvalidData)
+    }
+    if (dataEnd <= yDataSize) return .Err(.InvalidData)
+    const yDataOff = dataEnd - yDataSize
+    if (yDataOff <= aDataB || yDataOff > payload.len) return .Err(.InvalidData)
+    const uvCountOff = yDataOff - aDataB
+
+    self.params.width = @cast<u32>(w)
+    self.params.height = @cast<u32>(h)
+    self.params.pixelFormat = .Yuva444p12le
+    self.params.color.range = .Jpeg
+    self.params.color.space = .Rgb
+    self.params.color.primaries = .Bt709
+    self.params.color.transfer = .Iec6196621
+
+    var frame = try VideoFrame.new(env.alloc, .Yuva444p12le, @cast<u32>(w), @cast<u32>(h))
+    frame.color = self.params.color
+    frame.isKey = true
+    frame.kind = .I
+    frame.pts = pkt.pts
+    frame.dts = pkt.dts
+    frame.duration = pkt.duration
+
+    // Y plane
+    const yNeed = ((h + 3) / 4) * ((w + 3) / 4) * 4
+    if (yCtrlB > payload.len || payload.len - yCtrlB < yNeed) return .Err(.InvalidData)
+    var yRowPos: usize = 40
+    var yCtrlPos = yCtrlB
+    if let .Some(p0) = frame.planeMut<u16>(0) {
+      var pl = p0
+      for (var y: usize = 0; y < h; y += 4) {
+        if (yRowPos > payload.len || payload.len - yRowPos < 4) return .Err(.InvalidData)
+        const ro = @cast<usize>(rl32(payload, yRowPos))
+        yRowPos += 4
+        if (yDataOff + ro > payload.len) return .Err(.InvalidData)
+        var br = LeBitReader { .data = payload[yDataOff + ro..], .bitPos = 0 }
+        for (var x: usize = 0; x < w; x += 4) {
+          const item = rl32(payload, yCtrlPos)
+          yCtrlPos += 4
+          const yMin = @cast<i32>(item & 4095)
+          const yMax = @cast<i32>((item >> 12) & 4095)
+          const yDiff = yMax - yMin
+          for (var i: usize = 0; i < 4; i++) {
+            const nbBits = ((item >> @cast<u32>(24 + i * 2)) & 3) + 1
+            const div = (1 << nbBits) - 1
+            const add = div - 1
+            const row = pl.row(y + i)
+            for (var j: usize = 0; j < 4; j++) {
+              const q = @cast<i32>(br.read(nbBits))
+              if (x + j < w) row[x + j] = clip12(yMin + ((yDiff * q + add) / div))
+            }
+          }
+        }
+      }
+    }
+
+    // A plane
+    if let .Some(p3) = frame.planeMut<u16>(3) {
+      var pl = p3
+      if (uvCountOff == aCtrlB) {
+        for (var y: usize = 0; y < h; y++) {
+          const row = pl.row(y)
+          for (var x: usize = 0; x < w; x++) row[x] = 4095
+        }
+      } else {
+        const aNeed = ((h + 15) / 16) * ((w + 15) / 16) * 8
+        if (aCtrlB > payload.len || payload.len - aCtrlB < aNeed) return .Err(.InvalidData)
+        var ap = aCtrlB
+        for (var y: usize = 0; y < h; y += 16) {
+          for (var x: usize = 0; x < w; x += 16) {
+            var m = rl32(payload, ap)
+            const oRaw = @cast<usize>(rl32(payload, ap + 4))
+            ap += 8
+            if (oRaw >= 0x10000000) return .Err(.InvalidData)
+            const off = oRaw * 4 + uvDataB + aDataB
+            if (off >= dataEnd || payload.len - off < 8) return .Err(.InvalidData)
+            var ctrl = rl64(payload, off)
+            const a0 = @cast<i32>(ctrl & 0xFF)
+            const a1 = @cast<i32>((ctrl >> 8) & 0xFF)
+            ctrl >>= 16
+            for (var by: usize = 0; by < 4; by++) {
+              for (var bx: usize = 0; bx < 4; bx++) {
+                const mode = m & 3
+                if (mode > 2) return .Err(.InvalidData)
+                const v: u16 = mode == 0 ? 0u16 : (mode == 1 ? 4095u16 : @cast<u16>((a0 + (a1 - a0) * @cast<i32>(ctrl & 7)) << 4))
+                for (var i: usize = 0; i < 4; i++) {
+                  if (y + by * 4 + i < h) {
+                    const row = pl.row(y + by * 4 + i)
+                    for (var j: usize = 0; j < 4; j++) {
+                      if (x + bx * 4 + j < w) row[x + bx * 4 + j] = v
+                    }
+                  }
+                }
+                ctrl >>= 3
+                m >>= 2
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // U & V planes
+    var uvPos = uvOffB
+    var uFull = Vec<u16>.new(env.alloc.asAllocRef())
+    var vFull = Vec<u16>.new(env.alloc.asAllocRef())
+    _ = try (uFull.pushRepeated(0u16, w * h) |> Result.mapErr(noMemory))
+    _ = try (vFull.pushRepeated(0u16, w * h) |> Result.mapErr(noMemory))
+    const uOut = uFull.asMutSlice()
+    const vOut = vFull.asMutSlice()
+    var ub: [16][16]i32 = {}
+    var vb: [16][16]i32 = {}
+    for (var y: usize = 0; y < h; y += 16) {
+      for (var x: usize = 0; x < w; x += 16) {
+        if (uvPos > payload.len || payload.len - uvPos < 4) return .Err(.InvalidData)
+        const offRaw = @cast<usize>(rl32(payload, uvPos))
+        if (offRaw >= 0x3FFFFFFF) return .Err(.InvalidData)
+        const off = offRaw * 4
+        uvPos += 4
+        var dp = uvDataB + off
+        if (dp > payload.len || payload.len - dp < 4) return .Err(.InvalidData)
+        var is8x8 = rl16(payload, dp)
+        const escape = rl16(payload, dp + 2)
+        dp += 4
+        if (escape == 0 && is8x8 == 0) {
+          if (dp > payload.len || payload.len - dp < 8) return .Err(.InvalidData)
+          const uLo = exp4(@cast<i32>(payload[dp]))
+          const v0 = exp4(@cast<i32>(payload[dp + 1]))
+          const uHi = exp4(@cast<i32>(payload[dp + 2]))
+          const vHi = exp4(@cast<i32>(payload[dp + 3]))
+          var loc = rl32(payload, dp + 4)
+          dp += 8
+          const ud = uHi - uLo
+          const vd = vHi - v0
+          for (var i: usize = 0; i < 16; i += 4) {
+            for (var j: usize = 0; j < 16; j += 4) {
+              const q = @cast<i32>(loc & 3)
+              for (var ii: usize = 0; ii < 4; ii++) {
+                for (var jj: usize = 0; jj < 4; jj++) {
+                  ub[i + ii][j + jj] = uLo + ((ud * q + 2) / 3)
+                  vb[i + ii][j + jj] = v0 + ((vd * q + 2) / 3)
+                }
+              }
+              loc >>= 2
+            }
+          }
+        } else {
+          for (var i: usize = 0; i < 16; i += 8) {
+            for (var j: usize = 0; j < 16; j += 8) {
+              if ((is8x8 & 1) != 0) {
+                if (dp > payload.len || payload.len - dp < 8) return .Err(.InvalidData)
+                const uLo = exp4(@cast<i32>(payload[dp]))
+                const v0 = exp4(@cast<i32>(payload[dp + 1]))
+                const uHi = exp4(@cast<i32>(payload[dp + 2]))
+                const vHi = exp4(@cast<i32>(payload[dp + 3]))
+                var loc = rl32(payload, dp + 4)
+                dp += 8
+                const ud = uHi - uLo
+                const vd = vHi - v0
+                for (var ii: usize = 0; ii < 8; ii += 2) {
+                  for (var jj: usize = 0; jj < 8; jj += 2) {
+                    const q = @cast<i32>(loc & 3)
+                    for (var iii: usize = 0; iii < 2; iii++) {
+                      for (var jjj: usize = 0; jjj < 2; jjj++) {
+                        ub[i + ii + iii][j + jj + jjj] = uLo + ((ud * q + 2) / 3)
+                        vb[i + ii + iii][j + jj + jjj] = v0 + ((vd * q + 2) / 3)
+                      }
+                    }
+                    loc >>= 2
+                  }
+                }
+              } else if (escape != 0) {
+                for (var ii: usize = 0; ii < 8; ii += 4) {
+                  for (var jj: usize = 0; jj < 8; jj += 4) {
+                    if (dp > payload.len || payload.len - dp < 8) return .Err(.InvalidData)
+                    const uLo = exp4(@cast<i32>(payload[dp]))
+                    const v0 = exp4(@cast<i32>(payload[dp + 1]))
+                    const uHi = exp4(@cast<i32>(payload[dp + 2]))
+                    const vHi = exp4(@cast<i32>(payload[dp + 3]))
+                    var loc = rl32(payload, dp + 4)
+                    dp += 8
+                    const ud = uHi - uLo
+                    const vd = vHi - v0
+                    for (var iii: usize = 0; iii < 4; iii++) {
+                      for (var jjj: usize = 0; jjj < 4; jjj++) {
+                        const q = @cast<i32>(loc & 3)
+                        ub[i + ii + iii][j + jj + jjj] = uLo + ((ud * q + 2) / 3)
+                        vb[i + ii + iii][j + jj + jjj] = v0 + ((vd * q + 2) / 3)
+                        loc >>= 2
+                      }
+                    }
+                  }
+                }
+              } else {
+                for (var ii: usize = 0; ii < 8; ii++) {
+                  for (var jj: usize = 0; jj < 8; jj++) {
+                    ub[i + ii][j + jj] = 0
+                    vb[i + ii][j + jj] = 0
+                  }
+                }
+              }
+              is8x8 >>= 1
+            }
+          }
+        }
+        for (var i: usize = 0; i < 16; i++) {
+          if (y + i < h) {
+            for (var j: usize = 0; j < 16; j++) {
+              if (x + j < w) {
+                uOut[(y + i) * w + x + j] = @cast<u16>(ub[i][j])
+                vOut[(y + i) * w + x + j] = @cast<u16>(vb[i][j])
+              }
+            }
+          }
+        }
+      }
+    }
+    if let .Some(p1) = frame.planeMut<u16>(1) {
+      var pu = p1
+      const us = uFull.asSlice()
+      for (var y: usize = 0; y < h; y++) {
+        const row = pu.row(y)
+        for (var x: usize = 0; x < w; x++) row[x] = us[y * w + x]
+      }
+    }
+    if let .Some(p2) = frame.planeMut<u16>(2) {
+      var pv = p2
+      const vs = vFull.asSlice()
+      for (var y: usize = 0; y < h; y++) {
+        const row = pv.row(y)
+        for (var x: usize = 0; x < w; x++) row[x] = vs[y * w + x]
+      }
+    }
+
+    try out.frame(.Video(frame))
+    return .Ok(data.len)
+  }
+  fn drain(self: &mut Self, _: &Env, _: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn flush(self: &mut Self) {}
+}
+
+fn openNotchLc(c: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  var p = c.params.share()
+  p.pixelFormat = .Yuva444p12le
+  p.color.range = .Jpeg
+  p.color.space = .Rgb
+  p.color.primaries = .Bt709
+  p.color.transfer = .Iec6196621
+  return AnyDecoder.new<NotchLcDecoder>(c.alloc, {
+    p, Vec<u8>.new(c.alloc.asAllocRef()), Vec<u8>.new(c.alloc.asAllocRef())
+  })
+}
+
+pub const NOTCHLC_DECODER: DecoderDesc = {
+  .name = "notchlc", .codec = .Notchlc, .license = 0, .flags = 0, .options = {}, .filters = "", .open = openNotchLc,
+}
