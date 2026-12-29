@@ -26,6 +26,8 @@ import {
   Pause,
   Volume2,
   Maximize,
+  Expand,
+  Shrink,
   RotateCcw,
   Download,
   X,
@@ -90,6 +92,8 @@ const icons = {
   Pause,
   Volume2,
   Maximize,
+  Expand,
+  Shrink,
   RotateCcw,
   Download,
   X,
@@ -1800,7 +1804,10 @@ tracks.onpointercancel = (e) => {
 window.addEventListener(
   'keydown',
   (e) => {
-    if (drag && !['Shift', 'Control', 'Meta', 'Alt'].includes(e.key)) finishDrag(true)
+    if (drag && !['Shift', 'Control', 'Meta', 'Alt'].includes(e.key)) {
+      finishDrag(true)
+      if (e.key === 'Escape') e.preventDefault()
+    }
   },
   true,
 )
@@ -1876,6 +1883,7 @@ function render() {
     canvas.height = h
   }
   canvas.style.aspectRatio = canvas.width + '/' + canvas.height
+  canvas.style.setProperty('--preview-ratio', canvas.width / canvas.height)
   canvas.title = isAudio() ? 'Click to seek' : 'Click to play. Drag to position the clip.'
   $('#zoom').value = p.zoom
   rangeFill($('#zoom'))
@@ -1886,12 +1894,44 @@ function render() {
   seek(p.time, false)
   drawIcons()
 }
+// Keep one editor instance when switching views. The fragment can also be
+// bookmarked without including file names, media or edit data in the URL.
+const expandButton = $('#expand')
+const expanded = () => document.documentElement.classList.contains('editor-view')
+let pagePosition = 0
+function reflectView() {
+  const wide = location.hash === '#editor'
+  if (wide && !expanded()) pagePosition = window.scrollY
+  document.documentElement.classList.toggle('editor-view', wide)
+  if (!expandButton) return
+  if (wide) $('#help').before($('#theme'))
+  else $('header nav').append($('#theme'))
+  const label = wide ? 'Exit editor view' : 'Expand editor'
+  expandButton.setAttribute('aria-pressed', wide)
+  expandButton.title = label + (wide ? ' (Esc)' : ' (F)')
+  expandButton.setAttribute('aria-label', label)
+  expandButton.innerHTML = icon(wide ? 'Shrink' : 'Expand') + '<span>' + label + '</span>'
+  drawIcons()
+}
+function switchView() {
+  const wide = !expanded()
+  history.replaceState(null, '', wide ? '#editor' : location.pathname + location.search)
+  reflectView()
+  window.scrollTo({ top: wide ? 0 : pagePosition, behavior: 'instant' })
+}
+expandButton?.addEventListener('click', switchView)
+window.addEventListener('hashchange', reflectView)
+reflectView()
 new ResizeObserver(() => {
   if (!drag) timeline()
 }).observe($('.scroll'))
 window.addEventListener('keydown', (e) => {
   if ($('dialog[open]') || drag || e.defaultPrevented) return
-  if (e.key === 'Escape') return closeMenu()
+  if (e.key === 'Escape') {
+    if ($('.clip-menu')) return closeMenu()
+    if (expanded() && !document.fullscreenElement) switchView()
+    return
+  }
   if (e.target.closest('input:not([type=range]),select,textarea,[contenteditable]')) {
     if (e.key === 'Enter') e.target.blur()
     return
@@ -1903,6 +1943,8 @@ window.addEventListener('keydown', (e) => {
     else if (key === 'y') $('#redo').click()
     else if (key === 'd' && chosen()) $('#duplicate').click()
     else return
+  } else if (key === 'f' && !document.fullscreenElement) {
+    if (!e.repeat) switchView()
   } else if (key === '?') $('#help').click()
   else if (!chosen()) return
   else if (key === 'delete' || key === 'backspace') $('#delete').click()
@@ -1946,6 +1988,7 @@ $('time').onkeydown = (e) => {
 $('#help').onclick = () => {
   pause()
   const shortcuts = [
+    ['Expand or restore editor', 'F'],
     ['Play or pause', 'Space'],
     ['Step 1/30 second', '← / →'],
     ['Step one second', 'Shift + ← / →'],

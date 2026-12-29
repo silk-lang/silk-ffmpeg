@@ -16,6 +16,8 @@ Open http://localhost:4173. Rebuild after changes and restart the development se
 
 ## Editing
 
+Open [the standalone editor](https://silk-media-preview.juliaortiz-js.workers.dev/#editor) or click **Expand editor** to use the whole window. F toggles views. Escape closes a menu or dialog first, then returns to the page. Switching views keeps both projects, the playhead, zoom and history in memory. Reloading starts a fresh session.
+
 - Drag a filmstrip to reorder scenes. Scrub the waveform or ruler, then drag a handle to trim. Trim fields show seconds in the source file. A trim leaves pixels per second unchanged. **Fit timeline** resets the view. Select a clip and use **Delete** to remove it from the timeline. The library keeps the source. Click **+** to add another copy.
 - **Crop** works on the original frame. Drag to make a selection, move or resize the rectangle, or enter source pixels. Apply the crop to the selected clip or also resize the project canvas. Fit and Fill preserve proportions. Drag the preview to position the image or enter offsets in canvas pixels from the center.
 - Select **Fades** for a fade from or to black. Click the button between scenes to adjust their crossfade. Each crossfade overlaps picture and sound, shortening the project by the overlap. Click **Preview fade** to play the transition closest to the playhead.
