@@ -169,6 +169,21 @@ COMMANDS = [
     "-f lavfi -i testsrc2=s=64x48:r=5:d=1 -vf scale=61:45,split[a][b];[b]hflip[c];[a][c]framepack=tab,split[d][e];[d][e]framepack=sbs -f md5 -",
     # The frames go on as they came, without `metadata`.
     "-f lavfi -i sine=d=0.35 -af ebur128 -bitexact -f framecrc -",
+    # The names and values of `showvolume`, and square pixels.
+    "-f lavfi -i sine=d=0.3,aformat=channel_layouts=stereo,showvolume=w=80:h=9 -bitexact -f framecrc -",
+    # `avectorscope` gives no picture for the end.
+    "-f lavfi -i sine=d=0.3,aformat=channel_layouts=stereo,avectorscope=s=40x40:draw=line,tpad=stop=2 -bitexact -f framecrc -",
+    # Formats that go through without a conversion, and the last picture of `yadif=deint=1`, which is not changed.
+    "-f lavfi -i testsrc2=s=70x52:r=5:d=1 -vf "
+    "format=yuv440p,unsharp,format=yuva422p10,noise=alls=20,format=gbrap12,tmix,format=yuv410p,yadif=deint=1,format=gray10,idet,field,format=ya16,separatefields,format=pal8,qp=qp+1,format=rgb565,freezedetect,format=ya8,alphaextract -bitexact -f framecrc -",
+    "-f lavfi -i testsrc2=s=70x52:r=5:d=1 -vf "
+    "format=yuv422p12,waveform=c=3:d=overlay:i=1,format=rgb565,datascope=s=99x99:mode=color2,format=monob,oscilloscope,mestimate -f md5 -",
+    # Blocks of different size in `minterpolate`, with chroma as large as luma and with alpha.
+    "-f lavfi -i testsrc2=s=64x48:r=5:d=1.2 -vf "
+    "format=yuva444p,minterpolate=fps=12:mb_size=8:me=umh:mc_mode=aobmc:vsbmc=1:scd=none -bitexact -f framecrc -",
+    # The unit of time of filters with several inputs is the one that both have in common.
+    "-f lavfi -i testsrc2=s=64x48:r=5:d=1 -f lavfi -i testsrc=s=64x48:r=7:d=1.4 -filter_complex "
+    "[1]format=yuv420p,split=3[b][c][d];[0][b]mix[e];[e][c][d]maskedmerge,tpad=stop=2 -bitexact -f framecrc -",
 ]
 with open(f"{out}/commands", "w") as commands:
     for c in COMMANDS:
