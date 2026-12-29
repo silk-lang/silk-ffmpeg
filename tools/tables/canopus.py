@@ -38,7 +38,7 @@ def parse_hq_ac_sym(body):
             if not tok:
                 continue
             if "HQ_AC_INVALID_RUN" in tok:
-                vals.append(65)
+                vals.append(0)
             elif tok.startswith("S(") or tok.startswith("RL("):
                 inner = tok[tok.index("(") + 1 : tok.rindex(")")].split(",")
                 lvl = int(inner[0].strip(), 0)
@@ -105,7 +105,7 @@ def main():
     # hq_ac_sym & hq_ac_lens (747 entries)
     ac_sym_body = parse_array(hq_h, "static const int16_t hq_ac_sym")
     # Extract macro definitions in hq_hqadata.h
-    mac_env = {"HQ_AC_INVALID_RUN": 65}
+    mac_env = {"HQ_AC_INVALID_RUN": 0}
     for mm in re.finditer(r"#define\s+(HQ_AC_\w+)\s+([^\n]+)", hq_h):
         try:
             mac_env[mm.group(1)] = eval(mm.group(2).strip(), {"__builtins__": {}}, mac_env)
@@ -113,7 +113,7 @@ def main():
             pass
     ac_sym = []
     # Parse via token evaluation
-    ac_sym_body_clean = ac_sym_body.replace("INVALID_ENT", "65").replace("HQ_AC_INVALID_RUN", "65")
+    ac_sym_body_clean = ac_sym_body.replace("INVALID_ENT", "0").replace("HQ_AC_INVALID_RUN", "0")
     for tok in re.findall(r"E\(\s*-?\d+\s*,\s*-?\d+\s*\)|-?\d+", ac_sym_body_clean):
         if tok.startswith("E("):
             nums = re.findall(r"-?\d+", tok)
