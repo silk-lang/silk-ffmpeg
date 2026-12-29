@@ -1,0 +1,376 @@
+/*
+ * ADX ADPCM codecs
+ * Copyright (c) 2001,2003 BERO
+ * Copyright (c) 2011  Justin Ruggles
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/adx.c, adxdec.c, adxenc.c, and adx_parser.c (FFmpeg 9.1).
+import av_codec { Joiner }
+import av_core {
+  AnyDecoder, AnyEncoder, AnyParser, AudioFrame, ChannelLayout, CodecId, CodecParams, Decoder, DECODER_CHANNEL_CONF, DecoderDesc,
+  DecoderOpening, Encoder, ENCODER_DELAY, ENCODER_ENDS, ENCODER_FRAME_DURATION, EncoderDesc, EncoderOpening, Env, Error, Frame,
+  FrameSink, Packet, PacketSink, Padded, Parsed, Parser, ParserDesc, ParserState, SampleFormat
+}
+import data { clipI16, clipI32, rdBe16, rdBe32, wrBe16, wrBe32 }
+import std.math { cos, sqrt }
+import std.mem.allocator { SyncAllocRef }
+
+fn rint(x: f64) -> f64 {
+  const r = @cast<i64>(x >= 0.0 ? (x + 0.5) : (x - 0.5))
+  return @cast<f64>(r)
+}
+
+const COEFF_BITS: u32 = 12
+const BLOCK_SIZE: usize = 18
+const BLOCK_SAMPLES: usize = 32
+const MAX_CHANNELS: u32 = 2
+const HEADER_SIZE: usize = 36
+const PI: f64 = 3.14159265358979323846
+const SQRT2: f64 = 1.41421356237309504880
+
+struct AdxChan { s1: i32, s2: i32 }
+
+fn calcCoeffs(cutoff: u32, sampleRate: u32) -> [2]i32 {
+  const a = SQRT2 - cos(2.0 * PI * @cast<f64>(cutoff) / @cast<f64>(sampleRate))
+  const b = SQRT2 - 1.0
+  const c = (a - sqrt((a + b) * (a - b))) / b
+  const scale = @cast<f64>(1u32 << COEFF_BITS)
+  return { @cast<i32>(rint(c * 2.0 * scale)), @cast<i32>(rint(-(c * c)*scale)) }
+}
+
+fn decodeHeader(p: &mut CodecParams, buf: &[u8], coeff: &mut [2]i32) -> Result<usize, Error> {
+  if (buf.len < 24) return .Err(.InvalidData)
+  if (rdBe16(buf, 0) != 0x8000) return .Err(.InvalidData)
+  const offset = @cast<usize>(rdBe16(buf, 2)) + 4
+  if (buf.len >= offset && offset >= 6) {
+    const c = buf[offset - 6..offset]
+    if (c[0] != '(' || c[1] != 'c' || c[2] != ')' || c[3] != 'C' || c[4] != 'R' || c[5] != 'I') {
+      return .Err(.InvalidData)
+    }
+  }
+  if (buf[4] != 3 || buf[5] != 18 || buf[6] != 4) return .Err(.PatchWelcome)
+  const ch = @cast<u32>(buf[7])
+  if (ch == 0 || ch > MAX_CHANNELS) return .Err(.InvalidData)
+  const sr = rdBe32(buf, 8)
+  if (sr < 1 || @cast<u64>(sr) > 0x7FFFFFFFu64 / (@cast<u64>(ch) * @cast<u64>(BLOCK_SIZE) * 8)) return .Err(.InvalidData)
+  if (p.layout.channels != ch) p.layout = ChannelLayout.unspecified(ch)
+  p.sampleRate = sr
+  p.bitRate = @cast<i64>(sr) * @cast<i64>(ch) * @cast<i64>(BLOCK_SIZE) * 8 / @cast<i64>(BLOCK_SAMPLES)
+  const cutoff = rdBe16(buf, 16)
+  *coeff = calcCoeffs(cutoff, sr)
+  return .Ok(offset)
+}
+
+owned struct AdxDec {
+  params: CodecParams,
+  coeff: [2]i32,
+  prev: [2]AdxChan,
+  channels: u32,
+  headerParsed: bool,
+  eof: bool,
+}
+
+fn openAdxDec(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  var p = o.params.share()
+  var coeff: [2]i32 = {}
+  var headerParsed = false
+  var ch: u32 = 0
+  if let .Some(ex0) = &o.params.extradata {
+    if (ex0.len() >= 24) {
+      _ = try decodeHeader(&mut p, ex0.bytes(), &mut coeff)
+      ch = p.layout.channels
+      headerParsed = true
+    }
+  }
+  p.sampleFormat = .S16p
+  return AnyDecoder.new<AdxDec>(o.alloc, { p, coeff, {}, ch, headerParsed, false })
+}
+
+impl Decoder for AdxDec {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn decode(self: &mut Self, env: &Env, pkt: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    if let .Some(ne) = pkt.side.get(.NewExtradata) {
+      if (ne.len > 0) {
+        const oldCh = self.channels
+        _ = try decodeHeader(&mut self.params, ne, &mut self.coeff)
+        self.channels = self.params.layout.channels
+        self.headerParsed = true
+        if (oldCh != self.channels) self.prev = {}
+        self.eof = false
+      }
+    }
+    const full = data.bytes()
+    if (self.eof) return .Ok(full.len)
+    var off: usize = 0
+    if (!self.headerParsed && full.len >= 2 && rdBe16(full, 0) == 0x8000) {
+      const hsz = try decodeHeader(&mut self.params, full, &mut self.coeff)
+      self.channels = self.params.layout.channels
+      self.headerParsed = true
+      if (full.len < hsz) return .Err(.InvalidData)
+      off = hsz
+    }
+    if (!self.headerParsed) return .Err(.InvalidData)
+    const ch = @cast<usize>(self.channels)
+    const blkBytes = BLOCK_SIZE * ch
+    const rem = full.len - off
+    const nblk = rem / blkBytes
+    if (nblk == 0 || (rem % blkBytes) != 0) {
+      if (rem >= 4 && (rdBe16(full, off) & 0x8000) != 0) {
+        self.eof = true
+        return .Ok(full.len)
+      }
+      return .Err(.InvalidData)
+    }
+    var f = try AudioFrame.new(env.alloc, .S16p, self.params.layout, self.params.sampleRate, @cast<u32>(nblk * BLOCK_SAMPLES))
+    var samplesOff: usize = 0
+    if let .Some(dst0) = f.samplePlanesMut<i16>() {
+      var dst = dst0
+      for (var bi: usize = 0; bi < nblk; bi++) {
+        for (var c: usize = 0; c < ch; c++) {
+          if (full.len - off < BLOCK_SIZE) {
+            self.eof = true
+            off = full.len
+            break
+          }
+          const scale = rdBe16(full, off)
+          if ((scale & 0x8000) != 0) {
+            self.eof = true
+            off = full.len
+            break
+          }
+          const dr = dst.row(@cast<u32>(c))
+          var s1 = self.prev[c].s1
+          var s2 = self.prev[c].s2
+          const sc = @cast<i32>(scale)
+          for (var i: usize = 0; i < BLOCK_SAMPLES; i++) {
+            const bv = @cast<u32>(full[off + 2 + (i >> 1)])
+            const raw = (i & 1) == 0 ? (bv >> 4) : (bv & 0x0F)
+            const d: i32 = (raw & 8) != 0 ? (@cast<i32>(raw) - 16) : @cast<i32>(raw)
+            const s0 = d * sc + ((self.coeff[0] * s1 + self.coeff[1] * s2) >> COEFF_BITS)
+            s2 = s1
+            s1 = @cast<i32>(clipI16(s0))
+            dr[samplesOff + i] = @cast<i16>(s1)
+          }
+          self.prev[c].s1 = s1
+          self.prev[c].s2 = s2
+          off += BLOCK_SIZE
+        }
+        if (self.eof) break
+        samplesOff += BLOCK_SAMPLES
+      }
+    }
+    f.samples = @cast<u32>(samplesOff)
+    if (samplesOff > 0) try out.frame(.Audio(f))
+    return .Ok(off)
+  }
+  fn drain(self: &mut Self, _: &Env, _: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn flush(self: &mut Self) {
+    self.prev = {}
+    self.eof = false
+  }
+}
+
+owned struct AdxEnc {
+  params: CodecParams,
+  coeff: [2]i32,
+  prev: [2]AdxChan,
+  cutoff: u32,
+  headerWritten: bool,
+  eof: bool,
+}
+
+fn openAdxEnc(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> {
+  if (o.params.layout.channels == 0 || o.params.layout.channels > MAX_CHANNELS) return .Err(.InvalidArgument)
+  if (o.params.sampleRate == 0) return .Err(.InvalidArgument)
+  var p = o.params.share()
+  p.frameSize = @cast<u32>(BLOCK_SAMPLES)
+  p.sampleFormat = .S16
+  const cutoff: u32 = 500
+  const coeff = calcCoeffs(cutoff, p.sampleRate)
+  return AnyEncoder.new<AdxEnc>(o.alloc, { p, coeff, {}, cutoff, false, false })
+}
+
+fn roundedDiv(a: i32, b: i32) -> i32 {
+  if (a > 0) return (a + (b >> 1)) / b
+  return (a - (b >> 1)) / b
+}
+
+impl Encoder for AdxEnc {
+  fn params(self: &Self) -> &CodecParams { return &self.params }
+  fn encode(self: &mut Self, env: &Env, f: &Frame, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const af = match f { .Audio(x) => x, _ => { return .Err(.InvalidArgument) }, }
+    const ch = @cast<usize>(self.params.layout.channels)
+    const outSz = BLOCK_SIZE * ch + (self.headerWritten ? 0usize : HEADER_SIZE)
+    var pkt = try Packet.new(env.alloc, outSz)
+    if let .Some(sp0) = af.samplePlanes<i16>() {
+      const sp = sp0
+      const sr = sp.row(0)
+      if let .Some(dst) = pkt.data.bytesMut() {
+        var off: usize = 0
+        if (!self.headerWritten) {
+          wrBe16(dst, 0, 0x8000)
+          wrBe16(dst, 2, @cast<i32>(HEADER_SIZE - 4))
+          dst[4] = 3
+          dst[5] = @cast<u8>(BLOCK_SIZE)
+          dst[6] = 4
+          dst[7] = @cast<u8>(ch)
+          wrBe32(dst, 8, self.params.sampleRate)
+          wrBe32(dst, 12, 0)
+          wrBe16(dst, 16, @cast<i32>(self.cutoff))
+          dst[18] = 3
+          dst[30] = '('
+          dst[31] = 'c'
+          dst[32] = ')'
+          dst[33] = 'C'
+          dst[34] = 'R'
+          dst[35] = 'I'
+          off = HEADER_SIZE
+          self.headerWritten = true
+        }
+        for (var c: usize = 0; c < ch; c++) {
+          var s1 = self.prev[c].s1
+          var s2 = self.prev[c].s2
+          var mx: i32 = 0
+          var mn: i32 = 0
+          for (var j: usize = 0; j < BLOCK_SAMPLES; j++) {
+            const idx = j * ch + c
+            const s0 = idx < sr.len ? @cast<i32>(sr[idx]) : 0
+            const d = s0 + ((-self.coeff[0] * s1 - self.coeff[1] * s2) >> COEFF_BITS)
+            if (mx < d) mx = d
+            if (mn > d) mn = d
+            s2 = s1
+            s1 = s0
+          }
+          if (mx == 0 && mn == 0) {
+            self.prev[c].s1 = s1
+            self.prev[c].s2 = s2
+          } else {
+            var scale = (mx / 7) > (-mn / 8) ? (mx / 7) : (-mn / 8)
+            if (scale == 0) scale = 1
+            wrBe16(dst, off, scale)
+            s1 = self.prev[c].s1
+            s2 = self.prev[c].s2
+            for (var j: usize = 0; j < BLOCK_SAMPLES; j++) {
+              const idx = j * ch + c
+              const wav = idx < sr.len ? @cast<i32>(sr[idx]) : 0
+              const d0 = wav + ((-self.coeff[0] * s1 - self.coeff[1] * s2) >> COEFF_BITS)
+              const d = clipI32(roundedDiv(d0, scale), -8, 7)
+              const nib = @cast<u8>(d & 0x0F)
+              const bidx = off + 2 + (j >> 1)
+              if ((j & 1) == 0) dst[bidx] = nib << 4
+              else dst[bidx] |= nib
+              const s0 = d * scale + ((self.coeff[0] * s1 + self.coeff[1] * s2) >> COEFF_BITS)
+              s2 = s1
+              s1 = s0
+            }
+            self.prev[c].s1 = s1
+            self.prev[c].s2 = s2
+          }
+          off += BLOCK_SIZE
+        }
+      }
+    }
+    pkt.pts = af.pts
+    pkt.dts = af.pts
+    pkt.duration = @cast<i64>(af.samples)
+    return out.packet(pkt)
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> {
+    if (self.eof) return .Ok()
+    self.eof = true
+    var pkt = try Packet.new(env.alloc, 18)
+    if let .Some(dst) = pkt.data.bytesMut() {
+      wrBe16(dst, 0, 0x8001)
+      wrBe16(dst, 2, 0x000E)
+    }
+    return out.packet(pkt)
+  }
+}
+
+owned struct AdxParser { joiner: Joiner, state64: u64, headerSize: usize, blockSize: usize, remaining: usize }
+
+fn openAdxParser(a: SyncAllocRef, _: &CodecParams) -> Result<AnyParser, Error> {
+  return AnyParser.new<AdxParser>(a, { Joiner.new(a), 0, 0, 0, 0 })
+}
+
+impl Parser for AdxParser {
+  fn parse<'a>(self: &'a mut Self, _: SyncAllocRef, state: &mut ParserState, params: &mut CodecParams, data: Padded<'a>) -> Result<Parsed<'a>, Error> {
+    const b = data.bytes()
+    var next: isize = -1
+    var st64 = self.state64
+    if (self.headerSize == 0) {
+      for (var i: usize = 0; i < b.len; i++) {
+        st64 = (st64 << 8) | @cast<u64>(b[i])
+        if ((st64 & 0xFFFF0000FFFFFF00u64) == 0x8000000003120400u64) {
+          const ch = @cast<usize>(st64 & 0xFF)
+          const hsz = @cast<usize>((st64 >> 32) & 0xFFFF) + 4
+          if (ch > 0 && hsz >= 8) {
+            self.headerSize = hsz
+            self.blockSize = BLOCK_SIZE * ch
+            const rem = @cast<isize>(i) - 7 + @cast<isize>(hsz + self.blockSize)
+            self.remaining = rem > 0 ? @cast<usize>(rem) : 0
+            break
+          }
+        }
+      }
+      self.state64 = st64
+    }
+    if (self.headerSize > 0) {
+      if (self.remaining == 0) self.remaining = self.blockSize
+      if (self.remaining <= b.len) {
+        next = @cast<isize>(self.remaining)
+        self.remaining = 0
+      } else {
+        self.remaining -= b.len
+      }
+    } else if (params.layout.channels > 0) {
+      if (self.blockSize == 0) self.blockSize = @cast<usize>(params.layout.channels) * BLOCK_SIZE
+      if (self.remaining == 0) self.remaining = self.blockSize
+      if (self.remaining <= b.len) {
+        next = @cast<isize>(self.remaining)
+        self.remaining = 0
+      } else {
+        self.remaining -= b.len
+      }
+    }
+    const used: usize = next >= 0 ? @cast<usize>(next) : b.len
+    const joined = try self.joiner.join(next >= 0 ? .Some(@cast<i32>(next)) : .None, data)
+    match joined {
+      .None => { return .Ok({ .used = used, .frame = Padded.empty() }) },
+      .Some(fr) => {
+        if (fr.bytes().len == 0) return .Ok({ .used = used, .frame = Padded.empty() })
+        state.duration = @cast<i32>(BLOCK_SAMPLES)
+        return .Ok({ .used = used, .frame = fr })
+      },
+    }
+  }
+}
+
+const FMTS_S16: [1]SampleFormat = { .S16 }
+const ADX_CODECS: [1]CodecId = { .AdpcmAdx }
+pub const ADPCM_ADX_DECODER: DecoderDesc = {
+  .name = "adpcm_adx", .codec = .AdpcmAdx, .license = 0, .flags = DECODER_CHANNEL_CONF, .open = openAdxDec,
+}
+pub const ADPCM_ADX_ENCODER: EncoderDesc = {
+  .name = "adpcm_adx", .codec = .AdpcmAdx, .license = 0, .flags = ENCODER_DELAY | ENCODER_ENDS | ENCODER_FRAME_DURATION,
+  .sampleFormats = FMTS_S16[..], .open = openAdxEnc,
+}
+pub const ADX_PARSER: ParserDesc = {
+  .name = "adx", .codecs = ADX_CODECS[..], .license = 0, .open = openAdxParser,
+}
