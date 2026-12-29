@@ -892,6 +892,13 @@ Direct, LLVM and wasm with 128 bits. Measure first (`tools/bench/run.py`), and w
 - A search for the best of many can skip 4 at once if none is better than the best so far.
 - A kernel that reads or writes more than C does goes past the end of a plane sooner or later. The build with bounds checks finds it (`silk build -O3 -fbounds-checks`), equal output does not.
 
+**Three builds have to work, and the usual commands make only the first.** In `apps/web`:
+
+- `silk build` makes the default module.
+- `silk build --target web_scalar` makes the one for engines without SIMD. Direct takes each vector operation apart there, and the kernels made that module up to 9 times as slow. So the scalar code stays in
+  the package, and `HAS_VECTORS` of `av_core` leads to it: `static if (!HAS_VECTORS) { return findDirByOne<P>(...) }`. Generic code behind it is only checked when this target is built, which takes 10 s.
+- `silk build --target web_llvm` takes 9 minutes, and is the only one that finds a kernel that LLVM cannot compile for wasm (`wasm_multiply_high`).
+
 **What makes the difference on Direct**, which makes the default modules and quick builds ([COMPILER.md](COMPILER.md) has the items):
 
 - Direct inlines up to a limit for each caller. Kernels are small functions with `[[gnu::noinline]]`, and helpers from another module are `always_inline` with a type parameter, even one that they do not need.

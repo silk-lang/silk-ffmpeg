@@ -94,6 +94,9 @@ finished module, all 34 give what the native program gives. That one against the
 
 The mean of all is 4.5 % in favour of LLVM. It is worth it for decoding video; short jobs pay for a module that takes longer to start.
 
+**The module without SIMD** (`web_scalar`) keeps the scalar code (`HAS_VECTORS`), so it is about as fast as before: 1.01 times in the mean of 28 jobs, 3 rounds. ProRes takes 1.37 s in place of 1.78, MPEG-4 encoding
+2.76 in place of 3.21. The slowest against before are the encoder for MJPEG (2.16 s, 2.10 before) and VP9 (3.31, 3.26 before). It passes the same cases of FATE as the default module.
+
 What is left, by profiles: waiting for the picture that a block comes from (VP9), entropy coding, which has no vectors in C either, and the scaler, where the assembly has twice or four times the width.
 
 ## Results of milestone 3
