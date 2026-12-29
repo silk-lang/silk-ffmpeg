@@ -132,3 +132,9 @@ silk fmt "$here/../../packages/codecs/dv_video/src/dv_tables.silk"
 
 python3 -I "$here/bluetooth_dolbye.py" "$1" "$here/../../packages/codecs/bluetooth_dolbye/src"
 silk fmt "$here"/../../packages/codecs/bluetooth_dolbye/src/{aptx_tables,sbc_tables,dolbye_tables}.silk
+
+python3 -I "$here/audio_measure.py" "$1/libavfilter/af_replaygain.c" "$here/../../packages/filters/audio_measure/src/replaygain_tables.silk"
+silk fmt "$here/../../packages/filters/audio_measure/src/replaygain_tables.silk"
+
+python3 -I "$here/xga_font.py" "$1" "$here/../../packages/filters/video_measure/src/xga_font.silk"
+silk fmt "$here/../../packages/filters/video_measure/src/xga_font.silk"
