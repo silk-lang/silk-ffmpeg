@@ -219,3 +219,6 @@ silk fmt "$here/../../packages/codecs/adpcm/src/t4_tables.silk"
 
 (cd "$here/../.." && python3 -I tools/tables/twinvq.py "$1")
 silk fmt "$here"/../../packages/codecs/twinvq_metasound/src/{tvq_tables,ms_tables}.silk
+
+python3 -I "$here/older_video.py" "$1"
+silk fmt "$here/../../packages/codecs/older_video/src/tscc2_tables.silk"
