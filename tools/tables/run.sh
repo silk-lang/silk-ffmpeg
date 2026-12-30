@@ -213,3 +213,9 @@ silk fmt "$here/../../packages/filters/colour/src/palette_tables.silk"
 
 python3 -I "$here/smush.py" "$1/libavcodec"
 silk fmt "$here/../../packages/codecs/smush_codecs/src/tables.silk"
+
+python3 -I "$here/adpcm_t4.py" "$1/libavcodec"
+silk fmt "$here/../../packages/codecs/adpcm/src/t4_tables.silk"
+
+(cd "$here/../.." && python3 -I tools/tables/twinvq.py "$1")
+silk fmt "$here"/../../packages/codecs/twinvq_metasound/src/{tvq_tables,ms_tables}.silk
