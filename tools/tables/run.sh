@@ -222,3 +222,6 @@ silk fmt "$here"/../../packages/codecs/twinvq_metasound/src/{tvq_tables,ms_table
 
 python3 -I "$here/older_video.py" "$1"
 silk fmt "$here/../../packages/codecs/older_video/src/tscc2_tables.silk"
+
+python3 -I "$here/legacy_audio_p2.py" "$1"
+silk fmt "$here/../../packages/codecs/legacy_audio/src/hca_tables.silk"
