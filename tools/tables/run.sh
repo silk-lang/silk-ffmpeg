@@ -180,3 +180,21 @@ silk fmt "$here/../../packages/codecs/wma/src/wmadata.silk"
 
 python3 -I "$here/vp56.py" "$1" "$here/../../packages/codecs/vp5_vp6/src/tables.silk"
 silk fmt "$here/../../packages/codecs/vp5_vp6/src/tables.silk"
+
+python3 -I "$here/atrac.py" "$1" "$here/../../packages/codecs/atrac/src/tables.silk"
+silk fmt "$here/../../packages/codecs/atrac/src/tables.silk"
+
+python3 -I "$here/older_audio.py" "$1/libavcodec"
+silk fmt "$here/../../packages/codecs/older_audio/src/older_audio_tables.silk"
+
+(cd "$here/../.." && python3 -I tools/tables/svq.py "$1")
+silk fmt "$here/../../packages/codecs/svq/src/tables.silk"
+
+python3 -I "$here/indeo.py" "$1"
+silk fmt "$here/../../packages/codecs/indeo/src/tables.silk"
+
+python3 -I "$here/rv60.py" "$1/libavcodec"
+silk fmt "$here/../../packages/codecs/rv60/src/tables.silk"
+
+(cd "$here/../.." && python3 -I tools/tables/speech.py "$1")
+silk fmt "$here/../../packages/codecs/speech_speex_evrc_qcelp/src/tables.silk"
