@@ -1,0 +1,510 @@
+/*
+ * Copyright (c) 2015 Stupeflix
+ * Copyright (c) 2022 Clément Bœsch <u pkh me>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Verbatim port of libavfilter/vf_palettegen.c + palette.c (FFmpeg 9.1): `palettegen`.
+// Zero unsafe, zero globals.
+import av_core {
+  AnyFilter, Env, Error, Filter, FilterCreation, FilterDesc, FilterSetup, FormatQuery,
+  isSome, noMemory, OptionDesc, Pads, PixelFormat, setOptions, VideoFrame
+}
+import av_graph { ONE_VIDEO }
+import common { copyVideoFrame, PIX_BGRA }
+import std.mem { take }
+import palette_tables { LINEAR2SRGB, SRGB2LINEAR }
+import std.collections.vec { Vec }
+
+const K: i64 = 65535
+const K2: i64 = K * K
+const P: i64 = 511
+const HIST_SIZE: usize = 32768
+
+struct Lab { l: i32, a: i32, b: i32 }
+struct ColorRef { color: u32, lab: Lab, count: i64 }
+struct RangeBox {
+  color: u32,
+  avg: Lab,
+  majorAxis: i32,
+  weight: i64,
+  cutScore: i64,
+  start: usize,
+  len: usize,
+  sortedBy: i32,
+}
+
+struct PgOpts {
+  maxColors: i32,
+  reserveTransparent: bool,
+  transparencyColor: [4]u8,
+  statsMode: i32,
+}
+
+const PG_OPTS: [7]OptionDesc = {
+  { .name = "max_colors", .kind = .Int, .usual = .Number(256), .min = 2.0, .max = 256.0 },
+  { .name = "reserve_transparent", .kind = .Bool, .usual = .Number(1) },
+  { .name = "transparency_color", .kind = .Color, .usual = .Text("lime") },
+  {
+    .name = "stats_mode", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 2.0, .unit = "mode"
+  },
+  { .name = "full", .kind = .Constant, .usual = .Number(0), .unit = "mode" },
+  { .name = "diff", .kind = .Constant, .usual = .Number(1), .unit = "mode" },
+  { .name = "single", .kind = .Constant, .usual = .Number(2), .unit = "mode" },
+}
+
+fn divRound64(a: i64, b: i64) -> i64 {
+  return (a ^ b) < 0 ? ((a - b / 2) / b) : ((a + b / 2) / b)
+}
+
+fn lowbias32(xIn: u32) -> u32 {
+  var x = xIn
+  x ^= x >> 16
+  x *= 0x7feb352du32
+  x ^= x >> 15
+  x *= 0x846ca68bu32
+  x ^= x >> 16
+  return x
+}
+
+fn linearToSrgbU8(x: i64) -> u8 {
+  if (x <= 0) return 0
+  if (x >= K) return 255
+  const xp = x * P
+  const idx = @cast<usize>(xp / K)
+  const m = xp % K
+  const y0 = @cast<i64>(LINEAR2SRGB[idx])
+  const y1 = @cast<i64>(LINEAR2SRGB[idx + 1])
+  return @cast<u8>((m * (y1 - y0) + K / 2) / K + y0)
+}
+
+fn cbrt01(x: i64) -> i64 {
+  if (x <= 0) return 0
+  if (x >= K) return K
+  var u = x * (x * (x - 144107) / K + 132114) / K + 14379
+  for (var i: i32 = 0; i < 2; i++) {
+    const uc3 = u * u * u
+    const den = x + (2 * uc3 + K2 / 2) / K2
+    u = (u * (2 * x + (uc3 + K2 / 2) / K2) + den / 2) / den
+  }
+  return u
+}
+
+fn srgbToOklab(srgb: u32) -> Lab {
+  const r = @cast<i64>(SRGB2LINEAR[@cast<usize>((srgb >> 16) & 255)])
+  const g = @cast<i64>(SRGB2LINEAR[@cast<usize>((srgb >> 8) & 255)])
+  const b = @cast<i64>(SRGB2LINEAR[@cast<usize>(srgb & 255)])
+  const l = cbrt01((27015 * r + 35149 * g + 3372 * b + K / 2) / K)
+  const m = cbrt01((13887 * r + 44610 * g + 7038 * b + K / 2) / K)
+  const s = cbrt01((5787 * r + 18462 * g + 41286 * b + K / 2) / K)
+  return {
+    .l = @cast<i32>(divRound64(13792 * l + 52010 * m - 267 * s, K)),
+    .a = @cast<i32>(divRound64(129628 * l - 159158 * m + 29530 * s, K)),
+    .b = @cast<i32>(divRound64(1698 * l + 51299 * m - 52997 * s, K)),
+  }
+}
+
+fn oklabToSrgb(c: Lab) -> u32 {
+  const cl = @cast<i64>(c.l)
+  const ca = @cast<i64>(c.a)
+  const cb = @cast<i64>(c.b)
+  const l_ = cl + divRound64(25974 * ca, K) + divRound64(14143 * cb, K)
+  const m_ = cl + divRound64(-6918 * ca, K) + divRound64(-4185 * cb, K)
+  const s_ = cl + divRound64(-5864 * ca, K) + divRound64(-84638 * cb, K)
+  const l = l_ * l_ * l_ / K2
+  const m = m_ * m_ * m_ / K2
+  const s = s_ * s_ * s_ / K2
+  const r = linearToSrgbU8((267169 * l - 216771 * m + 15137 * s + K / 2) / K)
+  const g = linearToSrgbU8((-83127 * l + 171030 * m - 22368 * s + K / 2) / K)
+  const b = linearToSrgbU8((-275 * l - 46099 * m + 111909 * s + K / 2) / K)
+  return (@cast<u32>(r) << 16) | (@cast<u32>(g) << 8) | @cast<u32>(b)
+}
+
+fn readU32Le(b: &[u8], off: usize) -> u32 {
+  return @cast<u32>(b[off]) | (@cast<u32>(b[off + 1]) << 8) |
+    (@cast<u32>(b[off + 2]) << 16) | (@cast<u32>(b[off + 3]) << 24)
+}
+
+fn writeU32Le(b: &mut [u8], off: usize, v: u32) {
+  b[off] = @cast<u8>(v & 255)
+  b[off + 1] = @cast<u8>((v >> 8) & 255)
+  b[off + 2] = @cast<u8>((v >> 16) & 255)
+  b[off + 3] = @cast<u8>((v >> 24) & 255)
+}
+
+fn sort3id(x: i64, y: i64, z: i64) -> i32 {
+  if (x >= y) {
+    if (y >= z) return 0
+    if (x >= z) return 1
+    return 2
+  }
+  if (x >= z) return 3
+  if (y >= z) return 5
+  return 4
+}
+
+fn diffSign(a: i32, b: i32) -> i32 {
+  return (a > b ? 1 : 0) - (a < b ? 1 : 0)
+}
+
+fn cmpRef(a: &ColorRef, b: &ColorRef, axis: i32) -> i32 {
+  var c0: i32 = 0
+  var c1: i32 = 0
+  var c2: i32 = 0
+  if (axis == 0) {
+    c0 = diffSign(a.lab.l, b.lab.l)
+    c1 = diffSign(a.lab.a, b.lab.a)
+    c2 = diffSign(a.lab.b, b.lab.b)
+  } else if (axis == 1) {
+    c0 = diffSign(a.lab.l, b.lab.l)
+    c1 = diffSign(a.lab.b, b.lab.b)
+    c2 = diffSign(a.lab.a, b.lab.a)
+  } else if (axis == 2) {
+    c0 = diffSign(a.lab.b, b.lab.b)
+    c1 = diffSign(a.lab.l, b.lab.l)
+    c2 = diffSign(a.lab.a, b.lab.a)
+  } else if (axis == 3) {
+    c0 = diffSign(a.lab.a, b.lab.a)
+    c1 = diffSign(a.lab.l, b.lab.l)
+    c2 = diffSign(a.lab.b, b.lab.b)
+  } else if (axis == 4) {
+    c0 = diffSign(a.lab.b, b.lab.b)
+    c1 = diffSign(a.lab.a, b.lab.a)
+    c2 = diffSign(a.lab.l, b.lab.l)
+  } else {
+    c0 = diffSign(a.lab.a, b.lab.a)
+    c1 = diffSign(a.lab.b, b.lab.b)
+    c2 = diffSign(a.lab.l, b.lab.l)
+  }
+  return c0 != 0 ? c0 : (c1 != 0 ? c1 : c2)
+}
+
+fn sortRefs(refs: &mut [ColorRef], lo: usize, hi: usize, axis: i32) {
+  if (hi - lo <= 1) return
+  // Simple iterative quicksort (safe bounded depth using explicit stack, zero recursion risk!)
+  var stkLo: [64]usize = {}
+  var stkHi: [64]usize = {}
+  var top: usize = 0
+  stkLo[top] = lo
+  stkHi[top] = hi
+  top++
+  while (top > 0) {
+    top--
+    const l = stkLo[top]
+    const h = stkHi[top]
+    if (h - l <= 16) {
+      for (var i = l + 1; i < h; i++) {
+        const key = refs[i]
+        var j = i
+        while (j > l && cmpRef(&refs[j - 1], &key, axis) > 0) {
+          const prev = refs[j - 1]
+          refs[j] = prev
+          j--
+        }
+        refs[j] = key
+      }
+      continue
+    }
+    const mid = l + (h - l) / 2
+    const pivot = refs[mid]
+    var i = l
+    var j = h - 1
+    while (i <= j) {
+      while (cmpRef(&refs[i], &pivot, axis) < 0) i++
+      while (cmpRef(&refs[j], &pivot, axis) > 0) j--
+      if (i <= j) {
+        const tmp = refs[i]
+        refs[i] = refs[j]
+        refs[j] = tmp
+        i++
+        if (j == 0) break
+        j--
+      }
+    }
+    if (top + 2 <= 64) {
+      if (j + 1 > l + 1) {
+        stkLo[top] = l
+        stkHi[top] = j + 1
+        top++
+      }
+      if (i + 1 < h) {
+        stkLo[top] = i
+        stkHi[top] = h
+        top++
+      }
+    }
+  }
+}
+
+owned struct PaletteGen {
+  opts: PgOpts,
+  heads: Vec<i32>, // HIST_SIZE -> head index in entries (-1 empty)
+  nexts: Vec<i32>,
+  entries: Vec<ColorRef>,
+  prev: Option<VideoFrame>,
+  pushed: bool,
+  boxes: [256]RangeBox,
+  nbBoxes: usize,
+}
+
+fn openPaletteGen(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
+  var opts: PgOpts = {
+    .maxColors = 256, .reserveTransparent = true,
+    .transparencyColor = { 0, 255, 0, 255 }, .statsMode = 0,
+  }
+  try setOptions<PgOpts>(c.alloc, &mut opts, PG_OPTS[..], c.options)
+  if (opts.maxColors - (opts.reserveTransparent ? 1 : 0) < 2) return .Err(.InvalidArgument)
+  const al = c.alloc.asAllocRef()
+  var heads = Vec<i32>.new(al)
+  _ = try (heads.pushRepeated(-1, HIST_SIZE) |> Result.mapErr(noMemory))
+  return AnyFilter.active<PaletteGen>(c.alloc, {
+    .opts = opts, .heads = move heads,
+    .nexts = Vec<i32>.new(al), .entries = Vec<ColorRef>.new(al),
+    .prev = .None, .pushed = false, .boxes = {}, .nbBoxes = 0,
+  })
+}
+
+fn colorInc(self: &mut PaletteGen, color: u32) -> Result<void, Error> {
+  const h = @cast<usize>(lowbias32(color) & @cast<u32>(HIST_SIZE - 1))
+  var cur = self.heads.asSlice()[h]
+  while (cur >= 0) {
+    const ui = @cast<usize>(cur)
+    if (self.entries.asSlice()[ui].color == color) {
+      self.entries.asMutSlice()[ui].count++
+      return .Ok()
+    }
+    cur = self.nexts.asSlice()[ui]
+  }
+  const idx = @cast<i32>(self.entries.len())
+  _ = try (self.entries.push({ .color = color, .lab = srgbToOklab(color), .count = 1 }) |> Result.mapErr(noMemory))
+  _ = try (self.nexts.push(self.heads.asSlice()[h]) |> Result.mapErr(noMemory))
+  self.heads.asMutSlice()[h] = idx
+  return .Ok()
+}
+
+fn resetHist(self: &mut PaletteGen) {
+  for (var i: usize = 0; i < HIST_SIZE; i++) self.heads.asMutSlice()[i] = -1
+  self.nexts.clear()
+  self.entries.clear()
+}
+
+fn computeStats(refs: &[ColorRef], box: &mut RangeBox) {
+  var sL: i64 = 0
+  var sa: i64 = 0
+  var sb: i64 = 0
+  var w: i64 = 0
+  for (var i = box.start; i < box.start + box.len; i++) {
+    const rf = refs[i]
+    sL += @cast<i64>(rf.lab.l) * rf.count
+    sa += @cast<i64>(rf.lab.a) * rf.count
+    sb += @cast<i64>(rf.lab.b) * rf.count
+    w += rf.count
+  }
+  box.weight = w
+  box.avg = {
+    .l = @cast<i32>(sL / w), .a = @cast<i32>(sa / w), .b = @cast<i32>(sb / w)
+  }
+  var e0: i64 = 0
+  var e1: i64 = 0
+  var e2: i64 = 0
+  for (var i = box.start; i < box.start + box.len; i++) {
+    const rf = refs[i]
+    const dl = @cast<i64>(rf.lab.l - box.avg.l)
+    const da = @cast<i64>(rf.lab.a - box.avg.a)
+    const db = @cast<i64>(rf.lab.b - box.avg.b)
+    e0 += dl * dl * rf.count
+    e1 += da * da * rf.count
+    e2 += db * db * rf.count
+  }
+  box.majorAxis = sort3id(e0, e1, e2)
+  var mx = e0 > e1 ? e0 : e1
+  if (e2 > mx) mx = e2
+  box.cutScore = mx
+}
+
+fn emitPalette(self: &mut PaletteGen, env: &Env, pts: Option<i64>) -> Result<VideoFrame, Error> {
+  const n = self.entries.len()
+  var out = try VideoFrame.new(env.alloc, .Bgra, 16, 16)
+  out.pts = pts
+  var refs = self.entries.asMutSlice()
+  self.boxes[0] = {
+    .color = 0, .avg = { .l = 0, .a = 0, .b = 0 }, .majorAxis = 0, .weight = 0, .cutScore = 0, .start = 0, .len = n, .sortedBy = -1
+  }
+  computeStats(refs, &mut self.boxes[0])
+  self.nbBoxes = 1
+  const limit = @cast<usize>(self.opts.maxColors - (self.opts.reserveTransparent ? 1 : 0))
+  var curId: i32 = 0
+  while (curId >= 0) {
+    const cid = @cast<usize>(curId)
+    if (self.boxes[cid].len <= 1) break
+    if (self.boxes[cid].sortedBy != self.boxes[cid].majorAxis) {
+      sortRefs(refs, self.boxes[cid].start, self.boxes[cid].start + self.boxes[cid].len, self.boxes[cid].majorAxis)
+      self.boxes[cid].sortedBy = self.boxes[cid].majorAxis
+    }
+    const median = (self.boxes[cid].weight + 1) >> 1
+    var w: i64 = 0
+    var split = self.boxes[cid].start
+    const stop = self.boxes[cid].start + self.boxes[cid].len - 2
+    while (split < stop) {
+      w += refs[split].count
+      if (w > median) break
+      split++
+    }
+    const newStart = split + 1
+    const newLen = self.boxes[cid].start + self.boxes[cid].len - newStart
+    const oldSorted = self.boxes[cid].sortedBy
+    self.boxes[cid].len -= newLen
+    const nid = self.nbBoxes
+    self.nbBoxes++
+    self.boxes[nid] = {
+      .color = 0, .avg = { .l = 0, .a = 0, .b = 0 }, .majorAxis = 0, .weight = 0, .cutScore = 0, .start = newStart, .len = newLen, .sortedBy = oldSorted
+    }
+    computeStats(refs, &mut self.boxes[cid])
+    computeStats(refs, &mut self.boxes[nid])
+    curId = -1
+    var maxScore: i64 = -1
+    if (self.nbBoxes < limit) {
+      for (var i: usize = 0; i < self.nbBoxes; i++) {
+        if (self.boxes[i].len >= 2 && self.boxes[i].cutScore > maxScore) {
+          maxScore = self.boxes[i].cutScore
+          curId = @cast<i32>(i)
+        }
+      }
+    }
+  }
+  for (var i: usize = 0; i < self.nbBoxes; i++) {
+    self.boxes[i].color = 0xFF000000u32 | oklabToSrgb(self.boxes[i].avg)
+  }
+  // Sort final palette by color ascending (matches qsort cmp_color)
+  for (var i: usize = 1; i < self.nbBoxes; i++) {
+    const key = self.boxes[i]
+    var j = i
+    while (j > 0 && self.boxes[j - 1].color > key.color) {
+      const prev = self.boxes[j - 1]
+      self.boxes[j] = prev
+      j--
+    }
+    self.boxes[j] = key
+  }
+  const db = match out.data.bytesMut() { .Some(b) => b, .None => { return .Err(.OutOfMemory) }, }
+  const stride = @cast<usize>(out.planes[0].stride)
+  const first = out.planes[0].first
+  var boxId: usize = 0
+  var lastCol: u32 = 0
+  for (var y: usize = 0; y < 16; y++) {
+    for (var x: usize = 0; x < 16; x++) {
+      const col = boxId < self.nbBoxes ? self.boxes[boxId].color : lastCol
+      if (boxId < self.nbBoxes) {
+        boxId++
+        lastCol = col
+      }
+      writeU32Le(db, first + y * stride + x * 4, col)
+    }
+  }
+  if (self.opts.reserveTransparent) {
+    const tr = (@cast<u32>(self.opts.transparencyColor[0]) << 16) |
+      (@cast<u32>(self.opts.transparencyColor[1]) << 8) |
+      @cast<u32>(self.opts.transparencyColor[2])
+    writeU32Le(db, first + 15 * stride + 15 * 4, tr)
+  }
+  return .Ok(out)
+}
+
+impl Filter for PaletteGen {
+  fn formats(self: &mut Self, q: &mut dyn FormatQuery) -> Result<bool, Error> {
+    const fmts: [1]i32 = { PIX_BGRA }
+    try q.allow(.Common, .Pixels, fmts[..])
+    return .Ok(true)
+  }
+
+  fn configure(self: &mut Self, env: &Env, idxIn: u32, links: &mut dyn FilterSetup) -> Result<void, Error> {
+    const out = links.output(0)
+    out.pixelFormat = .Bgra
+    out.width = 16
+    out.height = 16
+    out.sampleAspect = { 1, 1 }
+    resetHist(self)
+    self.prev = .None
+    self.pushed = false
+    return .Ok()
+  }
+
+  fn activate(self: &mut Self, env: &Env, pads: &mut dyn Pads) -> Result<void, Error> {
+    if let .Some(e) = pads.refused(0) {
+      pads.refuse(0, e)
+      return .Ok()
+    }
+    if let .Some(inF) = pads.take(0) {
+      var vf = match inF { .Video(v) => v, _ => { return .Err(.InvalidArgument) }, }
+      const w = @cast<usize>(vf.width)
+      const h = @cast<usize>(vf.height)
+      const sb = vf.data.bytes()
+      const st = @cast<usize>(vf.planes[0].stride)
+      const fi = vf.planes[0].first
+      if (self.opts.statsMode == 1) {
+        const prevOpt = take(&mut self.prev)
+        if let .Some(pf) = prevOpt {
+          const pb = pf.data.bytes()
+          const pst = @cast<usize>(pf.planes[0].stride)
+          const pfi = pf.planes[0].first
+          for (var y: usize = 0; y < h; y++) {
+            for (var x: usize = 0; x < w; x++) {
+              const px = readU32Le(sb, fi + y * st + x * 4)
+              const prevPx = readU32Le(pb, pfi + y * pst + x * 4)
+              if (prevPx != px) try colorInc(self, prevPx)
+            }
+          }
+        } else {
+          for (var y: usize = 0; y < h; y++) {
+            for (var x: usize = 0; x < w; x++) try colorInc(self, readU32Le(sb, fi + y * st + x * 4))
+          }
+        }
+        var cp = try VideoFrame.new(env.alloc, vf.format, vf.width, vf.height)
+        if (!copyVideoFrame(&mut cp, &vf)) return .Err(.OutOfMemory)
+        self.prev = .Some(cp)
+      } else {
+        for (var y: usize = 0; y < h; y++) {
+          for (var x: usize = 0; x < w; x++) try colorInc(self, readU32Le(sb, fi + y * st + x * 4))
+        }
+      }
+      if (self.opts.statsMode == 2 && self.entries.len() > 0) {
+        const out = try emitPalette(self, env, vf.pts)
+        resetHist(self)
+        return pads.give(0, .Video(out))
+      }
+      if (pads.isWanted(0)) pads.ask(0)
+      return .Ok()
+    }
+    if let .Some(e) = pads.ended(0) {
+      if (!self.pushed && self.entries.len() > 0 && self.opts.statsMode != 2) {
+        self.pushed = true
+        const out = try emitPalette(self, env, .Some(0))
+        return pads.give(0, .Video(out))
+      }
+      if (!isSome(&pads.refused(0))) pads.end(0, e)
+      return .Ok()
+    }
+    if (pads.isWanted(0)) pads.ask(0)
+    return .Ok()
+  }
+}
+
+pub const PALETTEGEN_FILTER: FilterDesc = {
+  .name = "palettegen", .license = 0, .flags = 0, .inputs = ONE_VIDEO[..], .outputs = ONE_VIDEO[..],
+  .options = PG_OPTS[..], .inOrder = {}, .open = openPaletteGen,
+}
