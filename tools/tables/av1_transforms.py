@@ -10,6 +10,7 @@ numbers are those of itx_1d.silk for all inputs of 16 bits. `(x >> s) + y` becom
 `(x * k + (1 << (s - 1))) >> s` with |k| < 1 << s fits in 16 bits and is one rounded high product with k << (15 - s).
 For each value it is known which sum of clipped values it is, and so how large it can get. Two that fit in 16 bits are added there.
 A transform whose inputs are 0 from a half, quarter or eighth on is made of the same formulas with what is 0 (Z) left out.
+Those of 32 and 64 numbers call that of half the size, so that there is only one copy of it. For that their even inputs stand first (PLACES).
 """
 import ast, os, re
 
@@ -263,7 +264,7 @@ def make(name, level):
         g = re.match(r"inv_dct(\d+)_1d_internal_c\(c, base, stride << 1, min, max, (\w+)\)$", line)
         if g:
             assert g[2] == "tx64" or level > 1
-            calls.append(f"  {named(int(g[1]), level)}<W>(c, base, stride << 1)")
+            calls.append(f"  {named(int(g[1]), level)}<W>(c" + (")" if size >= 32 else ", 0, 2)" if size == 16 else ", base, stride << 1)"))
             continue
         g = re.match(r"(?:const|var) (\w+): i32 = c\[base \+ (\d+) \* (?:stride|inS)\]$", line)
         if g and g[1].startswith("in") and int(g[2]) * level >= size:
@@ -271,7 +272,8 @@ def make(name, level):
             continue
         if g:
             m.n += 1
-            m.lines.append(f"  const v{m.n} = c[base + {g[2]} * stride]")
+            at = int(g[2])
+            m.lines.append(f"  const v{m.n} = c[{places(size)[at] if at % 2 or size == 16 else at // 2}]" if size >= 16 and not isOdd else f"  const v{m.n} = c[base + {at} * stride]")
             m.names[g[1]] = ("W", f"v{m.n}")
             continue
         g = re.match(r"(?:(?:const|var) )?(\w+)(?:: i32)? = (.*)$", line)
@@ -285,11 +287,23 @@ def make(name, level):
             m.lines.append("  putOf<i16, W>(c, @cast<usize>(@cast<isize>(first) + %s * step), packWords<W>(shiftOf<i32, W>(%s.add(round), by), shiftOf<i32, W>(%s.add(round), by)))" % (g[2], *m.wide(v)))
         else:
             assert v[0] == "W"
-            m.lines.append(f"  putOf<i16, W>(c, base + {g[1]} * stride, {v[1]})")
+            m.lines.append(f"  putOf<i16, W>(c, {g[1]}, {v[1]})" if size >= 16 else f"  putOf<i16, W>(c, base + {g[1]} * stride, {v[1]})")
     if isOdd:
         return f"[[gnu::noinline]]\npub fn _adst{size}<W>(c: &mut [Vector<i16, W>], base: usize, stride: usize, first: usize, step: isize, round: Vector<i32, W>, by: u32) {{\n" + "\n".join(m.lines) + "\n}\n"
-    head = f"[[gnu::always_inline]]\npub fn {named(size, level)}<W>(c: &mut [Vector<i16, W>], base: usize, stride: usize) {{\n"
+    calls = [c if size >= 32 else c.replace("  dct", "  _dct") for c in calls]
+    if size >= 16:
+        head = f"[[gnu::noinline]]\npub fn {named(size, level)}<W>(c: &mut [Vector<i16, W>]) {{\n"
+    else:
+        head = f"[[gnu::always_inline]]\npub fn _{named(size, level)}<W>(c: &mut [Vector<i16, W>], base: usize, stride: usize) {{\n"
     return head + "\n".join(calls + m.lines) + "\n}\n"
+
+
+def places(n):
+    """Where the inputs of a transform of `n` numbers stand."""
+    if n <= 16:
+        return list(range(n))
+    half = places(n // 2)
+    return [n // 2 + i // 2 if i % 2 else half[i // 2] for i in range(n)]
 
 
 out = source[:source.index("\nimport ")].rstrip().replace("//!", "//")
@@ -301,6 +315,8 @@ import av_core { packWords, putOf, shiftOf, unpackHigh, unpackLow }
 import std.simd.vector { SIMD_ADD, SIMD_ASHR, SIMD_CAST, SIMD_MUL_ADD_PAIRS, SIMD_SADD_SATURATE, SIMD_SSUB_SATURATE, SIMD_SUB, Vector }
 
 """
+out += "/// Where the inputs of a transform of up to 16, of 32 and of 64 numbers stand: the even ones are in front, for a transform of half the size.\n"
+out += "pub const PLACES: [3][64]u8 = {\n" + "".join("  { " + ", ".join(map(str, p + list(range(len(p), 64)))) + " },\n" for p in map(places, (16, 32, 64))) + "}\n\n"
 for size in (4, 8, 16, 32):
     for level in LEVELS:
         if (size, level) != (4, 8):
