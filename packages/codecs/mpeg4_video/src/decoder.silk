@@ -22,10 +22,10 @@
 
 // Port of libavcodec/mpeg4videodec.c (FFmpeg 9.1).
 //! MPEG-4 part 2 video decoder (Simple & Advanced Simple profiles: I/P/B, H.263 & MPEG quant, AC/DC pred, 4MV, QPEL, interlaced).
-import av_bits { BigEndian, BitReader }
+import av_bits { BigEndian, BitReader, QuickReader }
 import av_core {
-  AnyDecoder, Buffer, BufferPool, CodecParams, Decoder, DecoderDesc, DecoderOpening, DECODER_DELAY, DECODER_SKIP_FILLS_PARAMS, Env, Error,
-  FrameSink, isSome, noMemory, Packet, Padded, PictureType, PlaneLayout, Rational, VideoFrame
+  AnyDecoder, Buffer, BufferPool, CodecParams, Decoder, DecoderDesc, DecoderOpening, DECODER_DELAY, DECODER_SKIP_FILLS_PARAMS, Env, Error, fetchSoon,
+  FrameSink, isSome, loadOf, noMemory, Packet, Padded, PictureType, PlaneLayout, Rational, shiftOf, storeOf, VideoFrame, Wide
 }
 import av_dsp { HpelDsp, hpelDsp, IdctDsp, idctDsp8, QpelDsp, qpelDsp, ZIGZAG }
 import av_h263_h261 {
@@ -33,7 +33,7 @@ import av_h263_h261 {
   MB_INTRA4X4, MB_QUANT, MB_SKIP, readVlc, RlTable, signExtend
 }
 import av_mpegvideo {
-  clipI32, DIR_BACKWARD, DIR_FORWARD, HORIZONTAL_SCAN, midPred, MV_8X8, MV_FIELD, MV_WHOLE, VERTICAL_SCAN
+  clipI32, DIR_BACKWARD, DIR_FORWARD, drawEdges, EDGE_BOTTOM, EDGE_TOP, HORIZONTAL_SCAN, midPred, MV_8X8, MV_FIELD, MV_WHOLE, VERTICAL_SCAN
 }
 import common {
   DIRECT_TAB_SIZE, getVideoPacketPrefixLength, GMC_SPRITE, GOP_STARTCODE, mpeg4InitDirectMv, mpeg4Log2,
@@ -47,6 +47,7 @@ import std.collections.slice { splitAt }
 import std.collections.vec { Vec }
 import std.mem.allocator { SyncAllocRef }
 import std.mem.ops { replace }
+import std.simd.vector { Vector }
 
 const SLICE_OK: i32 = 0
 const SLICE_ERROR: i32 = -1
@@ -167,38 +168,17 @@ impl Mp4Pic {
     }
   }
 
-  fn drawPlaneEdges(buf: &mut [u8], origin: usize, stride: usize, w: usize, h: usize, edge: usize) {
-    for (var y: usize = 0; y < h; y++) {
-      const row = origin + y * stride
-      const l = buf[row]
-      const r = buf[row + w - 1]
-      for (var x: usize = 0; x < edge; x++) {
-        buf[row - edge + x] = l
-        buf[row + w + x] = r
-      }
-    }
-    const top = origin
-    const bot = origin + (h - 1) * stride
-    const rowLen = w + edge * 2
-    for (var y: usize = 1; y <= edge; y++) {
-      for (var x: usize = 0; x < rowLen; x++) {
-        buf[top - y * stride - edge + x] = buf[top - edge + x]
-        buf[bot + y * stride - edge + x] = buf[bot - edge + x]
-      }
-    }
-  }
-
   fn drawEdges(self: &mut Self) {
     const wu = (@cast<usize>(self.width) + 15) & ~15
     const hu = (@cast<usize>(self.height) + 15) & ~15
-    const strideY = @cast<usize>(self.strideY)
-    const strideC = @cast<usize>(self.strideC)
+    const strideY = self.strideY
+    const strideC = self.strideC
     const originY = self.originY
     const originC = self.originC
     const d = self.planesMut()
-    Self.drawPlaneEdges(d.y, originY, strideY, wu, hu, EDGE)
-    Self.drawPlaneEdges(d.u, originC, strideC, wu >> 1, hu >> 1, EDGE >> 1)
-    Self.drawPlaneEdges(d.v, originC, strideC, wu >> 1, hu >> 1, EDGE >> 1)
+    drawEdges(d.y, originY, strideY, wu, hu, EDGE, EDGE, EDGE_TOP | EDGE_BOTTOM)
+    drawEdges(d.u, originC, strideC, wu >> 1, hu >> 1, EDGE >> 1, EDGE >> 1, EDGE_TOP | EDGE_BOTTOM)
+    drawEdges(d.v, originC, strideC, wu >> 1, hu >> 1, EDGE >> 1, EDGE >> 1, EDGE_TOP | EDGE_BOTTOM)
   }
 
   /// The picture without its edges.
@@ -653,9 +633,94 @@ fn mpeg4PredAcDec(self: &mut Mpeg4Decoder, n: usize, dir: i32) {
   }
 }
 
+/// A block has no more than 64 codes of at most 30 bits.
+const MOST_BITS: u32 = 1984
+
+struct Coefficient { level: i32, run: i32 }
+
+/// `GET_RL_VLC` and, unless it is an escape, the sign.
+[[gnu::always_inline]]
+fn nextCoefficient<R>(gb: &mut R, rl: &RlTable, takesSign: bool) -> Coefficient {
+  const table = rl.rlVlc.asSlice()
+  var c = gb.cache()
+  var used: u32 = 0
+  var e = table[c >> (32 - rl.vlcBits)]
+  if (e.length < 0) {
+    used = rl.vlcBits
+    c <<= used
+    const more = @cast<u32>(-@cast<i32>(e.length))
+    e = table[@cast<usize>(e.level) + @cast<usize>(c >> (32 - more))]
+  }
+  const n = @cast<u32>(e.length > 0 ? @cast<i32>(e.length) : 0)
+  const level: i32 = e.level
+  const run: i32 = e.run
+  if (takesSign && run != 192) {
+    gb.skip(used + n + 1)
+    const sign = @cast<i32>(c << n) >> 31
+    return { (level ^ sign) - sign, run }
+  }
+  gb.skip(used + n)
+  return { level, run }
+}
+
+/// The codes behind an escape. A `run` of 0 is damage.
+fn readEscape<R>(gb: &mut R, rl: &RlTable) -> Coefficient {
+  const damage: Coefficient = { 0, 0 }
+  if (gb.read(1) == 0) {
+    // Escape type 1: VLC + max_level.
+    const p = nextCoefficient<R>(gb, rl, false)
+    if (p.run == 192) return damage
+    const isLast = p.run >= 65
+    const r0 = isLast ? (p.run - 65) : (p.run - 1)
+    const level = p.level + @cast<i32>(rl.maxLevel[isLast ? 1 : 0][@cast<usize>(r0)])
+    return { gb.read(1) != 0 ? -level : level, p.run }
+  }
+  if (gb.read(1) == 0) {
+    // Escape type 2: VLC + max_run.
+    const p = nextCoefficient<R>(gb, rl, false)
+    if (p.run == 192) return damage
+    const isLast = p.run >= 65
+    const r0 = isLast ? (p.run - 65) : (p.run - 1)
+    const lv = @cast<usize>(p.level)
+    const maxR: i32 = lv < 64 ? @cast<i32>(rl.maxRun[isLast ? 1 : 0][lv]) : 0
+    return { gb.read(1) != 0 ? -p.level : p.level, (r0 + maxR + 2) + (isLast ? 64 : 0) }
+  }
+  // Escape type 3: fixed-length.
+  const isLast = gb.read(1) != 0
+  const r0 = @cast<i32>(gb.read(6)) + 1
+  if (gb.read(1) != 1) return damage
+  const level = gb.readSigned(12)
+  if (gb.read(1) != 1) return damage
+  return { level, r0 + (isLast ? 64 : 0) }
+}
+
+/// The coefficients behind the one at `from` of `scan`. Gives the place of the last one, or -1 for damage.
+[[gnu::noinline]]
+fn readCoefficients<R>(gb: &mut R, rl: &RlTable, scan: &[64]u8, block: &mut [64]i16, from: i32) -> i32 {
+  var i = from
+  while (true) {
+    var x = nextCoefficient<R>(gb, rl, true)
+    if (x.run == 192) {
+      if (x.level != 0) return -1
+      x = readEscape<R>(gb, rl)
+      if (x.run == 0) return -1
+    }
+    i += x.run
+    if (i >= 64) {
+      i = i - x.run + ((x.run - 1) & 63) + 1
+      if (i >= 64) return -1
+      block[scan[i]] = @cast<i16>(x.level)
+      return i
+    }
+    block[scan[i]] = @cast<i16>(x.level)
+  }
+}
+
 fn decodeBlock(self: &mut Mpeg4Decoder, gb: &mut BitReader<BigEndian>, n: usize, coded: bool, intraDct: bool) -> bool {
   var i: i32 = 0
   var dir: i32 = 0
+  // Nothing looks at a block of a macroblock that is not intra without coefficients.
+  if (coded || intraDct) self.blocks[n] = {}
   if (intraDct) {
     const scale = n < 4 ? self.yDcScale : self.cDcScale
     const pr = mpeg4PredDcDec(self, n)
@@ -676,70 +741,33 @@ fn decodeBlock(self: &mut Mpeg4Decoder, gb: &mut BitReader<BigEndian>, n: usize,
     self.blockLastIndex[n] = i - 1
     return true
   }
-  var ii = i - 1
-  var scan: [64]u8 = {}
-  if (intraDct && self.acPred) {
-    if (dir != 0) scan = self.permIntraH
-    else scan = self.permIntraV
-  } else if (self.alternateScan) {
-    scan = self.permAlt
-  } else {
-    scan = self.permIntra
-  }
-  const rl: &RlTable = intraDct ? &self.vlcs.rlIntra : &self.vlcs.rlInter
-  while (true) {
-    const pair = rl.read(gb)
-    var lev = pair[0]
-    var run = pair[1]
-    if (run == 192) {
-      if (lev != 0) return false
-      if (gb.read(1) == 0) {
-        // Escape type 1: VLC + max_level.
-        const p2 = rl.read(gb)
-        if (p2[1] == 192) return false
-        const isLast = p2[1] >= 65
-        const r0 = isLast ? (p2[1] - 65) : (p2[1] - 1)
-        const maxL: i32 = rl.maxLevel[isLast ? 1 : 0][@cast<usize>(r0)]
-        lev = p2[0] + maxL
-        if (gb.read(1) != 0) lev = -lev
-        run = p2[1]
-      } else if (gb.read(1) == 0) {
-        // Escape type 2: VLC + max_run.
-        const p2 = rl.read(gb)
-        if (p2[1] == 192) return false
-        const isLast = p2[1] >= 65
-        const r0 = isLast ? (p2[1] - 65) : (p2[1] - 1)
-        const lv = @cast<usize>(p2[0])
-        const maxR: i32 = lv < 64 ? @cast<i32>(rl.maxRun[isLast ? 1 : 0][lv]) : 0
-        lev = p2[0]
-        if (gb.read(1) != 0) lev = -lev
-        run = (r0 + maxR + 2) + (isLast ? 64 : 0)
-      } else {
-        // Escape type 3: fixed-length.
-        const isLast = gb.read(1) != 0
-        const r0 = @cast<i32>(gb.read(6)) + 1
-        if (gb.read(1) != 1) return false
-        lev = gb.readSigned(12)
-        if (gb.read(1) != 1) return false
-        run = r0 + (isLast ? 64 : 0)
-      }
-    } else {
-      if (gb.read(1) != 0) lev = -lev
-    }
-    ii += run
-    if (ii >= 64) {
-      ii = ii - run + ((run - 1) & 63) + 1
-      if (ii < 64) {
-        self.blocks[n][@cast<usize>(scan[@cast<usize>(ii)])] = @cast<i16>(lev)
-        break
-      }
-      return false
-    }
-    self.blocks[n][@cast<usize>(scan[@cast<usize>(ii)])] = @cast<i16>(lev)
-  }
+  const scan = intraDct && self.acPred ? dir != 0 ? &self.permIntraH : &self.permIntraV : self.alternateScan ? &self.permAlt : &self.permIntra
+  const rl = intraDct ? &self.vlcs.rlIntra : &self.vlcs.rlInter
+  const block = &mut self.blocks[n]
+  var ii: i32 = 0
+  if let .Some(quick) = QuickReader.at(gb, MOST_BITS) {
+    var q = quick
+    ii = readCoefficients<QuickReader>(&mut q, rl, scan, block, i - 1)
+    gb.skip(q.position() - gb.position())
+  } else ii = readCoefficients<BitReader<BigEndian>>(gb, rl, scan, block, i - 1)
+  if (ii < 0) return false
   if (intraDct) mpeg4PredAcDec(self, n, dir)
   self.blockLastIndex[n] = ii
   return true
+}
+
+/// Multiplies all levels by `qmul` and moves those that are not 0 away from it by `qadd`.
+[[gnu::always_inline]]
+fn scaleLevels<W>(b: &mut [64]i16, qmul: i16, qadd: i16) {
+  const by = Vector<i16, W>.splat(qmul)
+  const more = Vector<i16, W>.splat(qadd)
+  const zero = Vector<i16, W>.splat(0)
+  for (var i: usize = 0; i < 64; i += Type.sizeOf<W>() / 2) {
+    const v = loadOf<i16, W>(b[..], i)
+    const sign = shiftOf<i16, W>(v, 15)
+    const moved = more.bitXor(sign).subtract(sign)
+    storeOf<i16, W>(v.multiply(by).add(moved.subtract(moved.bitAnd(zero.equalMask(v)))), b[..], i)
+  }
 }
 
 fn unquantBlock(self: &mut Mpeg4Decoder, n: usize, isIntra: bool) {
@@ -774,11 +802,9 @@ fn unquantBlock(self: &mut Mpeg4Decoder, n: usize, isIntra: bool) {
     start = 1
   }
   if (last < @cast<i32>(start)) return
-  for (var i = start; i < 64; i++) {
-    const v: i32 = b[i]
-    if (v > 0) b[i] = @cast<i16>(v * qmul + qadd)
-    else if (v < 0) b[i] = @cast<i16>(v * qmul - qadd)
-  }
+  const first = b[0]
+  scaleLevels<Wide>(b, @cast<i16>(qmul), @cast<i16>(qadd))
+  if (isIntra) b[0] = first
 }
 
 fn mp4DecodeMotion(self: &Mpeg4Decoder, gb: &mut BitReader<BigEndian>, pred: i32, fCode: i32) -> i32 {
@@ -822,9 +848,23 @@ fn cleanIntra(self: &mut Mpeg4Decoder) {
   acs[self.blockIndex[5]] = {}
 }
 
+/// `prefetch_motion`: the pixels that this motion would take four macroblocks further on.
+[[gnu::always_inline]]
+fn fetchAhead<T>(self: &Mpeg4Decoder, refPic: &Mp4Pic, dir: usize) {
+  const shift: i32 = self.quarterSample ? 2 : 1
+  const mx = (self.mv[dir][0][0] >> shift) + 16 * self.mbX + 8
+  const my = (self.mv[dir][0][1] >> shift) + 16 * self.mbY
+  const at = @cast<isize>(refPic.originY) + @cast<isize>(my + (self.mbX & 3) * 4) * refPic.strideY + @cast<isize>(mx + 64)
+  fetchSoon<u8>(refPic.y(), @cast<usize>(at), refPic.strideY, 4)
+  const color = @cast<isize>(refPic.originC) + @cast<isize>((my >> 1) + (self.mbX & 7)) * refPic.strideC + @cast<isize>((mx >> 1) + 64)
+  fetchSoon<u8>(refPic.u(), @cast<usize>(color), 0, 1)
+  fetchSoon<u8>(refPic.v(), @cast<usize>(color), 0, 1)
+}
+
 fn motionComp(self: &mut Mpeg4Decoder, dir: usize, isAvg: bool, noRnd: bool) {
-  const cur = match &mut self.curPic { .Some(p) => p, .None => { return }, }
   const refPic = match (dir == 0 ? &self.lastPic : &self.nextPic) { .Some(p) => p, .None => { return }, }
+  fetchAhead<u8>(self, refPic, dir)
+  const cur = match &mut self.curPic { .Some(p) => p, .None => { return }, }
   const sy = cur.strideY
   const sc = cur.strideC
   const dy = @cast<usize>(@cast<isize>(cur.originY) + @cast<isize>(self.mbY * 16) * sy + @cast<isize>(self.mbX * 16))
@@ -1034,7 +1074,6 @@ fn decodeMb(self: &mut Mpeg4Decoder, gb: &mut BitReader<BigEndian>) -> i32 {
       if (cbpc < 0) return SLICE_ERROR
       if (cbpc != 20) break
     }
-    self.blocks = {}
     self.mbSkipped = false
     dquant = (cbpc & 8) != 0
     self.mbIntra = (cbpc & 4) != 0
@@ -1099,7 +1138,6 @@ fn decodeMb(self: &mut Mpeg4Decoder, gb: &mut BitReader<BigEndian>) -> i32 {
       return SLICE_OK
     }
     self.mbIntra = false
-    self.blocks = {}
     var isModb = false
     if (gb.read(1) != 0) {
       // Direct skipped MB (modb1 == 1).
@@ -1173,7 +1211,6 @@ fn decodeMb(self: &mut Mpeg4Decoder, gb: &mut BitReader<BigEndian>) -> i32 {
         if (cbpc < 0) return SLICE_ERROR
         if (cbpc != 8) break
       }
-      self.blocks = {}
       dquant = (cbpc & 4) != 0
     } else {
       cbpc = intraCbpc
