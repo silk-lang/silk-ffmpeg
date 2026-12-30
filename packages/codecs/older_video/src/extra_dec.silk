@@ -1,0 +1,1133 @@
+/*
+ * GEM Raster, XPM, IMM5, IMM6, Fraps, and Flash Screen Video v1/v2 decoders
+ * Copyright (c) 2021 Peter Ross (pross@xvid.org)
+ * Copyright (c) 2012 Paul B Mahol
+ * Copyright (c) 2017 Paras Chadha
+ * Copyright (c) 2019 Paul B Mahol
+ * Copyright (c) 2026 Tom Needham
+ * Copyright (c) 2005 Roine Gustafsson
+ * Copyright (c) 2006 Konstantin Shishkov
+ * Copyright (C) 2004 Alex Beregszaszi
+ * Copyright (C) 2006 Benjamin Larsson
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software
+ you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation
+ either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY
+ without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg
+ if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Ports of libavcodec/{gemdec,xpmdec,imm5,imm6,fraps,flashsv}.c (FFmpeg 9.1).
+import av_bits { BigEndian, BitReader, Vlc }
+import av_core {
+  AnyDecoder, AnyEncoder, AnyTask, Buffer, CodecParams, Decoder, DecoderDesc, DecoderOpening, Encoder, EncoderDesc, ENCODER_FRAME_DURATION, EncoderOpening, Env, Error, Frame, FrameSink, noMemory,
+  Packet, PacketSink, Padded, Picture, PixelFormat, StepSink, VideoFrame
+}
+import av_h264
+import av_hevc
+import common {
+  cloneFrame, rowMut, eqAt, pktFromVec, pushBe16, rdBe16, rdBe32, rdLe32, validDims, writePalToFrame
+}
+import std.collections.vec { Vec }
+import std.compress { deflateZlib, inflateZlib }
+
+// =========================================================================
+// GEM Raster image decoder (gemdec.c)
+// =========================================================================
+const GEM_PAL16: [16]u32 = {
+  0xFFFFFFFF, 0xFFFF0000, 0xFF00FF00, 0xFFFFFF00,
+  0xFF0000FF, 0xFFFF00FF, 0xFF00FFFF, 0xFFAEAEAE,
+  0xFF555555, 0xFFAE0000, 0xFF00AE00, 0xFFAEAE00,
+  0xFF0000AE, 0xFFAE00AE, 0xFF00AEAE, 0xFF000000,
+}
+
+fn gemGray(i: u32) -> u32 {
+  const hi = ((i & 8) >> 3) | ((i & 4) >> 1) | ((i & 2) << 1) | ((i & 1) << 3)
+  const lo = ((i & 128) >> 7) | ((i & 64) >> 5) | ((i & 32) >> 3) | ((i & 16) >> 1)
+  return 0xFF ^ ((hi << 4) | lo)
+}
+
+struct GemState {
+  y: i32,
+  pl: usize,
+  x: usize,
+  vdup: i32,
+  planes: usize,
+  rowW: usize,
+  pixSz: usize,
+  isBytes: bool,
+}
+
+fn gemFlushRow(st: &mut GemState, rowBuf: &[u8], f: &mut VideoFrame) {
+  const h = @cast<i32>(f.height)
+  const w = @cast<usize>(f.width)
+  const base = st.pl * st.rowW
+  if (st.isBytes) {
+    const copyLen = w * st.pixSz
+    for (var dy: i32 = 0; dy < st.vdup && st.y + dy < h; dy++) {
+      var dst = rowMut(f, 0, @cast<u32>(st.y + dy))
+      for (var k: usize = 0; k < copyLen && k < dst.len; k++) dst[k] = rowBuf[base + k]
+    }
+    st.y += st.vdup
+    st.vdup = 1
+  } else {
+    const plByte = st.pl / 8
+    const plBit = @cast<u32>(st.pl & 7)
+    for (var dy: i32 = 0; dy < st.vdup && st.y + dy < h; dy++) {
+      var dst = rowMut(f, 0, @cast<u32>(st.y + dy))
+      for (var x: usize = 0; x < st.rowW; x++) {
+        const rb = rowBuf[base + x]
+        var bit: i32 = 7
+        while (bit >= 0) {
+          const px = x * 8 + @cast<usize>(7 - bit)
+          if (px >= w) break
+          if (((rb >> @cast<u32>(bit)) & 1) != 0) dst[px * st.pixSz + plByte] |= @cast<u8>(1u32 << plBit)
+          bit--
+        }
+      }
+    }
+    st.pl++
+    if (st.pl >= st.planes) {
+      st.pl = 0
+      st.y += st.vdup
+      st.vdup = 1
+    }
+  }
+}
+
+owned struct GemDecoder { params: CodecParams }
+impl Decoder for GemDecoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn flush(self: &mut Self) {}
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const b = data.bytes()
+    if (b.len <= 16) return .Err(.InvalidData)
+    const hsz = @cast<usize>(rdBe16(b, 2))
+    if (hsz < 8 || b.len <= hsz * 2) return .Err(.InvalidData)
+    var planes = @cast<usize>(rdBe16(b, 4))
+    const patSz = @cast<usize>(rdBe16(b, 6))
+    const dims = try validDims(@cast<i64>(rdBe16(b, 12)), @cast<i64>(rdBe16(b, 14)))
+    var scalar: usize = 1
+    var pixSz: usize = 1
+    var rowW = (@cast<usize>(dims.w) + 7) / 8
+    var isBytes = false
+    var pf = PixelFormat.Pal8
+    const tag = hsz >= 11 && b.len >= 20 ? rdBe32(b, 16) : 0u32
+    if (hsz == 9) {
+      scalar = @cast<usize>(rdBe16(b, 16))
+      if (scalar != 3) return .Err(.PatchWelcome)
+      planes = 24
+      pf = .Bgr24
+      pixSz = 3
+    } else if (planes == 15) {
+      pf = .Bgr555le
+      pixSz = 2
+    }
+    else if (planes == 16) {
+      pf = .Rgb565be
+      pixSz = 2
+    }
+    else if (planes == 24) {
+      pf = .Rgb24
+      pixSz = 3
+    }
+    else if (planes == 32) {
+      pf = .Rgb0
+      pixSz = 4
+    }
+    var gp: usize = 16
+    var pal: [256]u32 = {}
+    if (tag == 0x53545454) {
+      if (planes != 4) return .Err(.PatchWelcome)
+      gp += 6
+      for (var i: usize = 0; i < 16 && gp + 2 <= b.len; i++) {
+        const v = rdBe16(b, gp)
+        gp += 2
+        pal[i] = 0xFF000000u32 | (((v >> 8) & 7) << 21) | (((v >> 4) & 7) << 13) | ((v & 7) << 5)
+      }
+    } else if (tag == 0x54494D47) {
+      if (planes != 15) return .Err(.PatchWelcome)
+    } else if (tag == 0x58494D47) {
+      if (planes != 1 && planes != 2 && planes != 4 && planes != 8 && planes != 16 && planes != 24 && planes != 32) return .Err(.PatchWelcome)
+      gp += 6
+      if (planes <= 8) {
+        const nc = 1usize << @cast<u32>(planes)
+        for (var i: usize = 0; i < nc && gp + 6 <= b.len; i++) {
+          const r = (rdBe16(b, gp) * 51 + 100) / 200
+          const g = (rdBe16(b, gp + 2) * 51 + 100) / 200
+          const bl = (rdBe16(b, gp + 4) * 51 + 100) / 200
+          gp += 6
+          pal[i] = 0xFF000000u32 | (r << 16) | (g << 8) | bl
+        }
+      } else if (planes == 16) {
+        planes = 1
+        rowW = ((@cast<usize>(dims.w) + 7) & ~7usize) * pixSz
+        isBytes = true
+      }
+      else if (planes == 24) {
+        planes = 1
+        rowW = ((@cast<usize>(dims.w) + 15) & ~15usize) * pixSz
+        isBytes = true
+      }
+      else {
+        planes = 1
+        rowW = @cast<usize>(dims.w) * pixSz
+        isBytes = true
+      }
+    } else {
+      if (planes != 1 && planes != 2 && planes != 3 && planes != 4 && planes != 8 && planes != 16 && planes != 24) return .Err(.PatchWelcome)
+      if (planes == 1) {
+        pal[0] = 0xFFFFFFFF
+        pal[1] = 0xFF000000
+      }
+      else if (planes <= 4) {
+        if (hsz == 9 + (1usize << @cast<u32>(planes))) {
+          gp += 2
+          const nc = 1usize << @cast<u32>(planes)
+          for (var i: usize = 0; i < nc && gp + 2 <= b.len; i++) {
+            const v = rdBe16(b, gp)
+            gp += 2
+            pal[i] = 0xFF000000u32 | (((v >> 8) & 7) << 21) | (((v >> 4) & 7) << 13) | ((v & 7) << 5)
+          }
+        } else {
+          for (var i: usize = 0; i < 16; i++) pal[i] = GEM_PAL16[i]
+        }
+      } else if (planes == 8) {
+        for (var i: u32 = 0; i < 256; i++) {
+          const g = gemGray(i)
+          pal[@cast<usize>(i)] = 0xFF000000u32 | (g << 16) | (g << 8) | g
+        }
+      } else {
+        planes = 1
+        rowW = @cast<usize>(dims.w) * pixSz
+        isBytes = true
+      }
+    }
+    self.params.pixelFormat = pf
+    self.params.width = dims.w
+    self.params.height = dims.h
+    var f = try VideoFrame.new(env.alloc, pf, dims.w, dims.h)
+    if (pf == .Pal8) writePalToFrame(&mut f, &pal)
+    var rowBuf = Vec<u8>.new(env.alloc.asAllocRef())
+    _ = try (rowBuf.pushRepeated(0, planes * rowW) |> Result.mapErr(noMemory))
+    var st: GemState = {
+      .y = 0, .pl = 0, .x = 0, .vdup = 1, .planes = planes, .rowW = rowW, .pixSz = pixSz, .isBytes = isBytes
+    }
+    var pos = hsz * 2
+    while (pos < b.len && st.y < @cast<i32>(dims.h)) {
+      const op = b[pos]
+      pos++
+      if (op == 0x80) {
+        if (pos >= b.len) break
+        var cnt = @cast<usize>(b[pos])
+        pos++
+        if (cnt == 0) cnt = 256
+        cnt *= scalar
+        for (var j: usize = 0; j < cnt && pos < b.len; j++) {
+          rowBuf.asMutSlice()[st.pl * rowW + st.x] = b[pos]
+          pos++
+          st.x++
+          if (st.x >= rowW) {
+            gemFlushRow(&mut st, rowBuf.asSlice(), &mut f)
+            st.x = 0
+            if (st.y >= @cast<i32>(dims.h)) break
+          }
+        }
+      } else if (op != 0) {
+        var cnt = @cast<usize>(op & 0x7F)
+        if (cnt == 0) cnt = 256
+        cnt *= scalar
+        const v: u8 = (op & 0x80) != 0 ? 0xFFu8 : 0x00u8
+        for (var j: usize = 0; j < cnt; j++) {
+          rowBuf.asMutSlice()[st.pl * rowW + st.x] = v
+          st.x++
+          if (st.x >= rowW) {
+            gemFlushRow(&mut st, rowBuf.asSlice(), &mut f)
+            st.x = 0
+            if (st.y >= @cast<i32>(dims.h)) break
+          }
+        }
+      } else {
+        if (pos >= b.len) break
+        var cnt = @cast<usize>(b[pos])
+        pos++
+        if (cnt != 0) {
+          if (pos + patSz > b.len) break
+          cnt *= scalar
+          for (var j: usize = 0; j < cnt && st.y < @cast<i32>(dims.h); j++) {
+            for (var k: usize = 0; k < patSz; k++) {
+              rowBuf.asMutSlice()[st.pl * rowW + st.x] = b[pos + k]
+              st.x++
+              if (st.x >= rowW) {
+                gemFlushRow(&mut st, rowBuf.asSlice(), &mut f)
+                st.x = 0
+                if (st.y >= @cast<i32>(dims.h)) break
+              }
+            }
+          }
+          pos += patSz
+        } else {
+          if (pos >= b.len) break
+          const c2 = b[pos]
+          pos++
+          if (c2 == 0xFF) {
+            if (pos >= b.len) break
+            st.vdup = b[pos] == 0 ? 256 : @cast<i32>(b[pos])
+            pos++
+          } else {
+            for (var j: usize = 0; j < @cast<usize>(c2) + 1; j++) {
+              st.x++
+              if (st.x >= rowW) {
+                gemFlushRow(&mut st, rowBuf.asSlice(), &mut f)
+                st.x = 0
+                if (st.y >= @cast<i32>(dims.h)) break
+              }
+            }
+          }
+        }
+      }
+    }
+    try out.frame(.Video(f))
+    return .Ok(b.len)
+  }
+}
+
+fn openGemDec(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  return AnyDecoder.new<GemDecoder>(o.alloc, { .params = o.params.share() })
+}
+pub const GEM_DECODER: DecoderDesc = {
+  .name = "gem", .codec = .Gem, .license = 0, .flags = 0, .options = {}, .filters = "", .open = openGemDec,
+}
+
+// =========================================================================
+// XPM decoder (xpmdec.c) — hex colors + core named colors
+// =========================================================================
+fn xpmHex(c: u8) -> u32 {
+  if (c >= '0' && c <= '9') return @cast<u32>(c - '0')
+  if (c >= 'a' && c <= 'f') return @cast<u32>(c - 'a' + 10)
+  if (c >= 'A' && c <= 'F') return @cast<u32>(c - 'A' + 10)
+  return 0
+}
+
+fn xpmSkipTo(b: &[u8], posIn: usize, target: u8) -> usize {
+  var p = posIn
+  while (p < b.len) {
+    if (p + 1 < b.len && b[p] == '/' && b[p + 1] == '*') {
+      p += 2
+      while (p + 1 < b.len && !(b[p] == '*' && b[p + 1] == '/')) p++
+      p += 2
+    } else if (p + 1 < b.len && b[p] == '/' && b[p + 1] == '/') {
+      p += 2
+      while (p < b.len && b[p] != '\n') p++
+    } else if (b[p] == target) {
+      return p
+    } else {
+      p++
+    }
+  }
+  return b.len
+}
+
+fn xpmEqFold(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) return false
+  for (var i: usize = 0; i < a.len; i++) {
+    const x = (a[i] >= 'A' && a[i] <= 'Z') ? (a[i] + 32) : a[i]
+    const y = (b[i] >= 'A' && b[i] <= 'Z') ? (b[i] + 32) : b[i]
+    if (x != y) return false
+  }
+  return true
+}
+
+fn xpmColor(s: &[u8]) -> u32 {
+  if (s.len > 0 && s[0] == '#') {
+    const h = s[1..]
+    if (h.len == 3) return 0xFF000000u32 | (xpmHex(h[2]) << 4) | (xpmHex(h[1]) << 12) | (xpmHex(h[0]) << 20)
+    if (h.len == 4) return (xpmHex(h[3]) << 4) | (xpmHex(h[2]) << 12) | (xpmHex(h[1]) << 20) | (xpmHex(h[0]) << 28)
+    if (h.len == 6) return 0xFF000000u32 | xpmHex(h[5]) | (xpmHex(h[4]) << 4) | (xpmHex(h[3]) << 8) | (xpmHex(h[2]) << 12) | (xpmHex(h[1]) << 16) | (xpmHex(h[0]) << 20)
+    if (h.len == 8) return xpmHex(h[7]) | (xpmHex(h[6]) << 4) | (xpmHex(h[5]) << 8) | (xpmHex(h[4]) << 12) | (xpmHex(h[3]) << 16) | (xpmHex(h[2]) << 20) | (xpmHex(h[1]) << 24) | (xpmHex(h[0]) << 28)
+    return 0xFF000000u32
+  }
+  if (xpmEqFold(s, "none")) return 0x00000000u32
+  if (xpmEqFold(s, "black")) return 0xFF000000u32
+  if (xpmEqFold(s, "white")) return 0xFFFFFFFFu32
+  if (xpmEqFold(s, "red")) return 0xFFFF0000u32
+  if (xpmEqFold(s, "green") || xpmEqFold(s, "lime")) return 0xFF00FF00u32
+  if (xpmEqFold(s, "blue")) return 0xFF0000FFu32
+  if (xpmEqFold(s, "yellow")) return 0xFFFFFF00u32
+  if (xpmEqFold(s, "cyan") || xpmEqFold(s, "aqua")) return 0xFF00FFFFu32
+  if (xpmEqFold(s, "magenta") || xpmEqFold(s, "fuchsia")) return 0xFFFF00FFu32
+  if (xpmEqFold(s, "gray")) return 0xFFBEBEBEu32
+  if (xpmEqFold(s, "silver")) return 0xFFC0C0C0u32
+  if (xpmEqFold(s, "maroon")) return 0xFFB03060u32
+  if (xpmEqFold(s, "navy")) return 0xFF000080u32
+  if (xpmEqFold(s, "purple")) return 0xFFA020F0u32
+  if (xpmEqFold(s, "orange")) return 0xFFFFA500u32
+  return 0xFF000000u32
+}
+
+fn xpmReadUint(b: &[u8], pos: &mut usize) -> Option<u32> {
+  while (*pos < b.len && (b[*pos] == ' ' || b[*pos] == '\t')) *pos = *pos + 1
+  const st = *pos
+  var v: u32 = 0
+  while (*pos < b.len && b[*pos] >= '0' && b[*pos] <= '9') {
+    v = v * 10 + @cast<u32>(b[*pos] - '0')
+    *pos = *pos + 1
+  }
+  return *pos > st ? .Some(v) : .None
+}
+
+fn xpmIdx(b: &[u8], off: usize, cpp: usize) -> Result<usize, Error> {
+  var n: usize = 0
+  var m: usize = 1
+  for (var i: usize = 0; i < cpp; i++) {
+    const ch = b[off + i]
+    if (ch < 0x20 || ch > 0xFE) return .Err(.InvalidData)
+    n += @cast<usize>(ch - 0x20) * m
+    m *= 223
+  }
+  return .Ok(n)
+}
+
+owned struct XpmDecoder { params: CodecParams }
+impl Decoder for XpmDecoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn flush(self: &mut Self) {}
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const b = data.bytes()
+    var p: usize = 0
+    while (p + 9 < b.len && !eqAt(b, p, "/* XPM */")) p++
+    if (p + 9 >= b.len) return .Err(.InvalidData)
+    p = xpmSkipTo(b, p, '"')
+    if (p >= b.len) return .Err(.InvalidData)
+    p++
+    const w = match xpmReadUint(b, &mut p) { .Some(v) => v, .None => { return .Err(.InvalidData) }, }
+    const h = match xpmReadUint(b, &mut p) { .Some(v) => v, .None => { return .Err(.InvalidData) }, }
+    const nc = match xpmReadUint(b, &mut p) { .Some(v) => @cast<usize>(v), .None => { return .Err(.InvalidData) }, }
+    const cpp = match xpmReadUint(b, &mut p) { .Some(v) => @cast<usize>(v), .None => { return .Err(.InvalidData) }, }
+    const dims = try validDims(@cast<i64>(w), @cast<i64>(h))
+    if (cpp == 0 || cpp >= 5) return .Err(.InvalidData)
+    var tabSz: usize = 1
+    for (var i: usize = 0; i < cpp; i++) tabSz *= 223
+    if (nc == 0 || nc > tabSz) return .Err(.InvalidData)
+    if (tabSz > 16777216) return .Err(.PatchWelcome)
+    p = xpmSkipTo(b, p, ',') + 1
+    if (p >= b.len) return .Err(.InvalidData)
+    self.params.pixelFormat = .Bgra
+    self.params.width = dims.w
+    self.params.height = dims.h
+    var f = try VideoFrame.new(env.alloc, .Bgra, dims.w, dims.h)
+    var lut = Vec<u32>.new(env.alloc.asAllocRef())
+    _ = try (lut.pushRepeated(0, tabSz) |> Result.mapErr(noMemory))
+    for (var i: usize = 0; i < nc; i++) {
+      p = xpmSkipTo(b, p, '"') + 1
+      if (p + cpp > b.len) return .Err(.InvalidData)
+      const kIdx = try xpmIdx(b, p, cpp)
+      p += cpp
+      while (p + 2 <= b.len && !(b[p] == 'c' && b[p + 1] == ' ')) p++
+      if (p + 2 > b.len) return .Err(.InvalidData)
+      p += 2
+      var end = p
+      while (end < b.len && b[end] != '"' && b[end] != ' ') end++
+      lut.asMutSlice()[kIdx] = xpmColor(b[p..end])
+      p = xpmSkipTo(b, end, ',') + 1
+    }
+    for (var y: u32 = 0; y < dims.h; y++) {
+      p = xpmSkipTo(b, p, '"') + 1
+      var row = rowMut(&mut f, 0, y)
+      for (var x: usize = 0; x < @cast<usize>(dims.w); x++) {
+        if (p + cpp > b.len) return .Err(.InvalidData)
+        const c = lut.asSlice()[try xpmIdx(b, p, cpp)]
+        p += cpp
+        row[x * 4] = @cast<u8>(c & 0xFF)
+        row[x * 4 + 1] = @cast<u8>((c >> 8) & 0xFF)
+        row[x * 4 + 2] = @cast<u8>((c >> 16) & 0xFF)
+        row[x * 4 + 3] = @cast<u8>((c >> 24) & 0xFF)
+      }
+      p = xpmSkipTo(b, p, ',') + 1
+    }
+    try out.frame(.Video(f))
+    return .Ok(b.len)
+  }
+}
+
+fn openXpmDec(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  return AnyDecoder.new<XpmDecoder>(o.alloc, { .params = o.params.share() })
+}
+pub const XPM_DECODER: DecoderDesc = {
+  .name = "xpm", .codec = .Xpm, .license = 0, .flags = 0, .options = {}, .filters = "", .open = openXpmDec,
+}
+
+// =========================================================================
+// IMM5 and IMM6 decoders (imm5.c, imm6.c) — wrap av_h264 / av_hevc
+// =========================================================================
+const IMM5_UNITS: [14][14]u8 = {
+  { 0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x80, 0x1E, 0xF4, 0x0B, 0x0F, 0x88, 0, 0 },
+  { 0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x80, 0x1E, 0xF4, 0x05, 0x83, 0xE2, 0, 0 },
+  { 0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x80, 0x1E, 0xF4, 0x05, 0x81, 0xE8, 0x80, 0 },
+  { 0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x80, 0x1E, 0xF4, 0x0B, 0x04, 0xA2, 0, 0 },
+  { 0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x80, 0x1E, 0xF4, 0x05, 0x81, 0x28, 0x80, 0 },
+  { 0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x80, 0x1E, 0xF4, 0x05, 0x80, 0x92, 0x20, 0 },
+  { 0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E, 0x9A, 0x74, 0x0B, 0x0F, 0xC8, 0 },
+  { 0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E, 0x9A, 0x74, 0x05, 0x83, 0xF2, 0 },
+  { 0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E, 0x9A, 0x74, 0x05, 0x81, 0xEC, 0x80 },
+  { 0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E, 0x9A, 0x74, 0x0B, 0x04, 0xB2, 0 },
+  { 0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E, 0x9A, 0x74, 0x05, 0x81, 0x2C, 0x80 },
+  { 0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E, 0x9A, 0x74, 0x05, 0x80, 0x93, 0x20 },
+  { 0x00, 0x00, 0x00, 0x01, 0x68, 0xDE, 0x3C, 0x80, 0, 0, 0, 0, 0, 0 },
+  { 0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x32, 0x28, 0, 0, 0, 0, 0, 0 },
+}
+const IMM5_LENS: [14]usize = { 12, 12, 13, 12, 13, 13, 13, 13, 14, 13, 14, 14, 8, 8 }
+
+struct FwdStepSink { tasks: Vec<AnyTask>, pending: Vec<Picture>, frames: Vec<Frame> }
+impl StepSink for FwdStepSink {
+  fn task(self: &mut Self, t: AnyTask) -> Result<void, Error> {
+    _ = try (self.tasks.push(t) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+  fn picture(self: &mut Self, p: Picture) -> Result<void, Error> {
+    _ = try (self.pending.push(p) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+  fn frame(self: &mut Self, f: Frame) -> Result<void, Error> {
+    _ = try (self.frames.push(f) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+}
+
+fn runSubDec(dec: &mut AnyDecoder, env: &Env, pkt: &Packet, sub: &[u8], out: &mut dyn FrameSink) -> Result<void, Error> {
+  if (sub.len == 0) return .Ok()
+  var buf = try Buffer.zeroed(env.alloc, sub.len + 64)
+  if let .Some(bs) = buf.bytesMut() {
+    for (var i: usize = 0; i < sub.len; i++) bs[i] = sub[i]
+  }
+  const pd = match Padded.from(buf.bytes(), sub.len) { .Some(v) => v, .None => { return .Err(.InvalidData) }, }
+  var wp = pkt.withData(buf.part(0, sub.len))
+  match dec.get() {
+    .Whole(d) => { _ = try d.decode(env, &wp, pd, out) },
+    .Steps(d) => {
+      var sink: FwdStepSink = {
+        .tasks = Vec<AnyTask>.new(env.alloc.asAllocRef()), .pending = Vec<Picture>.new(env.alloc.asAllocRef()), .frames = Vec<Frame>.new(env.alloc.asAllocRef())
+      }
+      try d.begin(env, &wp, &mut sink)
+      for (var i: usize = 0; i < sink.tasks.len(); i++) { try sink.tasks.asMutSlice()[i].get().run(env) }
+      for (var i: usize = 0; i < sink.frames.len(); i++) { try out.frame(sink.frames.asSlice()[i].share()) }
+      for (var i: usize = 0; i < sink.pending.len(); i++) {
+        if let .Some(vf) = sink.pending.asSlice()[i].finish() { try out.frame(.Video(vf)) }
+      }
+    },
+  }
+  return .Ok()
+}
+
+fn drainSubDec(dec: &mut AnyDecoder, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> {
+  match dec.get() {
+    .Whole(d) => { return d.drain(env, out) },
+    .Steps(d) => {
+      var sink: FwdStepSink = {
+        .tasks = Vec<AnyTask>.new(env.alloc.asAllocRef()), .pending = Vec<Picture>.new(env.alloc.asAllocRef()), .frames = Vec<Frame>.new(env.alloc.asAllocRef())
+      }
+      try d.drain(env, &mut sink)
+      for (var i: usize = 0; i < sink.tasks.len(); i++) { try sink.tasks.asMutSlice()[i].get().run(env) }
+      for (var i: usize = 0; i < sink.frames.len(); i++) { try out.frame(sink.frames.asSlice()[i].share()) }
+      for (var i: usize = 0; i < sink.pending.len(); i++) {
+        if let .Some(vf) = sink.pending.asSlice()[i].finish() { try out.frame(.Video(vf)) }
+      }
+      return .Ok()
+    },
+  }
+}
+
+owned struct Imm5Decoder { params: CodecParams, h264: AnyDecoder, hevc: AnyDecoder, useHevc: bool }
+impl Decoder for Imm5Decoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn flush(self: &mut Self) {
+    self.h264.flush()
+    self.hevc.flush()
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> {
+    return self.useHevc ? drainSubDec(&mut self.hevc, env, out) : drainSubDec(&mut self.h264, env, out)
+  }
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const b = data.bytes()
+    var inner = Vec<u8>.new(env.alloc.asAllocRef())
+    if (b.len > 24 && b[8] <= 1 && @cast<u64>(rdLe32(b, 4)) + 24 <= @cast<u64>(b.len)) {
+      const ctype = b[1]
+      var idx = @cast<usize>(b[10])
+      const nsz = @cast<usize>(rdLe32(b, 4))
+      self.useHevc = ctype == 0x0A
+      if (!self.useHevc) {
+        if (idx == 17) { idx = 4 } else if (idx == 18) { idx = 5 }
+      }
+      if (idx >= 1 && idx <= 12) {
+        const ui = idx - 1
+        _ = try (inner.pushSlice(IMM5_UNITS[ui][..IMM5_LENS[ui]]) |> Result.mapErr(noMemory))
+        const pps = ctype == 2 ? 12usize : 13usize
+        _ = try (inner.pushSlice(IMM5_UNITS[pps][..IMM5_LENS[pps]]) |> Result.mapErr(noMemory))
+        _ = try (inner.pushSlice(b[24..24 + nsz]) |> Result.mapErr(noMemory))
+      } else {
+        _ = try (inner.pushSlice(b[24..]) |> Result.mapErr(noMemory))
+      }
+    } else if (b.len == 24 && rdLe32(b, 4) == 0) {
+      return .Ok(24)
+    } else {
+      self.useHevc = false
+      _ = try (inner.pushSlice(b) |> Result.mapErr(noMemory))
+    }
+    if (self.useHevc) {
+      try runSubDec(&mut self.hevc, env, packet, inner.asSlice(), out)
+      const cp = self.hevc.params()
+      self.params.pixelFormat = cp.pixelFormat
+      self.params.width = cp.width
+      self.params.height = cp.height
+    } else {
+      try runSubDec(&mut self.h264, env, packet, inner.asSlice(), out)
+      const cp = self.h264.params()
+      self.params.pixelFormat = cp.pixelFormat
+      self.params.width = cp.width
+      self.params.height = cp.height
+    }
+    return .Ok(b.len)
+  }
+}
+
+fn openImm5Dec(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  var hp = CodecParams.new(.H264)
+  var vp = CodecParams.new(.Hevc)
+  var ho: DecoderOpening = {
+    .alloc = o.alloc, .params = &hp, .timeUnit = o.timeUnit, .settings = o.settings, .options = o.options
+  }
+  const h264 = try (av_h264.components().decoders[0].open)(&mut ho)
+  var vo: DecoderOpening = {
+    .alloc = o.alloc, .params = &vp, .timeUnit = o.timeUnit, .settings = o.settings, .options = o.options
+  }
+  const hevc = try (av_hevc.components().decoders[0].open)(&mut vo)
+  return AnyDecoder.new<Imm5Decoder>(o.alloc, { .params = o.params.share(), .h264 = h264, .hevc = hevc, .useHevc = false })
+}
+pub const IMM5_DECODER: DecoderDesc = {
+  .name = "imm5", .codec = .Imm5, .license = 0, .flags = 0, .options = {}, .filters = "", .open = openImm5Dec,
+}
+
+owned struct Imm6Decoder { params: CodecParams, h264: AnyDecoder }
+impl Decoder for Imm6Decoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn flush(self: &mut Self) { self.h264.flush() }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return drainSubDec(&mut self.h264, env, out) }
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const b = data.bytes()
+    if (b.len < 24 || b[8] > 1) return .Err(.InvalidData)
+    const psz = @cast<usize>(rdLe32(b, 4))
+    if (psz > b.len - 24) return .Err(.InvalidData)
+    try runSubDec(&mut self.h264, env, packet, b[24..24 + psz], out)
+    const cp = self.h264.params()
+    self.params.pixelFormat = cp.pixelFormat
+    self.params.width = cp.width
+    self.params.height = cp.height
+    return .Ok(b.len)
+  }
+}
+
+fn openImm6Dec(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  var hp = CodecParams.new(.H264)
+  var ho: DecoderOpening = {
+    .alloc = o.alloc, .params = &hp, .timeUnit = o.timeUnit, .settings = o.settings, .options = o.options
+  }
+  const h264 = try (av_h264.components().decoders[0].open)(&mut ho)
+  return AnyDecoder.new<Imm6Decoder>(o.alloc, { .params = o.params.share(), .h264 = h264 })
+}
+pub const IMM6_DECODER: DecoderDesc = {
+  .name = "imm6", .codec = .Imm6, .license = 0, .flags = 0, .options = {}, .filters = "", .open = openImm6Dec,
+}
+
+// =========================================================================
+// Fraps FPS1 decoder (fraps.c) — v0, v1 (BGR24 & PAL8), v2-v5 (Huffman)
+// =========================================================================
+struct HuffNode { sym: i16, n0: i16, count: u32 }
+
+fn frapsDecodePlane(
+  env: &Env,
+  f: &mut VideoFrame,
+  plane: usize,
+  w: usize,
+  h: usize,
+  src: &[u8],
+  isChroma: bool,
+  step: usize,
+  flipRgb: bool,
+) -> Result<void, Error> {
+  if (src.len < 1024) return .Err(.InvalidData)
+  var nodes: [512]HuffNode = {}
+  var nbNodes: usize = 256
+  for (var i: usize = 0; i < 256; i++) {
+    nodes[i] = { .sym = @cast<i16>(i), .n0 = -1, .count = rdLe32(src, i * 4) }
+  }
+  var order: [512]usize = {}
+  var nbActive: usize = 0
+  for (var i: usize = 0; i < 256; i++) if (nodes[i].count != 0) {
+    order[nbActive] = i
+    nbActive++
+  }
+  if (nbActive == 0) return .Err(.InvalidData)
+  while (nbActive > 1) {
+    // Pick two minimum counts (ties broken by symbol/node index)
+    var m1: usize = 0
+    for (var i: usize = 1; i < nbActive; i++) {
+      const a = nodes[order[i]]
+      const b = nodes[order[m1]]
+      if (a.count < b.count || (a.count == b.count && a.sym < b.sym)) m1 = i
+    }
+    const n1 = order[m1]
+    order[m1] = order[nbActive - 1]
+    nbActive--
+    var m2: usize = 0
+    for (var i: usize = 1; i < nbActive; i++) {
+      const a = nodes[order[i]]
+      const b = nodes[order[m2]]
+      if (a.count < b.count || (a.count == b.count && a.sym < b.sym)) m2 = i
+    }
+    const n2 = order[m2]
+    if (nbNodes >= 512) return .Err(.InvalidData)
+    nodes[nbNodes] = {
+      .sym = -1, .n0 = @cast<i16>(n1), .count = nodes[n1].count + nodes[n2].count
+    }
+    // Store n1 in n0, n2 in sym
+    nodes[nbNodes].sym = @cast<i16>(n2)
+    order[m2] = nbNodes
+    nbNodes++
+  }
+  const root = order[0]
+  // Byte-swap 32-bit LE words into BE bitstream for MSB-first reading
+  const rawLen = src.len - 1024
+  var sw = Vec<u8>.new(env.alloc.asAllocRef())
+  _ = try (sw.pushRepeated(0, rawLen + 4) |> Result.mapErr(noMemory))
+  const nwords = rawLen / 4
+  for (var i: usize = 0; i < nwords; i++) {
+    sw.asMutSlice()[i * 4] = src[1024 + i * 4 + 3]
+    sw.asMutSlice()[i * 4 + 1] = src[1024 + i * 4 + 2]
+    sw.asMutSlice()[i * 4 + 2] = src[1024 + i * 4 + 1]
+    sw.asMutSlice()[i * 4 + 3] = src[1024 + i * 4]
+  }
+  var bitPos: usize = 0
+  const totalBits = rawLen * 8
+  for (var y: usize = 0; y < h; y++) {
+    const dstY = flipRgb ? (h - 1 - y) : y
+    const prevY = flipRgb ? (dstY + 1) : (dstY - 1)
+    for (var x: usize = 0; x < w; x++) {
+      var cur = root
+      if (nodes[cur].count == 0) return .Err(.InvalidData)
+      while (cur >= 256) {
+        if (bitPos >= totalBits) return .Err(.InvalidData)
+        const bit = (sw.asSlice()[bitPos >> 3] >> @cast<u32>(7 - (bitPos & 7))) & 1
+        bitPos++
+        cur = bit == 0 ? @cast<usize>(nodes[cur].n0) : @cast<usize>(nodes[cur].sym)
+      }
+      var v = @cast<u8>(cur)
+      if (y > 0) {
+        const pv = f.row(plane, @cast<u32>(prevY))[x * step + (flipRgb ? plane : 0)]
+        v += pv
+      } else if (isChroma) {
+        v += 0x80
+      }
+      const pIdx = flipRgb ? 0usize : plane
+      rowMut(f, pIdx, @cast<u32>(dstY))[x * step + (flipRgb ? plane : 0)] = v
+    }
+  }
+  return .Ok()
+}
+
+owned struct FrapsDecoder { params: CodecParams }
+impl Decoder for FrapsDecoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn flush(self: &mut Self) {}
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const b = data.bytes()
+    if (b.len < 4) return .Err(.InvalidData)
+    const hdr = rdLe32(b, 0)
+    const ver = hdr & 0xFF
+    const isPal = ver == 1 && b[1] == 2
+    const hsz: usize = (hdr & (1u32 << 30)) != 0 ? 8usize : 4usize
+    if (ver > 5) return .Err(.PatchWelcome)
+    if (hsz > b.len) return .Err(.InvalidData)
+    const w = @cast<usize>(self.params.width)
+    const h = @cast<usize>(self.params.height)
+    if (ver < 2 && !isPal && (hdr & 0x80000000u32) != 0) return .Ok(b.len)
+    if (ver >= 2 && b.len == 8) return .Ok(b.len)
+    const pf: PixelFormat = (ver & 1) != 0 ? (isPal ? .Pal8 : .Bgr24) : .Yuvj420p
+    self.params.pixelFormat = pf
+    var f = try VideoFrame.new(env.alloc, pf, self.params.width, self.params.height)
+    if (ver == 0) {
+      if ((w & 7) != 0 || (h & 1) != 0 || b.len != hsz + (w * h * 3) / 2) return .Err(.InvalidData)
+      var pos = hsz
+      for (var y: usize = 0; y < h / 2; y++) {
+        var x: usize = 0
+        while (x < w) {
+          for (var i: usize = 0; i < 8; i++) {
+            rowMut(&mut f, 0, @cast<u32>(y * 2))[x + i] = b[pos]
+            pos++
+          }
+          for (var i: usize = 0; i < 8; i++) {
+            rowMut(&mut f, 0, @cast<u32>(y * 2 + 1))[x + i] = b[pos]
+            pos++
+          }
+          for (var i: usize = 0; i < 4; i++) {
+            rowMut(&mut f, 1, @cast<u32>(y))[(x >> 1) + i] = b[pos]
+            pos++
+          }
+          for (var i: usize = 0; i < 4; i++) {
+            rowMut(&mut f, 2, @cast<u32>(y))[(x >> 1) + i] = b[pos]
+            pos++
+          }
+          x += 8
+        }
+      }
+    } else if (ver == 1) {
+      if (isPal) {
+        if (b.len != hsz + w * h + 1024) return .Err(.InvalidData)
+        var pal: [256]u32 = {}
+        for (var i: usize = 0; i < 256; i++) pal[i] = rdLe32(b, hsz + i * 4) | 0xFF000000u32
+        writePalToFrame(&mut f, &pal)
+        var pos = hsz + 1024
+        for (var y: usize = 0; y < h; y++) {
+          var row = rowMut(&mut f, 0, @cast<u32>(y))
+          for (var x: usize = 0; x < w; x++) {
+            row[x] = b[pos]
+            pos++
+          }
+        }
+      } else {
+        if (b.len != hsz + w * h * 3) return .Err(.InvalidData)
+        var pos = hsz
+        for (var y: usize = 0; y < h; y++) {
+          var row = rowMut(&mut f, 0, @cast<u32>(h - 1 - y))
+          for (var x: usize = 0; x < w * 3; x++) {
+            row[x] = b[pos]
+            pos++
+          }
+        }
+      }
+    } else {
+      if (b.len < hsz + 3072 + 24 || !eqAt(b, hsz, "FPSx")) return .Err(.InvalidData)
+      var offs: [4]usize = {}
+      for (var i: usize = 0; i < 3; i++) {
+        offs[i] = @cast<usize>(rdLe32(b, hsz + 4 + i * 4))
+        if (offs[i] >= b.len - hsz || (i > 0 && offs[i] <= offs[i - 1] + 1024)) return .Err(.InvalidData)
+      }
+      offs[3] = b.len - hsz
+      if (ver == 2 || ver == 4) {
+        for (var i: usize = 0; i < 3; i++) {
+          const sh: u32 = i > 0 ? 1u32 : 0u32
+          try frapsDecodePlane(env, &mut f, i, w >> sh, h >> sh, b[hsz + offs[i]..hsz + offs[i + 1]], i > 0, 1, false)
+        }
+      } else {
+        for (var i: usize = 0; i < 3; i++) {
+          try frapsDecodePlane(env, &mut f, i, w, h, b[hsz + offs[i]..hsz + offs[i + 1]], false, 3, true)
+        }
+        for (var y: u32 = 0; y < self.params.height; y++) {
+          var row = rowMut(&mut f, 0, y)
+          for (var x: usize = 0; x < w; x++) {
+            row[x * 3] += row[x * 3 + 1]
+            row[x * 3 + 2] += row[x * 3 + 1]
+          }
+        }
+      }
+    }
+    try out.frame(.Video(f))
+    return .Ok(b.len)
+  }
+}
+
+fn openFrapsDec(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  return AnyDecoder.new<FrapsDecoder>(o.alloc, { .params = o.params.share() })
+}
+pub const FRAPS_DECODER: DecoderDesc = {
+  .name = "fraps", .codec = .Fraps, .license = 0, .flags = 0, .options = {}, .filters = "", .open = openFrapsDec,
+}
+
+// =========================================================================
+// Flash Screen Video v1 & v2 decoders (flashsv.c)
+// =========================================================================
+const FLASHSV2_PAL: [128]u32 = {
+  0x000000, 0x333333, 0x666666, 0x999999, 0xCCCCCC, 0xFFFFFF,
+  0x330000, 0x660000, 0x990000, 0xCC0000, 0xFF0000, 0x003300,
+  0x006600, 0x009900, 0x00CC00, 0x00FF00, 0x000033, 0x000066,
+  0x000099, 0x0000CC, 0x0000FF, 0x333300, 0x666600, 0x999900,
+  0xCCCC00, 0xFFFF00, 0x003333, 0x006666, 0x009999, 0x00CCCC,
+  0x00FFFF, 0x330033, 0x660066, 0x990099, 0xCC00CC, 0xFF00FF,
+  0xFFFF33, 0xFFFF66, 0xFFFF99, 0xFFFFCC, 0xFF33FF, 0xFF66FF,
+  0xFF99FF, 0xFFCCFF, 0x33FFFF, 0x66FFFF, 0x99FFFF, 0xCCFFFF,
+  0xCCCC33, 0xCCCC66, 0xCCCC99, 0xCCCCFF, 0xCC33CC, 0xCC66CC,
+  0xCC99CC, 0xCCFFCC, 0x33CCCC, 0x66CCCC, 0x99CCCC, 0xFFCCCC,
+  0x999933, 0x999966, 0x9999CC, 0x9999FF, 0x993399, 0x996699,
+  0x99CC99, 0x99FF99, 0x339999, 0x669999, 0xCC9999, 0xFF9999,
+  0x666633, 0x666699, 0x6666CC, 0x6666FF, 0x663366, 0x669966,
+  0x66CC66, 0x66FF66, 0x336666, 0x996666, 0xCC6666, 0xFF6666,
+  0x333366, 0x333399, 0x3333CC, 0x3333FF, 0x336633, 0x339933,
+  0x33CC33, 0x33FF33, 0x663333, 0x993333, 0xCC3333, 0xFF3333,
+  0x003366, 0x336600, 0x660033, 0x006633, 0x330066, 0x663300,
+  0x336699, 0x669933, 0x993366, 0x339966, 0x663399, 0x996633,
+  0x6699CC, 0x99CC66, 0xCC6699, 0x66CC99, 0x9966CC, 0xCC9966,
+  0x99CCFF, 0xCCFF99, 0xFF99CC, 0x99FFCC, 0xCC99FF, 0xFFCC99,
+  0x111111, 0x222222, 0x444444, 0x555555, 0xAAAAAA, 0xBBBBBB,
+  0xDDDDDD, 0xEEEEEE,
+}
+
+owned struct FlashSvDecoder {
+  params: CodecParams,
+  ver: u32,
+  prev: Option<VideoFrame>,
+  keyFrame: Option<VideoFrame>,
+}
+
+impl Decoder for FlashSvDecoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn flush(self: &mut Self) {
+    self.prev = .None
+    self.keyFrame = .None
+  }
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const b = data.bytes()
+    if (b.len == 0) return .Ok(0)
+    if (b.len < 4) return .Err(.InvalidData)
+    var gb = try BitReader<BigEndian>.new(data)
+    const bw = 16 * (gb.read(4) + 1)
+    const iw = gb.read(12)
+    const bh = 16 * (gb.read(4) + 1)
+    const ih = gb.read(12)
+    if (iw == 0 || ih == 0) return .Err(.InvalidData)
+    if (self.ver == 2) {
+      gb.skip(6)
+      if (gb.read(1) != 0 || gb.read(1) != 0) return .Err(.PatchWelcome)
+    }
+    if (self.params.width == 0 && self.params.height == 0) {
+      self.params.width = iw
+      self.params.height = ih
+      self.params.pixelFormat = .Bgr24
+    }
+    if (self.params.width != iw || self.params.height != ih) return .Err(.InvalidData)
+    var f = match &self.prev {
+      .Some(pf) => try cloneFrame(env.alloc, pf),
+      .None => try VideoFrame.new(env.alloc, .Bgr24, iw, ih),
+    }
+    const hBlks = iw / bw
+    const hPart = iw % bw
+    const vBlks = ih / bh
+    const vPart = ih % bh
+    const nh = hBlks + (hPart != 0 ? 1u32 : 0u32)
+    const nv = vBlks + (vPart != 0 ? 1u32 : 0u32)
+    var tmp = Vec<u8>.new(env.alloc.asAllocRef())
+    _ = try (tmp.pushRepeated(0, @cast<usize>(bw) * @cast<usize>(bh) * 3) |> Result.mapErr(noMemory))
+    for (var j: u32 = 0; j < nv; j++) {
+      const yPos = j * bh
+      const cbh = j < vBlks ? bh : vPart
+      for (var i: u32 = 0; i < nh; i++) {
+        const xPos = i * bw
+        const cbw = i < hBlks ? bw : hPart
+        var sz = @cast<usize>(gb.read(16))
+        var cdepth: u32 = 0
+        var diffStart: u32 = 0
+        var diffH: u32 = cbh
+        var hasDiff = false
+        if (sz * 8 > gb.left()) return .Err(.InvalidData)
+        if (self.ver == 2 && sz > 0) {
+          gb.skip(3)
+          cdepth = gb.read(2)
+          hasDiff = gb.read(1) != 0
+          const zpCurr = gb.read(1) != 0
+          const zpPrev = gb.read(1) != 0
+          if (cdepth != 0 && cdepth != 2) return .Err(.InvalidData)
+          if (zpCurr || zpPrev) return .Err(.PatchWelcome)
+          if (hasDiff) {
+            if (sz < 3) return .Err(.InvalidData)
+            diffStart = gb.read(8)
+            diffH = gb.read(8)
+            if (diffStart + diffH > cbh) return .Err(.InvalidData)
+            sz -= 2
+          }
+          sz--
+        }
+        if (hasDiff) {
+          if let .Some(kf) = &self.keyFrame {
+            for (var k: u32 = 0; k < cbh; k++) {
+              const ry = ih - yPos - 1 - k
+              var dst = rowMut(&mut f, 0, ry)
+              const src = kf.row(0, ry)
+              for (var x: usize = 0; x < @cast<usize>(cbw) * 3; x++) dst[@cast<usize>(xPos) * 3 + x] = src[@cast<usize>(xPos) * 3 + x]
+            }
+          } else return .Err(.InvalidData)
+        }
+        if (sz > 0) {
+          const byteOff = @cast<usize>(gb.position()) / 8
+          if (byteOff + sz <= b.len) {
+            if let .Some(got) = inflateZlib(b[byteOff..byteOff + sz], tmp.asMutSlice()) {
+              const yp = yPos + diffStart
+              if (cdepth == 0) {
+                if (got >= @cast<usize>(cbw) * 3 * @cast<usize>(diffH)) {
+                  var sp: usize = 0
+                  for (var k: u32 = 1; k <= diffH; k++) {
+                    var dst = rowMut(&mut f, 0, ih - yp - k)
+                    for (var x: usize = 0; x < @cast<usize>(cbw) * 3; x++) {
+                      dst[@cast<usize>(xPos) * 3 + x] = tmp.asSlice()[sp]
+                      sp++
+                    }
+                  }
+                }
+              } else {
+                var sp: usize = 0
+                for (var k: u32 = 0; k < diffH; k++) {
+                  const ry = ih - (yp + 1 + diffH) + (diffH - k)
+                  var dst = rowMut(&mut f, 0, ry)
+                  for (var x: u32 = 0; x < cbw; x++) {
+                    if (sp >= got) break
+                    const s0 = tmp.asSlice()[sp]
+                    if ((s0 & 0x80) != 0) {
+                      if (sp + 2 > got) break
+                      const c = rdBe16(tmp.asSlice(), sp) & 0x7FFF
+                      const bl = c & 0x1F
+                      const g = (c >> 5) & 0x1F
+                      const r = c >> 10
+                      dst[@cast<usize>(xPos + x) * 3] = @cast<u8>((bl << 3) | (bl >> 2))
+                      dst[@cast<usize>(xPos + x) * 3 + 1] = @cast<u8>((g << 3) | (g >> 2))
+                      dst[@cast<usize>(xPos + x) * 3 + 2] = @cast<u8>((r << 3) | (r >> 2))
+                      sp += 2
+                    } else {
+                      const c = FLASHSV2_PAL[@cast<usize>(s0)]
+                      dst[@cast<usize>(xPos + x) * 3] = @cast<u8>(c & 0xFF)
+                      dst[@cast<usize>(xPos + x) * 3 + 1] = @cast<u8>((c >> 8) & 0xFF)
+                      dst[@cast<usize>(xPos + x) * 3 + 2] = @cast<u8>((c >> 16) & 0xFF)
+                      sp++
+                    }
+                  }
+                }
+              }
+            }
+          }
+          gb.skip(@cast<usize>(sz) * 8)
+        }
+      }
+    }
+    if (self.ver == 2 && (packet.flags & 1) != 0) self.keyFrame = .Some(try cloneFrame(env.alloc, &f))
+    self.prev = .Some(try cloneFrame(env.alloc, &f))
+    try out.frame(.Video(f))
+    return .Ok(b.len)
+  }
+}
+
+fn openFlashSv1(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  var c = o.params.share()
+  c.pixelFormat = .Bgr24
+  return AnyDecoder.new<FlashSvDecoder>(o.alloc, { .params = c, .ver = 1, .prev = .None, .keyFrame = .None })
+}
+fn openFlashSv2(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  var c = o.params.share()
+  c.pixelFormat = .Bgr24
+  return AnyDecoder.new<FlashSvDecoder>(o.alloc, { .params = c, .ver = 2, .prev = .None, .keyFrame = .None })
+}
+pub const FLASHSV_DECODER: DecoderDesc = {
+  .name = "flashsv", .codec = .Flashsv, .license = 0, .flags = 0, .options = {}, .filters = "", .open = openFlashSv1,
+}
+pub const FLASHSV2_DECODER: DecoderDesc = {
+  .name = "flashsv2", .codec = .Flashsv2, .license = 0, .flags = 0, .options = {}, .filters = "", .open = openFlashSv2,
+}
+
+// =========================================================================
+// Flash Screen Video v1 encoder (flashsvenc.c)
+// =========================================================================
+owned struct FlashSvEncoder {
+  params: CodecParams, w: u32, h: u32, gop: u32, frameNum: i64, lastKey: i64, prev: Option<VideoFrame>
+}
+impl Encoder for FlashSvEncoder {
+  fn params(self: &Self) -> &CodecParams { return &self.params }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> { return .Ok() }
+  fn encode(self: &mut Self, env: &Env, f: &Frame, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const v = match f { .Video(vf) => vf, _ => { return .Err(.InvalidArgument) }, }
+    const bw: u32 = 64
+    const bh: u32 = 64
+    var isKey = match &self.prev { .None => true, .Some(_) => false, }
+    if (self.gop > 0 && self.frameNum >= self.lastKey + @cast<i64>(self.gop)) isKey = true
+    var buf = Vec<u8>.new(env.alloc.asAllocRef())
+    const h0 = ((bw / 16 - 1) << 12) | self.w
+    const h1 = ((bh / 16 - 1) << 12) | self.h
+    try pushBe16(&mut buf, h0)
+    try pushBe16(&mut buf, h1)
+    const hBlks = self.w / bw
+    const hPart = self.w % bw
+    const vBlks = self.h / bh
+    const vPart = self.h % bh
+    const nh = hBlks + (hPart != 0 ? 1u32 : 0u32)
+    const nv = vBlks + (vPart != 0 ? 1u32 : 0u32)
+    var tmp = Vec<u8>.new(env.alloc.asAllocRef())
+    var zbuf = Vec<u8>.new(env.alloc.asAllocRef())
+    _ = try (tmp.pushRepeated(0, 64 * 64 * 3) |> Result.mapErr(noMemory))
+    _ = try (zbuf.pushRepeated(0, 64 * 64 * 3 + 256) |> Result.mapErr(noMemory))
+    var predBlocks: u32 = 0
+    for (var j: u32 = 0; j < nv; j++) {
+      const yPos = j * bh
+      const cbh = j < vBlks ? bh : vPart
+      for (var i: u32 = 0; i < nh; i++) {
+        const xPos = i * bw
+        const cbw = i < hBlks ? bw : hPart
+        var diff: u8 = 0
+        var tp: usize = 0
+        var k: u32 = 0
+        while (k < cbh) {
+          const ry = self.h - (yPos + k + 1)
+          const src = v.row(0, ry)
+          const pr = match &self.prev { .Some(pf) => pf.row(0, ry), .None => src, }
+          for (var x: usize = 0; x < @cast<usize>(cbw) * 3; x++) {
+            const sv = src[@cast<usize>(xPos) * 3 + x]
+            diff |= pr[@cast<usize>(xPos) * 3 + x] ^ sv
+            tmp.asMutSlice()[tp] = sv
+            tp++
+          }
+          k++
+        }
+        if (diff != 0 || isKey) {
+          const zlen = match deflateZlib(tmp.asSlice()[..tp], zbuf.asMutSlice()) {
+            .Ok(n) => n,
+            .Err(_) => { return .Err(.InvalidData) },
+          }
+          try pushBe16(&mut buf, @cast<u32>(zlen))
+          _ = try (buf.pushSlice(zbuf.asSlice()[..zlen]) |> Result.mapErr(noMemory))
+        } else {
+          predBlocks++
+          try pushBe16(&mut buf, 0)
+        }
+      }
+    }
+    const keyOut = predBlocks == 0
+    if (keyOut) self.lastKey = self.frameNum
+    self.frameNum++
+    self.prev = .Some(try cloneFrame(env.alloc, v))
+    return out.packet(try pktFromVec(env.alloc, &buf, keyOut))
+  }
+}
+
+fn openFlashSvEnc(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> {
+  if (o.params.width > 4095 || o.params.height > 4095) return .Err(.InvalidData)
+  return AnyEncoder.new<FlashSvEncoder>(o.alloc, {
+    .params = o.params.share(),
+    .w = o.params.width, .h = o.params.height, .gop = o.settings.gop > 0 ? @cast<u32>(o.settings.gop) : 12u32, .frameNum = 0, .lastKey = 0, .prev = .None,
+  })
+}
+const FLASHSV_FMTS: [1]PixelFormat = { .Bgr24 }
+pub const FLASHSV_ENCODER: EncoderDesc = {
+  .name = "flashsv", .codec = .Flashsv, .license = 0, .flags = ENCODER_FRAME_DURATION,
+  .pixelFormats = FLASHSV_FMTS[..], .open = openFlashSvEnc,
+}
