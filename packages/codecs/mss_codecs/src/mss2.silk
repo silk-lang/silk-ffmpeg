@@ -1,0 +1,744 @@
+/*
+ * Microsoft Screen 2 (aka Windows Media Video V9 Screen) decoder
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/mss2.c and mss2dsp.c (FFmpeg 9.1).
+// Delegates WMV9 intra rectangle decoding to `av_vc1.WMV3_DECODER` with the exact
+// 4-byte sequence header matching `wmv9_init` (`mss2.c:810-853`).
+import av_bits { BigEndian, BitReader, Column, Vlc }
+import av_core {
+  AnyDecoder, Buffer, CodecParams, Decoder, DecoderDesc, DecoderOpening, Dictionary, Env, Error, Frame,
+  FrameSink, Padded, Packet, PacketSides, PixelFormat, VideoFrame
+}
+import av_vc1
+import mss12 {
+  arith2ConsumedBytes, arith2Init, arithGetBit, arithGetNumber, avLog2U32, decodeRect, initMss12,
+  Mss12State, newSliceContext, rdBe24, sliceContextReset, SliceContext
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { swap }
+
+const MAX_WMV9_RECTANGLES: usize = 20
+const ARITH2_PADDING: usize = 2
+// Exact WMV3 sequence header matching mss2.c:810-853 (`wmv9_init`):
+// profile=1(MAIN), y411=0, sprite=0, frmrtq=7, bitrtq=31, loopfilter=1, x8=0, multires=0,
+// fasttx=1, fastuvmc=0, extmv=0, dquant=1, vstransform=1, transtab=0, overlap=0, resync=0,
+// rangered=0, maxb=0, qmode=0, finterp=0, res_rtm_flag=1.
+const WMV9_EXTRADATA: [4]u8 = { 0x4F, 0xF9, 0x18, 0x01 }
+
+struct Rect {
+  coded: i32,
+  x: i32,
+  y: i32,
+  w: i32,
+  h: i32,
+}
+
+struct Rect2 {
+  left: i32,
+  right: i32,
+  top: i32,
+  bottom: i32,
+}
+
+fn clipU8(v: i32) -> u8 {
+  if (v < 0) return 0
+  if (v > 255) return 255
+  return @cast<u8>(v)
+}
+
+fn clipI32(v: i32, lo: i32, hi: i32) -> i32 {
+  if (v < lo) return lo
+  if (v > hi) return hi
+  return v
+}
+
+fn ceilLog2(v: i32) -> u32 {
+  if (v <= 1) return 0
+  return @cast<u32>(avLog2U32(@cast<u32>(v - 1)) + 1)
+}
+
+fn rdLe24(b: &[u8], off: usize) -> usize {
+  return @cast<usize>(b[off]) | (@cast<usize>(b[off + 1]) << 8) | (@cast<usize>(b[off + 2]) << 16)
+}
+
+fn writeRgb24(dst: &mut [u8], off: usize, col: u32) {
+  dst[off] = @cast<u8>((col >> 16) & 0xFF)
+  dst[off + 1] = @cast<u8>((col >> 8) & 0xFF)
+  dst[off + 2] = @cast<u8>(col & 0xFF)
+}
+
+fn stashPad(dst: &mut Vec<u8>, src: &[u8], extra: usize) -> Result<void, Error> {
+  dst.clear()
+  if let .Err(_) = dst.reserve(src.len + extra) { return .Err(.OutOfMemory) }
+  for (var i: usize = 0; i < src.len; i++) {
+    if let .Err(_) = dst.push(src[i]) { return .Err(.OutOfMemory) }
+  }
+  for (var i: usize = 0; i < extra; i++) {
+    if let .Err(_) = dst.push(0) { return .Err(.OutOfMemory) }
+  }
+  return .Ok()
+}
+
+fn calcDrawRegionOne(draw: &mut Rect2, r: &Rect2, horiz: bool) {
+  const rTop = horiz ? r.top : r.left
+  const rBot = horiz ? r.bottom : r.right
+  const rLeft = horiz ? r.left : r.top
+  const rRight = horiz ? r.right : r.bottom
+  const dTop = horiz ? draw.top : draw.left
+  const dBot = horiz ? draw.bottom : draw.right
+  var dLeft = horiz ? draw.left : draw.top
+  var dRight = horiz ? draw.right : draw.bottom
+  if (rTop <= dTop && rBot >= dBot) {
+    if (rLeft <= dLeft && rRight >= dLeft) dLeft = rRight < dRight ? rRight : dRight
+    if (rRight >= dRight) {
+      if (rLeft >= dLeft) {
+        if (rLeft < dRight) dRight = rLeft
+      } else {
+        dRight = dLeft
+      }
+    }
+  }
+  if (horiz) {
+    draw.left = dLeft
+    draw.right = dRight
+  } else {
+    draw.top = dLeft
+    draw.bottom = dRight
+  }
+}
+
+fn calcSplitPosition(splitPos: i32, draw: &Rect2, height: i32) -> i32 {
+  var sp = splitPos
+  if (draw.top != 0 || draw.bottom != height) {
+    sp = draw.top + (sp * (draw.bottom - draw.top)) / height
+  }
+  return clipI32(sp, draw.top + 1, draw.bottom - 1)
+}
+
+fn decode555(
+  buf: &[u8], dst: &mut Vec<u8>, stride: usize, keyframe: bool, fullW: i32, fullH: i32,
+) -> Result<usize, Error> {
+  var pos: usize = 0
+  var w = fullW
+  var h = fullH
+  var x0: i32 = 0
+  var y0: i32 = 0
+  var prevAvail = false
+  if (!keyframe) {
+    if (buf.len < 6) return .Err(.InvalidData)
+    const a0 = (@cast<i32>(buf[pos]) << 4) | (@cast<i32>(buf[pos + 1]) >> 4)
+    const a1 = ((@cast<i32>(buf[pos + 1]) & 0xF) << 8) | @cast<i32>(buf[pos + 2])
+    const b0 = (@cast<i32>(buf[pos + 3]) << 4) | (@cast<i32>(buf[pos + 4]) >> 4)
+    const b1 = ((@cast<i32>(buf[pos + 4]) & 0xF) << 8) | @cast<i32>(buf[pos + 5])
+    pos += 6
+    if (a1 >= fullW || b1 >= fullH || a0 > a1 || b0 > b1) return .Err(.InvalidData)
+    x0 = a0
+    y0 = b0
+    w = a1 - a0 + 1
+    h = b1 - b0 + 1
+    if (y0 != 0) prevAvail = true
+  }
+  var lastSymbol: i32 = 0
+  var repeat: i32 = 0
+  const d = dst.asMutSlice()
+  for (var r: i32 = 0; r < h; r++) {
+    const absY = @cast<usize>(y0 + r)
+    var x: i32 = 0
+    while (x < w) {
+      if (repeat < 1) {
+        repeat -= 1
+        if (pos >= buf.len) return .Err(.InvalidData)
+        const b = @cast<i32>(buf[pos])
+        pos += 1
+        if (b < 128) {
+          if (pos >= buf.len) return .Err(.InvalidData)
+          lastSymbol = (b << 8) | @cast<i32>(buf[pos])
+          pos += 1
+        } else if (b > 129) {
+          repeat = 0
+          var cnt = b - 130
+          while (cnt > 0) {
+            if (repeat >= (0x7FFFFFFF >> 8) - 1 || pos >= buf.len) return .Err(.InvalidData)
+            repeat = (repeat << 8) + @cast<i32>(buf[pos]) + 1
+            pos += 1
+            cnt -= 1
+          }
+          if (lastSymbol == -2) {
+            const rem = w - x
+            const skip = repeat < rem ? repeat : rem
+            repeat -= skip
+            x += skip
+            if (x >= w) break
+          }
+        } else {
+          lastSymbol = 127 - b
+        }
+      } else {
+        repeat -= 1
+      }
+      const off = absY * stride + @cast<usize>(x0 + x) * 2
+      if (lastSymbol >= 0) {
+        d[off] = @cast<u8>(lastSymbol & 0xFF)
+        d[off + 1] = @cast<u8>((lastSymbol >> 8) & 0xFF)
+      } else if (lastSymbol == -1 && prevAvail) {
+        const up = (absY - 1) * stride + @cast<usize>(x0 + x) * 2
+        d[off] = d[up]
+        d[off + 1] = d[up + 1]
+      }
+      x += 1
+    }
+    prevAvail = true
+  }
+  return .Ok(pos)
+}
+
+fn decodeRle(
+  a: SyncAllocRef, gb: &mut BitReader<BigEndian>, c: &mut Mss12State,
+  keyframe: bool, kfSplit: i32, sliceIdx: i32,
+) -> Result<void, Error> {
+  var bits: [270]u8 = {}
+  var codes: [270]u32 = {}
+  var syms: [270]i16 = {}
+  for (var i: usize = 0; i < 270; i++) syms[i] = @cast<i16>(i)
+  const kf: i32 = keyframe ? 1 : 0
+  const alphaSize: usize = @cast<usize>(270 - kf)
+  var x0: i32 = 0
+  var y0: i32 = 0
+  var w = c.width
+  var h = c.height
+  var prevAvail = false
+  if (!keyframe) {
+    x0 = @cast<i32>(gb.read(12))
+    y0 = @cast<i32>(gb.read(12))
+    const cw = @cast<i32>(gb.read(12)) + 1
+    const ch = @cast<i32>(gb.read(12)) + 1
+    if (x0 + cw > w || y0 + ch > h) return .Err(.InvalidData)
+    w = cw
+    h = ch
+    if (y0 != 0) prevAvail = true
+  } else if (sliceIdx > 0) {
+    y0 = kfSplit
+    h -= kfSplit
+    prevAvail = true
+  } else {
+    h = kfSplit
+  }
+  if (w <= 0 || h <= 0) return .Err(.InvalidData)
+
+  var curLen: i32 = 0
+  var readCodes: usize = 0
+  var nextCode: i32 = 0
+  var curCodes: i32 = 0
+  var remCodes: i32 = 0
+  while (true) {
+    while (curCodes > 0) {
+      curCodes -= 1
+      var sym = @cast<i32>(gb.read(8))
+      if (sym >= 204 - kf) sym += 14 - kf
+      else if (sym > 189) sym = @cast<i32>(gb.read(1)) + (sym << 1) - 190
+      if (sym < 0 || @cast<usize>(sym) >= 270 || bits[@cast<usize>(sym)] != 0) return .Err(.InvalidData)
+      bits[@cast<usize>(sym)] = @cast<u8>(curLen)
+      codes[@cast<usize>(sym)] = @cast<u32>(nextCode)
+      nextCode += 1
+      readCodes += 1
+    }
+    curLen += 1
+    nextCode <<= 1
+    remCodes = (1 << curLen) - nextCode
+    curCodes = @cast<i32>(gb.read(ceilLog2(remCodes + 1)))
+    if (curLen > 22 || curCodes > remCodes) return .Err(.InvalidData)
+    if (curCodes == remCodes) break
+  }
+  remCodes = @cast<i32>(alphaSize - readCodes)
+  var surplus = (2 << curLen) - (nextCode << 1) - remCodes
+  while (surplus < 0) {
+    curLen += 1
+    nextCode <<= 1
+    surplus = (2 << curLen) - (nextCode << 1) - remCodes
+  }
+  for (var i: usize = 0; i < alphaSize; i++) {
+    if (bits[i] == 0) {
+      if (surplus == 0) {
+        curLen += 1
+        nextCode <<= 1
+      }
+      surplus -= 1
+      bits[i] = @cast<u8>(curLen)
+      codes[i] = @cast<u32>(nextCode)
+      nextCode += 1
+    }
+  }
+  if (nextCode != (1 << curLen)) return .Err(.InvalidData)
+  const vlc = try Vlc.fromCodes(a, 9, Column.of<u8>(bits[..alphaSize]), Column.of<u32>(codes[..alphaSize]), Column.of<i16>(syms[..alphaSize]), 0)
+  const tbl = vlc.table()
+
+  var lastSymbol: i32 = 0
+  var repeat: i32 = 0
+  const ps = c.palStride
+  const rs = c.rgbStride
+  const pDst = c.palPic.asMutSlice()
+  const rDst = c.rgbPic.asMutSlice()
+  for (var r: i32 = 0; r < h; r++) {
+    const absY = @cast<usize>(y0 + r)
+    var x: i32 = 0
+    while (x < w) {
+      if (repeat < 1) {
+        repeat -= 1
+        var b = gb.readVlc(tbl, 9, 3)
+        if (b < 0) return .Err(.InvalidData)
+        if (b < 256) {
+          lastSymbol = b
+        } else if (b < 268) {
+          b -= 256
+          if (b == 11) b = @cast<i32>(gb.read(4)) + 10
+          if (b == 0) repeat = 0
+          else repeat = @cast<i32>(gb.read(@cast<u32>(b)))
+          repeat += (1 << b) - 1
+          if (lastSymbol == -2) {
+            const rem = w - x
+            const skip = repeat < rem ? repeat : rem
+            repeat -= skip
+            x += skip
+            if (x >= w) break
+          }
+        } else {
+          lastSymbol = 267 - b
+        }
+      } else {
+        repeat -= 1
+      }
+      const absX = @cast<usize>(x0 + x)
+      const po = absY * ps + absX
+      const ro = absY * rs + absX * 3
+      if (lastSymbol >= 0) {
+        pDst[po] = @cast<u8>(lastSymbol & 0xFF)
+        writeRgb24(rDst, ro, c.pal[@cast<usize>(lastSymbol & 0xFF)])
+      } else if (lastSymbol == -1 && prevAvail) {
+        const upP = (absY - 1) * ps + absX
+        const upR = (absY - 1) * rs + absX * 3
+        pDst[po] = pDst[upP]
+        rDst[ro] = rDst[upR]
+        rDst[ro + 1] = rDst[upR + 1]
+        rDst[ro + 2] = rDst[upR + 2]
+      }
+      x += 1
+    }
+    prevAvail = true
+  }
+  return .Ok()
+}
+
+owned struct CaptureSink {
+  pub frame: Option<VideoFrame>,
+}
+
+impl FrameSink for CaptureSink {
+  fn frame(self: &mut Self, f: Frame) -> Result<void, Error> {
+    if let .Video(vf) = f { self.frame = .Some(vf) }
+    return .Ok()
+  }
+}
+
+fn blitWmv9(
+  c: &mut Mss12State, yuv: &VideoFrame, x: i32, y: i32, w: i32, h: i32, wmv9Mask: i32,
+) {
+  const ypOpt = yuv.plane<u8>(0)
+  const upOpt = yuv.plane<u8>(1)
+  const vpOpt = yuv.plane<u8>(2)
+  if let .Some(yp) = ypOpt {
+    if let .Some(up) = upOpt {
+      if let .Some(vp) = vpOpt {
+        const rs = c.rgbStride
+        const ps = c.palStride
+        const rDst = c.rgbPic.asMutSlice()
+        const pMask = c.palPic.asSlice()
+        for (var r: i32 = 0; r < h; r++) {
+          const absY = @cast<usize>(y + r)
+          const yr = yp.row(@cast<usize>(r))
+          const ur = up.row(@cast<usize>(r >> 1))
+          const vr = vp.row(@cast<usize>(r >> 1))
+          for (var i: i32 = 0; i < w; i++) {
+            const absX = @cast<usize>(x + i)
+            if (wmv9Mask == -1 || @cast<i32>(pMask[absY * ps + absX]) == wmv9Mask) {
+              const yy = @cast<i32>(yr[@cast<usize>(i)])
+              const uu = @cast<i32>(ur[@cast<usize>(i >> 1)]) - 128
+              const vv = @cast<i32>(vr[@cast<usize>(i >> 1)]) - 128
+              const off = absY * rs + absX * 3
+              rDst[off] = clipU8(yy + ((91881 * vv + 32768) >> 16))
+              rDst[off + 1] = clipU8(yy + ((-22554 * uu - 46802 * vv + 32768) >> 16))
+              rDst[off + 2] = clipU8(yy + ((116130 * uu + 32768) >> 16))
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn decodeWmv9(
+  env: &Env, c: &mut Mss12State, buf: &[u8], x: i32, y: i32, w: i32, h: i32, wmv9Mask: i32,
+) -> Result<void, Error> {
+  var wp = CodecParams.new(.Wmv3)
+  wp.width = @cast<u32>(w)
+  wp.height = @cast<u32>(h)
+  wp.extradata = .Some(try Buffer.from(env.alloc, WMV9_EXTRADATA[..]))
+  var dict = Dictionary.new()
+  var op: DecoderOpening = { .alloc = env.alloc, .params = &mut wp, .options = &mut dict }
+  const wmv3Desc = av_vc1.components().decoders[2]
+  var dec = try wmv3Desc.open(&mut op)
+  var pBuf = try Buffer.from(env.alloc, buf)
+  var pkt: Packet = {
+    .data = pBuf.share(), .pts = .None, .dts = .None, .duration = 0, .stream = 0,
+    .flags = 1, .position = .None, .side = PacketSides.new(), .mark = .None, .wholeSize = .None, .frame = .None,
+  }
+  var sink: CaptureSink = { .frame = .None }
+  if let .Whole(d) = dec.get() {
+    _ = try d.decode(env, &pkt, pBuf.padded(), &mut sink)
+    try d.drain(env, &mut sink)
+  } else {
+    return .Err(.PatchWelcome)
+  }
+  if let .Some(vf) = &sink.frame {
+    blitWmv9(c, vf, x, y, w, h, wmv9Mask)
+    return .Ok()
+  }
+  return .Err(.InvalidData)
+}
+
+owned struct Mss2Dec {
+  params: CodecParams,
+  state: Mss12State,
+  sc: [2]SliceContext,
+  splitPos: i32,
+  lastIs555: bool,
+  hasLastPic: bool,
+  rgb555Buf: Vec<u8>,
+  scratch: Vec<u8>,
+}
+
+fn swapVec(a: &mut Vec<u8>, b: &mut Vec<u8>) {
+  swap<Vec<u8>>(a, b)
+}
+
+fn openMss2(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  var p = o.params.share()
+  const extra = match &p.extradata {
+    .Some(b) => b.bytes(),
+    .None => { return .Err(.InvalidData) },
+  }
+  var sc0 = try newSliceContext(o.alloc)
+  var sc1 = try newSliceContext(o.alloc)
+  const st = try initMss12(o.alloc, @cast<i32>(p.width), @cast<i32>(p.height), extra, 1, &mut sc0, &mut sc1)
+  p.pixelFormat = st.freeColours == 127 ? .Rgb555le : .Rgb24
+  var rgb555 = Vec<u8>.new(o.alloc.asAllocRef())
+  const need555 = @cast<usize>(st.width) * 2 * @cast<usize>(st.height)
+  if let .Err(_) = rgb555.reserve(need555) { return .Err(.OutOfMemory) }
+  for (var i: usize = 0; i < need555; i++) {
+    if let .Err(_) = rgb555.push(0) { return .Err(.OutOfMemory) }
+  }
+  return AnyDecoder.new<Mss2Dec>(o.alloc, {
+    .params = p, .state = st, .sc = { sc0, sc1 }, .splitPos = 0,
+    .lastIs555 = false, .hasLastPic = false,
+    .rgb555Buf = rgb555, .scratch = Vec<u8>.new(o.alloc.asAllocRef()),
+  })
+}
+
+impl Decoder for Mss2Dec {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+
+  fn decode(self: &mut Self, env: &Env, pkt: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const raw = data.bytes()
+    if (raw.len < 1) return .Err(.InvalidData)
+    try stashPad(&mut self.scratch, raw, 64)
+    var gb = try BitReader<BigEndian>.new(match Padded.from(self.scratch.asSlice(), raw.len) {
+      .Some(pd) => pd,
+      .None => { return .Err(.InvalidData) },
+    })
+    const keyframe = gb.read(1) != 0
+    if (keyframe) gb.skip(7)
+    const hasWmv9 = gb.read(1) != 0
+    const hasMv = keyframe ? false : (gb.read(1) != 0)
+    const isRle = gb.read(1) != 0
+    const is555 = isRle && (gb.read(1) != 0)
+    const c = &mut self.state
+    if (c.sliceSplit > 0) {
+      self.splitPos = c.sliceSplit
+    } else if (c.sliceSplit < 0) {
+      if (gb.read(1) != 0) {
+        if (gb.read(1) != 0) {
+          if (gb.read(1) != 0) self.splitPos = @cast<i32>(gb.read(16))
+          else self.splitPos = @cast<i32>(gb.read(12))
+        } else {
+          self.splitPos = @cast<i32>(gb.read(8)) << 4
+        }
+      } else if (keyframe) {
+        self.splitPos = c.height / 2
+      }
+    } else {
+      self.splitPos = c.height
+    }
+    const is555i: i32 = is555 ? 1 : 0
+    if (c.sliceSplit != 0 && (self.splitPos < 1 - is555i || self.splitPos > c.height - 1)) return .Err(.InvalidData)
+    const hdrBytes = (gb.position() + 7) >> 3
+    if (hdrBytes >= raw.len) return .Err(.InvalidData)
+    if (is555 && (hasWmv9 || hasMv || (c.sliceSplit != 0 && self.splitPos != 0))) return .Err(.InvalidData)
+
+    var off = hdrBytes
+    var rem = raw.len - hdrBytes
+    var rects: [20]Rect = {}
+    var usedRects: usize = 0
+    var implicitRect = false
+    var wmv9Mask: i32 = -1
+    if (hasWmv9) {
+      try stashPad(&mut self.scratch, raw[off..off + rem], ARITH2_PADDING + 8)
+      const abuf = self.scratch.asSlice()
+      var ac = arith2Init(abuf, rem + ARITH2_PADDING)
+      implicitRect = arithGetBit(&mut ac, abuf) == 0
+      while (arithGetBit(&mut ac, abuf) != 0) {
+        if (usedRects == MAX_WMV9_RECTANGLES) return .Err(.InvalidData)
+        var rx: i32 = 0
+        if (usedRects == 0) rx = arithGetNumber(&mut ac, abuf, c.width)
+        else {
+          const px = rects[usedRects - 1].x
+          rx = arithGetNumber(&mut ac, abuf, c.width - px) + px
+        }
+        const ry = arithGetNumber(&mut ac, abuf, c.height)
+        const rw = arithGetNumber(&mut ac, abuf, c.width - rx) + 1
+        const rh = arithGetNumber(&mut ac, abuf, c.height - ry) + 1
+        rects[usedRects] = { .coded = 0, .x = rx, .y = ry, .w = rw, .h = rh }
+        usedRects += 1
+      }
+      if (implicitRect && usedRects > 0) return .Err(.InvalidData)
+      if (implicitRect) {
+        rects[0] = { .coded = 0, .x = 0, .y = 0, .w = c.width, .h = c.height }
+        usedRects = 1
+      }
+      for (var i: usize = 0; i < usedRects; i++) {
+        if (!implicitRect && arithGetBit(&mut ac, abuf) != 0) return .Err(.InvalidData)
+        if (i == 0) {
+          wmv9Mask = arithGetBit(&mut ac, abuf) - 1
+          if (wmv9Mask == 0) wmv9Mask = arithGetNumber(&mut ac, abuf, 256)
+        }
+        rects[i].coded = arithGetNumber(&mut ac, abuf, 2)
+      }
+      const cons = arith2ConsumedBytes(&ac)
+      if (cons < 0 || @cast<usize>(cons) >= rem) return .Err(.InvalidData)
+      off += @cast<usize>(cons)
+      rem -= @cast<usize>(cons)
+    }
+
+    c.mvX = 0
+    c.mvY = 0
+    if (keyframe && !is555) {
+      if (c.freeColours > 0) {
+        const ncol = @cast<i32>(raw[off])
+        if (ncol > c.freeColours || rem < 2 + @cast<usize>(ncol) * 3) return .Err(.InvalidData)
+        const base = @cast<usize>(256 - c.freeColours)
+        for (var i: i32 = 0; i < ncol; i++) c.pal[base + @cast<usize>(i)] = rdBe24(raw, off + 1 + @cast<usize>(i) * 3)
+        const pused = 1 + @cast<usize>(ncol) * 3
+        off += pused
+        rem -= pused
+      }
+    } else if (hasMv) {
+      if (rem < 5) return .Err(.InvalidData)
+      c.mvX = ((@cast<i32>(raw[off]) << 8) | @cast<i32>(raw[off + 1])) - c.width
+      c.mvY = ((@cast<i32>(raw[off + 2]) << 8) | @cast<i32>(raw[off + 3])) - c.height
+      off += 4
+      rem -= 4
+    }
+
+    if (self.lastIs555 != is555) {
+      self.hasLastPic = false
+      self.lastIs555 = is555
+    }
+    const useSwap = c.mvX < 0 || c.mvY < 0
+    if (useSwap) {
+      if (!self.hasLastPic) return .Err(.InvalidData)
+      swapVec(&mut c.palPic, &mut c.lastPalPic)
+      swapVec(&mut c.rgbPic, &mut c.lastRgbPic)
+      c.hasLastRgb = true
+    } else {
+      c.hasLastRgb = false
+    }
+
+    if (is555) {
+      const used = try decode555(raw[off..off + rem], &mut self.rgb555Buf, @cast<usize>(c.width) * 2, keyframe, c.width, c.height)
+      off += used
+      rem -= used
+    } else {
+      if (keyframe) {
+        c.corrupted = false
+        sliceContextReset(&mut self.sc[0])
+        if (c.sliceSplit != 0) sliceContextReset(&mut self.sc[1])
+      }
+      if (isRle) {
+        try stashPad(&mut self.scratch, raw[off..off + rem], 64)
+        var rgb = try BitReader<BigEndian>.new(match Padded.from(self.scratch.asSlice(), rem) {
+          .Some(pd) => pd,
+          .None => { return .Err(.InvalidData) },
+        })
+        try decodeRle(env.alloc, &mut rgb, c, keyframe, self.splitPos, 0)
+        const p0 = (rgb.position() + 7) >> 3
+        rgb.skip(@cast<u32>(p0 * 8 - rgb.position()))
+        if (c.sliceSplit != 0) {
+          try decodeRle(env.alloc, &mut rgb, c, keyframe, self.splitPos, 1)
+        }
+        const consumed = (rgb.position() + 7) >> 3
+        if (consumed <= rem) {
+          off += consumed
+          rem -= consumed
+        } else {
+          off += rem
+          rem = 0
+        }
+      } else if (!implicitRect || wmv9Mask != -1) {
+        if (c.corrupted) return .Err(.InvalidData)
+        c.keyframe = keyframe
+        var draw: Rect2 = { .left = 0, .right = c.width, .top = 0, .bottom = c.height }
+        if (wmv9Mask == -1) {
+          for (var i: usize = 0; i < usedRects; i++) {
+            const rr: Rect2 = {
+              .left = rects[i].x, .right = rects[i].x + rects[i].w, .top = rects[i].y, .bottom = rects[i].y + rects[i].h
+            }
+            calcDrawRegionOne(&mut draw, &rr, true)
+            calcDrawRegionOne(&mut draw, &rr, false)
+          }
+        }
+        if (draw.left >= c.width || draw.right > c.width || draw.top >= c.height || draw.bottom > c.height) return .Err(.InvalidData)
+        if (c.sliceSplit != 0 && draw.bottom - draw.top >= 10) {
+          self.splitPos = calcSplitPosition(self.splitPos, &draw, c.height)
+          try stashPad(&mut self.scratch, raw[off..off + rem], ARITH2_PADDING + 8)
+          const ab0 = self.scratch.asSlice()
+          var ac0 = arith2Init(ab0, rem + ARITH2_PADDING)
+          if let .Err(e) = decodeRect(c, &mut self.sc[0], &mut ac0, ab0, 0, draw.top, c.width, self.splitPos - draw.top) {
+            c.corrupted = true
+            return .Err(e)
+          }
+          const c0 = arith2ConsumedBytes(&ac0)
+          if (c0 < 0 || @cast<usize>(c0) >= rem) return .Err(.InvalidData)
+          off += @cast<usize>(c0)
+          rem -= @cast<usize>(c0)
+          try stashPad(&mut self.scratch, raw[off..off + rem], ARITH2_PADDING + 8)
+          const ab1 = self.scratch.asSlice()
+          var ac1 = arith2Init(ab1, rem + ARITH2_PADDING)
+          if let .Err(e) = decodeRect(c, &mut self.sc[1], &mut ac1, ab1, 0, self.splitPos, c.width, draw.bottom - self.splitPos) {
+            c.corrupted = true
+            return .Err(e)
+          }
+          const c1 = arith2ConsumedBytes(&ac1)
+          if (c1 >= 0 && @cast<usize>(c1) <= rem) {
+            off += @cast<usize>(c1)
+            rem -= @cast<usize>(c1)
+          }
+        } else {
+          try stashPad(&mut self.scratch, raw[off..off + rem], ARITH2_PADDING + 8)
+          const ab = self.scratch.asSlice()
+          var ac = arith2Init(ab, rem + ARITH2_PADDING)
+          if let .Err(e) = decodeRect(c, &mut self.sc[0], &mut ac, ab, draw.left, draw.top, draw.right - draw.left, draw.bottom - draw.top) {
+            c.corrupted = true
+            return .Err(e)
+          }
+          const cons = arith2ConsumedBytes(&ac)
+          if (cons >= 0 && @cast<usize>(cons) <= rem) {
+            off += @cast<usize>(cons)
+            rem -= @cast<usize>(cons)
+          }
+        }
+      } else {
+        const pd = c.palPic.asMutSlice()
+        for (var i: usize = 0; i < pd.len; i++) pd[i] = 0
+      }
+    }
+
+    if (hasWmv9) {
+      for (var i: usize = 0; i < usedRects; i++) {
+        const r = rects[i]
+        if (r.coded != 0) {
+          if (rem < 4) return .Err(.InvalidData)
+          const w9sz = rdLe24(raw, off)
+          if (w9sz == 0 || w9sz + 3 > rem) return .Err(.InvalidData)
+          try decodeWmv9(env, c, raw[off + 3..off + rem], r.x, r.y, r.w, r.h, wmv9Mask)
+          off += w9sz + 3
+          rem -= w9sz + 3
+        } else {
+          const rs = c.rgbStride
+          const ps = c.palStride
+          const rDst = c.rgbPic.asMutSlice()
+          const pMask = c.palPic.asSlice()
+          for (var ry: i32 = 0; ry < r.h; ry++) {
+            const absY = @cast<usize>(r.y + ry)
+            for (var rx: i32 = 0; rx < r.w; rx++) {
+              const absX = @cast<usize>(r.x + rx)
+              if (wmv9Mask == -1 || @cast<i32>(pMask[absY * ps + absX]) == wmv9Mask) {
+                const dOff = absY * rs + absX * 3
+                rDst[dOff] = 0x80
+                rDst[dOff + 1] = 0x80
+                rDst[dOff + 2] = 0x80
+              }
+            }
+          }
+        }
+      }
+    }
+
+    self.hasLastPic = true
+    const w = @cast<usize>(c.width)
+    const h = @cast<usize>(c.height)
+    const fmt: PixelFormat = is555 ? .Rgb555le : .Rgb24
+    self.params.pixelFormat = fmt
+    var frame = try VideoFrame.new(env.alloc, fmt, @cast<u32>(w), @cast<u32>(h))
+    if let .Some(dp0) = frame.planeMut<u8>(0) {
+      var dp = dp0
+      if (is555) {
+        const s = self.rgb555Buf.asSlice()
+        for (var y: usize = 0; y < h; y++) {
+          const sOff = (h - 1 - y) * w * 2
+          var row = dp.row(y)
+          for (var x: usize = 0; x < w * 2; x++) row[x] = s[sOff + x]
+        }
+      } else {
+        const s = c.rgbPic.asSlice()
+        const rs = c.rgbStride
+        for (var y: usize = 0; y < h; y++) {
+          const sOff = (h - 1 - y) * rs
+          var row = dp.row(y)
+          for (var x: usize = 0; x < w * 3; x++) row[x] = s[sOff + x]
+        }
+      }
+    }
+    frame.isKey = keyframe
+    frame.kind = keyframe ? .I : .P
+    frame.pts = pkt.pts
+    try out.frame(.Video(frame))
+    return .Ok(raw.len)
+  }
+
+  fn drain(self: &mut Self, _env: &Env, _out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn flush(self: &mut Self) {
+    self.state.corrupted = true
+    self.hasLastPic = false
+  }
+}
+
+pub const MSS2_DECODER: DecoderDesc = {
+  .name = "mss2", .codec = .Mss2, .license = 0, .flags = 0,
+  .options = {}, .filters = "", .open = openMss2,
+}
