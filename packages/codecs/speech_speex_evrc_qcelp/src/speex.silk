@@ -1,0 +1,943 @@
+/*
+ * Speex decoder
+ * Copyright (c) 2020 Paul B Mahol
+ * Copyright (C) 2002-2006 Jean-Marc Valin
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Verbatim port of libavcodec/speexdec.c (FFmpeg 9.1): `speex` audio decoder (NB, WB, UWB, stereo).
+import av_bits { BigEndian, BitReader }
+import av_core {
+  AnyDecoder, AudioFrame, ChannelLayout, CodecParams, Decoder, DecoderDesc, DecoderOpening,
+  Env, Error, FrameSink, noMemory, Packet, Padded
+}
+import std.collections.vec { Vec }
+import std.math
+import tables {
+  SPEEX_CDBK_NB, SPEEX_CDBK_NB_HIGH1, SPEEX_CDBK_NB_HIGH2, SPEEX_CDBK_NB_LOW1,
+  SPEEX_CDBK_NB_LOW2, SPEEX_E_RATIO_QUANT, SPEEX_EXC_10_16_TABLE, SPEEX_EXC_10_32_TABLE,
+  SPEEX_EXC_20_32_TABLE, SPEEX_EXC_5_256_TABLE, SPEEX_EXC_5_64_TABLE, SPEEX_EXC_8_128_TABLE,
+  SPEEX_EXC_GAIN_QUANT_SCAL1, SPEEX_EXC_GAIN_QUANT_SCAL3, SPEEX_GAIN_CDBK_LBR,
+  SPEEX_GAIN_CDBK_NB, SPEEX_GC_QUANT_BOUND, SPEEX_H0, SPEEX_HEXC_10_32_TABLE, SPEEX_HEXC_TABLE,
+  SPEEX_HIGH_LSP_CDBK, SPEEX_HIGH_LSP_CDBK2, SPEEX_SHIFT_FILT, SPEEX_WB_SKIP_TABLE
+}
+
+const M_PI_F32: f32 = 3.14159265358979323846f32
+const M_SQRT2_F32: f32 = 1.41421356237309504880f32
+const NB_FRAME_SIZE: usize = 160
+const NB_SUBFRAME_SIZE: usize = 40
+const NB_NB_SUBFRAMES: usize = 4
+const NB_ORDER: usize = 10
+const NB_PITCH_START: i32 = 17
+const NB_PITCH_END: i32 = 144
+const SB_SUBMODE_BITS: u32 = 3
+const QMF_ORDER: usize = 64
+const NB_EXC_BASE: usize = 2 * 144 + 40 + 6
+const NB_DEC_BUFFER: usize = 160 + 2 * 144 + 40 + 12
+
+const SPXN_PKT_SIZES: [11]usize = { 5, 10, 15, 20, 20, 28, 28, 38, 38, 46, 62 }
+
+const HP_P: [2][3]f32 = {
+  { 1.00000f32, -1.92683f32, 0.93071f32 },
+  { 1.00000f32, -1.97226f32, 0.97332f32 },
+}
+const HP_Z: [2][3]f32 = {
+  { 0.96446f32, -1.92879f32, 0.96446f32 },
+  { 0.98645f32, -1.97277f32, 0.98645f32 },
+}
+
+fn absF32(v: f32) -> f32 { return v < 0.0f32 ? -v : v }
+fn minF32(a: f32, b: f32) -> f32 { return a < b ? a : b }
+fn maxF32(a: f32, b: f32) -> f32 { return a > b ? a : b }
+fn clipF32(v: f32, lo: f32, hi: f32) -> f32 { return maxF32(lo, minF32(hi, v)) }
+fn absI32(v: i32) -> i32 { return v < 0 ? -v : v }
+
+fn isNormalF32(v: f32) -> bool {
+  const b = @bitcast<u32>(v)
+  const exp = (b >> 23) & 0xff
+  return exp != 0 && exp != 0xff
+}
+
+fn speexRand(std: f32, seed: &mut u32) -> f32 {
+  *seed = 1664525u32 * *seed + 1013904223u32
+  const ran = 0x3f800000u32 | (0x007fffffu32 & *seed)
+  return (@bitcast<f32>(ran) - 1.5f32) * std
+}
+
+fn computeRms(x: &[f32], len: usize) -> f32 {
+  var sum: f32 = 0.0f32
+  for (var i: usize = 0; i < len; i++) sum += x[i] * x[i]
+  return @cast<f32>(math.sqrt(@cast<f64>(0.1f32 + sum / @cast<f32>(len))))
+}
+
+fn bwLpc(gamma: f32, lpcIn: &[NB_ORDER]f32, lpcOut: &mut [NB_ORDER]f32, order: usize) {
+  var tmp = gamma
+  for (var i: usize = 0; i < order; i++) {
+    lpcOut[i] = tmp * lpcIn[i]
+    tmp *= gamma
+  }
+}
+
+fn iirMem(x: &[f32], den: &[NB_ORDER]f32, y: &mut [f32], n: usize, ord: usize, mem: &mut [NB_ORDER]f32) {
+  for (var i: usize = 0; i < n; i++) {
+    const yi = x[i] + mem[0]
+    const nyi = -yi
+    for (var j: usize = 0; j + 1 < ord; j++) mem[j] = mem[j + 1] + den[j] * nyi
+    mem[ord - 1] = den[ord - 1] * nyi
+    y[i] = yi
+  }
+}
+
+fn highpassFn(buf: &mut [f32], len: usize, mem: &mut [2]f32, wide: usize) {
+  for (var i: usize = 0; i < len; i++) {
+    const xi = buf[i]
+    const yi = HP_Z[wide][0] * xi + mem[0]
+    mem[0] = mem[1] + HP_Z[wide][1] * xi + -HP_P[wide][1] * yi
+    mem[1] = HP_Z[wide][2] * xi + -HP_P[wide][2] * yi
+    buf[i] = yi
+  }
+}
+
+fn sanitizeValues(vec: &mut [f32], lo: f32, hi: f32, len: usize) {
+  for (var i: usize = 0; i < len; i++) {
+    if (!isNormalF32(vec[i]) || absF32(vec[i]) < 1e-8f32) vec[i] = 0.0f32
+    else vec[i] = clipF32(vec[i], lo, hi)
+  }
+}
+
+fn innerProd(x: &[f32], y: &[f32], len: usize) -> f32 {
+  var sum: f32 = 0.0f32
+  var i: usize = 0
+  while (i < len) {
+    var part: f32 = 0.0f32
+    part += x[i] * y[i]
+    part += x[i + 1] * y[i + 1]
+    part += x[i + 2] * y[i + 2]
+    part += x[i + 3] * y[i + 3]
+    part += x[i + 4] * y[i + 4]
+    part += x[i + 5] * y[i + 5]
+    part += x[i + 6] * y[i + 6]
+    part += x[i + 7] * y[i + 7]
+    sum += part
+    i += 8
+  }
+  return sum
+}
+
+fn gain3TapTo1Tap(g: &[3]f32) -> f32 {
+  const g0 = g[0] > 0.0f32 ? g[0] : -0.5f32 * g[0]
+  const g2 = g[2] > 0.0f32 ? g[2] : -0.5f32 * g[2]
+  return absF32(g[1]) + g0 + g2
+}
+
+fn interpPitch(exc: &[f32], excOff: usize, interp: &mut [f32], iOff: usize, pitch: i32, len: usize) -> i32 {
+  var corr: [4][7]f32 = {}
+  for (var i: i32 = 0; i < 7; i++) {
+    const s = @cast<usize>(@cast<isize>(excOff) - pitch - 3 + i)
+    corr[0][@cast<usize>(i)] = innerProd(exc[excOff..], exc[s..], len)
+  }
+  for (var i: usize = 0; i < 3; i++) {
+    for (var j: i32 = 0; j < 7; j++) {
+      var k1 = 3 - j
+      if (k1 < 0) k1 = 0
+      var k2 = 10 - j
+      if (k2 > 7) k2 = 7
+      var tmp: f32 = 0.0f32
+      for (var k = k1; k < k2; k++) {
+        tmp += SPEEX_SHIFT_FILT[i][@cast<usize>(k)] * corr[0][@cast<usize>(j + k - 3)]
+      }
+      corr[i + 1][@cast<usize>(j)] = tmp
+    }
+  }
+  var maxi: usize = 0
+  var maxj: i32 = 0
+  var maxc = corr[0][0]
+  for (var i: usize = 0; i < 4; i++) {
+    for (var j: i32 = 0; j < 7; j++) {
+      if (corr[i][@cast<usize>(j)] > maxc) {
+        maxc = corr[i][@cast<usize>(j)]
+        maxi = i
+        maxj = j
+      }
+    }
+  }
+  const best = pitch - maxj + 3
+  for (var i: usize = 0; i < len; i++) {
+    var tmp: f32 = 0.0f32
+    if (maxi > 0) {
+      for (var k: i32 = 0; k < 7; k++) {
+        const idx = @cast<usize>(@cast<isize>(excOff) + @cast<isize>(i) - best + k - 3)
+        tmp += exc[idx] * SPEEX_SHIFT_FILT[maxi - 1][@cast<usize>(k)]
+      }
+    } else {
+      const idx = @cast<usize>(@cast<isize>(excOff) + @cast<isize>(i) - best)
+      tmp = exc[idx]
+    }
+    interp[iOff + i] = tmp
+  }
+  return best
+}
+
+fn multicomb(exc: &[f32], excOff: usize, out: &mut [f32], outOff: usize, nsf: usize, pitch: i32, maxPitch: i32, combGain: f32) {
+  var iexc: [160]f32 = {}
+  _ = interpPitch(exc, excOff, iexc[..], 0, pitch, 80)
+  if (pitch > maxPitch) _ = interpPitch(exc, excOff, iexc[..], nsf, 2 * pitch, 80)
+  else _ = interpPitch(exc, excOff, iexc[..], nsf, -pitch, 80)
+  const i0m = @cast<f32>(math.sqrt(@cast<f64>(1000.0f32 + innerProd(iexc[..], iexc[..], nsf))))
+  const i1m = @cast<f32>(math.sqrt(@cast<f64>(1000.0f32 + innerProd(iexc[nsf..], iexc[nsf..], nsf))))
+  const em = @cast<f32>(math.sqrt(@cast<f64>(1.0f32 + innerProd(exc[excOff..], exc[excOff..], nsf))))
+  const c0 = innerProd(iexc[..], exc[excOff..], nsf)
+  const c1 = innerProd(iexc[nsf..], exc[excOff..], nsf)
+  const pg1 = c0 > i0m * em ? 1.0f32 : (c0 / em) / i0m
+  const pg2 = c1 > i1m * em ? 1.0f32 : (c1 / em) / i1m
+  const gg1 = em / i0m
+  const gg2 = em / i1m
+  const k1: f32 = combGain > 0.0f32 ? (0.4f32 * combGain + 0.07f32) : 0.0f32
+  const k2: f32 = combGain > 0.0f32 ? (0.5f32 + 1.72f32 * (k1 - 0.07f32)) : 0.0f32
+  const g1 = k1 / maxF32(1.0f32 - k2 * pg1 * pg1, k1)
+  const g2 = k1 / maxF32(1.0f32 - k2 * pg2 * pg2, k1)
+  const gain0 = (pitch > maxPitch ? 0.7f32 : 0.6f32) * g1 * gg1
+  const gain1 = (pitch > maxPitch ? 0.3f32 : 0.6f32) * g2 * gg2
+  for (var i: usize = 0; i < nsf; i++) out[outOff + i] = exc[excOff + i] + gain0 * iexc[i] + gain1 * iexc[nsf + i]
+  const newE = maxF32(computeRms(out[outOff..], nsf), 1.0f32)
+  const oldE = minF32(maxF32(computeRms(exc[excOff..], nsf), 1.0f32), newE)
+  const ng = oldE / newE
+  for (var i: usize = 0; i < nsf; i++) out[outOff + i] *= ng
+}
+
+fn lspInterpolate(oldLsp: &[NB_ORDER]f32, newLsp: &[NB_ORDER]f32, lsp: &mut [NB_ORDER]f32, len: usize, sf: usize, nSf: usize, margin: f32) {
+  const tmp = @cast<f32>(1 + sf) / @cast<f32>(nSf)
+  for (var i: usize = 0; i < len; i++) {
+    lsp[i] = clipF32((1.0f32 - tmp) * oldLsp[i] + tmp * newLsp[i], margin, M_PI_F32 - margin)
+  }
+  for (var i: usize = 1; i + 1 < len; i++) {
+    if (lsp[i] < lsp[i - 1] + margin) lsp[i] = lsp[i - 1] + margin
+    if (lsp[i] > lsp[i + 1] - margin) lsp[i] = 0.5f32 * (lsp[i] + lsp[i + 1] - margin)
+  }
+}
+
+fn lspToLpcSpeex(freq: &[NB_ORDER]f32, ak: &mut [NB_ORDER]f32, order: usize) {
+  var wp: [42]f32 = {}
+  var xf: [NB_ORDER]f32 = {}
+  const m = order >> 1
+  for (var i: usize = 0; i < order; i++) xf[i] = @cast<f32>(-math.cos(@cast<f64>(freq[i])))
+  var xin1: f32 = 1.0f32
+  var xin2: f32 = 1.0f32
+  for (var j: usize = 0; j <= order; j++) {
+    var k2: usize = 0
+    var n0: usize = 0
+    for (var i: usize = 0; i < m; i++) {
+      n0 = i * 4
+      const x1 = xin1 + 2.0f32 * xf[k2] * wp[n0] + wp[n0 + 1]
+      const x2 = xin2 + 2.0f32 * xf[k2 + 1] * wp[n0 + 2] + wp[n0 + 3]
+      wp[n0 + 1] = wp[n0]
+      wp[n0 + 3] = wp[n0 + 2]
+      wp[n0] = xin1
+      wp[n0 + 2] = xin2
+      xin1 = x1
+      xin2 = x2
+      k2 += 2
+    }
+    const x1 = xin1 + wp[n0 + 4]
+    const x2 = xin2 - wp[n0 + 5]
+    if (j > 0) ak[j - 1] = (x1 + x2) * 0.5f32
+    wp[n0 + 4] = xin1
+    wp[n0 + 5] = xin2
+    xin1 = 0.0f32
+    xin2 = 0.0f32
+  }
+}
+
+fn qmfSynth(x1: &[f32], x1Off: usize, x2: &[f32], x2Off: usize, y: &mut [f32], yOff: usize, n: usize, m: usize, mem1: &mut [QMF_ORDER]f32, mem2: &mut [QMF_ORDER]f32) {
+  const m2 = m >> 1
+  const n2 = n >> 1
+  var xx1: [352]f32 = {}
+  var xx2: [352]f32 = {}
+  for (var i: usize = 0; i < n2; i++) {
+    xx1[i] = x1[x1Off + n2 - 1 - i]
+    xx2[i] = x2[x2Off + n2 - 1 - i]
+  }
+  for (var i: usize = 0; i < m2; i++) {
+    xx1[n2 + i] = mem1[2 * i + 1]
+    xx2[n2 + i] = mem2[2 * i + 1]
+  }
+  var i: usize = 0
+  while (i < n2) {
+    var y0: f32 = 0.0f32
+    var y1: f32 = 0.0f32
+    var y2: f32 = 0.0f32
+    var y3: f32 = 0.0f32
+    var x10 = xx1[n2 - 2 - i]
+    var x20 = xx2[n2 - 2 - i]
+    var j: usize = 0
+    while (j < m2) {
+      const a0 = SPEEX_H0[2 * j]
+      const a1 = SPEEX_H0[2 * j + 1]
+      const x11 = xx1[n2 - 1 + j - i]
+      const x21 = xx2[n2 - 1 + j - i]
+      y0 += a0 * (x11 - x21)
+      y1 += a1 * (x11 + x21)
+      y2 += a0 * (x10 - x20)
+      y3 += a1 * (x10 + x20)
+      const a2 = SPEEX_H0[2 * j + 2]
+      const a3 = SPEEX_H0[2 * j + 3]
+      x10 = xx1[n2 + j - i]
+      x20 = xx2[n2 + j - i]
+      y0 += a2 * (x10 - x20)
+      y1 += a3 * (x10 + x20)
+      y2 += a2 * (x11 - x21)
+      y3 += a3 * (x11 + x21)
+      j += 2
+    }
+    y[yOff + 2 * i] = 2.0f32 * y0
+    y[yOff + 2 * i + 1] = 2.0f32 * y1
+    y[yOff + 2 * i + 2] = 2.0f32 * y2
+    y[yOff + 2 * i + 3] = 2.0f32 * y3
+    i += 2
+  }
+  for (var k: usize = 0; k < m2; k++) {
+    mem1[2 * k + 1] = xx1[k]
+    mem2[2 * k + 1] = xx2[k]
+  }
+}
+
+fn lspUnquantLbr(lsp: &mut [NB_ORDER]f32, order: usize, br: &mut BitReader<BigEndian>) {
+  for (var i: usize = 0; i < order; i++) lsp[i] = 0.25f32 * @cast<f32>(i) + 0.25f32
+  var id = @cast<usize>(br.read(6))
+  for (var i: usize = 0; i < 10; i++) lsp[i] += 0.00390625f32 * @cast<f32>(SPEEX_CDBK_NB[id * 10 + i])
+  id = @cast<usize>(br.read(6))
+  for (var i: usize = 0; i < 5; i++) lsp[i] += 0.001953125f32 * @cast<f32>(SPEEX_CDBK_NB_LOW1[id * 5 + i])
+  id = @cast<usize>(br.read(6))
+  for (var i: usize = 0; i < 5; i++) lsp[i + 5] += 0.001953125f32 * @cast<f32>(SPEEX_CDBK_NB_HIGH1[id * 5 + i])
+}
+
+fn lspUnquantNb(lsp: &mut [NB_ORDER]f32, order: usize, br: &mut BitReader<BigEndian>) {
+  for (var i: usize = 0; i < order; i++) lsp[i] = 0.25f32 * @cast<f32>(i) + 0.25f32
+  var id = @cast<usize>(br.read(6))
+  for (var i: usize = 0; i < 10; i++) lsp[i] += 0.00390625f32 * @cast<f32>(SPEEX_CDBK_NB[id * 10 + i])
+  id = @cast<usize>(br.read(6))
+  for (var i: usize = 0; i < 5; i++) lsp[i] += 0.001953125f32 * @cast<f32>(SPEEX_CDBK_NB_LOW1[id * 5 + i])
+  id = @cast<usize>(br.read(6))
+  for (var i: usize = 0; i < 5; i++) lsp[i] += 0.0009765625f32 * @cast<f32>(SPEEX_CDBK_NB_LOW2[id * 5 + i])
+  id = @cast<usize>(br.read(6))
+  for (var i: usize = 0; i < 5; i++) lsp[i + 5] += 0.001953125f32 * @cast<f32>(SPEEX_CDBK_NB_HIGH1[id * 5 + i])
+  id = @cast<usize>(br.read(6))
+  for (var i: usize = 0; i < 5; i++) lsp[i + 5] += 0.0009765625f32 * @cast<f32>(SPEEX_CDBK_NB_HIGH2[id * 5 + i])
+}
+
+fn lspUnquantHigh(lsp: &mut [NB_ORDER]f32, order: usize, br: &mut BitReader<BigEndian>) {
+  for (var i: usize = 0; i < order; i++) lsp[i] = 0.3125f32 * @cast<f32>(i) + 0.75f32
+  var id = @cast<usize>(br.read(6))
+  for (var i: usize = 0; i < order; i++) lsp[i] += 0.00390625f32 * @cast<f32>(SPEEX_HIGH_LSP_CDBK[id * order + i])
+  id = @cast<usize>(br.read(6))
+  for (var i: usize = 0; i < order; i++) lsp[i] += 0.001953125f32 * @cast<f32>(SPEEX_HIGH_LSP_CDBK2[id * order + i])
+}
+
+fn splitCbUnquant(exc: &mut [f32], subSize: usize, nSub: usize, cb: &[i8], shapeBits: u32, haveSign: bool, br: &mut BitReader<BigEndian>) {
+  var signs: [10]u32 = {}
+  var ind: [10]usize = {}
+  for (var i: usize = 0; i < nSub; i++) {
+    signs[i] = haveSign ? br.readBit() : 0
+    ind[i] = @cast<usize>(br.read(shapeBits))
+  }
+  for (var i: usize = 0; i < nSub; i++) {
+    const s: f32 = signs[i] != 0 ? -1.0f32 : 1.0f32
+    for (var j: usize = 0; j < subSize; j++) {
+      exc[subSize * i + j] += s * 0.03125f32 * @cast<f32>(cb[ind[i] * subSize + j])
+    }
+  }
+}
+
+fn pitchUnquant3Tap(
+  exc: &[f32], excOff: usize, excOut: &mut [NB_SUBFRAME_SIZE]f32, start: i32,
+  gainCb: &[i8], gainBits: u32, pitchBits: u32, pitchVal: &mut i32, gainVal: &mut [3]f32,
+  br: &mut BitReader<BigEndian>, countLost: u32, sfOff: i32, lastPg: f32
+) {
+  const pitch = (pitchBits > 0 ? @cast<i32>(br.read(pitchBits)) : 0) + start
+  const gIdx = @cast<usize>(br.read(gainBits))
+  var g: [3]f32 = {
+    0.015625f32 * @cast<f32>(gainCb[gIdx * 4]) + 0.5f32,
+    0.015625f32 * @cast<f32>(gainCb[gIdx * 4 + 1]) + 0.5f32,
+    0.015625f32 * @cast<f32>(gainCb[gIdx * 4 + 2]) + 0.5f32,
+  }
+  if (countLost != 0 && pitch > sfOff) {
+    const tmp = minF32(countLost < 4 ? lastPg : 0.5f32 * lastPg, 0.95f32)
+    const gs = gain3TapTo1Tap(&g)
+    if (gs > tmp && gs > 0.0f32) {
+      const f = tmp / gs
+      for (var i: usize = 0; i < 3; i++) g[i] *= f
+    }
+  }
+  *pitchVal = pitch
+  *gainVal = g
+  for (var i: usize = 0; i < NB_SUBFRAME_SIZE; i++) excOut[i] = 0.0f32
+  for (var i: i32 = 0; i < 3; i++) {
+    const pp = pitch + 1 - i
+    var t1: i32 = @cast<i32>(NB_SUBFRAME_SIZE)
+    if (t1 > pp) t1 = pp
+    for (var j: i32 = 0; j < t1; j++) {
+      excOut[@cast<usize>(j)] += g[@cast<usize>(2 - i)] * exc[@cast<usize>(@cast<isize>(excOff) + j - pp)]
+    }
+    var t3: i32 = @cast<i32>(NB_SUBFRAME_SIZE)
+    if (t3 > pp + pitch) t3 = pp + pitch
+    for (var j = t1; j < t3; j++) {
+      excOut[@cast<usize>(j)] += g[@cast<usize>(2 - i)] * exc[@cast<usize>(@cast<isize>(excOff) + j - pp - pitch)]
+    }
+  }
+}
+
+struct SubmodeSpec {
+  lbrPitch: i32,
+  forcedPg: bool,
+  haveSfGain: i32,
+  doubleCb: bool,
+  combGain: f32,
+}
+
+const NB_SUBMODES: [9]SubmodeSpec = {
+  { 0, false, 0, false, -1.0f32 }, // 0: null
+  { 0, true, 0, false, -1.0f32 }, // 1: vocoder
+  { 0, false, 0, false, 0.6f32 }, // 2: 5.95k
+  { -1, false, 1, false, 0.55f32 }, // 3: 8k
+  { -1, false, 1, false, 0.45f32 }, // 4: 11k
+  { -1, false, 3, false, 0.25f32 }, // 5: 15k
+  { -1, false, 3, false, 0.15f32 }, // 6: 18.2k
+  { -1, false, 3, true, 0.05f32 }, // 7: 24.6k
+  { 0, true, 0, false, 0.5f32 }, // 8: 3.95k
+}
+
+struct StereoState { balance: f32, eRatio: f32, smoothL: f32, smoothR: f32 }
+
+struct DecState {
+  modeId: i32,
+  first: bool,
+  submodeId: usize,
+  frameSize: usize,
+  fullFrameSize: usize,
+  sfSize: usize,
+  nbSf: usize,
+  lpcSize: usize,
+  foldingGain: f32,
+  highpassEnabled: bool,
+  lastPitch: i32,
+  lastPitchGain: f32,
+  countLost: u32,
+  seed: u32,
+  vocM1: f32,
+  vocM2: f32,
+  vocMean: f32,
+  vocOffset: i32,
+  dtxEnabled: bool,
+  oldQlsp: [NB_ORDER]f32,
+  interpQlpc: [NB_ORDER]f32,
+  memSp: [NB_ORDER]f32,
+  memHp: [2]f32,
+  excBuf: [NB_DEC_BUFFER]f32,
+  sbExcBuf: [80]f32,
+  g0Mem: [QMF_ORDER]f32,
+  g1Mem: [QMF_ORDER]f32,
+  piGain: [NB_NB_SUBFRAMES]f32,
+  excRms: [NB_NB_SUBFRAMES]f32,
+}
+
+fn initDecState(modeId: i32) -> DecState {
+  const fs: usize = modeId == 2 ? 320 : 160
+  const sf: usize = modeId == 2 ? 80 : 40
+  const lpc: usize = modeId == 0 ? 10 : 8
+  const defSub: usize = modeId == 0 ? 5 : (modeId == 1 ? 3 : 1)
+  const fg: f32 = modeId == 1 ? 0.9f32 : (modeId == 2 ? 0.7f32 : 0.0f32)
+  return {
+    .modeId = modeId, .first = true, .submodeId = defSub,
+    .frameSize = fs, .fullFrameSize = (modeId > 0 ? 2 : 1) * fs, .sfSize = sf,
+    .nbSf = fs / sf, .lpcSize = lpc, .foldingGain = fg, .highpassEnabled = modeId == 0,
+    .lastPitch = 40, .lastPitchGain = 0.0f32, .countLost = 0, .seed = 1000,
+    .vocM1 = 0.0f32, .vocM2 = 0.0f32, .vocMean = 0.0f32, .vocOffset = 0, .dtxEnabled = false,
+    .oldQlsp = {}, .interpQlpc = {}, .memSp = {}, .memHp = {}, .excBuf = {}, .sbExcBuf = {},
+    .g0Mem = {}, .g1Mem = {}, .piGain = {}, .excRms = {},
+  }
+}
+
+owned struct SpeexDec {
+  params: CodecParams,
+  mode: i32,
+  rate: u32,
+  nbChannels: u32,
+  frameSize: usize,
+  framesPerPacket: usize,
+  pktSize: usize,
+  stereo: StereoState,
+  st: [3]DecState,
+}
+
+fn findSpeexMagic(b: &[u8]) -> Option<usize> {
+  const magic = "Speex   "
+  if (b.len < 8) return .None
+  for (var i: usize = 0; i + 8 <= b.len; i++) {
+    var ok = true
+    for (var j: usize = 0; j < 8; j++) {
+      if (b[i + j] != magic[j]) {
+        ok = false
+        break
+      }
+    }
+    if (ok) return .Some(i)
+  }
+  return .None
+}
+
+fn rdLe32(b: &[u8], off: usize) -> i32 {
+  return @bitcast<i32>(@cast<u32>(b[off]) | (@cast<u32>(b[off + 1]) << 8) | (@cast<u32>(b[off + 2]) << 16) | (@cast<u32>(b[off + 3]) << 24))
+}
+
+fn open(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  var p = o.params.share()
+  var rate = o.params.sampleRate
+  var nbCh = o.params.layout.channels
+  var mode: i32 = 2
+  var fpp: usize = 64
+  var fs: usize = 160
+  var pktSize: usize = 0
+  const ed = match &o.params.extradata { .Some(e) => e.bytes(), .None => "", }
+  if (ed.len >= 80) {
+    const mOff = match findSpeexMagic(ed) { .Some(x) => x, .None => { return .Err(.InvalidData) }, }
+    if (mOff + 68 > ed.len) return .Err(.InvalidData)
+    const r = rdLe32(ed, mOff + 36)
+    if (r <= 0) return .Err(.InvalidData)
+    rate = @cast<u32>(r)
+    mode = rdLe32(ed, mOff + 40)
+    if (mode < 0 || mode >= 3) return .Err(.InvalidData)
+    if (rdLe32(ed, mOff + 44) != 4) return .Err(.InvalidData)
+    const nc = rdLe32(ed, mOff + 48)
+    if (nc <= 0 || nc > 2) return .Err(.InvalidData)
+    nbCh = @cast<u32>(nc)
+    const rawBr = rdLe32(ed, mOff + 52)
+    if (rawBr > 0) p.bitRate = @cast<i64>(rawBr)
+    const rawFs = rdLe32(ed, mOff + 56)
+    const sh: u32 = mode > 1 ? 1 : 0
+    if (rawFs < @cast<i32>(NB_FRAME_SIZE << sh) || rawFs > (2147483647 >> sh)) return .Err(.InvalidData)
+    const maxFs = NB_FRAME_SIZE << @cast<u32>(mode)
+    fs = @cast<usize>(rawFs) << sh
+    if (fs > maxFs) fs = maxFs
+    const rawFpp = rdLe32(ed, mOff + 64)
+    if (rawFpp <= 0 || rawFpp > 64) return .Err(.InvalidData)
+    fpp = @cast<usize>(rawFpp)
+  } else {
+    if (rate == 0 || nbCh == 0 || nbCh > 2) return .Err(.InvalidData)
+    if (rate == 8000) mode = 0
+    else if (rate == 16000) mode = 1
+    else mode = 2
+    fs = NB_FRAME_SIZE << @cast<u32>(mode)
+  }
+  // SPXN tag (FLV)
+  if (o.params.tag == 0x4e585053u32) {
+    if (ed.len < 47) return .Err(.InvalidData)
+    const qual = @cast<usize>(ed[37])
+    if (qual > 10) return .Err(.PatchWelcome)
+    pktSize = SPXN_PKT_SIZES[qual]
+    mode = 0
+    nbCh = 1
+    if (rate == 0) return .Err(.InvalidData)
+    fpp = 1
+    fs = NB_FRAME_SIZE
+  }
+  p.sampleRate = rate
+  p.layout = ChannelLayout.usual(nbCh)
+  p.sampleFormat = .Flt
+  return AnyDecoder.new<SpeexDec>(o.alloc, {
+    .params = p, .mode = mode, .rate = rate, .nbChannels = nbCh,
+    .frameSize = fs, .framesPerPacket = fpp, .pktSize = pktSize,
+    .stereo = { .balance = 1.0f32, .eRatio = 0.5f32, .smoothL = 1.0f32, .smoothR = 1.0f32 },
+    .st = { initDecState(0), initDecState(1), initDecState(2) },
+  })
+}
+
+fn skipBits(br: &mut BitReader<BigEndian>, n: i32) {
+  var rem = n
+  while (rem > 0) {
+    const step = rem > 25 ? 25 : rem
+    br.skip(@cast<u32>(step))
+    rem -= step
+  }
+}
+
+fn inbandHandler(br: &mut BitReader<BigEndian>, stereo: &mut StereoState) {
+  const id = br.read(4)
+  if (id == 9) {
+    const sgn: f32 = br.readBit() != 0 ? -1.0f32 : 1.0f32
+    stereo.balance = @cast<f32>(math.exp(@cast<f64>(sgn * 0.25f32 * @cast<f32>(br.read(5)))))
+    stereo.eRatio = SPEEX_E_RATIO_QUANT[@cast<usize>(br.read(2))]
+    return
+  }
+  const adv: i32 = id < 2 ? 1 : (id < 8 ? 4 : (id < 10 ? 8 : (id < 12 ? 16 : (id < 14 ? 32 : 64))))
+  skipBits(br, adv)
+}
+
+fn nbDecode(s: &mut SpeexDec, br: &mut BitReader<BigEndian>, out: &mut [f32], outOff: usize, saveInnov: bool, innovSave: &mut [160]f32) -> Result<void, Error> {
+  // Search for next narrowband block
+  var m: usize = 15
+  while (true) {
+    if (br.left() < 5) return .Err(.InvalidData)
+    var wb = br.readBit()
+    if (wb != 0) {
+      var sm = @cast<usize>(br.read(SB_SUBMODE_BITS))
+      var adv = @cast<i32>(SPEEX_WB_SKIP_TABLE[sm]) - 4
+      if (adv < 0) return .Err(.InvalidData)
+      skipBits(br, adv)
+      if (br.left() < 5) return .Err(.InvalidData)
+      wb = br.readBit()
+      if (wb != 0) {
+        sm = @cast<usize>(br.read(SB_SUBMODE_BITS))
+        adv = @cast<i32>(SPEEX_WB_SKIP_TABLE[sm]) - 4
+        if (adv < 0) return .Err(.InvalidData)
+        skipBits(br, adv)
+        if (br.readBit() != 0) return .Err(.InvalidData)
+      }
+    }
+    if (br.left() < 4) return .Err(.InvalidData)
+    m = @cast<usize>(br.read(4))
+    if (m == 15) return .Err(.InvalidData)
+    if (m == 14) inbandHandler(br, &mut s.stereo)
+    else if (m == 13) {
+      const rq = @cast<i32>(br.read(4))
+      skipBits(br, 5 + 8 * rq)
+    } else if (m > 8) return .Err(.InvalidData)
+    else break
+  }
+  s.st[0].submodeId = m
+  const shiftN = 2 * 144 + 40 + 12
+  for (var i: usize = 0; i < shiftN; i++) s.st[0].excBuf[i] = s.st[0].excBuf[NB_FRAME_SIZE + i]
+  if (m == 0) {
+    var lpc: [NB_ORDER]f32 = {}
+    bwLpc(0.93f32, &s.st[0].interpQlpc, &mut lpc, NB_ORDER)
+    const ig = computeRms(s.st[0].excBuf[NB_EXC_BASE..], NB_FRAME_SIZE)
+    for (var i: usize = 0; i < NB_FRAME_SIZE; i++) s.st[0].excBuf[NB_EXC_BASE + i] = speexRand(ig, &mut s.st[0].seed)
+    iirMem(s.st[0].excBuf[NB_EXC_BASE..], &lpc, out[outOff..], NB_FRAME_SIZE, NB_ORDER, &mut s.st[0].memSp)
+    s.st[0].countLost = 0
+    return .Ok()
+  }
+  const spec = NB_SUBMODES[m]
+  var qlsp: [NB_ORDER]f32 = {}
+  if (m <= 4 || m == 8) lspUnquantLbr(&mut qlsp, NB_ORDER, br)
+  else lspUnquantNb(&mut qlsp, NB_ORDER, br)
+  if (s.st[0].countLost != 0) {
+    var dist: f32 = 0.0f32
+    for (var i: usize = 0; i < NB_ORDER; i++) dist += absF32(s.st[0].oldQlsp[i] - qlsp[i])
+    const fact = 0.6f32 * @cast<f32>(math.exp(-0.2 * @cast<f64>(dist)))
+    for (var i: usize = 0; i < NB_ORDER; i++) s.st[0].memSp[i] *= fact
+  }
+  if (s.st[0].first || s.st[0].countLost != 0) s.st[0].oldQlsp = qlsp
+  var olPitch: i32 = 0
+  var olPitchCoef: f32 = 0.0f32
+  if (spec.lbrPitch != -1) olPitch = NB_PITCH_START + @cast<i32>(br.read(7))
+  if (spec.forcedPg) olPitchCoef = 0.066667f32 * @cast<f32>(br.read(4))
+  const olGain = @cast<f32>(math.exp(@cast<f64>(br.read(5)) / 3.5))
+  if (m == 1) s.st[0].dtxEnabled = br.read(4) == 15
+  else s.st[0].dtxEnabled = false
+  var bestPitch: i32 = 40
+  var bestPitchGain: f32 = 0.0f32
+  var pitchAvg: f32 = 0.0f32
+  for (var sub: usize = 0; sub < NB_NB_SUBFRAMES; sub++) {
+    const sfOff = NB_SUBFRAME_SIZE * sub
+    const excOff = NB_EXC_BASE + sfOff
+    for (var i: usize = 0; i < NB_SUBFRAME_SIZE; i++) s.st[0].excBuf[excOff + i] = 0.0f32
+    var pitMin: i32 = NB_PITCH_START
+    if (spec.lbrPitch != -1) {
+      if (spec.lbrPitch != 0) {
+        pitMin = olPitch - spec.lbrPitch + 1
+        if (pitMin < NB_PITCH_START) pitMin = NB_PITCH_START
+      } else pitMin = olPitch
+    }
+    var pitch: i32 = 0
+    var pg: [3]f32 = {}
+    var exc32: [NB_SUBFRAME_SIZE]f32 = {}
+    if (m == 1 || m == 8) {
+      const pc = minF32(olPitchCoef, 0.99f32)
+      for (var i: usize = 0; i < NB_SUBFRAME_SIZE; i++) {
+        const v = s.st[0].excBuf[@cast<usize>(@cast<isize>(excOff) + @cast<isize>(i) - pitMin)] * pc
+        exc32[i] = v
+        s.st[0].excBuf[excOff + i] = v
+      }
+      pitch = pitMin
+      pg[1] = pc
+    } else if (m == 2) {
+      pitchUnquant3Tap(s.st[0].excBuf[..], excOff, &mut exc32, pitMin, SPEEX_GAIN_CDBK_LBR[..], 5, 0, &mut pitch, &mut pg, br, s.st[0].countLost, @cast<i32>(sfOff), s.st[0].lastPitchGain)
+    } else if (m == 3 || m == 4) {
+      pitchUnquant3Tap(s.st[0].excBuf[..], excOff, &mut exc32, pitMin, SPEEX_GAIN_CDBK_LBR[..], 5, 7, &mut pitch, &mut pg, br, s.st[0].countLost, @cast<i32>(sfOff), s.st[0].lastPitchGain)
+    } else {
+      pitchUnquant3Tap(s.st[0].excBuf[..], excOff, &mut exc32, pitMin, SPEEX_GAIN_CDBK_NB[..], 7, 7, &mut pitch, &mut pg, br, s.st[0].countLost, @cast<i32>(sfOff), s.st[0].lastPitchGain)
+    }
+    sanitizeValues(exc32[..], -32000.0f32, 32000.0f32, NB_SUBFRAME_SIZE)
+    const tmp = gain3TapTo1Tap(&pg)
+    pitchAvg += tmp
+    const far = absI32(2 * bestPitch - pitch) >= 3 && absI32(3 * bestPitch - pitch) >= 4 && absI32(4 * bestPitch - pitch) >= 5
+    const near = absI32(bestPitch - 2 * pitch) < 3 || absI32(bestPitch - 3 * pitch) < 4 || absI32(bestPitch - 4 * pitch) < 5
+    const near2 = absI32(2 * bestPitch - pitch) < 3 || absI32(3 * bestPitch - pitch) < 4 || absI32(4 * bestPitch - pitch) < 5
+    if ((tmp > bestPitchGain && far) || (tmp > 0.6f32 * bestPitchGain && near) || (0.67f32 * tmp > bestPitchGain && near2)) {
+      bestPitch = pitch
+      if (tmp > bestPitchGain) bestPitchGain = tmp
+    }
+    var ener = olGain
+    if (spec.haveSfGain == 3) ener = SPEEX_EXC_GAIN_QUANT_SCAL3[@cast<usize>(br.read(3))] * olGain
+    else if (spec.haveSfGain == 1) ener = SPEEX_EXC_GAIN_QUANT_SCAL1[@cast<usize>(br.readBit())] * olGain
+    var innov: [NB_SUBFRAME_SIZE]f32 = {}
+    if (m == 1) {
+      for (var i: usize = 0; i < NB_SUBFRAME_SIZE; i++) innov[i] = speexRand(1.0f32, &mut s.st[0].seed)
+    } else if (m == 2) splitCbUnquant(innov[..], 10, 4, SPEEX_EXC_10_16_TABLE[..], 4, false, br)
+    else if (m == 3) splitCbUnquant(innov[..], 10, 4, SPEEX_EXC_10_32_TABLE[..], 5, false, br)
+    else if (m == 4) splitCbUnquant(innov[..], 8, 5, SPEEX_EXC_8_128_TABLE[..], 7, false, br)
+    else if (m == 5 || m == 7) splitCbUnquant(innov[..], 5, 8, SPEEX_EXC_5_64_TABLE[..], 6, false, br)
+    else if (m == 6) splitCbUnquant(innov[..], 5, 8, SPEEX_EXC_5_256_TABLE[..], 8, false, br)
+    else splitCbUnquant(innov[..], 20, 2, SPEEX_EXC_20_32_TABLE[..], 5, false, br)
+    for (var i: usize = 0; i < NB_SUBFRAME_SIZE; i++) innov[i] *= ener
+    if (spec.doubleCb) {
+      var innov2: [NB_SUBFRAME_SIZE]f32 = {}
+      splitCbUnquant(innov2[..], 5, 8, SPEEX_EXC_5_64_TABLE[..], 6, false, br)
+      for (var i: usize = 0; i < NB_SUBFRAME_SIZE; i++) innov[i] += 0.454545f32 * ener * innov2[i]
+    }
+    for (var i: usize = 0; i < NB_SUBFRAME_SIZE; i++) s.st[0].excBuf[excOff + i] = exc32[i] + innov[i]
+    if (saveInnov) {
+      for (var i: usize = 0; i < NB_SUBFRAME_SIZE; i++) innovSave[sfOff + i] = innov[i]
+    }
+    if (m == 1) {
+      const g = clipF32(1.5f32 * (olPitchCoef - 0.2f32), 0.0f32, 1.0f32)
+      for (var i: usize = 0; i < NB_SUBFRAME_SIZE; i++) s.st[0].excBuf[excOff + i] = 0.0f32
+      while (s.st[0].vocOffset < @cast<i32>(NB_SUBFRAME_SIZE)) {
+        if (s.st[0].vocOffset >= 0) {
+          s.st[0].excBuf[excOff + @cast<usize>(s.st[0].vocOffset)] = @cast<f32>(math.sqrt(2.0 * @cast<f64>(olPitch))) * (g * olGain)
+        }
+        s.st[0].vocOffset += olPitch
+      }
+      s.st[0].vocOffset -= @cast<i32>(NB_SUBFRAME_SIZE)
+      for (var i: usize = 0; i < NB_SUBFRAME_SIZE; i++) {
+        const exci = s.st[0].excBuf[excOff + i]
+        var v = (0.7f32 * exci + 0.3f32 * s.st[0].vocM1) + ((1.0f32 - 0.85f32 * g) * innov[i]) - 0.15f32 * g * s.st[0].vocM2
+        s.st[0].vocM1 = exci
+        s.st[0].vocM2 = innov[i]
+        s.st[0].vocMean = 0.8f32 * s.st[0].vocMean + 0.2f32 * v
+        v -= s.st[0].vocMean
+        s.st[0].excBuf[excOff + i] = v
+      }
+    }
+  }
+  if (spec.combGain > 0.0f32 && s.st[0].countLost == 0) {
+    multicomb(s.st[0].excBuf[..], NB_EXC_BASE - NB_SUBFRAME_SIZE, out, outOff, 80, bestPitch, 40, spec.combGain)
+    multicomb(s.st[0].excBuf[..], NB_EXC_BASE + NB_SUBFRAME_SIZE, out, outOff + 80, 80, bestPitch, 40, spec.combGain)
+  } else {
+    for (var i: usize = 0; i < NB_FRAME_SIZE; i++) out[outOff + i] = s.st[0].excBuf[NB_EXC_BASE - NB_SUBFRAME_SIZE + i]
+  }
+  if (s.st[0].countLost != 0) {
+    const ee = computeRms(s.st[0].excBuf[NB_EXC_BASE..], NB_FRAME_SIZE)
+    const gain = minF32(olGain / (ee + 1.0f32), 2.0f32)
+    for (var i: usize = 0; i < NB_FRAME_SIZE; i++) {
+      s.st[0].excBuf[NB_EXC_BASE + i] *= gain
+      out[outOff + i] = s.st[0].excBuf[NB_EXC_BASE - NB_SUBFRAME_SIZE + i]
+    }
+  }
+  for (var sub: usize = 0; sub < NB_NB_SUBFRAMES; sub++) {
+    const sfOff = NB_SUBFRAME_SIZE * sub
+    var iQlsp: [NB_ORDER]f32 = {}
+    var ak: [NB_ORDER]f32 = {}
+    lspInterpolate(&s.st[0].oldQlsp, &qlsp, &mut iQlsp, NB_ORDER, sub, NB_NB_SUBFRAMES, 0.002f32)
+    lspToLpcSpeex(&iQlsp, &mut ak, NB_ORDER)
+    var piG: f32 = 1.0f32
+    var k: usize = 0
+    while (k < NB_ORDER) {
+      piG += ak[k + 1] - ak[k]
+      k += 2
+    }
+    s.st[0].piGain[sub] = piG
+    s.st[0].excRms[sub] = computeRms(s.st[0].excBuf[NB_EXC_BASE + sfOff..], NB_SUBFRAME_SIZE)
+    var spTmp: [NB_SUBFRAME_SIZE]f32 = {}
+    iirMem(out[outOff + sfOff..], &s.st[0].interpQlpc, spTmp[..], NB_SUBFRAME_SIZE, NB_ORDER, &mut s.st[0].memSp)
+    for (var j: usize = 0; j < NB_SUBFRAME_SIZE; j++) out[outOff + sfOff + j] = spTmp[j]
+    s.st[0].interpQlpc = ak
+  }
+  if (s.st[0].highpassEnabled) highpassFn(out[outOff..], NB_FRAME_SIZE, &mut s.st[0].memHp, 0)
+  s.st[0].oldQlsp = qlsp
+  s.st[0].countLost = 0
+  s.st[0].lastPitch = bestPitch
+  s.st[0].lastPitchGain = 0.25f32 * pitchAvg
+  s.st[0].first = false
+  return .Ok()
+}
+
+fn sbDecode(s: &mut SpeexDec, modeIdx: usize, br: &mut BitReader<BigEndian>, out: &mut [f32], outOff: usize, packetsLeft: usize, saveInnov: bool, innovSave: &mut [320]f32) -> Result<void, Error> {
+  const fs = s.st[modeIdx].frameSize
+  const sf = s.st[modeIdx].sfSize
+  const nSf = s.st[modeIdx].nbSf
+  const lpc = s.st[modeIdx].lpcSize
+  if (packetsLeft * s.frameSize < 2 * fs) return .Err(.InvalidData)
+  var lowInnov: [320]f32 = {}
+  var nbTmp: [160]f32 = {}
+  if (modeIdx == 1) {
+    try nbDecode(s, br, out, outOff, true, &mut nbTmp)
+    for (var i: usize = 0; i < 160; i++) lowInnov[i] = nbTmp[i]
+  } else {
+    try sbDecode(s, modeIdx - 1, br, out, outOff, packetsLeft, true, &mut lowInnov)
+  }
+  var m: usize = 0
+  if (br.left() > 0 && br.readBit() != 0) m = @cast<usize>(br.read(SB_SUBMODE_BITS))
+  s.st[modeIdx].submodeId = m
+  if (m > 4 || (modeIdx == 2 && m > 1)) return .Err(.InvalidData)
+  if (m == 0) {
+    for (var i: usize = 0; i < fs; i++) out[outOff + fs + i] = 1e-15f32
+    s.st[modeIdx].first = true
+    var spTmp: [320]f32 = {}
+    iirMem(out[outOff + fs..], &s.st[modeIdx].interpQlpc, spTmp[..], fs, lpc, &mut s.st[modeIdx].memSp)
+    for (var i: usize = 0; i < fs; i++) out[outOff + fs + i] = spTmp[i]
+    var lowSnap: [320]f32 = {}
+    var highSnap: [320]f32 = {}
+    for (var i: usize = 0; i < fs; i++) {
+      lowSnap[i] = out[outOff + i]
+      highSnap[i] = out[outOff + fs + i]
+    }
+    qmfSynth(lowSnap[..], 0, highSnap[..], 0, out, outOff, s.st[modeIdx].fullFrameSize, QMF_ORDER, &mut s.st[modeIdx].g0Mem, &mut s.st[modeIdx].g1Mem)
+    return .Ok()
+  }
+  const lowPi = s.st[modeIdx - 1].piGain
+  const lowRms = s.st[modeIdx - 1].excRms
+  var qlsp: [NB_ORDER]f32 = {}
+  lspUnquantHigh(&mut qlsp, lpc, br)
+  if (s.st[modeIdx].first) s.st[modeIdx].oldQlsp = qlsp
+  for (var sub: usize = 0; sub < nSf; sub++) {
+    const off = sf * sub
+    if (saveInnov) {
+      for (var i: usize = 0; i < 2 * sf; i++) innovSave[2 * off + i] = 0.0f32
+    }
+    var iQlsp: [NB_ORDER]f32 = {}
+    var ak: [NB_ORDER]f32 = {}
+    lspInterpolate(&s.st[modeIdx].oldQlsp, &qlsp, &mut iQlsp, lpc, sub, nSf, 0.05f32)
+    lspToLpcSpeex(&iQlsp, &mut ak, lpc)
+    var piG: f32 = 1.0f32
+    var rh: f32 = 1.0f32
+    var k: usize = 0
+    while (k < lpc) {
+      rh += ak[k + 1] - ak[k]
+      piG += ak[k] + ak[k + 1]
+      k += 2
+    }
+    s.st[modeIdx].piGain[sub] = piG
+    const fr = (lowPi[sub] + 0.01f32) / (rh + 0.01f32)
+    var exc: [80]f32 = {}
+    if (m == 1) {
+      const x = br.read(5)
+      const g = @cast<f32>(math.exp(0.125 * @cast<f64>(@cast<i32>(x) - 10))) / fr
+      var i: usize = 0
+      while (i < sf) {
+        exc[i] = s.st[modeIdx].foldingGain * lowInnov[off + i] * g
+        exc[i + 1] = -s.st[modeIdx].foldingGain * lowInnov[off + i + 1] * g
+        i += 2
+      }
+    } else {
+      var gc = 0.87360f32 * SPEEX_GC_QUANT_BOUND[@cast<usize>(br.read(4))]
+      if (sf == 80) gc *= M_SQRT2_F32
+      const scale = (gc * lowRms[sub]) / fr
+      if (m == 2) splitCbUnquant(exc[..], 10, 4, SPEEX_HEXC_10_32_TABLE[..], 5, false, br)
+      else splitCbUnquant(exc[..], 8, 5, SPEEX_HEXC_TABLE[..], 7, true, br)
+      for (var i: usize = 0; i < sf; i++) exc[i] *= scale
+      if (m == 4) {
+        var exc2: [80]f32 = {}
+        splitCbUnquant(exc2[..], 8, 5, SPEEX_HEXC_TABLE[..], 7, true, br)
+        for (var i: usize = 0; i < sf; i++) exc[i] += 0.4f32 * scale * exc2[i]
+      }
+    }
+    if (saveInnov) {
+      for (var i: usize = 0; i < sf; i++) innovSave[2 * off + 2 * i] = exc[i]
+    }
+    var spTmp: [80]f32 = {}
+    iirMem(s.st[modeIdx].sbExcBuf[..], &s.st[modeIdx].interpQlpc, spTmp[..], sf, lpc, &mut s.st[modeIdx].memSp)
+    for (var i: usize = 0; i < sf; i++) out[outOff + fs + off + i] = spTmp[i]
+    s.st[modeIdx].sbExcBuf = exc
+    s.st[modeIdx].interpQlpc = ak
+    s.st[modeIdx].excRms[sub] = computeRms(s.st[modeIdx].sbExcBuf[..], sf)
+  }
+  var lowSnap: [320]f32 = {}
+  var highSnap: [320]f32 = {}
+  for (var i: usize = 0; i < fs; i++) {
+    lowSnap[i] = out[outOff + i]
+    highSnap[i] = out[outOff + fs + i]
+  }
+  qmfSynth(lowSnap[..], 0, highSnap[..], 0, out, outOff, s.st[modeIdx].fullFrameSize, QMF_ORDER, &mut s.st[modeIdx].g0Mem, &mut s.st[modeIdx].g1Mem)
+  s.st[modeIdx].oldQlsp = qlsp
+  s.st[modeIdx].first = false
+  return .Ok()
+}
+
+fn decodeStereo(data: &mut [f32], off: usize, fs: usize, st: &mut StereoState) {
+  const er = 1.0f32 / @cast<f32>(math.sqrt(@cast<f64>(st.eRatio * (1.0f32 + st.balance))))
+  const el = @cast<f32>(math.sqrt(@cast<f64>(st.balance))) * er
+  var i: i32 = @cast<i32>(fs) - 1
+  while (i >= 0) {
+    const iu = @cast<usize>(i)
+    const tmp = data[off + iu]
+    st.smoothL = st.smoothL * 0.98f32 + el * 0.02f32
+    st.smoothR = st.smoothR * 0.98f32 + er * 0.02f32
+    data[off + 2 * iu] = st.smoothL * tmp
+    data[off + 2 * iu + 1] = st.smoothR * tmp
+    i--
+  }
+}
+
+fn writeF32(dst: &mut [u8], off: usize, v: f32) {
+  const b = @bitcast<u32>(v)
+  dst[off] = @cast<u8>(b)
+  dst[off + 1] = @cast<u8>(b >> 8)
+  dst[off + 2] = @cast<u8>(b >> 16)
+  dst[off + 3] = @cast<u8>(b >> 24)
+}
+
+impl Decoder for SpeexDec {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn flush(self: &mut Self) {}
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn decode(self: &mut Self, env: &Env, pkt: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const raw = data.bytes()
+    const useSz = (self.pktSize != 0 && raw.len == 62) ? self.pktSize : raw.len
+    var br = try BitReader<BigEndian>.new(data.first(useSz))
+    var fpp = self.framesPerPacket
+    const totalCap = ((self.frameSize * fpp + 3) & ~3usize) * @cast<usize>(self.nbChannels)
+    var af = try AudioFrame.new(env.alloc, .Flt, ChannelLayout.usual(self.nbChannels), self.rate, @cast<u32>((self.frameSize * fpp + 3) & ~3usize))
+    var buf = Vec<f32>.new(env.alloc.asAllocRef())
+    _ = try (buf.pushRepeated(0.0f32, totalCap) |> Result.mapErr(noMemory))
+    var dummy: [320]f32 = {}
+    var nbDummy: [160]f32 = {}
+    for (var i: usize = 0; i < fpp; i++) {
+      if (self.mode == 0) try nbDecode(self, &mut br, buf.asMutSlice(), i * self.frameSize, false, &mut nbDummy)
+      else try sbDecode(self, @cast<usize>(self.mode), &mut br, buf.asMutSlice(), i * self.frameSize, fpp - i, false, &mut dummy)
+      if (self.nbChannels == 2) decodeStereo(buf.asMutSlice(), i * self.frameSize, self.frameSize, &mut self.stereo)
+      if (br.left() < 5 || br.show(5) == 15) {
+        fpp = i + 1
+        break
+      }
+    }
+    const nbSamples = self.frameSize * fpp
+    af.samples = @cast<u32>(nbSamples)
+    af.pts = pkt.pts
+    const dst = match af.data.bytesMut() { .Some(b) => b, .None => { return .Err(.OutOfMemory) }, }
+    const scale: f32 = 1.0f32 / 32768.0f32
+    const nOut = nbSamples * @cast<usize>(self.nbChannels)
+    for (var i: usize = 0; i < nOut; i++) writeF32(dst, i * 4, buf.asSlice()[i] * scale)
+    try out.frame(.Audio(af))
+    return .Ok(@cast<usize>((@cast<i32>(br.position()) + 7) >> 3))
+  }
+}
+
+pub const SPEEX_DECODER: DecoderDesc = {
+  .name = "speex", .codec = .Speex, .license = 0, .flags = 0,
+  .options = {}, .filters = "", .open = open,
+}
