@@ -1,0 +1,683 @@
+/*
+ * ATRAC3 compatible decoder
+ * Copyright (c) 2006-2008 Maxim Poliakovski
+ * Copyright (c) 2006-2008 Benjamin Larsson
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/atrac3.c (FFmpeg 9.1): atrac3 and atrac3al decoders, zero unsafe, zero globals.
+import atrac {
+  AtracCommonTables, AtracGainInfo, AtracGcCtx, gainCompensation, initAtracCommonTables,
+  initGainCompensation, iqmfSame
+}
+import av_bits { BigEndian, BitReader, Column, Vlc }
+import av_core {
+  AnyDecoder, AudioFrame, CodecId, CodecParams, Decoder, DecoderDesc, DecoderOpening, Env,
+  Error, FrameSink, noMemory, Packet, Padded
+}
+import av_tx { Transform, TX_FULL_IMDCT }
+import std.collections.vec { Vec }
+import std.math { PI, sin, sqrt }
+import std.mem.allocator { SyncAllocRef }
+import tables {
+  AT3_CLC_LENGTH_TAB, AT3_HUFF_TAB_SIZES, AT3_HUFFTABS, AT3_INV_MAX_QUANT, AT3_MANTISSA_CLC_TAB,
+  AT3_MANTISSA_VLC_TAB, AT3_MATRIX_COEFFS, AT3_SUBBAND_TAB
+}
+
+const MIN_CHANNELS: usize = 1
+const MAX_CHANNELS: usize = 8
+const MAX_JS_PAIRS: usize = 4
+const JOINT_STEREO: u32 = 0x12
+const SINGLE: u32 = 0x2
+const SAMPLES_PER_FRAME: usize = 1024
+const MDCT_SIZE: usize = 512
+const ATRAC3_VLC_BITS: u32 = 8
+
+struct TonalComponent {
+  pos: usize,
+  numCoefs: usize,
+  coef: [8]f32,
+}
+
+struct GainBlock {
+  gBlock: [4]AtracGainInfo,
+}
+
+struct ChannelUnit {
+  bandsCoded: usize,
+  numComponents: usize,
+  prevFrame: [1024]f32,
+  gcBlkSwitch: usize,
+  components: [64]TonalComponent,
+  gainBlock: [2]GainBlock,
+  spectrum: [1024]f32,
+  imdctBuf: [1024]f32,
+  delayBuf1: [46]f32,
+  delayBuf2: [46]f32,
+  delayBuf3: [46]f32,
+}
+
+owned struct At3Decoder {
+  outParams: CodecParams,
+  isAl: bool,
+  common: AtracCommonTables,
+  gaincCtx: AtracGcCtx,
+  mdctWindow: [MDCT_SIZE]f32,
+  vlcTabs: [7]Vlc,
+  mdct: Transform<f32>,
+  codingMode: u32,
+  scrambledStream: bool,
+  units: Vec<ChannelUnit>,
+  matrixPrev: [MAX_JS_PAIRS][4]usize,
+  matrixNow: [MAX_JS_PAIRS][4]usize,
+  matrixNext: [MAX_JS_PAIRS][4]usize,
+  weightDelay: [MAX_JS_PAIRS][6]i32,
+  decodedBytes: Vec<u8>,
+  tempBuf: [1070]f32,
+  outSamples: [MAX_CHANNELS][SAMPLES_PER_FRAME]f32,
+}
+
+fn rdLe16(b: &[u8], off: usize) -> u32 {
+  return @cast<u32>(b[off]) | (@cast<u32>(b[off + 1]) << 8)
+}
+
+fn rdBe16(b: &[u8], off: usize) -> u32 {
+  return (@cast<u32>(b[off]) << 8) | @cast<u32>(b[off + 1])
+}
+
+fn rdBe32(b: &[u8], off: usize) -> u32 {
+  return (@cast<u32>(b[off]) << 24) | (@cast<u32>(b[off + 1]) << 16) | (@cast<u32>(b[off + 2]) << 8) | @cast<u32>(b[off + 3])
+}
+
+fn readSigned(gb: &mut BitReader<BigEndian>, n: u32) -> i32 {
+  const v = gb.read(n)
+  const sh = 32u32 - n
+  return (@cast<i32>(v << sh)) >> sh
+}
+
+fn initImdctWindow() -> [MDCT_SIZE]f32 {
+  var w: [MDCT_SIZE]f32 = {}
+  for (var i: usize = 0; i < 128; i++) {
+    const j = 255 - i
+    const wi = sin(((@cast<f64>(i) + 0.5) / 256.0 - 0.5) * PI) + 1.0
+    const wj = sin(((@cast<f64>(j) + 0.5) / 256.0 - 0.5) * PI) + 1.0
+    const den = 0.5 * (wi * wi + wj * wj)
+    const fi = @cast<f32>(wi / den)
+    const fj = @cast<f32>(wj / den)
+    w[i] = fi
+    w[511 - i] = fi
+    w[j] = fj
+    w[511 - j] = fj
+  }
+  return w
+}
+
+fn buildVlc(a: SyncAllocRef, off: usize, n: usize) -> Result<Vlc, Error> {
+  var lens = Vec<u8>.new(a.asAllocRef())
+  var codes = Vec<u8>.new(a.asAllocRef())
+  for (var i: usize = 0; i < n; i++) {
+    _ = try (codes.push(AT3_HUFFTABS[off + i][0]) |> Result.mapErr(noMemory))
+    _ = try (lens.push(AT3_HUFFTABS[off + i][1]) |> Result.mapErr(noMemory))
+  }
+  return Vlc.fromLengths(a, ATRAC3_VLC_BITS, Column.of(lens.asSlice()), Column.of(codes.asSlice()), -31, 0)
+}
+
+fn descrambleRm(inp: &[u8], out: &mut [u8], nbytes: usize) {
+  const key: [4]u8 = { 0x53, 0x7F, 0x61, 0x03 }
+  for (var i: usize = 0; i < nbytes; i++) out[i] = inp[i] ^ key[i & 3]
+  var i = nbytes
+  while (i < out.len) {
+    out[i] = 0
+    i++
+  }
+}
+
+fn imlt(d: &mut At3Decoder, unitIdx: usize, band: usize, oddBand: bool) -> Result<void, Error> {
+  const base = band * 256
+  if (oddBand) {
+    for (var i: usize = 0; i < 128; i++) {
+      const t = d.units.asSlice()[unitIdx].spectrum[base + i]
+      const u = d.units.asSlice()[unitIdx].spectrum[base + 255 - i]
+      d.units.asMutSlice()[unitIdx].spectrum[base + i] = u
+      d.units.asMutSlice()[unitIdx].spectrum[base + 255 - i] = t
+    }
+  }
+  var inTmp: [256]f32 = {}
+  var outTmp: [MDCT_SIZE]f32 = {}
+  for (var i: usize = 0; i < 256; i++) inTmp[i] = d.units.asSlice()[unitIdx].spectrum[base + i]
+  try d.mdct.runOver(outTmp[..], inTmp[..], 1)
+  for (var i: usize = 0; i < MDCT_SIZE; i++) d.units.asMutSlice()[unitIdx].imdctBuf[i] = outTmp[i]
+  for (var i: usize = 0; i < MDCT_SIZE; i++) {
+    d.units.asMutSlice()[unitIdx].imdctBuf[i] *= d.mdctWindow[i]
+  }
+  return .Ok()
+}
+
+fn readQuantSpectralCoeffs(
+  vlcTabs: &[7]Vlc,
+  gb: &mut BitReader<BigEndian>,
+  selector: usize,
+  codingFlag: bool,
+  mantissas: &mut [i32],
+  numCodesIn: usize,
+) {
+  const numCodes = selector == 1 ? numCodesIn / 2 : numCodesIn
+  if (codingFlag) {
+    const numBits = AT3_CLC_LENGTH_TAB[selector]
+    if (selector > 1) {
+      for (var i: usize = 0; i < numCodes; i++) {
+        mantissas[i] = numBits != 0 ? readSigned(gb, numBits) : 0
+      }
+    } else {
+      for (var i: usize = 0; i < numCodes; i++) {
+        const code = numBits != 0 ? @cast<usize>(gb.read(numBits)) : 0usize
+        mantissas[i * 2] = AT3_MANTISSA_CLC_TAB[code >> 2]
+        mantissas[i * 2 + 1] = AT3_MANTISSA_CLC_TAB[code & 3]
+      }
+    }
+  } else {
+    const tab = vlcTabs[selector - 1].table()
+    if (selector != 1) {
+      for (var i: usize = 0; i < numCodes; i++) {
+        mantissas[i] = gb.readVlc(tab, ATRAC3_VLC_BITS, 1)
+      }
+    } else {
+      for (var i: usize = 0; i < numCodes; i++) {
+        const hs = gb.readVlc(tab, ATRAC3_VLC_BITS, 1)
+        const hi = hs >= 0 ? @cast<usize>(hs) : 0usize
+        mantissas[i * 2] = AT3_MANTISSA_VLC_TAB[hi * 2]
+        mantissas[i * 2 + 1] = AT3_MANTISSA_VLC_TAB[hi * 2 + 1]
+      }
+    }
+  }
+}
+
+fn decodeSpectrum(common: &AtracCommonTables, vlcTabs: &[7]Vlc, gb: &mut BitReader<BigEndian>, output: &mut [1024]f32) -> usize {
+  const numSubbands = @cast<usize>(gb.read(5))
+  const codingMode = gb.read(1) != 0
+  var vlcIdx: [32]usize = {}
+  var sfIdx: [32]usize = {}
+  var mantissas: [128]i32 = {}
+  for (var i: usize = 0; i <= numSubbands; i++) vlcIdx[i] = @cast<usize>(gb.read(3))
+  for (var i: usize = 0; i <= numSubbands; i++) {
+    if (vlcIdx[i] != 0) sfIdx[i] = @cast<usize>(gb.read(6))
+  }
+  for (var i: usize = 0; i <= numSubbands; i++) {
+    const first = AT3_SUBBAND_TAB[i]
+    const last = AT3_SUBBAND_TAB[i + 1]
+    const sz = last - first
+    if (vlcIdx[i] != 0) {
+      readQuantSpectralCoeffs(vlcTabs, gb, vlcIdx[i], codingMode, mantissas[..], sz)
+      const sf = common.sfTable[sfIdx[i]] * AT3_INV_MAX_QUANT[vlcIdx[i]]
+      for (var j: usize = 0; j < sz; j++) output[first + j] = @cast<f32>(mantissas[j]) * sf
+    } else {
+      for (var j: usize = first; j < last; j++) output[j] = 0.0
+    }
+  }
+  const clearFrom = AT3_SUBBAND_TAB[numSubbands + 1]
+  for (var j = clearFrom; j < SAMPLES_PER_FRAME; j++) output[j] = 0.0
+  return numSubbands
+}
+
+fn decodeTonalComponents(
+  common: &AtracCommonTables,
+  vlcTabs: &[7]Vlc,
+  gb: &mut BitReader<BigEndian>,
+  components: &mut [64]TonalComponent,
+  numBands: usize,
+) -> Result<usize, Error> {
+  const nb = @cast<usize>(gb.read(5))
+  if (nb == 0) return .Ok(0)
+  const cms = gb.read(2)
+  if (cms == 2) return .Err(.InvalidData)
+  var codingMode = (cms & 1) != 0
+  var count: usize = 0
+  var bandFlags: [4]u32 = {}
+  var mantissa: [8]i32 = {}
+  for (var i: usize = 0; i < nb; i++) {
+    for (var b: usize = 0; b <= numBands; b++) bandFlags[b] = gb.read(1)
+    const codedPer = @cast<usize>(gb.read(3))
+    const qsi = @cast<usize>(gb.read(3))
+    if (qsi <= 1) return .Err(.InvalidData)
+    if (cms == 3) codingMode = gb.read(1) != 0
+    for (var b: usize = 0; b < (numBands + 1) * 4; b++) {
+      if (bandFlags[b >> 2] == 0) continue
+      const cc = @cast<usize>(gb.read(3))
+      for (var c: usize = 0; c < cc; c++) {
+        const sfi = @cast<usize>(gb.read(6))
+        if (count >= 64) return .Err(.InvalidData)
+        const pos = b * 64 + @cast<usize>(gb.read(6))
+        const maxVals = SAMPLES_PER_FRAME - pos
+        const want = codedPer + 1
+        const codedVals = want < maxVals ? want : maxVals
+        const sf = common.sfTable[sfi] * AT3_INV_MAX_QUANT[qsi]
+        readQuantSpectralCoeffs(vlcTabs, gb, qsi, codingMode, mantissa[..], codedVals)
+        components[count].pos = pos
+        components[count].numCoefs = codedVals
+        for (var m: usize = 0; m < codedVals; m++) {
+          components[count].coef[m] = @cast<f32>(mantissa[m]) * sf
+        }
+        count++
+      }
+    }
+  }
+  return .Ok(count)
+}
+
+fn decodeGainControl(gb: &mut BitReader<BigEndian>, block: &mut GainBlock, numBands: usize) -> Result<void, Error> {
+  for (var b: usize = 0; b <= numBands; b++) {
+    const np = @cast<usize>(gb.read(3))
+    block.gBlock[b].numPoints = np
+    for (var j: usize = 0; j < np; j++) {
+      block.gBlock[b].levCode[j] = @cast<i32>(gb.read(4))
+      block.gBlock[b].locCode[j] = @cast<i32>(gb.read(5))
+      if (j != 0 && block.gBlock[b].locCode[j] <= block.gBlock[b].locCode[j - 1]) return .Err(.InvalidData)
+    }
+  }
+  for (var b = numBands + 1; b < 4; b++) block.gBlock[b].numPoints = 0
+  return .Ok()
+}
+
+fn addTonalComponents(spectrum: &mut [1024]f32, numComp: usize, components: &[64]TonalComponent) -> i32 {
+  var lastPos: i32 = -1
+  for (var i: usize = 0; i < numComp; i++) {
+    const p = components[i].pos
+    const n = components[i].numCoefs
+    const end = @cast<i32>(p + n)
+    if (end > lastPos) lastPos = end
+    for (var j: usize = 0; j < n; j++) spectrum[p + j] += components[i].coef[j]
+  }
+  return lastPos
+}
+
+fn interp(old: f32, newv: f32, ns: usize) -> f32 {
+  return @cast<f32>(@cast<f64>(old) + @cast<f64>(ns) * 0.125 * (@cast<f64>(newv) - @cast<f64>(old)))
+}
+
+fn reverseMatrixing(su1: &mut [1024]f32, su2: &mut [1024]f32, prevCode: &[4]usize, currCode: &[4]usize) {
+  for (var i: usize = 0; i < 4; i++) {
+    const band = i * 256
+    const s1 = prevCode[i]
+    const s2 = currCode[i]
+    var ns = band
+    if (s1 != s2) {
+      const m1l = AT3_MATRIX_COEFFS[s1 * 2]
+      const m1r = AT3_MATRIX_COEFFS[s1 * 2 + 1]
+      const m2l = AT3_MATRIX_COEFFS[s2 * 2]
+      const m2r = AT3_MATRIX_COEFFS[s2 * 2 + 1]
+      while (ns < band + 8) {
+        const c1 = su1[ns]
+        var c2 = su2[ns]
+        c2 = c1 * interp(m1l, m2l, ns - band) + c2 * interp(m1r, m2r, ns - band)
+        su1[ns] = c2
+        su2[ns] = c1 * 2.0 - c2
+        ns++
+      }
+    }
+    if (s2 == 0) {
+      while (ns < band + 256) {
+        const c1 = su1[ns]
+        const c2 = su2[ns]
+        su1[ns] = c2 * 2.0
+        su2[ns] = (c1 - c2) * 2.0
+        ns++
+      }
+    } else if (s2 == 1) {
+      while (ns < band + 256) {
+        const c1 = su1[ns]
+        const c2 = su2[ns]
+        su1[ns] = (c1 + c2) * 2.0
+        su2[ns] = c2 * -2.0
+        ns++
+      }
+    } else {
+      while (ns < band + 256) {
+        const c1 = su1[ns]
+        const c2 = su2[ns]
+        su1[ns] = c1 + c2
+        su2[ns] = c1 - c2
+        ns++
+      }
+    }
+  }
+}
+
+fn getChannelWeights(index: i32, flag: i32) -> [2]f32 {
+  if (index == 7) return { 1.0, 1.0 }
+  const w0 = @cast<f32>(index & 7) / 7.0
+  const w1 = @cast<f32>(sqrt(2.0 - @cast<f64>(w0 * w0)))
+  if (flag != 0) return { w1, w0 }
+  return { w0, w1 }
+}
+
+fn channelWeighting(su1: &mut [1024]f32, su2: &mut [1024]f32, p3: &[6]i32) {
+  if (p3[1] != 7 || p3[3] != 7) {
+    const w0 = getChannelWeights(p3[1], p3[0])
+    const w1 = getChannelWeights(p3[3], p3[2])
+    var band: usize = 256
+    while (band < 1024) {
+      var ns = band
+      while (ns < band + 8) {
+        su1[ns] *= interp(w0[0], w0[1], ns - band)
+        su2[ns] *= interp(w1[0], w1[1], ns - band)
+        ns++
+      }
+      while (ns < band + 256) {
+        su1[ns] *= w1[0]
+        su2[ns] *= w1[1]
+        ns++
+      }
+      band += 256
+    }
+  }
+}
+
+fn decodeSoundUnit(d: &mut At3Decoder, gb: &mut BitReader<BigEndian>, ch: usize) -> Result<void, Error> {
+  if (d.codingMode == JOINT_STEREO && (ch & 1) == 1) {
+    if (gb.read(2) != 3) return .Err(.InvalidData)
+  } else {
+    if (gb.read(6) != 0x28) return .Err(.InvalidData)
+  }
+  const bandsCoded = @cast<usize>(gb.read(2))
+  d.units.asMutSlice()[ch].bandsCoded = bandsCoded
+  const gsw = d.units.asSlice()[ch].gcBlkSwitch
+  var g2 = d.units.asSlice()[ch].gainBlock[1 - gsw]
+  try decodeGainControl(gb, &mut g2, bandsCoded)
+  d.units.asMutSlice()[ch].gainBlock[1 - gsw] = g2
+  var comps = d.units.asSlice()[ch].components
+  const numComps = try decodeTonalComponents(&d.common, &d.vlcTabs, gb, &mut comps, bandsCoded)
+  d.units.asMutSlice()[ch].components = comps
+  d.units.asMutSlice()[ch].numComponents = numComps
+  var spec = d.units.asSlice()[ch].spectrum
+  const numSubbands = decodeSpectrum(&d.common, &d.vlcTabs, gb, &mut spec)
+  const lastTonal = addTonalComponents(&mut spec, numComps, &comps)
+  d.units.asMutSlice()[ch].spectrum = spec
+  var numBands = (AT3_SUBBAND_TAB[numSubbands + 1] - 1) >> 8
+  if (lastTonal >= 0) {
+    const tb = @cast<usize>((lastTonal + 256) >> 8)
+    if (tb > numBands) numBands = tb
+  }
+  for (var band: usize = 0; band < 4; band++) {
+    if (band <= numBands) {
+      try imlt(d, ch, band, (band & 1) != 0)
+    } else {
+      for (var k: usize = 0; k < MDCT_SIZE; k++) d.units.asMutSlice()[ch].imdctBuf[k] = 0.0
+    }
+    const gcNow = d.units.asSlice()[ch].gainBlock[gsw].gBlock[band]
+    const gcNext = d.units.asSlice()[ch].gainBlock[1 - gsw].gBlock[band]
+    var imdctCopy: [MDCT_SIZE]f32 = {}
+    for (var k: usize = 0; k < MDCT_SIZE; k++) imdctCopy[k] = d.units.asSlice()[ch].imdctBuf[k]
+    var prevCopy: [256]f32 = {}
+    for (var k: usize = 0; k < 256; k++) prevCopy[k] = d.units.asSlice()[ch].prevFrame[band * 256 + k]
+    var out256: [256]f32 = {}
+    gainCompensation(
+      &d.gaincCtx,
+      imdctCopy[..],
+      prevCopy[..],
+      &gcNow,
+      &gcNext,
+      256,
+      out256[..]
+    )
+    for (var k: usize = 0; k < 256; k++) d.outSamples[ch][band * 256 + k] = out256[k]
+    for (var k: usize = 0; k < 256; k++) d.units.asMutSlice()[ch].prevFrame[band * 256 + k] = prevCopy[k]
+  }
+  d.units.asMutSlice()[ch].gcBlkSwitch = 1 - gsw
+  return .Ok()
+}
+
+fn applyIqmfAll(d: &mut At3Decoder, channels: usize) {
+  for (var i: usize = 0; i < channels; i++) {
+    var d1 = d.units.asSlice()[i].delayBuf1
+    var d2 = d.units.asSlice()[i].delayBuf2
+    var d3 = d.units.asSlice()[i].delayBuf3
+    iqmfSame(&d.common.qmfWindow, d.outSamples[i][..], 0, 256, 0, 256, &mut d1, d.tempBuf[..])
+    iqmfSame(&d.common.qmfWindow, d.outSamples[i][..], 768, 512, 512, 256, &mut d2, d.tempBuf[..])
+    iqmfSame(&d.common.qmfWindow, d.outSamples[i][..], 0, 512, 0, 512, &mut d3, d.tempBuf[..])
+    d.units.asMutSlice()[i].delayBuf1 = d1
+    d.units.asMutSlice()[i].delayBuf2 = d2
+    d.units.asMutSlice()[i].delayBuf3 = d3
+  }
+}
+
+impl Decoder for At3Decoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.outParams }
+
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const channels = @cast<usize>(self.outParams.layout.channels)
+    const raw = data.bytes()
+    if (!self.isAl) {
+      const ba = @cast<usize>(self.outParams.blockAlign)
+      if (raw.len < ba) return .Err(.InvalidData)
+      var srcBuf = Vec<u8>.new(env.alloc.asAllocRef())
+      if (self.scrambledStream) {
+        descrambleRm(raw, self.decodedBytes.asMutSlice(), ba)
+        _ = try (srcBuf.pushSlice(self.decodedBytes.asSlice()[..ba]) |> Result.mapErr(noMemory))
+      } else {
+        _ = try (srcBuf.pushSlice(raw[..ba]) |> Result.mapErr(noMemory))
+      }
+      _ = try (srcBuf.pushRepeated(0, 64) |> Result.mapErr(noMemory))
+      if (self.codingMode == JOINT_STEREO) {
+        const jsAlign = (ba / channels) * 2
+        for (var ch: usize = 0; ch < channels; ch += 2) {
+          const jsPair = ch / 2
+          const pairOff = jsPair * jsAlign
+          const pd1 = match Padded.from(srcBuf.asSlice()[pairOff..], jsAlign) { .Some(v) => v, .None => { return .Err(.InvalidData) }, }
+          var gb1 = try BitReader<BigEndian>.new(pd1)
+          try decodeSoundUnit(self, &mut gb1, ch)
+          var rev = Vec<u8>.new(env.alloc.asAllocRef())
+          for (var i: usize = 0; i < jsAlign; i++) {
+            _ = try (rev.push(srcBuf.asSlice()[pairOff + jsAlign - 1 - i]) |> Result.mapErr(noMemory))
+          }
+          _ = try (rev.pushRepeated(0, 64) |> Result.mapErr(noMemory))
+          var skip: usize = 0
+          while (skip < jsAlign && rev.asSlice()[skip] == 0xF8) skip++
+          if (skip + 4 >= jsAlign) return .Err(.InvalidData)
+          const pd2 = match Padded.from(rev.asSlice()[skip..], jsAlign - skip) { .Some(v) => v, .None => { return .Err(.InvalidData) }, }
+          var gb2 = try BitReader<BigEndian>.new(pd2)
+          for (var k: usize = 0; k < 4; k++) self.weightDelay[jsPair][k] = self.weightDelay[jsPair][k + 2]
+          self.weightDelay[jsPair][4] = @cast<i32>(gb2.read(1))
+          self.weightDelay[jsPair][5] = @cast<i32>(gb2.read(3))
+          for (var i: usize = 0; i < 4; i++) {
+            self.matrixPrev[jsPair][i] = self.matrixNow[jsPair][i]
+            self.matrixNow[jsPair][i] = self.matrixNext[jsPair][i]
+            self.matrixNext[jsPair][i] = @cast<usize>(gb2.read(2))
+          }
+          try decodeSoundUnit(self, &mut gb2, ch + 1)
+          var s0 = self.outSamples[ch]
+          var s1 = self.outSamples[ch + 1]
+          reverseMatrixing(&mut s0, &mut s1, &self.matrixPrev[jsPair], &self.matrixNow[jsPair])
+          channelWeighting(&mut s0, &mut s1, &self.weightDelay[jsPair])
+          self.outSamples[ch] = s0
+          self.outSamples[ch + 1] = s1
+        }
+      } else {
+        const unitSz = ba / channels
+        for (var i: usize = 0; i < channels; i++) {
+          const pd = match Padded.from(srcBuf.asSlice()[i * unitSz..], unitSz) { .Some(v) => v, .None => { return .Err(.InvalidData) }, }
+          var gb = try BitReader<BigEndian>.new(pd)
+          try decodeSoundUnit(self, &mut gb, i)
+        }
+      }
+      applyIqmfAll(self, channels)
+      var frame = try AudioFrame.new(env.alloc, .Fltp, self.outParams.layout, self.outParams.sampleRate, @cast<u32>(SAMPLES_PER_FRAME))
+      frame.pts = packet.pts
+      for (var ch: usize = 0; ch < channels; ch++) {
+        if let .Some(pl) = frame.samplePlanesMut<f32>() {
+          const dst = pl.row(ch)
+          for (var k: usize = 0; k < SAMPLES_PER_FRAME; k++) dst[k] = self.outSamples[ch][k]
+        }
+      }
+      try out.frame(.Audio(frame))
+      return .Ok(ba)
+    } else {
+      var gb = try BitReader<BigEndian>.new(data)
+      for (var i: usize = 0; i < channels; i++) {
+        try decodeSoundUnit(self, &mut gb, i)
+        while (gb.left() > 6 && gb.show(6) != 0x28) gb.skip(1)
+      }
+      applyIqmfAll(self, channels)
+      var frame = try AudioFrame.new(env.alloc, .Fltp, self.outParams.layout, self.outParams.sampleRate, @cast<u32>(SAMPLES_PER_FRAME))
+      frame.pts = packet.pts
+      for (var ch: usize = 0; ch < channels; ch++) {
+        if let .Some(pl) = frame.samplePlanesMut<f32>() {
+          const dst = pl.row(ch)
+          for (var k: usize = 0; k < SAMPLES_PER_FRAME; k++) dst[k] = self.outSamples[ch][k]
+        }
+      }
+      try out.frame(.Audio(frame))
+      return .Ok(data.len())
+    }
+  }
+
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> {
+    _ = env
+    _ = out
+    return .Ok()
+  }
+
+  fn flush(self: &mut Self) {
+    for (var i: usize = 0; i < self.units.len(); i++) {
+      self.units.asMutSlice()[i] = {
+        .bandsCoded = 0, .numComponents = 0, .prevFrame = {}, .gcBlkSwitch = 0,
+        .components = {}, .gainBlock = {}, .spectrum = {}, .imdctBuf = {},
+        .delayBuf1 = {}, .delayBuf2 = {}, .delayBuf3 = {},
+      }
+    }
+  }
+}
+
+fn openAt3Common(o: &mut DecoderOpening, isAl: bool) -> Result<AnyDecoder, Error> {
+  const ch = @cast<usize>(o.params.layout.channels)
+  if (ch < MIN_CHANNELS || ch > MAX_CHANNELS) return .Err(.InvalidArgument)
+  var version: u32 = 0
+  var samplesPerFrame: u32 = 0
+  var delay: u32 = 0
+  var codingMode: u32 = SINGLE
+  var scrambled = false
+  const ex = o.params.extra().bytes()
+  if (isAl) {
+    version = 4
+    samplesPerFrame = @cast<u32>(SAMPLES_PER_FRAME * ch)
+    delay = 0x88E
+    codingMode = SINGLE
+  } else if (ex.len == 14) {
+    codingMode = rdLe16(ex, 6) != 0 ? JOINT_STEREO : SINGLE
+    const frameFactor = @cast<usize>(rdLe16(ex, 10))
+    samplesPerFrame = @cast<u32>(SAMPLES_PER_FRAME * ch)
+    version = 4
+    delay = 0x88E
+    const ba = @cast<usize>(o.params.blockAlign)
+    if (ba != 96 * ch * frameFactor && ba != 152 * ch * frameFactor && ba != 192 * ch * frameFactor) {
+      return .Err(.InvalidData)
+    }
+  } else if (ex.len == 12 || ex.len == 10) {
+    version = rdBe32(ex, 0)
+    samplesPerFrame = rdBe16(ex, 4)
+    delay = rdBe16(ex, 6)
+    codingMode = rdBe16(ex, 8)
+    scrambled = true
+  } else {
+    return .Err(.InvalidArgument)
+  }
+  if (version != 4 || samplesPerFrame != @cast<u32>(SAMPLES_PER_FRAME * ch) || delay != 0x88E) return .Err(.InvalidData)
+  if (codingMode != SINGLE && codingMode != JOINT_STEREO) return .Err(.InvalidData)
+  if (codingMode == JOINT_STEREO && (ch & 1) != 0) return .Err(.InvalidData)
+  const ba = o.params.blockAlign
+  if (ba <= 0 || ba > 4096) return .Err(.InvalidArgument)
+  const mdct = try Transform<f32>.new(o.alloc, .Mdct, true, 256, 1.0 / 32768.0, TX_FULL_IMDCT)
+  var offs: [7]usize = {}
+  var acc: usize = 0
+  for (var i: usize = 0; i < 7; i++) {
+    offs[i] = acc
+    acc += AT3_HUFF_TAB_SIZES[i]
+  }
+  const vlcs: [7]Vlc = {
+    try buildVlc(o.alloc, offs[0], AT3_HUFF_TAB_SIZES[0]),
+    try buildVlc(o.alloc, offs[1], AT3_HUFF_TAB_SIZES[1]),
+    try buildVlc(o.alloc, offs[2], AT3_HUFF_TAB_SIZES[2]),
+    try buildVlc(o.alloc, offs[3], AT3_HUFF_TAB_SIZES[3]),
+    try buildVlc(o.alloc, offs[4], AT3_HUFF_TAB_SIZES[4]),
+    try buildVlc(o.alloc, offs[5], AT3_HUFF_TAB_SIZES[5]),
+    try buildVlc(o.alloc, offs[6], AT3_HUFF_TAB_SIZES[6]),
+  }
+  var units = Vec<ChannelUnit>.new(o.alloc.asAllocRef())
+  const emptyUnit: ChannelUnit = {
+    .bandsCoded = 0, .numComponents = 0, .prevFrame = {}, .gcBlkSwitch = 0,
+    .components = {}, .gainBlock = {}, .spectrum = {}, .imdctBuf = {},
+    .delayBuf1 = {}, .delayBuf2 = {}, .delayBuf3 = {},
+  }
+  _ = try (units.pushRepeated(emptyUnit, ch) |> Result.mapErr(noMemory))
+  var decoded = Vec<u8>.new(o.alloc.asAllocRef())
+  const dlen = (ba > 0 ? @cast<usize>((ba + 3) & ~3) : 64) + 64
+  _ = try (decoded.pushRepeated(0, dlen) |> Result.mapErr(noMemory))
+  var mp: [MAX_JS_PAIRS][4]usize = {}
+  var mn: [MAX_JS_PAIRS][4]usize = {}
+  var mx: [MAX_JS_PAIRS][4]usize = {}
+  var wd: [MAX_JS_PAIRS][6]i32 = {}
+  for (var p: usize = 0; p < MAX_JS_PAIRS; p++) {
+    wd[p] = { 0, 7, 0, 7, 0, 7 }
+    mp[p] = { 3, 3, 3, 3 }
+    mn[p] = { 3, 3, 3, 3 }
+    mx[p] = { 3, 3, 3, 3 }
+  }
+  var outP = o.params.share()
+  outP.sampleFormat = .Fltp
+  return AnyDecoder.new<At3Decoder>(o.alloc, {
+    .outParams = outP,
+    .isAl = isAl,
+    .common = initAtracCommonTables(),
+    .gaincCtx = initGainCompensation(4, 3),
+    .mdctWindow = initImdctWindow(),
+    .vlcTabs = vlcs,
+    .mdct = mdct,
+    .codingMode = codingMode,
+    .scrambledStream = scrambled,
+    .units = units,
+    .matrixPrev = mp,
+    .matrixNow = mn,
+    .matrixNext = mx,
+    .weightDelay = wd,
+    .decodedBytes = decoded,
+    .tempBuf = {},
+    .outSamples = {},
+  })
+}
+
+fn openAt3(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> { return openAt3Common(o, false) }
+fn openAt3al(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> { return openAt3Common(o, true) }
+
+pub const ATRAC3_DECODER: DecoderDesc = {
+  .name = "atrac3",
+  .codec = .Atrac3,
+  .license = 0,
+  .flags = 0,
+  .options = {},
+  .filters = "",
+  .open = openAt3,
+}
+
+pub const ATRAC3AL_DECODER: DecoderDesc = {
+  .name = "atrac3al",
+  .codec = .Atrac3al,
+  .license = 0,
+  .flags = 0,
+  .options = {},
+  .filters = "",
+  .open = openAt3al,
+}
