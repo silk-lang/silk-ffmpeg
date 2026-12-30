@@ -1,0 +1,569 @@
+/*
+ * Copyright (c) 2007-2011 Peter Ross (pross@xvid.org)
+ * Copyright (c) 2009 Daniel Verkamp (daniel@drv.nu)
+ * Copyright (c) 2022 The FFmpeg Project
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Ports of libavcodec/{binkaudio,bonk}.c (FFmpeg 9.1).
+import av_bits { BitReader, LittleEndian }
+import av_core {
+  AnyDecoder, AudioFrame, ChannelLayout, CodecParams, Decoder, DecoderDesc, DecoderOpening, Env,
+  Error, FrameSink, noMemory, Packet, Padded
+}
+import av_tx { Transform }
+import simple_pcm { clipI16, newAudioOut, rdLe16 }
+import std.collections.vec { Vec }
+import std.math
+
+// =========================================================================
+// Bink Audio RDFT & DCT decoders (binkaudio.c)
+// =========================================================================
+const WMA_CRIT_FREQS: [25]u32 = {
+  100, 200, 300, 400, 510, 630, 770, 920,
+  1080, 1270, 1480, 1720, 2000, 2320, 2700, 3150,
+  3700, 4400, 5300, 6400, 7700, 9500, 12000, 15500,
+  24500,
+}
+const BINK_RLE_LEN: [16]usize = { 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 32, 64 }
+
+fn binkLog2(vIn: u32) -> u32 {
+  var v = vIn
+  var r: u32 = 0
+  while (v > 1) {
+    v >>= 1
+    r++
+  }
+  return r
+}
+
+fn binkGetFloat(gb: &mut BitReader<LittleEndian>) -> f32 {
+  const power = @cast<i32>(gb.read(5))
+  const mant = @cast<f32>(gb.read(23))
+  var f = @cast<f32>(@cast<f64>(mant) * math.exp2(@cast<f64>(power - 23)))
+  if (gb.read(1) != 0) f = -f
+  return f
+}
+
+owned struct BinkAudioDecoder {
+  params: CodecParams,
+  isDct: bool,
+  versionB: bool,
+  version2: bool,
+  first: bool,
+  channels: usize,
+  frameLen: usize,
+  overlapLen: usize,
+  blockSize: usize,
+  numBands: usize,
+  root: f32,
+  bands: [26]usize,
+  prev: [6][256]f32,
+  quantTab: [96]f32,
+  tx: Transform<f32>,
+}
+
+impl Decoder for BinkAudioDecoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn flush(self: &mut Self) { self.first = true }
+  fn drain(self: &mut Self, _: &Env, _: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const b = data.bytes()
+    if (b.len < 4) return .Err(.InvalidData)
+    var gb = try BitReader<LittleEndian>.new(data)
+    gb.skip(32)
+    const outSamples = @cast<u32>(self.blockSize / (self.channels < 2 ? self.channels : 2usize))
+    var af = try newAudioOut(env, &self.params, @cast<u32>(self.frameLen), packet)
+    var coeffs = Vec<f32>.new(env.alloc.asAllocRef())
+    _ = try (coeffs.pushRepeated(0.0f32, 4098) |> Result.mapErr(noMemory))
+    var tmpOut = Vec<f32>.new(env.alloc.asAllocRef())
+    _ = try (tmpOut.pushRepeated(0.0f32, self.frameLen + 4) |> Result.mapErr(noMemory))
+    const qBits: u32 = self.version2 ? 7u32 : 8u32
+    var chOff: usize = 0
+    while (chOff < self.channels) {
+      const remCh = self.channels - chOff
+      const nCh = remCh < 2 ? remCh : 2usize
+      if (self.isDct) gb.skip(2)
+      for (var c: usize = 0; c < nCh; c++) {
+        const cf = coeffs.asMutSlice()
+        if (self.versionB) {
+          if (gb.left() < 64) return .Err(.InvalidData)
+          cf[0] = @bitcast<f32>(gb.readLong(32)) * self.root
+          cf[1] = @bitcast<f32>(gb.readLong(32)) * self.root
+        } else {
+          if (gb.left() < 58) return .Err(.InvalidData)
+          cf[0] = binkGetFloat(&mut gb) * self.root
+          cf[1] = binkGetFloat(&mut gb) * self.root
+        }
+        if (gb.left() < @cast<i32>(self.numBands) * @cast<i32>(qBits)) return .Err(.InvalidData)
+        var quant: [25]f32 = {}
+        for (var i: usize = 0; i < self.numBands; i++) {
+          var v = @cast<usize>(gb.read(qBits))
+          if (v > 95) v = 95
+          quant[i] = self.quantTab[v]
+        }
+        var k: usize = 0
+        var q = quant[0]
+        var i: usize = 2
+        while (i < self.frameLen) {
+          var j: usize = i
+          if (self.versionB) {
+            j = i + 16
+          } else {
+            if (gb.read(1) != 0) {
+              const r = @cast<usize>(gb.read(4))
+              j = i + BINK_RLE_LEN[r] * 8
+            } else {
+              j = i + 8
+            }
+          }
+          if (j > self.frameLen) j = self.frameLen
+          const width = gb.read(4)
+          if (width == 0) {
+            for (var m = i; m < j; m++) cf[m] = 0.0f32
+            i = j
+            while (k < self.numBands && self.bands[k] < i) {
+              q = quant[k]
+              k++
+            }
+          } else if (self.version2) {
+            for (var m = i; m < j; m++) cf[m] = @cast<f32>(gb.read(width))
+            while (i < j) {
+              if (k < self.numBands && self.bands[k] == i) {
+                q = quant[k]
+                k++
+              }
+              if (cf[i] > 0.0f32) {
+                cf[i] *= gb.read(1) != 0 ? -q : q
+              }
+              i++
+            }
+          } else {
+            while (i < j) {
+              if (k < self.numBands && self.bands[k] == i) {
+                q = quant[k]
+                k++
+              }
+              const coef = @cast<f32>(gb.read(width))
+              if (coef != 0.0f32) {
+                cf[i] = gb.read(1) != 0 ? (-q * coef) : (q * coef)
+              } else {
+                cf[i] = 0.0f32
+              }
+              i++
+            }
+          }
+        }
+        if (self.isDct) {
+          cf[0] *= 2.0f32
+          try self.tx.runOver(tmpOut.asMutSlice(), cf, 1)
+        } else {
+          var m: usize = 2
+          while (m < self.frameLen) {
+            cf[m + 1] = -cf[m + 1]
+            m += 2
+          }
+          cf[self.frameLen] = cf[1]
+          cf[self.frameLen + 1] = 0.0f32
+          cf[1] = 0.0f32
+          try self.tx.runOver(tmpOut.asMutSlice(), cf, 1)
+        }
+        if (self.isDct) {
+          if let .Some(pl0) = af.samplePlanesMut<f32>() {
+            var pl = pl0
+            const dr = pl.row(c + chOff)
+            for (var m: usize = 0; m < self.frameLen; m++) dr[m] = tmpOut.asSlice()[m]
+          }
+        } else {
+          if let .Some(pl0) = af.samplePlanesMut<f32>() {
+            var pl = pl0
+            const dr = pl.row(0)
+            for (var m: usize = 0; m < self.frameLen; m++) dr[m] = tmpOut.asSlice()[m]
+          }
+        }
+      }
+      for (var c: usize = 0; c < nCh; c++) {
+        const cnt = self.overlapLen * nCh
+        const plIdx: u32 = self.isDct ? @cast<u32>(c + chOff) : 0u32
+        if let .Some(pl0) = af.samplePlanesMut<f32>() {
+          var pl = pl0
+          const dr = pl.row(@cast<usize>(plIdx))
+          if (!self.first) {
+            var j = c
+            for (var i: usize = 0; i < self.overlapLen; i++) {
+              dr[i] = (self.prev[c + chOff][i] * @cast<f32>(cnt - j) + dr[i] * @cast<f32>(j)) / @cast<f32>(cnt)
+              j += nCh
+            }
+          }
+          const base = self.frameLen - self.overlapLen
+          for (var i: usize = 0; i < self.overlapLen; i++) self.prev[c + chOff][i] = dr[base + i]
+        }
+      }
+      self.first = false
+      chOff += 2
+      const align = (-@cast<i32>(gb.position())) & 31
+      if (align > 0) gb.skip(@cast<u32>(align))
+    }
+    af.samples = outSamples
+    try out.frame(.Audio(af))
+    return .Ok(b.len)
+  }
+}
+
+fn openBinkAudio(o: &mut DecoderOpening, isDct: bool) -> Result<AnyDecoder, Error> {
+  var sr = o.params.sampleRate
+  const chs = o.params.layout.channels
+  const maxCh: u32 = isDct ? 6u32 : 2u32
+  if (chs < 1 || chs > maxCh || sr == 0) return .Err(.InvalidData)
+  var flBits: u32 = sr < 22050 ? 9u32 : (sr < 44100 ? 10u32 : 11u32)
+  const ex = o.params.extra().bytes()
+  const verB = ex.len >= 4 && ex[3] == 'b'
+  const ver2 = ex.len >= 1 && ex[0] == '2'
+  var c = o.params.share()
+  c.layout = ChannelLayout.usual(chs)
+  var decChs: usize = @cast<usize>(chs)
+  if (!isDct) {
+    c.sampleFormat = .Flt
+    if (sr > 0x7FFFFFFFu32 / chs) return .Err(.InvalidData)
+    sr *= chs
+    decChs = 1
+    if (!verB) flBits += binkLog2(chs)
+  } else {
+    c.sampleFormat = .Fltp
+  }
+  const fl = 1usize << flBits
+  const ov = fl / 16
+  const bsz = (fl - ov) * (decChs < 2 ? decChs : 2usize)
+  const srHalf = @cast<u64>(sr + 1) / 2
+  const rootF: f64 = isDct
+    ? (@cast<f64>(fl) / (math.sqrt(@cast<f64>(fl)) * 32768.0))
+  : (2.0 / (math.sqrt(@cast<f64>(fl)) * 32768.0))
+  const root = @cast<f32>(rootF)
+  var qtab: [96]f32 = {}
+  for (var i: usize = 0; i < 96; i++) qtab[i] = @cast<f32>(math.exp(@cast<f64>(@cast<f32>(i) * 0.15289164787221953823f32))) * root
+  var nb: usize = 1
+  while (nb < 25) {
+    if (srHalf <= @cast<u64>(WMA_CRIT_FREQS[nb - 1])) break
+    nb++
+  }
+  var bands: [26]usize = {}
+  bands[0] = 2
+  for (var i: usize = 1; i < nb; i++) {
+    bands[i] = @cast<usize>(((@cast<u64>(WMA_CRIT_FREQS[i - 1]) * @cast<u64>(fl)) / srHalf) & ~1u64)
+  }
+  bands[nb] = fl
+  const tx = isDct
+    ? try Transform<f32>.new(o.alloc, .Dct, true, fl / 2, 1.0 / @cast<f64>(fl), 0)
+  : try Transform<f32>.new(o.alloc, .Rdft, true, fl, 0.5, 0)
+  return AnyDecoder.new<BinkAudioDecoder>(o.alloc, {
+    .params = c, .isDct = isDct, .versionB = verB, .version2 = ver2, .first = true,
+    .channels = decChs, .frameLen = fl, .overlapLen = ov, .blockSize = bsz, .numBands = nb,
+    .root = root, .bands = bands, .prev = {}, .quantTab = qtab, .tx = tx,
+  })
+}
+fn openBinkRdft(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> { return openBinkAudio(o, false) }
+fn openBinkDct(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> { return openBinkAudio(o, true) }
+pub const BINKAUDIO_RDFT_DECODER: DecoderDesc = {
+  .name = "binkaudio_rdft", .codec = .BinkaudioRdft, .license = 0, .flags = 0, .options = {}, .filters = "", .open = openBinkRdft,
+}
+pub const BINKAUDIO_DCT_DECODER: DecoderDesc = {
+  .name = "binkaudio_dct", .codec = .BinkaudioDct, .license = 0, .flags = 0, .options = {}, .filters = "", .open = openBinkDct,
+}
+
+// =========================================================================
+// Bonk audio decoder (bonk.c)
+// =========================================================================
+struct BonkBitCount { bit: u8, count: u32 }
+owned struct BonkDecoder {
+  params: CodecParams,
+  skip: usize,
+  bitstream: Vec<u8>,
+  maxFramesize: usize,
+  nbSamples: u64,
+  lossless: bool,
+  midSide: bool,
+  nTaps: usize,
+  downSamp: usize,
+  spp: usize,
+  state: [2][2048]i32,
+  k: [2048]i32,
+  samples0: Vec<i32>,
+  samples1: Vec<i32>,
+  inputSamples: Vec<i32>,
+  quant: [512]u8,
+  bits: Vec<BonkBitCount>,
+}
+
+fn bonkShiftDown(a: i32, b: u32) -> i32 { return (a >> b) + (a < 0 ? 1i32 : 0i32) }
+fn bonkShift(a: i32, b: u32) -> i32 { return (a + (1i32 << (b - 1))) >> b }
+
+fn bonkReadUintMax(gb: &mut BitReader<LittleEndian>, mx: u32) -> u32 {
+  if (mx == 0) return 0
+  var val: u32 = 0
+  var i: u32 = 1
+  while (i <= mx - val) {
+    if (gb.read(1) != 0) val += i
+    if (i >= 0x40000000u32) break
+    i <<= 1
+  }
+  return val
+}
+
+fn bonkIntlistRead(self: &mut BonkDecoder, gb: &mut BitReader<LittleEndian>, buf: &mut [i32], entries: usize, hasBase2: bool) -> Result<void, Error> {
+  for (var i: usize = 0; i < entries; i++) buf[i] = 0
+  var lowBits: u32 = 0
+  if (hasBase2) {
+    lowBits = gb.read(4)
+    if (lowBits > 0) {
+      for (var i: usize = 0; i < entries; i++) buf[i] = @cast<i32>(gb.read(lowBits))
+    }
+  }
+  var nZeros: usize = 0
+  var step: i32 = 256
+  var dom: u8 = 0
+  var x: usize = 0
+  while (nZeros < entries) {
+    const steplet = step >> 8
+    if (gb.left() <= 0) return .Err(.InvalidData)
+    if (gb.read(1) == 0) {
+      if (steplet > 0) {
+        if (x >= self.bits.len()) return .Err(.InvalidData)
+        self.bits.asMutSlice()[x] = { .bit = dom, .count = @cast<u32>(steplet) }
+        x++
+      }
+      if (dom == 0) nZeros += @cast<usize>(steplet)
+      if (step > 1908874353) return .Err(.InvalidData)
+      step += step / 8
+    } else if (steplet > 0) {
+      const ar = bonkReadUintMax(gb, @cast<u32>(steplet - 1))
+      if (ar > 0) {
+        if (x >= self.bits.len()) return .Err(.InvalidData)
+        self.bits.asMutSlice()[x] = { .bit = dom, .count = ar }
+        x++
+      }
+      if (x >= self.bits.len()) return .Err(.InvalidData)
+      self.bits.asMutSlice()[x] = { .bit = dom == 0 ? 1u8 : 0u8, .count = 1 }
+      x++
+      if (dom == 0) nZeros += @cast<usize>(ar)
+      else nZeros++
+      step -= step / 8
+    }
+    if (step < 256) {
+      step = 65536 / step
+      dom = dom == 0 ? 1u8 : 0u8
+    }
+  }
+  const maxX = x
+  x = 0
+  nZeros = 0
+  var pos: usize = 0
+  var level: i32 = 0
+  var passes: u32 = 1
+  while (nZeros < entries) {
+    if (x >= maxX) return .Err(.InvalidData)
+    if (pos >= entries) {
+      pos = 0
+      level += @cast<i32>(passes << lowBits)
+      passes = 1
+      if (self.bits.asSlice()[x].bit != 0 && @cast<usize>(self.bits.asSlice()[x].count) > entries - nZeros) {
+        passes = self.bits.asSlice()[x].count / @cast<u32>(entries - nZeros)
+      }
+    }
+    if (level > 65536) return .Err(.InvalidData)
+    if (buf[pos] >= level) {
+      if (self.bits.asSlice()[x].bit != 0) buf[pos] += @cast<i32>(passes << lowBits)
+      else nZeros++
+      if (self.bits.asSlice()[x].count < passes) return .Err(.InvalidData)
+      self.bits.asMutSlice()[x].count -= passes
+      if (self.bits.asSlice()[x].count == 0) x++
+    }
+    pos++
+  }
+  for (var i: usize = 0; i < entries; i++) {
+    if (buf[i] != 0 && gb.read(1) != 0) buf[i] = -buf[i]
+  }
+  return .Ok()
+}
+
+fn bonkPredErr(k: &[2048]i32, state: &mut [2048]i32, order: usize, err: i32) -> i32 {
+  var x = err - bonkShiftDown(@cast<i32>(@cast<u32>(k[order - 1]) * @cast<u32>(state[order - 1])), 10)
+  var i = order - 1
+  while (i > 0) {
+    i--
+    const kv = @cast<u32>(k[i])
+    const sv = @cast<u32>(state[i])
+    x -= bonkShiftDown(@cast<i32>(kv * sv), 10)
+    state[i + 1] = @cast<i32>(sv) + bonkShiftDown(@cast<i32>(kv * @cast<u32>(x)), 10)
+  }
+  if (x > (16 << 16)) x = 16 << 16
+  if (x < -(16 << 16)) x = -(16 << 16)
+  state[0] = x
+  return x
+}
+
+fn bonkPredInit(k: &[2048]i32, state: &mut [2048]i32, order: usize) {
+  if (order < 2) return
+  var i = order - 1
+  while (i > 0) {
+    i--
+    var x = @cast<u32>(state[i])
+    var j: usize = 0
+    var p = i + 1
+    while (p < order) {
+      const tmp = @cast<i32>(x) + bonkShiftDown(@cast<i32>(@cast<u32>(k[j]) * @cast<u32>(state[p])), 10)
+      state[p] = @cast<i32>(@cast<u32>(state[p]) + @cast<u32>(bonkShiftDown(@cast<i32>(@cast<u32>(k[j]) * x), 10)))
+      x = @cast<u32>(tmp)
+      j++
+      p++
+    }
+  }
+}
+
+impl BonkDecoder {
+  fn decodeOne(self: &mut Self, env: &Env, isFlush: bool, out: &mut dyn FrameSink) -> Result<void, Error> {
+    if (self.bitstream.len() == 0 || self.nbSamples == 0) return .Ok()
+    if (self.bitstream.len() < self.maxFramesize && !isFlush) return .Ok()
+    var padded = Vec<u8>.new(env.alloc.asAllocRef())
+    _ = try (padded.pushSlice(self.bitstream.asSlice()) |> Result.mapErr(noMemory))
+    _ = try (padded.pushRepeated(0u8, 64) |> Result.mapErr(noMemory))
+    const pd = match Padded.from(padded.asSlice(), self.bitstream.len()) { .Some(v) => v, .None => { return .Err(.InvalidData) }, }
+    var gb = try BitReader<LittleEndian>.new(pd)
+    gb.skip(@cast<u32>(self.skip))
+    var kTmp: [2048]i32 = {}
+    try bonkIntlistRead(self, &mut gb, kTmp[..], self.nTaps, false)
+    for (var i: usize = 0; i < self.nTaps; i++) self.k[i] = kTmp[i] * @cast<i32>(self.quant[i < 512 ? i : 0usize])
+    const quant: u32 = self.lossless ? 1u32 : (gb.read(16) * 16u32)
+    const chs = @cast<usize>(self.params.layout.channels)
+    const full = @cast<u64>(self.spp * self.downSamp)
+    const nbs = full < self.nbSamples ? full : self.nbSamples
+    for (var ch: usize = 0; ch < chs; ch++) {
+      bonkPredInit(&self.k, &mut self.state[ch], self.nTaps)
+      var inp = Vec<i32>.new(env.alloc.asAllocRef())
+      _ = try (inp.pushRepeated(0i32, self.spp) |> Result.mapErr(noMemory))
+      try bonkIntlistRead(self, &mut gb, inp.asMutSlice(), self.spp, true)
+      var si: usize = 0
+      const dst = ch == 0 ? self.samples0.asMutSlice() : self.samples1.asMutSlice()
+      for (var i: usize = 0; i < self.spp; i++) {
+        for (var j: usize = 1; j < self.downSamp; j++) {
+          dst[si] = bonkPredErr(&self.k, &mut self.state[ch], self.nTaps, 0)
+          si++
+        }
+        dst[si] = bonkPredErr(&self.k, &mut self.state[ch], self.nTaps, @cast<i32>(@cast<u32>(inp.asSlice()[i]) * quant))
+        si++
+      }
+      const off = self.spp * self.downSamp - 1
+      for (var i: usize = 0; i < self.nTaps; i++) self.state[ch][i] = dst[off - i]
+    }
+    if (self.midSide && chs == 2) {
+      for (var i: usize = 0; i < @cast<usize>(nbs); i++) {
+        self.samples1.asMutSlice()[i] += bonkShift(self.samples0.asSlice()[i], 1)
+        self.samples0.asMutSlice()[i] -= self.samples1.asSlice()[i]
+      }
+    }
+    var af = try AudioFrame.new(env.alloc, .S16p, self.params.layout, self.params.sampleRate, @cast<u32>(nbs))
+    for (var ch: usize = 0; ch < chs; ch++) {
+      if let .Some(pl0) = af.samplePlanesMut<i16>() {
+        var pl = pl0
+        const dr = pl.row(ch)
+        for (var i: usize = 0; i < @cast<usize>(nbs); i++) {
+          const sv = self.lossless ? (ch == 0 ? self.samples0.asSlice()[i] : self.samples1.asSlice()[i]) : bonkShift(ch == 0 ? self.samples0.asSlice()[i] : self.samples1.asSlice()[i], 4)
+          dr[i] = clipI16(sv)
+        }
+      }
+    }
+    self.nbSamples -= nbs
+    const bc = gb.position()
+    const used = @cast<usize>(bc / 8)
+    self.skip = @cast<usize>(bc - @cast<i64>(used * 8))
+    if (used > self.bitstream.len()) {
+      self.bitstream.clear()
+      return .Err(.InvalidData)
+    }
+    if (used == self.bitstream.len()) {
+      self.bitstream.clear()
+    } else if (used > 0) {
+      var nb = Vec<u8>.new(env.alloc.asAllocRef())
+      _ = try (nb.pushSlice(self.bitstream.asSlice()[used..self.bitstream.len()]) |> Result.mapErr(noMemory))
+      self.bitstream = nb
+    }
+    try out.frame(.Audio(af))
+    return .Ok()
+  }
+}
+
+impl Decoder for BonkDecoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn flush(self: &mut Self) {
+    self.skip = 0
+    self.bitstream.clear()
+    self.state = {}
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> {
+    while (self.bitstream.len() > 0 && self.nbSamples > 0) {
+      try self.decodeOne(env, true, out)
+    }
+    return .Ok()
+  }
+  fn decode(self: &mut Self, env: &Env, _: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const b = data.bytes()
+    if (b.len == 0 || self.nbSamples == 0) return .Ok(b.len)
+    const take = b.len < (self.maxFramesize - self.bitstream.len()) ? b.len : (self.maxFramesize - self.bitstream.len())
+    _ = try (self.bitstream.pushSlice(b[..take]) |> Result.mapErr(noMemory))
+    try self.decodeOne(env, false, out)
+    return .Ok(take)
+  }
+}
+
+fn openBonk(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  const ex = o.params.extra().bytes()
+  const chs = o.params.layout.channels
+  if (ex.len < 17 || ex[0] != 0 || chs < 1 || chs > 2) return .Err(.InvalidData)
+  var nbS = @cast<u64>(@cast<u32>(ex[1]) | (@cast<u32>(ex[2]) << 8) | (@cast<u32>(ex[3]) << 16) | (@cast<u32>(ex[4]) << 24)) / @cast<u64>(chs)
+  if (nbS == 0) nbS = 0xFFFFFFFFFFFFFFFFu64
+  const lossless = ex[10] != 0
+  const midSide = ex[11] != 0
+  const nTaps = @cast<usize>(rdLe16(ex, 12))
+  const downSamp = @cast<usize>(ex[14])
+  const spp = @cast<usize>(rdLe16(ex, 15))
+  if (nTaps == 0 || nTaps > 2048 || downSamp == 0 || spp == 0 || downSamp * spp < nTaps) return .Err(.InvalidData)
+  const mf = @cast<u64>(spp) * @cast<u64>(chs) * @cast<u64>(downSamp) * 16u64
+  if (mf > (0x7FFFFFFFu64 - 64u64) / 8u64) return .Err(.InvalidData)
+  const mfz = @cast<usize>(mf)
+  const a = o.alloc.asAllocRef()
+  var s0 = Vec<i32>.new(a)
+  var s1 = Vec<i32>.new(a)
+  var inp = Vec<i32>.new(a)
+  var bits = Vec<BonkBitCount>.new(a)
+  _ = try (s0.pushRepeated(0i32, spp * downSamp) |> Result.mapErr(noMemory))
+  _ = try (s1.pushRepeated(0i32, spp * downSamp) |> Result.mapErr(noMemory))
+  _ = try (inp.pushRepeated(0i32, spp) |> Result.mapErr(noMemory))
+  _ = try (bits.pushRepeated({ .bit = 0, .count = 0 }, mfz * 8) |> Result.mapErr(noMemory))
+  var quant: [512]u8 = {}
+  for (var i: usize = 0; i < 512; i++) quant[i] = @cast<u8>(math.sqrt(@cast<f64>(i + 1)))
+  var c = o.params.share()
+  c.sampleFormat = .S16p
+  return AnyDecoder.new<BonkDecoder>(o.alloc, {
+    .params = c, .skip = 0, .bitstream = Vec<u8>.new(a), .maxFramesize = mfz,
+    .nbSamples = nbS, .lossless = lossless, .midSide = midSide, .nTaps = nTaps,
+    .downSamp = downSamp, .spp = spp, .state = {}, .k = {},
+    .samples0 = s0, .samples1 = s1, .inputSamples = inp, .quant = quant, .bits = bits,
+  })
+}
+pub const BONK_DECODER: DecoderDesc = {
+  .name = "bonk", .codec = .Bonk, .license = 0, .flags = 0, .options = {}, .filters = "", .open = openBonk,
+}
