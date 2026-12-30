@@ -1,0 +1,1550 @@
+/*
+ * RV60 decoder
+ * Copyright (c) 2007 Mike Melanson, Konstantin Shishkov
+ * Copyright (C) 2023 Peter Ross
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/rv60dec.c (FFmpeg 9.1). Zero unsafe, zero globals.
+import av_bits { BigEndian, BitReader, Column, Vlc }
+import av_core {
+  AnyDecoder, Buffer, CodecParams, Decoder, DECODER_DELAY, DecoderDesc, DecoderOpening, Env, Error, FrameSink, noMemory,
+  Packet, Padded, PictureType, VideoFrame
+}
+import dsp {
+  chromaMc, clipU8, emulateEdgeSafe, filterChromaEdge, filterLumaEdge, idct16x16Add, idct4x4Add, idct8x8Add, lumaMc
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { swap }
+import tables {
+  RV60_AVAIL_MASK, RV60_CAND_INTRA_ANGLES, RV60_CBP16_LENS, RV60_CBP8_LENS, RV60_CHROMA_QUANT_AC, RV60_CHROMA_QUANT_DC,
+  RV60_DEBLOCK_LIMITS, RV60_DSC_TO_LX, RV60_EDGE1, RV60_EDGE2, RV60_INTER_ESC, RV60_INTER_L0, RV60_INTER_L12,
+  RV60_INTER_L3, RV60_INTRA_ESC, RV60_INTRA_L0, RV60_INTRA_L12, RV60_INTRA_L3, RV60_IPRED_ANGLE, RV60_IPRED_INV_ANGLE,
+  RV60_QP_TO_IDX, RV60_QUANTS_B
+}
+
+const PICT_I: i32 = 1
+const PICT_P: i32 = 2
+const PICT_B: i32 = 3
+
+const CU_INTRA: i32 = 0
+const CU_INTER_MV: i32 = 1
+const CU_SKIP: i32 = 2
+
+const PU_FULL: i32 = 0
+const PU_N2HOR: i32 = 1
+const PU_N2VER: i32 = 2
+const PU_QUARTERS: i32 = 3
+const PU_N4HOR: i32 = 4
+const PU_N34HOR: i32 = 5
+const PU_N4VER: i32 = 6
+const PU_N34VER: i32 = 7
+
+const INTRAMODE_INDEX: i32 = 0
+const INTRAMODE_DC64: i32 = 1
+const INTRAMODE_PLANE64: i32 = 2
+const INTRAMODE_MODE: i32 = 3
+
+const MVREF_NONE: i32 = 0
+const MVREF_REF0: i32 = 1
+const MVREF_REF1: i32 = 2
+const MVREF_BREF: i32 = 3
+const MVREF_REF0ANDBREF: i32 = 4
+const MVREF_SKIP0: i32 = 5
+const MVREF_SKIP1: i32 = 6
+const MVREF_SKIP2: i32 = 7
+const MVREF_SKIP3: i32 = 8
+
+const TRANSFORM_NONE: i32 = 0
+const TRANSFORM_16X16: i32 = 1
+const TRANSFORM_8X8: i32 = 2
+const TRANSFORM_4X4: i32 = 3
+
+const SKIP_MV_REF: [4]i32 = { MVREF_SKIP0, MVREF_SKIP1, MVREF_SKIP2, MVREF_SKIP3 }
+
+const DISCARD_NONREF: i32 = 8
+const DISCARD_NONKEY: i32 = 32
+const DISCARD_ALL: i32 = 48
+
+fn abs32(v: i32) -> i32 { return v < 0 ? -v : v }
+fn log2I32(vIn: i32) -> i32 {
+  var v = @cast<u32>(vIn)
+  var r: i32 = 0
+  if (v >= 0x10000u32) {
+    v >>= 16
+    r += 16
+  }
+  if (v >= 0x100u32) {
+    v >>= 8
+    r += 8
+  }
+  if (v >= 0x10u32) {
+    v >>= 4
+    r += 4
+  }
+  if (v >= 4u32) {
+    v >>= 2
+    r += 2
+  }
+  if (v >= 2u32) r += 1
+  return r
+}
+
+fn genVlc(a: SyncAllocRef, bits: &[u8]) -> Result<Vlc, Error> {
+  var counts: [17]u32 = {}
+  var codes: [18]u32 = {}
+  var cw: [864]u32 = {}
+  const sz = bits.len
+  for (var i: usize = 0; i < sz; i++) {
+    const l = @cast<usize>(bits[i])
+    if (l < 17) counts[l]++
+  }
+  counts[0] = 0
+  codes[0] = 0
+  for (var i: usize = 0; i < 17; i++) codes[i + 1] = (codes[i] + counts[i]) << 1
+  for (var i: usize = 0; i < sz; i++) {
+    const l = @cast<usize>(bits[i])
+    cw[i] = codes[l]
+    codes[l]++
+  }
+  return Vlc.fromCodes(a, 9, Column.of<u8>(bits), Column.of<u32>(cw[0..sz]), Column.counted(), 0)
+}
+
+owned struct CoeffVlcSet {
+  l0: [2]Option<Vlc>,
+  l12: [2]Option<Vlc>,
+  l3: [2]Option<Vlc>,
+  esc: Option<Vlc>,
+}
+
+owned struct Rv60Vlcs {
+  cbp8: [28]Option<Vlc>,
+  cbp16: [84]Option<Vlc>,
+  intra: [5]CoeffVlcSet,
+  inter: [7]CoeffVlcSet,
+}
+
+fn emptyCoeffVlcSet() -> CoeffVlcSet {
+  return { { .None, .None }, { .None, .None }, { .None, .None }, .None }
+}
+fn initRv60Vlcs(a: SyncAllocRef) -> Result<Rv60Vlcs, Error> {
+  var v: Rv60Vlcs = {
+    {
+      .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None,
+      .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None,
+    },
+    {
+      .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None,
+      .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None,
+      .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None,
+      .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None,
+      .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None,
+      .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None,
+    },
+    {
+      emptyCoeffVlcSet(), emptyCoeffVlcSet(), emptyCoeffVlcSet(), emptyCoeffVlcSet(), emptyCoeffVlcSet()
+    },
+    {
+      emptyCoeffVlcSet(), emptyCoeffVlcSet(), emptyCoeffVlcSet(), emptyCoeffVlcSet(), emptyCoeffVlcSet(), emptyCoeffVlcSet(), emptyCoeffVlcSet()
+    },
+  }
+  for (var i: usize = 0; i < 28; i++) v.cbp8[i] = .Some(try genVlc(a, RV60_CBP8_LENS[i][..]))
+  for (var i: usize = 0; i < 84; i++) v.cbp16[i] = .Some(try genVlc(a, RV60_CBP16_LENS[i][..]))
+  for (var i: usize = 0; i < 5; i++) {
+    for (var j: usize = 0; j < 2; j++) {
+      v.intra[i].l0[j] = .Some(try genVlc(a, RV60_INTRA_L0[i * 2 + j][..]))
+      v.intra[i].l12[j] = .Some(try genVlc(a, RV60_INTRA_L12[i * 2 + j][..]))
+      v.intra[i].l3[j] = .Some(try genVlc(a, RV60_INTRA_L3[i * 2 + j][..]))
+    }
+    v.intra[i].esc = .Some(try genVlc(a, RV60_INTRA_ESC[i][..]))
+  }
+  for (var i: usize = 0; i < 7; i++) {
+    for (var j: usize = 0; j < 2; j++) {
+      v.inter[i].l0[j] = .Some(try genVlc(a, RV60_INTER_L0[i * 2 + j][..]))
+      v.inter[i].l12[j] = .Some(try genVlc(a, RV60_INTER_L12[i * 2 + j][..]))
+      v.inter[i].l3[j] = .Some(try genVlc(a, RV60_INTER_L3[i * 2 + j][..]))
+    }
+    v.inter[i].esc = .Some(try genVlc(a, RV60_INTER_ESC[i][..]))
+  }
+  return .Ok(v)
+}
+
+fn readVlcOpt(gb: &mut BitReader<BigEndian>, vo: &Option<Vlc>) -> i32 {
+  if let .Some(v) = vo {
+    return gb.readVlc(v.table(), 9, 2)
+  }
+  return 0
+}
+
+fn readInterleavedSe(gb: &mut BitReader<BigEndian>) -> i32 {
+  var val: u32 = 1
+  while (gb.left() > 0) {
+    const bit = gb.readBit()
+    if (bit != 0) break
+    const vbit = gb.readBit()
+    val = (val << 1) | vbit
+    if (val >= 0x10000000u32) break
+  }
+  if (val == 1u32) return 0
+  const mag = @cast<i32>(val >> 1)
+  return (val & 1u32) != 0 ? -mag : mag
+}
+
+fn readUnary0Max3(gb: &mut BitReader<BigEndian>) -> usize {
+  var i: usize = 0
+  while (i < 3) {
+    if (gb.readBit() == 0) break
+    i++
+  }
+  return i
+}
+
+struct Pair { a: i32, b: i32 }
+struct Mv { x: i16, y: i16 }
+struct MvInfo { mvref: i32, fMv: Mv, bMv: Mv }
+struct BlockInfo { imode: i32, mv: MvInfo }
+struct PuInfo { cuType: i32, puType: i32 }
+struct SliceInfo { sign: i32, size: i32, off: usize, dataSize: usize }
+struct IntraPred { t: [129]u8, l: [129]u8, hasT: bool, hasTr: bool, hasL: bool, hasLd: bool }
+struct CuCtx {
+  xpos: i32,
+  ypos: i32,
+  puPos: usize,
+  blkPos: usize,
+  cuType: i32,
+  puType: i32,
+  imode: [4]i32,
+  imodeParam: [4]i32,
+  mv: [4]MvInfo,
+  ipred: IntraPred,
+}
+struct SliceWork {
+  cuSplitPos: usize,
+  cuSplit: [85]u8,
+  codedBlk: [64]u8,
+  avg0: [4096]u8,
+  avg1: [1024]u8,
+  avg2: [1024]u8,
+}
+
+fn addMode(m: i32, lst: &mut [3]i32, c: &mut usize) {
+  if (*c == 3) return
+  for (var i: usize = 0; i < *c; i++) {
+    if (lst[i] == m) return
+  }
+  lst[*c] = m
+  *c += 1
+}
+fn addMv(m: &MvInfo, lst: &mut [4]MvInfo, c: &mut usize) {
+  if (m.mvref == MVREF_NONE || *c == 4) return
+  for (var i: usize = 0; i < *c; i++) {
+    if (mvEq(&lst[i], m)) return
+  }
+  lst[*c] = *m
+  *c += 1
+}
+fn mvEq(a: &MvInfo, b: &MvInfo) -> bool {
+  return a.mvref == b.mvref && a.fMv.x == b.fMv.x && a.fMv.y == b.fMv.y && a.bMv.x == b.bMv.x && a.bMv.y == b.bMv.y
+}
+fn mvIsRef0(r: i32) -> bool { return r == MVREF_REF0 || r == MVREF_REF0ANDBREF }
+fn mvIsFwd(r: i32) -> bool { return r == MVREF_REF0 || r == MVREF_REF1 || r == MVREF_REF0ANDBREF }
+fn mvIsBwd(r: i32) -> bool { return r == MVREF_BREF || r == MVREF_REF0ANDBREF }
+fn mvMatchesFwd(a: &MvInfo, b: &MvInfo) -> bool { return a.mvref == b.mvref || (mvIsRef0(a.mvref) && mvIsRef0(b.mvref)) }
+fn mvMatchesBwd(a: &MvInfo, b: &MvInfo) -> bool { return mvIsBwd(a.mvref) && mvIsBwd(b.mvref) }
+fn mvIsDeblockCand(a: &MvInfo, b: &MvInfo) -> bool {
+  if (a.mvref != b.mvref) return true
+  var diff: i32 = 0
+  if (mvIsFwd(a.mvref)) diff += abs32(@cast<i32>(a.fMv.x) - @cast<i32>(b.fMv.x)) + abs32(@cast<i32>(a.fMv.y) - @cast<i32>(b.fMv.y))
+  if (mvIsBwd(a.mvref)) diff += abs32(@cast<i32>(a.bMv.x) - @cast<i32>(b.bMv.x)) + abs32(@cast<i32>(a.bMv.y) - @cast<i32>(b.bMv.y))
+  return diff > 4
+}
+fn median3(a: i16, b: i16, c: i16) -> i16 {
+  if (a < b) {
+    if (b < c) return b
+    return a < c ? c : a
+  }
+  if (b < c) return a < c ? a : c
+  return b
+}
+fn puNumParts(pt: i32) -> usize {
+  if (pt == PU_FULL) return 1
+  if (pt == PU_QUARTERS) return 4
+  return 2
+}
+fn getMvDims(pt: i32, partNo: usize, size: i32) -> Pair {
+  const ms = size >> 2
+  if (pt == PU_FULL) return { ms, ms }
+  if (pt == PU_N2HOR) return { ms, ms >> 1 }
+  if (pt == PU_N2VER) return { ms >> 1, ms }
+  if (pt == PU_QUARTERS) return { ms >> 1, ms >> 1 }
+  if (pt == PU_N4HOR) return { ms, partNo == 0 ? (ms >> 2) : ((3 * ms) >> 2) }
+  if (pt == PU_N34HOR) return { ms, partNo == 0 ? ((3 * ms) >> 2) : (ms >> 2) }
+  if (pt == PU_N4VER) return { partNo == 0 ? (ms >> 2) : ((3 * ms) >> 2), ms }
+  return { partNo == 0 ? ((3 * ms) >> 2) : (ms >> 2), ms }
+}
+fn getSkipMvIdx(r: i32) -> usize {
+  if (r == MVREF_SKIP1) return 1
+  if (r == MVREF_SKIP2) return 2
+  if (r == MVREF_SKIP3) return 3
+  return 0
+}
+fn readIntraMode(gb: &mut BitReader<BigEndian>) -> Pair {
+  if (gb.readBit() != 0) return { INTRAMODE_INDEX, @cast<i32>(gb.read012()) }
+  return { INTRAMODE_MODE, @cast<i32>(gb.read(5)) }
+}
+fn readQpOffset(gb: &mut BitReader<BigEndian>, t: i32) -> i32 {
+  if (t == 0) return 0
+  if (t == 1) {
+    const v = @cast<i32>(gb.read012())
+    return v != 2 ? v : -1
+  }
+  if (gb.readBit() == 0) return 0
+  const v = @cast<i32>(gb.read(2))
+  if ((v & 2) == 0) return v + 1
+  return -((v & 1) + 1)
+}
+fn calcSelQp(osvquant: i32, qp: i32) -> i32 {
+  if (osvquant == 0) return qp
+  if (osvquant == 1) return qp <= 25 ? qp + 5 : qp
+  if (qp <= 18) return qp + 10
+  if (qp <= 25) return qp + 5
+  return qp
+}
+fn getC4x4Set(qp: i32, isIntra: bool) -> usize {
+  const idx = isIntra ? (qp + 32) : qp
+  return @cast<usize>(RV60_QP_TO_IDX[@cast<usize>(idx & 63)])
+}
+
+owned struct FrameBuf {
+  hasData: bool,
+  w: u32,
+  h: u32,
+  aw: usize,
+  ah: usize,
+  lsY: usize,
+  lsC: usize,
+  pictType: i32,
+  isKey: bool,
+  pts: Option<i64>,
+  y: Vec<u8>,
+  u: Vec<u8>,
+  v: Vec<u8>,
+}
+
+fn emptyFrameBuf(a: SyncAllocRef) -> FrameBuf {
+  return {
+    false, 0, 0, 0, 0, 0, 0, 0, false, .None,
+    Vec<u8>.new(a.asAllocRef()), Vec<u8>.new(a.asAllocRef()), Vec<u8>.new(a.asAllocRef()),
+  }
+}
+fn allocFrameBuf(a: SyncAllocRef, w: u32, h: u32, aw: usize, ah: usize, pt: i32, isKey: bool) -> Result<FrameBuf, Error> {
+  var fb = emptyFrameBuf(a)
+  const lsY = aw
+  const lsC = aw >> 1
+  _ = try (fb.y.pushRepeated(0u8, lsY * ah) |> Result.mapErr(noMemory))
+  _ = try (fb.u.pushRepeated(0u8, lsC * (ah >> 1)) |> Result.mapErr(noMemory))
+  _ = try (fb.v.pushRepeated(0u8, lsC * (ah >> 1)) |> Result.mapErr(noMemory))
+  fb.hasData = true
+  fb.w = w
+  fb.h = h
+  fb.aw = aw
+  fb.ah = ah
+  fb.lsY = lsY
+  fb.lsC = lsC
+  fb.pictType = pt
+  fb.isKey = isKey
+  return .Ok(fb)
+}
+fn emitFrameBuf(env: &Env, fb: &FrameBuf, out: &mut dyn FrameSink) -> Result<void, Error> {
+  var vf = try VideoFrame.new(env.alloc, .Yuv420p, @cast<u32>(fb.aw), @cast<u32>(fb.ah))
+  if let .Some(py0) = vf.planeMut<u8>(0) {
+    var py = py0
+    const sy = fb.y.asSlice()
+    for (var row: usize = 0; row < fb.ah; row++) {
+      const dst = py.row(@cast<u32>(row))
+      const o = row * fb.lsY
+      for (var x: usize = 0; x < fb.aw; x++) dst[x] = sy[o + x]
+    }
+  }
+  const ch = fb.ah >> 1
+  const cw = fb.aw >> 1
+  if let .Some(pu0) = vf.planeMut<u8>(1) {
+    var pu = pu0
+    const su = fb.u.asSlice()
+    for (var row: usize = 0; row < ch; row++) {
+      const du = pu.row(@cast<u32>(row))
+      const o = row * fb.lsC
+      for (var x: usize = 0; x < cw; x++) du[x] = su[o + x]
+    }
+  }
+  if let .Some(pv0) = vf.planeMut<u8>(2) {
+    var pv = pv0
+    const sv = fb.v.asSlice()
+    for (var row: usize = 0; row < ch; row++) {
+      const dv = pv.row(@cast<u32>(row))
+      const o = row * fb.lsC
+      for (var x: usize = 0; x < cw; x++) dv[x] = sv[o + x]
+    }
+  }
+  try vf.show(fb.w, fb.h)
+
+  vf.kind = fb.pictType == PICT_I ? PictureType.I : (fb.pictType == PICT_P ? PictureType.P : PictureType.B)
+  vf.isKey = fb.isKey
+  vf.pts = fb.pts
+  return out.frame(.Video(vf))
+}
+
+owned struct Rv60Dec {
+  params: CodecParams,
+  vlcs: Rv60Vlcs,
+  skipFrame: i32,
+  lastRef: FrameBuf,
+  nextRef: FrameBuf,
+  pictType: i32,
+  qp: i32,
+  osvquant: i32,
+  ts: u32,
+  twoFRefs: bool,
+  qpOffType: i32,
+  deblock: bool,
+  deblockChroma: bool,
+  awidth: i32,
+  aheight: i32,
+  cuWidth: usize,
+  cuHeight: usize,
+  puStride: usize,
+  blkStride: usize,
+  dblkStride: usize,
+  slices: Vec<SliceInfo>,
+  puInfo: Vec<PuInfo>,
+  blkInfo: Vec<BlockInfo>,
+  leftStr: Vec<u8>,
+  topStr: Vec<u8>,
+  refPts: [2]u64,
+  tsScale: u64,
+  refTs: [2]u32,
+}
+
+fn openRv60Dec(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  var p = o.params.share()
+  p.pixelFormat = .Yuv420p
+  const vlcs = try initRv60Vlcs(o.alloc)
+  const a = o.alloc.asAllocRef()
+  return AnyDecoder.new<Rv60Dec>(o.alloc, {
+    p, vlcs, o.settings.skipFrame, emptyFrameBuf(o.alloc), emptyFrameBuf(o.alloc),
+    0, 0, 0, 0, false, 0, false, false, 0, 0, 0, 0, 0, 0, 0,
+    Vec<SliceInfo>.new(a), Vec<PuInfo>.new(a), Vec<BlockInfo>.new(a), Vec<u8>.new(a), Vec<u8>.new(a),
+    { 0, 0 }, 0, { 0, 0 },
+  })
+}
+
+fn filterWeak(dst: &mut [u8], dOff: usize, src: &[u8], sOff: usize, sz: usize) {
+  if (sz == 0) return
+  dst[dOff] = src[sOff]
+  for (var i: usize = 1; i + 1 < sz; i++) {
+    dst[dOff + i] = @cast<u8>((@cast<i32>(src[sOff + i - 1]) + 2 * @cast<i32>(src[sOff + i]) + @cast<i32>(src[sOff + i + 1]) + 2) >> 2)
+  }
+  if (sz > 1) dst[dOff + sz - 1] = src[sOff + sz - 1]
+}
+fn filterBilin32(dst: &mut [u8], dOff: usize, v0: i32, v1: i32, sz: usize) {
+  const diff = v1 - v0
+  var sum = (v0 << 5) + 16
+  for (var i: usize = 0; i < sz; i++) {
+    dst[dOff + i] = @cast<u8>(sum >> 5)
+    sum += diff
+  }
+}
+fn predHorAngle(dst: &mut [u8], dOff: usize, stride: usize, sz: usize, weight: i32, src: &[u8]) {
+  var sum: i32 = 0
+  for (var x: usize = 0; x < sz; x++) {
+    sum += weight
+    const off = @cast<usize>((sum >> 5) + 32)
+    const frac = sum & 0x1F
+    if (frac == 0) {
+      for (var y: usize = 0; y < sz; y++) dst[dOff + y * stride + x] = src[off + y]
+    } else {
+      for (var y: usize = 0; y < sz; y++) {
+        const a = @cast<i32>(src[off + y])
+        const b = @cast<i32>(src[off + y + 1])
+        dst[dOff + y * stride + x] = @cast<u8>(((32 - frac) * a + frac * b + 16) >> 5)
+      }
+    }
+  }
+}
+fn predVerAngle(dst: &mut [u8], dOff: usize, stride: usize, sz: usize, weight: i32, src: &[u8]) {
+  var sum: i32 = 0
+  for (var y: usize = 0; y < sz; y++) {
+    sum += weight
+    const off = @cast<usize>((sum >> 5) + 32)
+    const frac = sum & 0x1F
+    if (frac == 0) {
+      for (var x: usize = 0; x < sz; x++) dst[dOff + y * stride + x] = src[off + x]
+    } else {
+      for (var x: usize = 0; x < sz; x++) {
+        const a = @cast<i32>(src[off + x])
+        const b = @cast<i32>(src[off + x + 1])
+        dst[dOff + y * stride + x] = @cast<u8>(((32 - frac) * a + frac * b + 16) >> 5)
+      }
+    }
+  }
+}
+fn predAngle(p: &IntraPred, dst: &mut [u8], dOff: usize, stride: usize, sz: usize, imode: i32, filter: bool) -> Result<void, Error> {
+  var f1: [128]u8 = {}
+  var f2: [128]u8 = {}
+  if (imode == 0) {
+    const lastL = @cast<i32>(p.l[sz + 1])
+    const lastT = @cast<i32>(p.t[sz + 1])
+    var t1: [64]i32 = {}
+    var t2: [64]i32 = {}
+    var tr: [64]i32 = {}
+    var lr: [64]i32 = {}
+    const sh = @cast<u32>(log2I32(@cast<i32>(sz)) + 1)
+    for (var i: usize = 0; i < sz; i++) {
+      t1[i] = lastL - @cast<i32>(p.t[i + 1])
+      t2[i] = lastT - @cast<i32>(p.l[i + 1])
+      tr[i] = @cast<i32>(p.t[i + 1]) << (sh - 1)
+      lr[i] = @cast<i32>(p.l[i + 1]) << (sh - 1)
+    }
+    for (var y: usize = 0; y < sz; y++) {
+      const add = t2[y]
+      var sum = lr[y] + @cast<i32>(sz)
+      for (var x: usize = 0; x < sz; x++) {
+        const v = t1[x] + tr[x]
+        sum += add
+        tr[x] = v
+        dst[dOff + y * stride + x] = @cast<u8>((sum + v) >> sh)
+      }
+    }
+  } else if (imode == 1) {
+    var dc: i32 = 0x80
+    if (p.hasT || p.hasL) {
+      var sum: i32 = 0
+      if (p.hasT) {
+        for (var x: usize = 0; x < sz; x++) sum += @cast<i32>(p.t[x + 1])
+      }
+      if (p.hasL) {
+        for (var y: usize = 0; y < sz; y++) sum += @cast<i32>(p.l[y + 1])
+      }
+      dc = (p.hasT && p.hasL) ? ((sum + @cast<i32>(sz)) / @cast<i32>(sz * 2)) : ((sum + @cast<i32>(sz / 2)) / @cast<i32>(sz))
+    }
+    for (var y: usize = 0; y < sz; y++) {
+      for (var x: usize = 0; x < sz; x++) dst[dOff + y * stride + x] = @cast<u8>(dc)
+    }
+    if (filter && p.hasT && p.hasL) {
+      dst[dOff] = @cast<u8>((@cast<i32>(p.t[1]) + @cast<i32>(p.l[1]) + 2 * @cast<i32>(dst[dOff]) + 2) >> 2)
+      for (var x: usize = 1; x < sz; x++) dst[dOff + x] = @cast<u8>((@cast<i32>(p.t[x + 1]) + 3 * @cast<i32>(dst[dOff + x]) + 2) >> 2)
+      for (var y: usize = 1; y < sz; y++) dst[dOff + y * stride] = @cast<u8>((@cast<i32>(p.l[y + 1]) + 3 * @cast<i32>(dst[dOff + y * stride]) + 2) >> 2)
+    }
+  } else if (imode <= 9) {
+    const aw = @cast<i32>(RV60_IPRED_ANGLE[@cast<usize>(10 - imode)])
+    const addSz = @cast<usize>((@cast<i32>(sz) * aw + 31) >> 5)
+    if (sz <= 16) filterWeak(&mut f1, 32, &p.l, 1, sz + addSz)
+    else {
+      filterBilin32(&mut f1, 32, @cast<i32>(p.l[1]), @cast<i32>(p.l[33]), 32)
+      filterBilin32(&mut f1, 64, @cast<i32>(p.l[32]), @cast<i32>(p.l[64]), addSz)
+    }
+    predHorAngle(dst, dOff, stride, sz, aw, f1[..])
+  } else if (imode == 10) {
+    if (sz <= 16) filterWeak(&mut f1, 32, &p.l, 1, sz)
+    else filterBilin32(&mut f1, 32, @cast<i32>(p.l[1]), @cast<i32>(p.l[33]), 32)
+    for (var y: usize = 0; y < sz; y++) {
+      for (var x: usize = 0; x < sz; x++) dst[dOff + y * stride + x] = f1[32 + y]
+    }
+    if (filter) {
+      const tl = @cast<i32>(p.t[0])
+      for (var x: usize = 0; x < sz; x++) dst[dOff + x] = clipU8(@cast<i32>(dst[dOff + x]) + ((@cast<i32>(p.t[x + 1]) - tl) >> 1))
+    }
+  } else if (imode <= 17) {
+    const aw = @cast<i32>(RV60_IPRED_ANGLE[@cast<usize>(imode - 10)])
+    const inv = @cast<i32>(RV60_IPRED_INV_ANGLE[@cast<usize>(imode - 10)])
+    const addSz = @cast<usize>((@cast<i32>(sz) * aw + 31) >> 5)
+    if (sz <= 16) {
+      for (var i: usize = 0; i <= sz; i++) {
+        f1[31 + i] = p.l[i]
+        f2[31 + i] = p.t[i]
+      }
+    } else {
+      f1[31] = p.l[0]
+      filterBilin32(&mut f1, 32, @cast<i32>(p.l[0]), @cast<i32>(p.l[32]), 32)
+      f2[31] = p.t[0]
+      filterBilin32(&mut f2, 32, @cast<i32>(p.t[0]), @cast<i32>(p.t[32]), 32)
+    }
+    if (addSz > 1) {
+      var sum: i32 = 0x80
+      for (var i: usize = 1; i < addSz; i++) {
+        sum += inv
+        f1[31 - i] = f2[@cast<usize>(31 + (sum >> 8))]
+      }
+    }
+    predHorAngle(dst, dOff, stride, sz, -aw, f1[..])
+  } else if (imode <= 25) {
+    const aw = @cast<i32>(RV60_IPRED_ANGLE[@cast<usize>(26 - imode)])
+    const inv = @cast<i32>(RV60_IPRED_INV_ANGLE[@cast<usize>(26 - imode)])
+    const addSz = @cast<usize>((@cast<i32>(sz) * aw + 31) >> 5)
+    if (sz <= 16) {
+      for (var i: usize = 0; i <= sz; i++) {
+        f1[31 + i] = p.t[i]
+        f2[31 + i] = p.l[i]
+      }
+    } else {
+      f1[31] = p.t[0]
+      filterBilin32(&mut f1, 32, @cast<i32>(p.t[0]), @cast<i32>(p.t[32]), 32)
+      f2[31] = p.l[0]
+      filterBilin32(&mut f2, 32, @cast<i32>(p.l[0]), @cast<i32>(p.l[32]), 32)
+    }
+    if (addSz > 1) {
+      var sum: i32 = 0x80
+      for (var i: usize = 1; i < addSz; i++) {
+        sum += inv
+        f1[31 - i] = f2[@cast<usize>(31 + (sum >> 8))]
+      }
+    }
+    predVerAngle(dst, dOff, stride, sz, -aw, f1[..])
+  } else if (imode == 26) {
+    if (sz <= 16) filterWeak(&mut f1, 32, &p.t, 1, sz)
+    else filterBilin32(&mut f1, 32, @cast<i32>(p.t[1]), @cast<i32>(p.t[33]), 32)
+    for (var y: usize = 0; y < sz; y++) {
+      for (var x: usize = 0; x < sz; x++) dst[dOff + y * stride + x] = f1[32 + x]
+    }
+    if (filter) {
+      const tl = @cast<i32>(p.l[0])
+      for (var y: usize = 0; y < sz; y++) dst[dOff + y * stride] = clipU8(@cast<i32>(dst[dOff + y * stride]) + ((@cast<i32>(p.l[y + 1]) - tl) >> 1))
+    }
+  } else if (imode <= 34) {
+    const aw = @cast<i32>(RV60_IPRED_ANGLE[@cast<usize>(imode - 26)])
+    const addSz = @cast<usize>((@cast<i32>(sz) * aw + 31) >> 5)
+    if (sz <= 16) filterWeak(&mut f1, 32, &p.t, 1, sz + addSz)
+    else {
+      filterBilin32(&mut f1, 32, @cast<i32>(p.t[1]), @cast<i32>(p.t[33]), 32)
+      filterBilin32(&mut f1, 64, @cast<i32>(p.t[32]), @cast<i32>(p.t[64]), addSz)
+    }
+    predVerAngle(dst, dOff, stride, sz, aw, f1[..])
+  } else {
+    return .Err(.InvalidData)
+  }
+  return .Ok()
+}
+
+fn decodeCoeff(gb: &mut BitReader<BigEndian>, esc: &Option<Vlc>, inval: i32, valIn: i32) -> i32 {
+  if (inval != valIn) {
+    return (inval != 0 && gb.readBit() != 0) ? -inval : inval
+  }
+  const escSym = readVlcOpt(gb, esc)
+  var val = valIn
+  if (escSym > 23) {
+    const eb = @cast<u32>(escSym - 23)
+    val += (1i32 << eb) + @cast<i32>(gb.read(eb)) + 22
+  } else {
+    val += escSym
+  }
+  return gb.readBit() != 0 ? -val : val
+}
+fn decode2x2(gb: &mut BitReader<BigEndian>, esc: &Option<Vlc>, coeffs: &mut [i16], off: usize, stride: usize, block2: bool, dsc: i32, q0: i32, q1: i32) {
+  if (dsc == 0 || dsc > 107) return
+  const lx = RV60_DSC_TO_LX[@cast<usize>(dsc - 1)]
+  coeffs[off] = @cast<i16>((decodeCoeff(gb, esc, @cast<i32>(lx[0]), 3) * q0 + 8) >> 4)
+  if (!block2) {
+    coeffs[off + 1] = @cast<i16>((decodeCoeff(gb, esc, @cast<i32>(lx[1]), 2) * q1 + 8) >> 4)
+    coeffs[off + stride] = @cast<i16>((decodeCoeff(gb, esc, @cast<i32>(lx[2]), 2) * q1 + 8) >> 4)
+  } else {
+    coeffs[off + stride] = @cast<i16>((decodeCoeff(gb, esc, @cast<i32>(lx[1]), 2) * q1 + 8) >> 4)
+    coeffs[off + 1] = @cast<i16>((decodeCoeff(gb, esc, @cast<i32>(lx[2]), 2) * q1 + 8) >> 4)
+  }
+  coeffs[off + stride + 1] = @cast<i16>((decodeCoeff(gb, esc, @cast<i32>(lx[3]), 2) * q1 + 8) >> 4)
+}
+fn decode4x4(gb: &mut BitReader<BigEndian>, vlcs: &CoeffVlcSet, isLuma: bool, coeffs: &mut [i16], off: usize, stride: usize, q0: i32, q1: i32) {
+  const idx: usize = isLuma ? 0 : 1
+  const sym0 = readVlcOpt(gb, &vlcs.l0[idx])
+  const grp0 = sym0 >> 3
+  if (grp0 != 0) decode2x2(gb, &vlcs.esc, coeffs, off, stride, false, grp0, q0, q1)
+  if ((sym0 & 4) != 0) {
+    const g = readVlcOpt(gb, &vlcs.l12[idx])
+    decode2x2(gb, &vlcs.esc, coeffs, off + 2, stride, false, g, q1, q1)
+  }
+  if ((sym0 & 2) != 0) {
+    const g = readVlcOpt(gb, &vlcs.l12[idx])
+    decode2x2(gb, &vlcs.esc, coeffs, off + 2 * stride, stride, true, g, q1, q1)
+  }
+  if ((sym0 & 1) != 0) {
+    const g = readVlcOpt(gb, &vlcs.l3[idx])
+    decode2x2(gb, &vlcs.esc, coeffs, off + 2 * stride + 2, stride, false, g, q1, q1)
+  }
+}
+
+impl Rv60Dec {
+  fn hasTop(self: &Self, xpos: i32, ypos: i32, dx: i32, dy: i32, sz: i32) -> bool {
+    return (ypos + dy) != 0 && xpos + dx + sz <= self.awidth
+  }
+  fn hasLeft(self: &Self, xpos: i32, ypos: i32, dx: i32, dy: i32, sz: i32) -> bool {
+    return (xpos + dx) != 0 && ypos + dy + sz <= self.aheight
+  }
+  fn hasTopRight(self: &Self, xpos: i32, ypos: i32, dx: i32, dy: i32, sz: i32) -> bool {
+    if (self.hasTop(xpos, ypos, dx, dy, sz * 2)) {
+      const sh = @cast<u32>(log2I32(sz))
+      const cx = @cast<usize>(((xpos + dx) & 63) >> sh)
+      const cy = ((ypos + dy) & 63) >> sh
+      return (@cast<i32>(RV60_AVAIL_MASK[cx]) & cy) == 0
+    }
+    return false
+  }
+  fn hasLeftDown(self: &Self, xpos: i32, ypos: i32, dx: i32, dy: i32, sz: i32) -> bool {
+    if (self.hasLeft(xpos, ypos, dx, dy, sz * 2)) {
+      const sh = @cast<u32>(log2I32(sz))
+      const cx = @cast<usize>((~(xpos + dx) & 63) >> sh)
+      const cy = (~(ypos + dy) & 63) >> sh
+      return (@cast<i32>(RV60_AVAIL_MASK[cx]) & cy) != 0
+    }
+    return false
+  }
+  fn populateIpred(self: &Self, cu: &mut CuCtx, plane: &[u8], stride: usize, xoff: i32, yoff: i32, sz: i32, isLuma: bool) {
+    const ux = isLuma ? @cast<usize>(cu.xpos + xoff) : @cast<usize>(cu.xpos >> 1)
+    const uy = isLuma ? @cast<usize>(cu.ypos + yoff) : @cast<usize>(cu.ypos >> 1)
+    const srcOff = uy * stride + ux
+    const s = @cast<usize>(sz)
+    for (var i: usize = 0; i < 129; i++) {
+      cu.ipred.t[i] = 0x80
+      cu.ipred.l[i] = 0x80
+    }
+    cu.ipred.hasT = false
+    cu.ipred.hasTr = false
+    cu.ipred.hasL = false
+    cu.ipred.hasLd = false
+    if (cu.ypos + yoff > 0) {
+      cu.ipred.hasT = true
+      for (var i: usize = 0; i < s; i++) cu.ipred.t[i + 1] = plane[srcOff - stride + i]
+      const tr = isLuma ? self.hasTopRight(cu.xpos, cu.ypos, xoff, yoff, sz) : self.hasTopRight(cu.xpos, cu.ypos, 0, 0, sz << 1)
+      if (tr) {
+        cu.ipred.hasTr = true
+        for (var i: usize = 0; i < s; i++) cu.ipred.t[s + 1 + i] = plane[srcOff - stride + s + i]
+      } else {
+        const last = cu.ipred.t[s]
+        for (var i: usize = 0; i < s; i++) cu.ipred.t[s + 1 + i] = last
+      }
+      if (cu.xpos + xoff > 0) cu.ipred.t[0] = plane[srcOff - stride - 1]
+    }
+    if (cu.xpos + xoff > 0) {
+      cu.ipred.hasL = true
+      for (var y: usize = 0; y < s; y++) cu.ipred.l[y + 1] = plane[srcOff + y * stride - 1]
+      const ld = isLuma ? self.hasLeftDown(cu.xpos, cu.ypos, xoff, yoff, sz) : self.hasLeftDown(cu.xpos, cu.ypos, 0, 0, sz << 1)
+      if (ld) {
+        cu.ipred.hasLd = true
+        for (var y: usize = 0; y < s; y++) cu.ipred.l[s + 1 + y] = plane[srcOff + (s + y) * stride - 1]
+      } else {
+        const last = cu.ipred.l[s]
+        for (var y: usize = 0; y < s; y++) cu.ipred.l[s + 1 + y] = last
+      }
+      if (cu.ypos + yoff > 0) cu.ipred.l[0] = plane[srcOff - stride - 1]
+    }
+  }
+  fn reconstructIntra(self: &Self, cu: &CuCtx, sz: i32, sub: usize) -> i32 {
+    if (cu.imode[0] == INTRAMODE_DC64) return 1
+    if (cu.imode[0] == INTRAMODE_PLANE64) return 0
+    var list: [3]i32 = {}
+    var cnt: usize = 0
+    const pu = self.puInfo.asSlice()
+    const bi = self.blkInfo.asSlice()
+    if (self.hasTop(cu.xpos, cu.ypos, @cast<i32>(sub & 1) * 4, 0, sz)) {
+      if (pu[cu.puPos - self.puStride].cuType == CU_INTRA) addMode(bi[cu.blkPos - self.blkStride + (sub & 1)].imode, &mut list, &mut cnt)
+    }
+    const bPos = cu.blkPos + (sub >> 1) * self.blkStride + (sub & 1)
+    if (self.hasLeft(cu.xpos, cu.ypos, 0, @cast<i32>(sub & 2) * 2, sz)) {
+      if (pu[cu.puPos - 1].cuType == CU_INTRA) addMode(bi[bPos - 1 - (sub & 1)].imode, &mut list, &mut cnt)
+    }
+    const tlX = (sub & 2) == 0 ? (cu.xpos + @cast<i32>(sub & 1) * 4) : cu.xpos
+    const tlY = cu.ypos + @cast<i32>(sub & 2) * 4
+    if (tlX > 0 && tlY > 0) {
+      const pIdx = sub == 0 ? (cu.puPos - self.puStride - 1) : (sub == 1 ? (cu.puPos - self.puStride) : (cu.puPos - 1))
+      if (pu[pIdx].cuType == CU_INTRA) {
+        const bIdx = sub != 3 ? (bPos - self.blkStride - 1) : (bPos - self.blkStride - 2)
+        addMode(bi[bIdx].imode, &mut list, &mut cnt)
+      }
+    }
+    for (var i: usize = 0; i < 6; i++) addMode(@cast<i32>(RV60_CAND_INTRA_ANGLES[i]), &mut list, &mut cnt)
+    if (cu.imode[sub] == INTRAMODE_INDEX) return list[@cast<usize>(cu.imodeParam[sub])]
+    // sort 3 elements
+    if (list[0] > list[1]) {
+      const t = list[0]
+      list[0] = list[1]
+      list[1] = t
+    }
+    if (list[1] > list[2]) {
+      const t = list[1]
+      list[1] = list[2]
+      list[2] = t
+    }
+    if (list[0] > list[1]) {
+      const t = list[0]
+      list[0] = list[1]
+      list[1] = t
+    }
+    var im = cu.imodeParam[sub]
+    for (var i: usize = 0; i < 3; i++) {
+      if (im >= list[i]) im++
+    }
+    return im
+  }
+  fn predictMv(self: &Self, mvX: i32, mvY: i32, mvW: i32, src: &MvInfo) -> MvInfo {
+    const mp = @cast<usize>(mvY) * self.blkStride + @cast<usize>(mvX)
+    const bi = self.blkInfo.asSlice()
+    var dst: MvInfo = { src.mvref, { 0, 0 }, { 0, 0 } }
+    var fPred: Mv = { 0, 0 }
+    if (mvIsFwd(src.mvref)) {
+      var c: [3]Mv = {}
+      var n: usize = 0
+      if (mvX > 0 && mvMatchesFwd(&bi[mp - 1].mv, src)) {
+        c[n] = bi[mp - 1].mv.fMv
+        n++
+      }
+      if (mvY > 0 && mvMatchesFwd(&bi[mp - self.blkStride].mv, src)) {
+        c[n] = bi[mp - self.blkStride].mv.fMv
+        n++
+      }
+      if (self.hasTop(mvX << 2, mvY << 2, mvW << 2, 0, 4) && mvMatchesFwd(&bi[mp - self.blkStride + @cast<usize>(mvW)].mv, src)) {
+        c[n] = bi[mp - self.blkStride + @cast<usize>(mvW)].mv.fMv
+        n++
+      }
+      if (n == 1) fPred = c[0]
+      else if (n == 2) fPred = {
+        @cast<i16>((@cast<i32>(c[0].x) + @cast<i32>(c[1].x)) >> 1), @cast<i16>((@cast<i32>(c[0].y) + @cast<i32>(c[1].y)) >> 1)
+      }
+      else if (n == 3) fPred = {
+        median3(c[0].x, c[1].x, c[2].x), median3(c[0].y, c[1].y, c[2].y)
+      }
+    }
+    dst.fMv = {
+      @cast<i16>(@cast<i32>(src.fMv.x) + @cast<i32>(fPred.x)), @cast<i16>(@cast<i32>(src.fMv.y) + @cast<i32>(fPred.y))
+    }
+    var bPred: Mv = { 0, 0 }
+    if (mvIsBwd(src.mvref)) {
+      var c: [3]Mv = {}
+      var n: usize = 0
+      if (mvX > 0 && mvMatchesBwd(&bi[mp - 1].mv, src)) {
+        c[n] = bi[mp - 1].mv.bMv
+        n++
+      }
+      if (mvY > 0 && mvMatchesBwd(&bi[mp - self.blkStride].mv, src)) {
+        c[n] = bi[mp - self.blkStride].mv.bMv
+        n++
+      }
+      if (self.hasTop(mvX << 2, mvY << 2, mvW << 2, 0, 4) && mvMatchesBwd(&bi[mp - self.blkStride + @cast<usize>(mvW)].mv, src)) {
+        c[n] = bi[mp - self.blkStride + @cast<usize>(mvW)].mv.bMv
+        n++
+      }
+      if (n == 1) bPred = c[0]
+      else if (n == 2) bPred = {
+        @cast<i16>((@cast<i32>(c[0].x) + @cast<i32>(c[1].x)) >> 1), @cast<i16>((@cast<i32>(c[0].y) + @cast<i32>(c[1].y)) >> 1)
+      }
+      else if (n == 3) bPred = {
+        median3(c[0].x, c[1].x, c[2].x), median3(c[0].y, c[1].y, c[2].y)
+      }
+    }
+    dst.bMv = {
+      @cast<i16>(@cast<i32>(src.bMv.x) + @cast<i32>(bPred.x)), @cast<i16>(@cast<i32>(src.bMv.y) + @cast<i32>(bPred.y))
+    }
+    return dst
+  }
+  fn reconstruct(self: &mut Self, cu: &CuCtx, sz: i32) {
+    const pui: PuInfo = { cu.cuType, cu.puType }
+    if (cu.cuType == CU_INTRA && cu.puType == PU_QUARTERS) {
+      self.puInfo.asMutSlice()[cu.puPos] = pui
+      for (var y: usize = 0; y < 2; y++) {
+        for (var x: usize = 0; x < 2; x++) {
+          const im = self.reconstructIntra(cu, 4, y * 2 + x)
+          self.blkInfo.asMutSlice()[cu.blkPos + y * self.blkStride + x].imode = im
+        }
+      }
+      return
+    }
+    if (cu.cuType == CU_INTRA) {
+      const im = self.reconstructIntra(cu, sz, 0)
+      const ms = @cast<usize>(sz >> 2)
+      var bi = self.blkInfo.asMutSlice()
+      for (var y: usize = 0; y < ms; y++) {
+        for (var x: usize = 0; x < ms; x++) bi[cu.blkPos + y * self.blkStride + x].imode = im
+      }
+    } else if (cu.cuType == CU_INTER_MV) {
+      var mvX = cu.xpos >> 2
+      var mvY = cu.ypos >> 2
+      var mvPos = cu.blkPos
+      const cnt = puNumParts(cu.puType)
+      for (var p: usize = 0; p < cnt; p++) {
+        const dm = getMvDims(cu.puType, p, sz)
+        const mv = self.predictMv(mvX, mvY, dm.a, &cu.mv[p])
+        var bi = self.blkInfo.asMutSlice()
+        for (var y: usize = 0; y < @cast<usize>(dm.b); y++) {
+          for (var x: usize = 0; x < @cast<usize>(dm.a); x++) bi[mvPos + y * self.blkStride + x].mv = mv
+        }
+        if (cu.puType == PU_QUARTERS) {
+          if (p != 1) {
+            mvPos += @cast<usize>(dm.a)
+            mvX += dm.a
+          } else {
+            mvPos += @cast<usize>(dm.b) * self.blkStride - @cast<usize>(dm.a)
+            mvX -= dm.a
+            mvY += dm.b
+          }
+        } else if (cu.puType == PU_N2HOR || cu.puType == PU_N4HOR || cu.puType == PU_N34HOR) {
+          mvPos += @cast<usize>(dm.b) * self.blkStride
+          mvY += dm.b
+        } else if (cu.puType == PU_N2VER || cu.puType == PU_N4VER || cu.puType == PU_N34VER) {
+          mvPos += @cast<usize>(dm.a)
+          mvX += dm.a
+        }
+      }
+    } else {
+      var cand: [4]MvInfo = {}
+      var n: usize = 0
+      const bi = self.blkInfo.asSlice()
+      const ms = sz >> 2
+      if (cu.xpos != 0) addMv(&bi[cu.blkPos - 1].mv, &mut cand, &mut n)
+      if (cu.ypos != 0) addMv(&bi[cu.blkPos - self.blkStride].mv, &mut cand, &mut n)
+      if (cu.ypos != 0 && cu.xpos + sz < self.awidth) addMv(&bi[cu.blkPos - self.blkStride + @cast<usize>(ms)].mv, &mut cand, &mut n)
+      if (cu.xpos != 0 && cu.ypos + sz < self.aheight) addMv(&bi[cu.blkPos + self.blkStride * @cast<usize>(ms) - 1].mv, &mut cand, &mut n)
+      if (cu.xpos != 0) addMv(&bi[cu.blkPos + self.blkStride * @cast<usize>(ms - 1) - 1].mv, &mut cand, &mut n)
+      if (cu.ypos != 0) addMv(&bi[cu.blkPos - self.blkStride + @cast<usize>(ms - 1)].mv, &mut cand, &mut n)
+      if (cu.xpos != 0 && cu.ypos != 0) addMv(&bi[cu.blkPos - self.blkStride - 1].mv, &mut cand, &mut n)
+      while (n < 4) {
+        cand[n] = { MVREF_REF0, { 0, 0 }, { 0, 0 } }
+        n++
+      }
+      const chosen = cand[getSkipMvIdx(cu.mv[0].mvref)]
+      var bim = self.blkInfo.asMutSlice()
+      for (var y: usize = 0; y < @cast<usize>(ms); y++) {
+        for (var x: usize = 0; x < @cast<usize>(ms); x++) bim[cu.blkPos + y * self.blkStride + x].mv = chosen
+      }
+    }
+    const ps = @cast<usize>(sz >> 3)
+    var pu = self.puInfo.asMutSlice()
+    for (var y: usize = 0; y < ps; y++) {
+      for (var x: usize = 0; x < ps; x++) pu[cu.puPos + y * self.puStride + x] = pui
+    }
+  }
+  fn doMc(
+    self: &Self, dy: &mut [u8], du: &mut [u8], dv: &mut [u8], lsY: usize, lsC: usize, refFb: &FrameBuf, x: i32, y: i32, w: i32,
+    h: i32, mv: Mv, avg: bool
+  ) {
+    const dx = @cast<i32>(mv.x) >> 2
+    const cx = @cast<i32>(mv.x) & 3
+    const dyv = @cast<i32>(mv.y) >> 2
+    const cy = @cast<i32>(mv.y) & 3
+    const dOffY = avg ? 0usize : (@cast<usize>(y) * lsY + @cast<usize>(x))
+    const e0 = @cast<i32>(RV60_EDGE1[@cast<usize>(cx)])
+    const e1 = @cast<i32>(RV60_EDGE2[@cast<usize>(cx)])
+    const e2 = @cast<i32>(RV60_EDGE1[@cast<usize>(cy)])
+    const e3 = @cast<i32>(RV60_EDGE2[@cast<usize>(cy)])
+    const x2 = x + dx
+    const y2 = y + dyv
+    if (x2 - e0 >= 0 && x2 + w + e1 <= self.awidth && y2 - e2 >= 0 && y2 + h + e3 <= self.aheight) {
+      lumaMc(dy, dOffY, lsY, refFb.y.asSlice(), @cast<usize>(y2) * refFb.lsY + @cast<usize>(x2), refFb.lsY, @cast<usize>(w), @cast<usize>(h), cx, cy)
+    } else {
+      var buf: [4900]u8 = {}
+      emulateEdgeSafe(buf[..], 70, refFb.y.asSlice(), refFb.lsY, @cast<usize>(w + 5), @cast<usize>(h + 5), x2 - 2, y2 - 2, self.awidth, self.aheight)
+      lumaMc(dy, dOffY, lsY, buf[..], 142, 70, @cast<usize>(w), @cast<usize>(h), cx, cy)
+    }
+    const fw = self.awidth >> 1
+    const fh = self.aheight >> 1
+    const mvx = @cast<i32>(mv.x) / 2
+    const mvy = @cast<i32>(mv.y) / 2
+    const cdx = mvx >> 2
+    const ccx = mvx & 3
+    const cdy = mvy >> 2
+    const ccy = mvy & 3
+    const cw = w >> 1
+    const ch = h >> 1
+    const cx2 = (x >> 1) + cdx
+    const cy2 = (y >> 1) + cdy
+    const dOffC = avg ? 0usize : (@cast<usize>(y >> 1) * lsC + @cast<usize>(x >> 1))
+    const okC = cx2 >= 0 && cx2 + cw + 1 <= fw && cy2 >= 0 && cy2 + ch + 1 <= fh
+    if (okC) {
+      const sOff = @cast<usize>(cy2) * refFb.lsC + @cast<usize>(cx2)
+      chromaMc(du, dOffC, lsC, refFb.u.asSlice(), sOff, refFb.lsC, @cast<usize>(cw), @cast<usize>(ch), ccx, ccy)
+      chromaMc(dv, dOffC, lsC, refFb.v.asSlice(), sOff, refFb.lsC, @cast<usize>(cw), @cast<usize>(ch), ccx, ccy)
+    } else {
+      var buf: [1600]u8 = {}
+      emulateEdgeSafe(buf[..], 40, refFb.u.asSlice(), refFb.lsC, @cast<usize>(cw + 1), @cast<usize>(ch + 1), cx2, cy2, fw, fh)
+      chromaMc(du, dOffC, lsC, buf[..], 0, 40, @cast<usize>(cw), @cast<usize>(ch), ccx, ccy)
+      emulateEdgeSafe(buf[..], 40, refFb.v.asSlice(), refFb.lsC, @cast<usize>(cw + 1), @cast<usize>(ch + 1), cx2, cy2, fw, fh)
+      chromaMc(dv, dOffC, lsC, buf[..], 0, 40, @cast<usize>(cw), @cast<usize>(ch), ccx, ccy)
+    }
+  }
+  fn decodeSuperCbp(self: &Self, gb: &mut BitReader<BigEndian>, subset: usize, selQp: i32) -> i32 {
+    const cs = @cast<usize>(RV60_QP_TO_IDX[@cast<usize>(selQp & 63)])
+    const s0 = subset == 0 ? readVlcOpt(gb, &self.vlcs.cbp8[cs * 4]) : readVlcOpt(gb, &self.vlcs.cbp16[cs * 12 + (subset - 1) * 4])
+    const s1 = subset == 0 ? readVlcOpt(gb, &self.vlcs.cbp8[cs * 4 + 1]) : readVlcOpt(gb, &self.vlcs.cbp16[cs * 12 + (subset - 1) * 4 + 1])
+    const s2 = subset == 0 ? readVlcOpt(gb, &self.vlcs.cbp8[cs * 4 + 2]) : readVlcOpt(gb, &self.vlcs.cbp16[cs * 12 + (subset - 1) * 4 + 2])
+    const s3 = subset == 0 ? readVlcOpt(gb, &self.vlcs.cbp8[cs * 4 + 3]) : readVlcOpt(gb, &self.vlcs.cbp16[cs * 12 + (subset - 1) * 4 + 3])
+    return ((s0 & 0x03) << 0) + ((s0 & 0x0C) << 2) + ((s0 & 0x10) << 12) + ((s0 & 0x20) << 15)
+    + ((s1 & 0x03) << 2) + ((s1 & 0x0C) << 4) + ((s1 & 0x10) << 13) + ((s1 & 0x20) << 16)
+    + ((s2 & 0x03) << 8) + ((s2 & 0x0C) << 10) + ((s2 & 0x10) << 14) + ((s2 & 0x20) << 17)
+    + ((s3 & 0x03) << 10) + ((s3 & 0x0C) << 12) + ((s3 & 0x10) << 15) + ((s3 & 0x20) << 18)
+  }
+  fn decodeCuR(
+    self: &mut Self, cur: &mut FrameBuf, work: &mut SliceWork, gb: &mut BitReader<BigEndian>, xpos: i32, ypos: i32, logSize: i32,
+    qp: i32, selQp: i32
+  ) -> Result<void, Error> {
+    if (xpos >= self.awidth || ypos >= self.aheight) return .Ok()
+    var sz = 1i32 << @cast<u32>(logSize)
+    const split = xpos + sz > self.awidth || ypos + sz > self.aheight || (sz > 8 && gb.readBit() != 0)
+    work.cuSplit[work.cuSplitPos] = split ? 1u8 : 0u8
+    work.cuSplitPos++
+    if (split) {
+      sz >>= 1
+      try self.decodeCuR(cur, work, gb, xpos, ypos, logSize - 1, qp, selQp)
+      try self.decodeCuR(cur, work, gb, xpos + sz, ypos, logSize - 1, qp, selQp)
+      try self.decodeCuR(cur, work, gb, xpos, ypos + sz, logSize - 1, qp, selQp)
+      try self.decodeCuR(cur, work, gb, xpos + sz, ypos + sz, logSize - 1, qp, selQp)
+      return .Ok()
+    }
+    var cu: CuCtx = {}
+    cu.xpos = xpos
+    cu.ypos = ypos
+    cu.puPos = @cast<usize>(xpos >> 3) + @cast<usize>(ypos >> 3) * self.puStride
+    cu.blkPos = @cast<usize>(xpos >> 2) + @cast<usize>(ypos >> 2) * self.blkStride
+    cu.cuType = self.pictType != PICT_I ? @cast<i32>(gb.read(2)) : CU_INTRA
+    if (cu.cuType == CU_INTRA) {
+      cu.puType = (sz == 8 && gb.readBit() != 0) ? PU_QUARTERS : PU_FULL
+      if (cu.puType == PU_QUARTERS) {
+        for (var i: usize = 0; i < 4; i++) {
+          const mp = readIntraMode(gb)
+          cu.imode[i] = mp.a
+          cu.imodeParam[i] = mp.b
+        }
+      } else if (sz <= 32) {
+        const mp = readIntraMode(gb)
+        cu.imode[0] = mp.a
+        cu.imodeParam[0] = mp.b
+      } else {
+        cu.imode[0] = gb.readBit() != 0 ? INTRAMODE_PLANE64 : INTRAMODE_DC64
+      }
+    } else if (cu.cuType == CU_INTER_MV) {
+      cu.puType = @cast<i32>(gb.read(sz == 8 ? 2u32 : 3u32))
+      const cnt = puNumParts(cu.puType)
+      for (var i: usize = 0; i < cnt; i++) {
+        if (self.pictType != PICT_B) {
+          cu.mv[i].mvref = (self.twoFRefs && gb.readBit() != 0) ? MVREF_REF1 : MVREF_REF0
+          cu.mv[i].fMv = { @cast<i16>(readInterleavedSe(gb)), @cast<i16>(readInterleavedSe(gb)) }
+          cu.mv[i].bMv = { 0, 0 }
+        } else if ((sz <= 8 && (sz != 8 || cu.puType != PU_FULL)) || gb.readBit() != 0) {
+          if (gb.readBit() == 0) {
+            cu.mv[i].mvref = MVREF_REF0
+            cu.mv[i].fMv = { @cast<i16>(readInterleavedSe(gb)), @cast<i16>(readInterleavedSe(gb)) }
+            cu.mv[i].bMv = { 0, 0 }
+          } else {
+            cu.mv[i].mvref = MVREF_BREF
+            cu.mv[i].fMv = { 0, 0 }
+            cu.mv[i].bMv = { @cast<i16>(readInterleavedSe(gb)), @cast<i16>(readInterleavedSe(gb)) }
+          }
+        } else {
+          cu.mv[i].mvref = MVREF_REF0ANDBREF
+          cu.mv[i].fMv = { @cast<i16>(readInterleavedSe(gb)), @cast<i16>(readInterleavedSe(gb)) }
+          cu.mv[i].bMv = { @cast<i16>(readInterleavedSe(gb)), @cast<i16>(readInterleavedSe(gb)) }
+        }
+      }
+    } else {
+      cu.puType = PU_FULL
+      cu.mv[0].mvref = SKIP_MV_REF[readUnary0Max3(gb)]
+    }
+    self.reconstruct(&cu, sz)
+    const splitI4x4 = cu.cuType == CU_INTRA && sz == 8 && cu.puType == PU_QUARTERS
+    if (cu.cuType == CU_INTRA) {
+      const imode = self.blkInfo.asSlice()[cu.blkPos].imode
+      if (!splitI4x4) {
+        self.populateIpred(&mut cu, cur.y.asSlice(), cur.lsY, 0, 0, sz, true)
+        try predAngle(&cu.ipred, cur.y.asMutSlice(), @cast<usize>(ypos) * cur.lsY + @cast<usize>(xpos), cur.lsY, @cast<usize>(sz), imode, true)
+      }
+      self.populateIpred(&mut cu, cur.u.asSlice(), cur.lsC, 0, 0, sz >> 1, false)
+      try predAngle(&cu.ipred, cur.u.asMutSlice(), @cast<usize>(ypos >> 1) * cur.lsC + @cast<usize>(xpos >> 1), cur.lsC, @cast<usize>(sz >> 1), imode, false)
+      self.populateIpred(&mut cu, cur.v.asSlice(), cur.lsC, 0, 0, sz >> 1, false)
+      try predAngle(&cu.ipred, cur.v.asMutSlice(), @cast<usize>(ypos >> 1) * cur.lsC + @cast<usize>(xpos >> 1), cur.lsC, @cast<usize>(sz >> 1), imode, false)
+    } else {
+      var mvX = xpos >> 2
+      var mvY = ypos >> 2
+      var mvPos = @cast<usize>(mvY) * self.blkStride + @cast<usize>(mvX)
+      const cnt = puNumParts(cu.puType)
+      for (var p: usize = 0; p < cnt; p++) {
+        const mv = self.blkInfo.asSlice()[mvPos].mv
+        const dm = getMvDims(cu.puType, p, sz)
+        const bw = dm.a << 2
+        const bh = dm.b << 2
+        const bx = mvX << 2
+        const by = mvY << 2
+        if ((mv.mvref & 2) == 0 && !self.lastRef.hasData) return .Err(.InvalidData)
+        if ((mv.mvref & 6) != 0 && !self.nextRef.hasData) return .Err(.InvalidData)
+        if (mv.mvref == MVREF_REF0) {
+          self.doMc(cur.y.asMutSlice(), cur.u.asMutSlice(), cur.v.asMutSlice(), cur.lsY, cur.lsC, &self.lastRef, bx, by, bw, bh, mv.fMv, false)
+        } else if (mv.mvref == MVREF_REF1) {
+          self.doMc(cur.y.asMutSlice(), cur.u.asMutSlice(), cur.v.asMutSlice(), cur.lsY, cur.lsC, &self.nextRef, bx, by, bw, bh, mv.fMv, false)
+        } else if (mv.mvref == MVREF_BREF) {
+          self.doMc(cur.y.asMutSlice(), cur.u.asMutSlice(), cur.v.asMutSlice(), cur.lsY, cur.lsC, &self.nextRef, bx, by, bw, bh, mv.bMv, false)
+        } else if (mv.mvref == MVREF_REF0ANDBREF) {
+          self.doMc(cur.y.asMutSlice(), cur.u.asMutSlice(), cur.v.asMutSlice(), cur.lsY, cur.lsC, &self.lastRef, bx, by, bw, bh, mv.fMv, false)
+          self.doMc(work.avg0[..], work.avg1[..], work.avg2[..], 64, 32, &self.nextRef, bx, by, bw, bh, mv.bMv, true)
+          var cy = cur.y.asMutSlice()
+          for (var j: usize = 0; j < @cast<usize>(bh); j++) {
+            const doff = (@cast<usize>(by) + j) * cur.lsY + @cast<usize>(bx)
+            for (var i: usize = 0; i < @cast<usize>(bw); i++) cy[doff + i] = @cast<u8>((@cast<i32>(cy[doff + i]) + @cast<i32>(work.avg0[j * 64 + i])) >> 1)
+          }
+          var cuP = cur.u.asMutSlice()
+          var cvP = cur.v.asMutSlice()
+          for (var j: usize = 0; j < @cast<usize>(bh >> 1); j++) {
+            const doff = (@cast<usize>(by >> 1) + j) * cur.lsC + @cast<usize>(bx >> 1)
+            for (var i: usize = 0; i < @cast<usize>(bw >> 1); i++) {
+              cuP[doff + i] = @cast<u8>((@cast<i32>(cuP[doff + i]) + @cast<i32>(work.avg1[j * 32 + i])) >> 1)
+              cvP[doff + i] = @cast<u8>((@cast<i32>(cvP[doff + i]) + @cast<i32>(work.avg2[j * 32 + i])) >> 1)
+            }
+          }
+        } else {
+          return .Err(.InvalidData)
+        }
+        if (cu.puType == PU_QUARTERS) {
+          if (p != 1) {
+            mvPos += @cast<usize>(dm.a)
+            mvX += dm.a
+          } else {
+            mvPos += @cast<usize>(dm.b) * self.blkStride - @cast<usize>(dm.a)
+            mvX -= dm.a
+            mvY += dm.b
+          }
+        } else if (cu.puType == PU_N2HOR || cu.puType == PU_N4HOR || cu.puType == PU_N34HOR) {
+          mvPos += @cast<usize>(dm.b) * self.blkStride
+          mvY += dm.b
+        } else if (cu.puType == PU_N2VER || cu.puType == PU_N4VER || cu.puType == PU_N34VER) {
+          mvPos += @cast<usize>(dm.a)
+          mvX += dm.a
+        }
+      }
+    }
+    var ttype = TRANSFORM_NONE
+    if (cu.cuType == CU_SKIP) ttype = TRANSFORM_NONE
+    else if (sz >= 32) ttype = TRANSFORM_16X16
+    else if (sz == 16) ttype = (cu.cuType == CU_INTRA || cu.puType == PU_FULL) ? TRANSFORM_16X16 : TRANSFORM_4X4
+    else ttype = cu.puType == PU_FULL ? TRANSFORM_8X8 : TRANSFORM_4X4
+    const isIntra = cu.cuType == CU_INTRA
+    if (qp < 0 || qp >= 32) return .Err(.InvalidData)
+    const cuPos = @cast<usize>(((xpos & 63) >> 3) + ((ypos & 63) >> 3) * 8)
+    const cbSet = getC4x4Set(selQp, isIntra)
+    const vlc = isIntra ? &self.vlcs.intra[cbSet] : &self.vlcs.inter[cbSet]
+    const qY = @cast<i32>(RV60_QUANTS_B[@cast<usize>(qp)])
+    const qCDc = @cast<i32>(RV60_QUANTS_B[@cast<usize>(RV60_CHROMA_QUANT_DC[@cast<usize>(qp)])])
+    const qCAc = @cast<i32>(RV60_QUANTS_B[@cast<usize>(RV60_CHROMA_QUANT_AC[@cast<usize>(qp)])])
+    var yC: [256]i16 = {}
+    var uC: [64]i16 = {}
+    var vC: [64]i16 = {}
+    if (ttype == TRANSFORM_4X4) {
+      const subset: usize = isIntra ? 0 : 2
+      if (sz == 16) {
+        const cbp16 = gb.readBit() != 0 ? self.decodeSuperCbp(gb, subset, selQp) : 0
+        if (cbp16 != 0) {
+          for (var i: usize = 0; i < 16; i++) {
+            if (((cbp16 >> @cast<u32>(i)) & 1) != 0) decode4x4(gb, vlc, true, yC[..], i * 16, 4, qY, qY)
+          }
+          for (var i: usize = 0; i < 4; i++) {
+            if (((cbp16 >> @cast<u32>(16 + i)) & 1) != 0) decode4x4(gb, vlc, false, uC[..], i * 16, 4, qCDc, qCAc)
+          }
+          for (var i: usize = 0; i < 4; i++) {
+            if (((cbp16 >> @cast<u32>(20 + i)) & 1) != 0) decode4x4(gb, vlc, false, vC[..], i * 16, 4, qCDc, qCAc)
+          }
+          for (var y: usize = 0; y < 4; y++) {
+            for (var x: usize = 0; x < 4; x++) {
+              const i = y * 4 + x
+              if (((cbp16 >> @cast<u32>(i)) & 1) != 0) {
+                idct4x4Add(yC[i * 16..], cur.y.asMutSlice(), (@cast<usize>(ypos) + y * 4) * cur.lsY + @cast<usize>(xpos) + x * 4, cur.lsY)
+                work.codedBlk[cuPos + (y / 2) * 8 + (x / 2)] = 1
+              }
+            }
+          }
+          for (var y: usize = 0; y < 2; y++) {
+            for (var x: usize = 0; x < 2; x++) {
+              const i = y * 2 + x
+              const xo = @cast<usize>(xpos >> 1) + x * 4
+              const yo = @cast<usize>(ypos >> 1) + y * 4
+              if (((cbp16 >> @cast<u32>(16 + i)) & 1) != 0) {
+                idct4x4Add(uC[i * 16..], cur.u.asMutSlice(), yo * cur.lsC + xo, cur.lsC)
+                work.codedBlk[cuPos + y * 8 + x] = 1
+              }
+              if (((cbp16 >> @cast<u32>(20 + i)) & 1) != 0) {
+                idct4x4Add(vC[i * 16..], cur.v.asMutSlice(), yo * cur.lsC + xo, cur.lsC)
+                work.codedBlk[cuPos + y * 8 + x] = 1
+              }
+            }
+          }
+        }
+      } else {
+        const cs = @cast<usize>(RV60_QP_TO_IDX[@cast<usize>(selQp & 63)])
+        const cbp8 = readVlcOpt(gb, &self.vlcs.cbp8[cs * 4 + subset])
+        if (cbp8 != 0) {
+          work.codedBlk[cuPos] = 1
+          for (var i: usize = 0; i < 4; i++) {
+            if (((cbp8 >> @cast<u32>(i)) & 1) != 0) decode4x4(gb, vlc, true, yC[..], i * 16, 4, qY, qY)
+          }
+          if (((cbp8 >> 4) & 1) != 0) decode4x4(gb, vlc, false, uC[..], 0, 4, qCDc, qCAc)
+          if (((cbp8 >> 5) & 1) != 0) decode4x4(gb, vlc, false, vC[..], 0, 4, qCDc, qCAc)
+        }
+        for (var i: usize = 0; i < 4; i++) {
+          const xo = @cast<i32>((i & 1) << 2)
+          const yo = @cast<i32>((i & 2) << 1)
+          if (splitI4x4) {
+            const im = self.blkInfo.asSlice()[cu.blkPos + (i >> 1) * self.blkStride + (i & 1)].imode
+            self.populateIpred(&mut cu, cur.y.asSlice(), cur.lsY, xo, yo, 4, true)
+            try predAngle(&cu.ipred, cur.y.asMutSlice(), @cast<usize>(ypos + yo) * cur.lsY + @cast<usize>(xpos + xo), cur.lsY, 4, im, true)
+          }
+          if (((cbp8 >> @cast<u32>(i)) & 1) != 0) {
+            idct4x4Add(yC[i * 16..], cur.y.asMutSlice(), @cast<usize>(ypos + yo) * cur.lsY + @cast<usize>(xpos + xo), cur.lsY)
+          }
+        }
+        if (((cbp8 >> 4) & 1) != 0) idct4x4Add(uC[..], cur.u.asMutSlice(), @cast<usize>(ypos >> 1) * cur.lsC + @cast<usize>(xpos >> 1), cur.lsC)
+        if (((cbp8 >> 5) & 1) != 0) idct4x4Add(vC[..], cur.v.asMutSlice(), @cast<usize>(ypos >> 1) * cur.lsC + @cast<usize>(xpos >> 1), cur.lsC)
+      }
+    } else if (ttype == TRANSFORM_8X8) {
+      const subset: usize = isIntra ? 1 : 3
+      const cs = @cast<usize>(RV60_QP_TO_IDX[@cast<usize>(selQp & 63)])
+      const cbp8 = readVlcOpt(gb, &self.vlcs.cbp8[cs * 4 + subset])
+      if (cbp8 != 0) {
+        work.codedBlk[cuPos] = 1
+        for (var i: usize = 0; i < 4; i++) {
+          if (((cbp8 >> @cast<u32>(i)) & 1) != 0) decode4x4(gb, vlc, true, yC[..], (i & 1) * 4 + (i & 2) * 16, 8, qY, qY)
+        }
+        if (((cbp8 >> 4) & 1) != 0) decode4x4(gb, vlc, false, uC[..], 0, 4, qCDc, qCAc)
+        if (((cbp8 >> 5) & 1) != 0) decode4x4(gb, vlc, false, vC[..], 0, 4, qCDc, qCAc)
+        if ((cbp8 & 0xF) != 0) idct8x8Add(yC[..], cur.y.asMutSlice(), @cast<usize>(ypos) * cur.lsY + @cast<usize>(xpos), cur.lsY)
+        if (((cbp8 >> 4) & 1) != 0) idct4x4Add(uC[..], cur.u.asMutSlice(), @cast<usize>(ypos >> 1) * cur.lsC + @cast<usize>(xpos >> 1), cur.lsC)
+        if (((cbp8 >> 5) & 1) != 0) idct4x4Add(vC[..], cur.v.asMutSlice(), @cast<usize>(ypos >> 1) * cur.lsC + @cast<usize>(xpos >> 1), cur.lsC)
+      }
+    } else if (ttype == TRANSFORM_16X16) {
+      const subset: usize = isIntra ? 1 : 3
+      const nc = @cast<usize>(sz >> 4)
+      const clCbp = gb.read(@cast<u32>(nc * nc))
+      for (var y: usize = 0; y < nc; y++) {
+        for (var x: usize = 0; x < nc; x++) {
+          if (((clCbp >> @cast<u32>(y * nc + x)) & 1u32) == 0) continue
+          work.codedBlk[cuPos + y * 16 + x * 2] = 1
+          work.codedBlk[cuPos + y * 16 + x * 2 + 1] = 1
+          work.codedBlk[cuPos + y * 16 + x * 2 + 8] = 1
+          work.codedBlk[cuPos + y * 16 + x * 2 + 9] = 1
+          const scbp = self.decodeSuperCbp(gb, subset, selQp)
+          if (scbp != 0) {
+            yC = {}
+            uC = {}
+            vC = {}
+            for (var i: usize = 0; i < 16; i++) {
+              if (((scbp >> @cast<u32>(i)) & 1) != 0) decode4x4(gb, vlc, true, yC[..], (i & 3) * 4 + (i >> 2) * 64, 16, qY, qY)
+            }
+            for (var i: usize = 0; i < 4; i++) {
+              if (((scbp >> @cast<u32>(16 + i)) & 1) != 0) decode4x4(gb, vlc, false, uC[..], (i & 1) * 4 + (i & 2) * 16, 8, i == 0 ? qCDc : qCAc, qCAc)
+            }
+            for (var i: usize = 0; i < 4; i++) {
+              if (((scbp >> @cast<u32>(20 + i)) & 1) != 0) decode4x4(gb, vlc, false, vC[..], (i & 1) * 4 + (i & 2) * 16, 8, i == 0 ? qCDc : qCAc, qCAc)
+            }
+            if ((scbp & 0xFFFF) != 0) idct16x16Add(yC[..], cur.y.asMutSlice(), (@cast<usize>(ypos) + y * 16) * cur.lsY + @cast<usize>(xpos) + x * 16, cur.lsY)
+            if (((scbp >> 16) & 0xF) != 0) idct8x8Add(uC[..], cur.u.asMutSlice(), (@cast<usize>(ypos >> 1) + y * 8) * cur.lsC + @cast<usize>(xpos >> 1) + x * 8, cur.lsC)
+            if (((scbp >> 20) & 0xF) != 0) idct8x8Add(vC[..], cur.v.asMutSlice(), (@cast<usize>(ypos >> 1) + y * 8) * cur.lsC + @cast<usize>(xpos >> 1) + x * 8, cur.lsC)
+          }
+        }
+      }
+    }
+    return .Ok()
+  }
+  fn deblockEdgeVer(self: &Self, cur: &mut FrameBuf, xpos: i32, ypos: i32, dL: u8, dR: u8) {
+    const qpL = @cast<usize>(dL >> 2)
+    const strL = @cast<usize>(dL & 3)
+    const qpR = @cast<usize>(dR >> 2)
+    const strR = @cast<usize>(dR & 3)
+    const modeL: i32 = strL != 0 ? @cast<i32>(RV60_DEBLOCK_LIMITS[qpL][strL - 1]) : 0
+    const modeR: i32 = strR != 0 ? @cast<i32>(RV60_DEBLOCK_LIMITS[qpR][strR - 1]) : 0
+    const lim1 = @cast<i32>(RV60_DEBLOCK_LIMITS[qpR][2])
+    const lim2 = @cast<i32>(RV60_DEBLOCK_LIMITS[qpR][3]) * 4
+    filterLumaEdge(cur.y.asMutSlice(), @cast<usize>(ypos) * cur.lsY + @cast<usize>(xpos), 1, @cast<isize>(cur.lsY), modeL, modeR, lim1, lim2)
+    if ((strL | strR) >= 2 && self.deblockChroma) {
+      const cOff = @cast<usize>(ypos >> 1) * cur.lsC + @cast<usize>(xpos >> 1)
+      filterChromaEdge(cur.u.asMutSlice(), cOff, 1, @cast<isize>(cur.lsC), modeL, modeR, lim1, lim2)
+      filterChromaEdge(cur.v.asMutSlice(), cOff, 1, @cast<isize>(cur.lsC), modeL, modeR, lim1, lim2)
+    }
+  }
+  fn deblockEdgeHor(self: &Self, cur: &mut FrameBuf, xpos: i32, ypos: i32, dT: u8, dD: u8) {
+    const qpT = @cast<usize>(dT >> 2)
+    const strT = @cast<usize>(dT & 3)
+    const qpD = @cast<usize>(dD >> 2)
+    const strD = @cast<usize>(dD & 3)
+    const modeT: i32 = strT != 0 ? @cast<i32>(RV60_DEBLOCK_LIMITS[qpT][strT - 1]) : 0
+    const modeD: i32 = strD != 0 ? @cast<i32>(RV60_DEBLOCK_LIMITS[qpD][strD - 1]) : 0
+    const lim1 = @cast<i32>(RV60_DEBLOCK_LIMITS[qpD][2])
+    const lim2 = @cast<i32>(RV60_DEBLOCK_LIMITS[qpD][3]) * 4
+    filterLumaEdge(cur.y.asMutSlice(), @cast<usize>(ypos) * cur.lsY + @cast<usize>(xpos), @cast<isize>(cur.lsY), 1, modeT, modeD, lim1, lim2)
+    if ((strT | strD) >= 2 && self.deblockChroma) {
+      const cOff = @cast<usize>(ypos >> 1) * cur.lsC + @cast<usize>(xpos >> 1)
+      filterChromaEdge(cur.u.asMutSlice(), cOff, @cast<isize>(cur.lsC), 1, modeT, modeD, lim1, lim2)
+      filterChromaEdge(cur.v.asMutSlice(), cOff, @cast<isize>(cur.lsC), 1, modeT, modeD, lim1, lim2)
+    }
+  }
+  fn deblock8x8(self: &Self, cur: &mut FrameBuf, xpos: i32, ypos: i32, dpos: usize) {
+    const ls = self.leftStr.asSlice()
+    const ts = self.topStr.asSlice()
+    if (xpos > 0) {
+      if (ypos > 0) {
+        const sl = ls[dpos - self.dblkStride - 1]
+        const sr = ls[dpos - self.dblkStride]
+        if (((sl | sr) & 3) != 0) self.deblockEdgeVer(cur, xpos, ypos - 4, sl, sr)
+      }
+      const sl0 = ls[dpos - 1]
+      const sr0 = ls[dpos]
+      if (((sl0 | sr0) & 3) != 0) self.deblockEdgeVer(cur, xpos, ypos, sl0, sr0)
+      if (ypos + 8 >= self.aheight) {
+        const sl1 = ls[dpos + self.dblkStride - 1]
+        const sr1 = ls[dpos + self.dblkStride]
+        if (((sl1 | sr1) & 3) != 0) self.deblockEdgeVer(cur, xpos, ypos + 4, sl1, sr1)
+      }
+    }
+    if (ypos > 0) {
+      if (xpos > 0) {
+        const st = ts[dpos - self.dblkStride - 1]
+        const sd = ts[dpos - 1]
+        if (((st | sd) & 3) != 0) self.deblockEdgeHor(cur, xpos - 4, ypos, st, sd)
+      }
+      const st0 = ts[dpos - self.dblkStride]
+      const sd0 = ts[dpos]
+      if (((st0 | sd0) & 3) != 0) self.deblockEdgeHor(cur, xpos, ypos, st0, sd0)
+      if (xpos + 8 >= self.awidth) {
+        const st1 = ts[dpos - self.dblkStride + 1]
+        const sd1 = ts[dpos + 1]
+        if (((st1 | sd1) & 3) != 0) self.deblockEdgeHor(cur, xpos + 4, ypos, st1, sd1)
+      }
+    }
+  }
+  fn deblockCuR(self: &mut Self, cur: &mut FrameBuf, work: &mut SliceWork, xpos: i32, ypos: i32, logSize: i32, qp: i32) {
+    if (xpos >= self.awidth || ypos >= self.aheight) return
+    const isSplit = work.cuSplit[work.cuSplitPos] != 0
+    work.cuSplitPos++
+    if (isSplit) {
+      const hs = 1i32 << @cast<u32>(logSize - 1)
+      self.deblockCuR(cur, work, xpos, ypos, logSize - 1, qp)
+      self.deblockCuR(cur, work, xpos + hs, ypos, logSize - 1, qp)
+      self.deblockCuR(cur, work, xpos, ypos + hs, logSize - 1, qp)
+      self.deblockCuR(cur, work, xpos + hs, ypos + hs, logSize - 1, qp)
+      return
+    }
+    const puPos = @cast<usize>(ypos >> 3) * self.puStride + @cast<usize>(xpos >> 3)
+    const pui = self.puInfo.asSlice()[puPos]
+    const tsize: i32 = (logSize == 3 || (logSize == 4 && pui.cuType != 0 && pui.puType != 0)) ? 3 : 4
+    const ntiles = 1usize << @cast<u32>(logSize - tsize)
+    const tilePx = 1i32 << @cast<u32>(tsize)
+    const dsz = @cast<usize>(tilePx >> 2)
+    for (var ty: usize = 0; ty < ntiles; ty++) {
+      for (var tx: usize = 0; tx < ntiles; tx++) {
+        const x = xpos + @cast<i32>(tx << @cast<u32>(tsize))
+        const y = ypos + @cast<i32>(ty << @cast<u32>(tsize))
+        const cuPos = @cast<usize>(((y & 63) >> 3) * 8 + ((x & 63) >> 3))
+        var strength: u8 = 0
+        if (pui.cuType == CU_INTRA) strength = 2
+        else if (pui.cuType != CU_SKIP && work.codedBlk[cuPos] != 0) strength = 1
+        const dpos = @cast<usize>(y >> 2) * self.dblkStride + @cast<usize>(x >> 2)
+        const dval = @cast<u8>((qp << 2) + @cast<i32>(strength))
+        var ts = self.topStr.asMutSlice()
+        var ls = self.leftStr.asMutSlice()
+        for (var i: usize = 0; i < dsz; i++) {
+          ts[dpos + i] = dval
+          ts[dpos + (dsz - 1) * self.dblkStride + i] = dval
+          ls[dpos + i * self.dblkStride] = dval
+          ls[dpos + i * self.dblkStride + dsz - 1] = dval
+        }
+        if (strength == 0) {
+          const blkPos = @cast<usize>(y >> 2) * self.blkStride + @cast<usize>(x >> 2)
+          const bi = self.blkInfo.asSlice()
+          if (y > 0) {
+            for (var i: usize = 0; i < dsz; i++) {
+              if ((ts[dpos - self.dblkStride + i] & 3) == 0 && mvIsDeblockCand(&bi[blkPos + i].mv, &bi[blkPos - self.blkStride + i].mv)) {
+                ts[dpos + i] |= 1
+              }
+            }
+          }
+          if (x > 0) {
+            for (var i: usize = 0; i < dsz; i++) {
+              if ((ls[dpos + i * self.dblkStride - 1] & 3) == 0 && mvIsDeblockCand(&bi[blkPos + i * self.blkStride].mv, &bi[blkPos + i * self.blkStride - 1].mv)) {
+                ls[dpos + i * self.dblkStride] |= 1
+              }
+            }
+          }
+        }
+        const nt = @cast<usize>(tilePx >> 3)
+        for (var i: usize = 0; i < nt; i++) self.deblock8x8(cur, x + @cast<i32>(i * 8), y, dpos + i * 2)
+        for (var i: usize = 1; i < nt; i++) self.deblock8x8(cur, x, y + @cast<i32>(i * 8), dpos + i * 2 * self.dblkStride)
+      }
+    }
+  }
+}
+
+impl Decoder for Rv60Dec {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn decode(self: &mut Self, env: &Env, pkt: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const b = data.bytes()
+    if (b.len < 9) return .Err(.InvalidData)
+    const hdrSz = @cast<usize>(b[0]) * 8 + 9
+    if (b.len < hdrSz) return .Err(.InvalidData)
+    const payload = try Buffer.from(env.alloc, b[hdrSz..])
+    var gb = try BitReader<BigEndian>.new(payload.padded())
+    if (gb.read(2) != 3) return .Err(.InvalidData)
+    gb.skip(6)
+    const ptIdx = @cast<usize>(gb.read(2))
+    if (ptIdx == 3) return .Err(.InvalidData)
+    self.pictType = ptIdx == 0 ? PICT_I : (ptIdx == 1 ? PICT_P : PICT_B)
+    self.qp = @cast<i32>(gb.read(6))
+    gb.skip(3)
+    self.osvquant = @cast<i32>(gb.read(2))
+    gb.skip(3)
+    self.ts = gb.read(24)
+    const width = (gb.read(11) + 1) * 4
+    const height = gb.read(11) * 4
+    if (width == 0 || height == 0) return .Err(.InvalidData)
+    gb.skip(1)
+    if (self.pictType == PICT_I) {
+      self.twoFRefs = false
+    } else {
+      if (gb.readBit() != 0) gb.skip(3)
+      self.twoFRefs = gb.readBit() != 0
+    }
+    _ = gb.read012()
+    _ = gb.read012()
+    self.qpOffType = @cast<i32>(gb.read012())
+    self.deblock = gb.readBit() != 0
+    self.deblockChroma = self.deblock && gb.readBit() == 0
+    if (gb.readBit() != 0) {
+      const cnt = @cast<usize>(gb.read(2))
+      if (cnt != 0) {
+        gb.skip(2)
+        for (var i: usize = 0; i < cnt; i++) {
+          for (var j: usize = 0; j < (2usize << @cast<u32>(i)); j++) gb.skip(8)
+        }
+      }
+    }
+    if ((self.skipFrame >= DISCARD_NONREF && self.pictType == PICT_B) || (self.skipFrame >= DISCARD_NONKEY && self.pictType != PICT_I) || self.skipFrame >= DISCARD_ALL) {
+      return .Ok(b.len)
+    }
+    if (self.pictType != PICT_B) {
+      swap(&mut self.nextRef, &mut self.lastRef)
+    }
+    if ((self.pictType == PICT_P && !self.lastRef.hasData) || (self.pictType == PICT_B && (!self.lastRef.hasData || !self.nextRef.hasData))) {
+      return .Err(.InvalidData)
+    }
+    if (width != self.params.width || height != self.params.height) {
+      self.lastRef = emptyFrameBuf(env.alloc)
+      self.nextRef = emptyFrameBuf(env.alloc)
+      if (self.pictType != PICT_I) return .Err(.InvalidData)
+      self.params.width = width
+      self.params.height = height
+    }
+    self.awidth = @cast<i32>((width + 15) & ~15u32)
+    self.aheight = @cast<i32>((height + 15) & ~15u32)
+    self.cuWidth = @cast<usize>((width + 63) >> 6)
+    self.cuHeight = @cast<usize>((height + 63) >> 6)
+    self.puStride = self.cuWidth << 3
+    self.blkStride = self.cuWidth << 4
+    self.slices.clear()
+    self.puInfo.clear()
+    self.blkInfo.clear()
+    _ = try (self.slices.pushRepeated({ 0, 0, 0, 0 }, self.cuHeight) |> Result.mapErr(noMemory))
+    _ = try (self.puInfo.pushRepeated({ 0, 0 }, self.puStride * (self.cuHeight << 3)) |> Result.mapErr(noMemory))
+    _ = try (self.blkInfo.pushRepeated({ 0, { MVREF_NONE, { 0, 0 }, { 0, 0 } } }, self.blkStride * (self.cuHeight << 4)) |> Result.mapErr(noMemory))
+    if (self.deblock) {
+      self.dblkStride = @cast<usize>(self.awidth >> 2)
+      const dsz = self.dblkStride * @cast<usize>(self.aheight >> 2)
+      self.topStr.clear()
+      self.leftStr.clear()
+      _ = try (self.topStr.pushRepeated(0u8, dsz) |> Result.mapErr(noMemory))
+      _ = try (self.leftStr.pushRepeated(0u8, dsz) |> Result.mapErr(noMemory))
+    }
+    const nbits = gb.read(5) + 1
+    for (var i: usize = 0; i < self.cuHeight; i++) self.slices.asMutSlice()[i].sign = @cast<i32>(gb.readBit())
+    var lastSz = @cast<i64>(gb.readLong(nbits))
+    if (lastSz < 0 || lastSz > 2147483647i64) return .Err(.InvalidData)
+    self.slices.asMutSlice()[0].size = @cast<i32>(lastSz)
+    for (var i: usize = 1; i < self.cuHeight; i++) {
+      const diff = @cast<i64>(gb.readLong(nbits))
+      if (self.slices.asSlice()[i].sign != 0) lastSz += diff
+      else lastSz -= diff
+      if (lastSz <= 0 || lastSz > 2147483647i64) return .Err(.InvalidData)
+      self.slices.asMutSlice()[i].size = @cast<i32>(lastSz)
+    }
+    _ = gb.align()
+    var ofs = gb.position() / 8
+    const pLen = payload.bytes().len
+    for (var i: usize = 0; i < self.cuHeight; i++) {
+      if (ofs >= pLen) return .Err(.InvalidData)
+      const sz = @cast<usize>(self.slices.asSlice()[i].size)
+      const rem = pLen - ofs
+      self.slices.asMutSlice()[i].off = ofs
+      self.slices.asMutSlice()[i].dataSize = sz < rem ? sz : rem
+      ofs += sz
+    }
+
+    var cur = try allocFrameBuf(env.alloc, width, height, @cast<usize>(self.awidth), @cast<usize>(self.aheight), self.pictType, self.pictType == PICT_I)
+    var work: SliceWork = {}
+    for (var cuY: usize = 0; cuY < self.cuHeight; cuY++) {
+      const sOff = self.slices.asSlice()[cuY].off
+      const sLen = self.slices.asSlice()[cuY].dataSize
+      const sBuf = try Buffer.from(env.alloc, payload.bytes()[sOff..sOff + sLen])
+      var sgb = try BitReader<BigEndian>.new(sBuf.padded())
+      for (var cuX: usize = 0; cuX < self.cuWidth; cuX++) {
+        const qp = self.qp + readQpOffset(&mut sgb, self.qpOffType)
+        if (qp < 0 || qp >= 64) return .Err(.InvalidData)
+        const selQp = calcSelQp(self.osvquant, qp)
+        work.codedBlk = {}
+        work.cuSplitPos = 0
+        try self.decodeCuR(&mut cur, &mut work, &mut sgb, @cast<i32>(cuX << 6), @cast<i32>(cuY << 6), 6, qp, selQp)
+        if (self.deblock) {
+          work.cuSplitPos = 0
+          self.deblockCuR(&mut cur, &mut work, @cast<i32>(cuX << 6), @cast<i32>(cuY << 6), 6, qp)
+        }
+      }
+    }
+    if (self.pictType == PICT_B) {
+      cur.pts = .Some(@cast<i64>(self.refPts[0] + (@cast<u64>(self.ts - self.refTs[0]) * self.tsScale)))
+      try emitFrameBuf(env, &cur, out)
+    } else {
+      if (self.lastRef.hasData) try emitFrameBuf(env, &self.lastRef, out)
+      cur.pts = pkt.pts
+      self.nextRef = cur
+      self.refPts[0] = self.refPts[1]
+      self.refPts[1] = match pkt.pts {
+        .Some(v) => @cast<u64>(v),
+        .None => 0u64,
+      }
+      self.refTs[0] = self.refTs[1]
+      self.refTs[1] = self.ts
+      if (self.refPts[1] > self.refPts[0] && self.refTs[1] > self.refTs[0]) {
+        self.tsScale = (self.refPts[1] - self.refPts[0]) / @cast<u64>(self.refTs[1] - self.refTs[0])
+      }
+    }
+    return .Ok(b.len)
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> {
+    if (self.nextRef.hasData) {
+      self.nextRef.pts = .Some(@cast<i64>(self.refPts[1]))
+      try emitFrameBuf(env, &self.nextRef, out)
+      self.nextRef = emptyFrameBuf(env.alloc)
+    }
+    return .Ok()
+  }
+  fn flush(self: &mut Self) {
+    self.lastRef.hasData = false
+    self.nextRef.hasData = false
+  }
+}
+
+pub const RV60_DECODER: DecoderDesc = {
+  .name = "rv60", .codec = .Rv60, .license = 0, .flags = DECODER_DELAY, .open = openRv60Dec,
+}
