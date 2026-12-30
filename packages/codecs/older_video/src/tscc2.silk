@@ -1,0 +1,271 @@
+/*
+ * Copyright (c) 2012 Konstantin Shishkov
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Verbatim port of libavcodec/tscc2.c (FFmpeg 9.1): `tscc2` decoder. Zero unsafe, zero globals.
+import av_bits { BitReader, Column, LittleEndian, Vlc, VLC_LE }
+import av_core {
+  AnyDecoder, CodecId, CodecParams, Decoder, DecoderDesc, DecoderOpening, Env, Error,
+  FrameSink, noMemory, Packet, Padded, VideoFrame
+}
+import std.collections.vec { Vec }
+import tscc2_tables {
+  TSCC2_AC_VLC_LENS, TSCC2_AC_VLC_SIZES, TSCC2_AC_VLC_SYMS,
+  TSCC2_DC_VLC_COUNT, TSCC2_DC_VLC_LENS, TSCC2_DC_VLC_SYMS,
+  TSCC2_NC_VLC_LENS, TSCC2_NC_VLC_SYMS, TSCC2_NUM_VLC_SETS, TSCC2_QUANTS
+}
+
+const TSCC2_VLC_BITS: u32 = 9
+const ZIGZAG4: [16]usize = { 0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15 }
+
+fn rdLe32(b: &[u8], o: usize) -> u32 {
+  return @cast<u32>(b[o]) | (@cast<u32>(b[o + 1]) << 8) | (@cast<u32>(b[o + 2]) << 16) | (@cast<u32>(b[o + 3]) << 24)
+}
+fn signExt8(v: u32) -> i32 {
+  return @cast<i32>(@cast<i8>(v & 255))
+}
+fn dequant(q: i32, val: i32) -> i32 { return (q * val + 0x80) >> 8 }
+
+fn idct4Put(inp: &[16]i32, q: &[3]i32, dst: &mut [u8], base: usize, stride: usize) {
+  var tblk: [16]i32 = {}
+  for (var i: usize = 0; i < 4; i++) {
+    const t0 = dequant(q[i & 1], inp[i])
+    const t1 = dequant(q[1 + (i & 1)], inp[4 + i])
+    const t2 = dequant(q[i & 1], inp[8 + i])
+    const t3 = dequant(q[1 + (i & 1)], inp[12 + i])
+    tblk[i] = 5 * (t0 + t1 + t2) + 2 * t3
+    tblk[4 + i] = 5 * (t0 - t2 - t3) + 2 * t1
+    tblk[8 + i] = 5 * (t0 - t2 + t3) - 2 * t1
+    tblk[12 + i] = 5 * (t0 - t1 + t2) - 2 * t3
+  }
+  for (var i: usize = 0; i < 4; i++) {
+    const s0 = tblk[i * 4]
+    const s1 = tblk[i * 4 + 1]
+    const s2 = tblk[i * 4 + 2]
+    const s3 = tblk[i * 4 + 3]
+    const row = base + i * stride
+    dst[row] = @cast<u8>(((5 * (s0 + s1 + s2) + 2 * s3 + 0x20) >> 6) & 255)
+    dst[row + 1] = @cast<u8>(((5 * (s0 - s2 - s3) + 2 * s1 + 0x20) >> 6) & 255)
+    dst[row + 2] = @cast<u8>(((5 * (s0 - s2 + s3) - 2 * s1 + 0x20) >> 6) & 255)
+    dst[row + 3] = @cast<u8>(((5 * (s0 - s1 + s2) - 2 * s3 + 0x20) >> 6) & 255)
+  }
+}
+
+owned struct Tscc2Dec {
+  params: CodecParams,
+  mbW: usize,
+  mbH: usize,
+  sliceQuants: Vec<u8>,
+  fb: Vec<u8>, // 3 planes of (mbW*16) * (mbH*8)
+  fbStride: usize,
+  dcVlc: Vlc,
+  ncVlcs: Vec<Vlc>,
+  acVlcs: Vec<Vlc>,
+}
+
+fn openTscc2(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  const al = o.alloc.asAllocRef()
+  var p = o.params.share()
+  p.pixelFormat = .Yuv444p
+  const mbW = @cast<usize>((p.width + 15) >> 4)
+  const mbH = @cast<usize>((p.height + 7) >> 3)
+  var sq = Vec<u8>.new(al)
+  _ = try (sq.pushRepeated(0, mbW * mbH) |> Result.mapErr(noMemory))
+  const fbSt = mbW * 16
+  var fb = Vec<u8>.new(al)
+  _ = try (fb.pushRepeated(0, fbSt * mbH * 8 * 3) |> Result.mapErr(noMemory))
+  const dcVlc = try Vlc.fromLengths(o.alloc, TSCC2_VLC_BITS, Column.of(TSCC2_DC_VLC_LENS[..]), Column.of(TSCC2_DC_VLC_SYMS[..]), 0, VLC_LE)
+  var ncVlcs = Vec<Vlc>.new(al)
+  var acVlcs = Vec<Vlc>.new(al)
+  var acOff: usize = 0
+  for (var i: usize = 0; i < TSCC2_NUM_VLC_SETS; i++) {
+    const nc = try Vlc.fromLengths(
+      o.alloc, TSCC2_VLC_BITS,
+      Column.of(TSCC2_NC_VLC_LENS[i * 16..(i + 1) * 16]),
+      Column.of(TSCC2_NC_VLC_SYMS[i * 16..(i + 1) * 16]),
+      0, VLC_LE
+    )
+    _ = try (ncVlcs.push(nc) |> Result.mapErr(noMemory))
+    const sz = TSCC2_AC_VLC_SIZES[i]
+    const ac = try Vlc.fromLengths(
+      o.alloc, TSCC2_VLC_BITS,
+      Column.of(TSCC2_AC_VLC_LENS[acOff..acOff + sz]),
+      Column.of(TSCC2_AC_VLC_SYMS[acOff..acOff + sz]),
+      0, VLC_LE
+    )
+    _ = try (acVlcs.push(ac) |> Result.mapErr(noMemory))
+    acOff += sz
+  }
+  return AnyDecoder.new<Tscc2Dec>(o.alloc, {
+    .params = move p, .mbW = mbW, .mbH = mbH, .sliceQuants = move sq, .fb = move fb, .fbStride = fbSt,
+    .dcVlc = move dcVlc, .ncVlcs = move ncVlcs, .acVlcs = move acVlcs,
+  })
+}
+
+fn decodeMb(
+  gb: &mut BitReader<LittleEndian>,
+  dcVlc: &Vlc,
+  ncVlc: &Vlc,
+  acVlc: &Vlc,
+  q: &[3]i32,
+  dst: &mut [u8],
+  base: usize,
+  stride: usize,
+) -> Result<void, Error> {
+  if (gb.read(1) != 0) {
+    if (gb.read(1) != 0) {
+      const val = @cast<u8>(gb.read(8) & 255)
+      for (var y: usize = 0; y < 8; y++) {
+        for (var x: usize = 0; x < 16; x++) dst[base + y * stride + x] = val
+      }
+    } else {
+      if (gb.left() < 1024) return .Err(.InvalidData)
+      for (var y: usize = 0; y < 8; y++) {
+        for (var x: usize = 0; x < 16; x++) dst[base + y * stride + x] = @cast<u8>(gb.read(8) & 255)
+      }
+    }
+    return .Ok()
+  }
+  var prevDc: i32 = 0
+  var blk: [16]i32 = {}
+  for (var j: usize = 0; j < 2; j++) {
+    for (var k: usize = 0; k < 4; k++) {
+      var dc: i32 = 0
+      if (j == 0 && k == 0) {
+        dc = @cast<i32>(gb.read(8))
+      } else {
+        dc = gb.readVlc(dcVlc.table(), TSCC2_VLC_BITS, 2)
+        if (dc == 0x100) dc = @cast<i32>(gb.read(8))
+      }
+      dc = (dc + prevDc) & 255
+      prevDc = dc
+      blk[0] = dc
+      for (var z: usize = 1; z < 16; z++) blk[z] = 0
+      const nc = gb.readVlc(ncVlc.table(), TSCC2_VLC_BITS, 1)
+      var bpos: usize = 1
+      for (var l: i32 = 0; l < nc; l++) {
+        var ac = gb.readVlc(acVlc.table(), TSCC2_VLC_BITS, 2)
+        if (ac == 0x1000) ac = @cast<i32>(gb.read(12))
+        bpos += @cast<usize>(ac & 15)
+        if (bpos >= 16) return .Err(.InvalidData)
+        blk[ZIGZAG4[bpos]] = signExt8(@cast<u32>(ac >> 4))
+        bpos++
+      }
+      idct4Put(&blk, q, dst, base + j * 4 * stride + k * 4, stride)
+    }
+  }
+  return .Ok()
+}
+
+impl Decoder for Tscc2Dec {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn decode(self: &mut Self, env: &Env, pkt: &Packet, dataIn: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const b = dataIn.bytes()
+    if (b.len == 0) return .Err(.InvalidData)
+    const ft = b[0]
+    if (ft > 1) return .Err(.InvalidData)
+    if (ft == 0) return .Ok(b.len)
+    if (b.len < 9) return .Err(.InvalidData)
+    const q0 = @cast<usize>(b[1])
+    const q1 = @cast<usize>(b[2])
+    if (q0 < 2 || q0 > TSCC2_NUM_VLC_SETS + 1 || q1 < 2 || q1 > TSCC2_NUM_VLC_SETS + 1) return .Err(.InvalidData)
+    const qs: [2][3]i32 = {
+      {
+        TSCC2_QUANTS[(q0 - 2) * 3], TSCC2_QUANTS[(q0 - 2) * 3 + 1], TSCC2_QUANTS[(q0 - 2) * 3 + 2]
+      },
+      {
+        TSCC2_QUANTS[(q1 - 2) * 3], TSCC2_QUANTS[(q1 - 2) * 3 + 1], TSCC2_QUANTS[(q1 - 2) * 3 + 2]
+      },
+    }
+    const qIdx: [2]usize = { q0 - 2, q1 - 2 }
+    var pos: usize = 4
+    const pSz = @cast<usize>(rdLe32(b, pos))
+    pos += 4
+    if (pSz > b.len - pos) return .Err(.InvalidData)
+    const numMb = self.mbW * self.mbH
+    var mp: usize = 0
+    for (var i: usize = 0; i < pSz; i++) {
+      const val = b[pos + i]
+      const len = @cast<usize>(val & 0x3F)
+      const qv = val >> 6
+      if (mp + len > numMb) return .Err(.InvalidData)
+      for (var k: usize = 0; k < len; k++) self.sliceQuants.asMutSlice()[mp + k] = qv
+      mp += len
+    }
+    pos += pSz
+    if (mp < numMb) return .Err(.InvalidData)
+    const planeSz = self.fbStride * self.mbH * 8
+    for (var my: usize = 0; my < self.mbH; my++) {
+      if (pos >= b.len) return .Err(.InvalidData)
+      var ssz: usize = 0
+      if ((b[pos] & 1) != 0) {
+        ssz = @cast<usize>(b[pos] - 1)
+        pos += 1
+      } else {
+        if (b.len - pos < 4) return .Err(.InvalidData)
+        ssz = @cast<usize>(rdLe32(b, pos) >> 1)
+        pos += 4
+      }
+      if (ssz == 0) {
+        for (var mx: usize = 0; mx < self.mbW; mx++) {
+          const qv = self.sliceQuants.asSlice()[my * self.mbW + mx]
+          if (qv == 1 || qv == 2) return .Err(.InvalidData)
+        }
+        continue
+      }
+      if (b.len - pos < ssz) return .Err(.InvalidData)
+      var sc = Vec<u8>.new(env.alloc.asAllocRef())
+      _ = try (sc.pushSlice(b[pos..pos + ssz]) |> Result.mapErr(noMemory))
+      _ = try (sc.pushRepeated(0, 64) |> Result.mapErr(noMemory))
+      const pad = match Padded.from(sc.asSlice(), ssz) { .Some(p) => p, .None => { return .Err(.InvalidData) }, }
+      var gb = try BitReader<LittleEndian>.new(pad)
+      for (var mx: usize = 0; mx < self.mbW; mx++) {
+        const qv = @cast<usize>(self.sliceQuants.asSlice()[my * self.mbW + mx])
+        if (qv == 0 || qv == 3) continue
+        const set = qIdx[qv - 1]
+        for (var pl: usize = 0; pl < 3; pl++) {
+          try decodeMb(
+            &mut gb, &self.dcVlc, &self.ncVlcs.asSlice()[set], &self.acVlcs.asSlice()[set],
+            &qs[qv - 1], self.fb.asMutSlice(), pl * planeSz + my * 8 * self.fbStride + mx * 16, self.fbStride
+          )
+        }
+      }
+      pos += ssz
+    }
+    var vf = try VideoFrame.new(env.alloc, .Yuv444p, self.params.width, self.params.height)
+    if let .Some(db) = vf.data.bytesMut() {
+      const wu = @cast<usize>(self.params.width)
+      const hu = @cast<usize>(self.params.height)
+      for (var pl: usize = 0; pl < 3; pl++) {
+        const ds = @cast<usize>(vf.planes[pl].stride)
+        const df = vf.planes[pl].first
+        for (var y: usize = 0; y < hu; y++) {
+          for (var x: usize = 0; x < wu; x++) db[df + y * ds + x] = self.fb.asSlice()[pl * planeSz + y * self.fbStride + x]
+        }
+      }
+    }
+    vf.pts = pkt.pts
+    try out.frame(.Video(vf))
+    return .Ok(b.len)
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn flush(self: &mut Self) {}
+}
+
+pub const TSCC2_DECODER: DecoderDesc = { .name = "tscc2", .codec = .Tscc2, .license = 0, .flags = 0, .open = openTscc2 }
