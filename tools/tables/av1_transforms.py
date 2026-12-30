@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Makes packages/codecs/av1/src/itx_vectors.silk from itx_1d.silk: the same transforms on 8 rows or columns at once, for 8 bits a sample.
+"""Makes packages/codecs/av1/src/itx_vectors.silk from itx_1d.silk: the same transforms on as many rows or columns at once as a vector has
+numbers, for 8 bits a sample.
 
     av1_transforms.py && silk fmt packages/codecs/av1/src/itx_vectors.silk
 
@@ -13,6 +14,11 @@ source = open(f"{root}/packages/codecs/av1/src/itx_1d.silk").read()
 target = f"{root}/packages/codecs/av1/src/itx_vectors.silk"
 
 
+W16, W32 = "Vector<i16, W>", "Vector<i32, W>"
+# Operations whose order of lanes is that of each half of a vector.
+CALLS = {"LOW": "unpackLow<i16, W>", "HIGH": "unpackHigh<i16, W>", "PACK": "packWords<W>"}
+
+
 class Maker:
     """The body of one function, with a new name for each value."""
 
@@ -24,8 +30,11 @@ class Maker:
         if key not in self.known:
             self.n += 1
             v = f"v{self.n}"
-            self.lines.append(f"  var {v}: {kind} = {{}}")
-            self.lines.append(f"  unsafe {{ @simd({op}, &mut {v}.data, &{a}.data, &{b}.data) }}")
+            if op in CALLS:
+                self.lines.append(f"  const {v} = {CALLS[op]}({a}, {b})")
+            else:
+                self.lines.append(f"  var {v}: {kind} = {{}}")
+                self.lines.append(f"  unsafe {{ @simd({op}, &mut {v}.data, &{a}.data, &{b}.data) }}")
             self.known[key] = v
         return self.known[key]
 
@@ -50,31 +59,31 @@ class Maker:
         """The two halves of a value with 32 bits."""
         if v[0] == "D":
             return v[1], v[2]
-        sign = self.op("SIMD_ASHR", v[1], self.const("I16x8.splat(15)", "I16x8"), "I16x8")
-        return tuple(self.cast(self.op(f"SIMD_INTERLEAVE_{half}", v[1], sign, "I16x8"), "I32x4") for half in ("LOW", "HIGH"))
+        sign = self.op("SIMD_ASHR", v[1], self.const(f"{W16}.splat(15)", W16), W16)
+        return tuple(self.cast(self.op(half, v[1], sign, W16), W32) for half in ("LOW", "HIGH"))
 
     def products(self, taps, add, shift):
         """`(sum of taps + add) >> shift`; `taps` are a factor and a W each."""
         taps = [t for t in taps if t[0]]
         assert all(-32768 <= k <= 32767 for k, _ in taps), taps
         if len(taps) % 2:
-            taps.append((add, self.const("I16x8.splat(1)", "I16x8")))
+            taps.append((add, self.const(f"{W16}.splat(1)", W16)))
             add = 0
         sums = []
         for (k, a), (m, b) in zip(taps[::2], taps[1::2]):
-            if (("SIMD_INTERLEAVE_LOW", b, a, "I16x8")) in self.known:
+            if (("LOW", b, a, W16)) in self.known:
                 k, a, m, b = m, b, k, a
-            by = self.const(f"I32x4.splat({(k & 0xFFFF) | (m << 16)}).bitcast<i16>()", "I16x8")
-            sums.append([self.op("SIMD_MUL_ADD_PAIRS", self.op(f"SIMD_INTERLEAVE_{half}", a, b, "I16x8"), by, "I32x4") for half in ("LOW", "HIGH")])
+            by = self.const(f"{W32}.splat({(k & 0xFFFF) | (m << 16)}).bitcast<i16>()", W16)
+            sums.append([self.op("SIMD_MUL_ADD_PAIRS", self.op(half, a, b, W16), by, W32) for half in ("LOW", "HIGH")])
         out = []
         for part in range(2):
             v = sums[0][part]
             for s in sums[1:]:
-                v = self.op("SIMD_ADD", v, s[part], "I32x4")
+                v = self.op("SIMD_ADD", v, s[part], W32)
             if add:
-                v = self.op("SIMD_ADD", v, self.const(f"I32x4.splat({add})", "I32x4"), "I32x4")
+                v = self.op("SIMD_ADD", v, self.const(f"{W32}.splat({add})", W32), W32)
             if shift:
-                v = self.op("SIMD_ASHR", v, self.const(f"I32x4.splat({shift})", "I32x4"), "I32x4")
+                v = self.op("SIMD_ASHR", v, self.const(f"{W32}.splat({shift})", W32), W32)
             out.append(v)
         return ("D", *out)
 
@@ -125,8 +134,8 @@ def value(m, terms):
             if f == 1:
                 return v
             assert f == -1
-            zero = m.const("I32x4.splat(0)", "I32x4")
-            return ("D", *(m.op("SIMD_SUB", zero, h, "I32x4") for h in m.wide(v)))
+            zero = m.const(f"{W32}.splat(0)", W32)
+            return ("D", *(m.op("SIMD_SUB", zero, h, W32) for h in m.wide(v)))
     shifts = [k for k in terms if isinstance(k, tuple) and k[0] == "shift"]
     if shifts:
         (k,) = shifts
@@ -140,8 +149,8 @@ def value(m, terms):
             return shifted(m, inner, shift)
         assert terms[k] == -1 and len(terms) == 1
         v = shifted(m, inner, shift)
-        zero = m.const("I32x4.splat(0)", "I32x4")
-        return ("D", m.op("SIMD_SUB", zero, v[1], "I32x4"), m.op("SIMD_SUB", zero, v[2], "I32x4"))
+        zero = m.const(f"{W32}.splat(0)", W32)
+        return ("D", m.op("SIMD_SUB", zero, v[1], W32), m.op("SIMD_SUB", zero, v[2], W32))
     raise ValueError(terms)
 
 
@@ -157,10 +166,10 @@ def clip(m, terms):
     assert fa == 1 and abs(fb) == 1
     x, y = m.names[a], m.names[b]
     if x[0] == y[0] == "W":
-        return ("W", m.op("SIMD_SADD_SATURATE" if fb == 1 else "SIMD_SSUB_SATURATE", x[1], y[1], "I16x8"))
+        return ("W", m.op("SIMD_SADD_SATURATE" if fb == 1 else "SIMD_SSUB_SATURATE", x[1], y[1], W16))
     p, q = m.wide(x), m.wide(y)
-    both = [m.op("SIMD_ADD" if fb == 1 else "SIMD_SUB", u, v, "I32x4") for u, v in zip(p, q)]
-    return ("W", m.op("SIMD_NARROW_SIGNED", *both, "I16x8"))
+    both = [m.op("SIMD_ADD" if fb == 1 else "SIMD_SUB", u, v, W32) for u, v in zip(p, q)]
+    return ("W", m.op("PACK", *both, W16))
 
 
 def make(name, isHalf):
@@ -180,12 +189,12 @@ def make(name, isHalf):
         g = re.match(r"inv_dct(\d+)_1d_internal_c\(c, base, stride << 1, min, max, (\w+)\)$", line)
         if g:
             half = isHalf if g[2] == "tx64" else g[2] == "true"
-            calls.append(f"  dct{g[1]}{'Half' if half else ''}(c, base, stride << 1)")
+            calls.append(f"  dct{g[1]}{'Half' if half else ''}<W>(c, base, stride << 1)")
             continue
         g = re.match(r"(?:const|var) (\w+): i32 = c\[base \+ (\d+) \* (?:stride|inS)\]$", line)
         if g:
             m.n += 1
-            m.lines.append(f"  const v{m.n} = take<i16>(c, base + {g[2]} * stride)")
+            m.lines.append(f"  const v{m.n} = c[base + {g[2]} * stride]")
             m.names[g[1]] = ("W", f"v{m.n}")
             continue
         g = re.match(r"(?:(?:const|var) )?(\w+)(?:: i32)? = (.*)$", line)
@@ -196,27 +205,24 @@ def make(name, isHalf):
         g = re.match(r"c\[(?:base \+ (\d+) \* stride|.*?\+ (\d+) \* outS\))\] = (.*)$", line)
         v = value(m, linear(ast.parse(g[3], mode="eval").body))
         if isOdd:
-            m.lines.append("  put<i16>(c, @cast<usize>(@cast<isize>(first) + %s * step), narrowShifted(%s.add(round), %s.add(round), by))" % (g[2], *m.wide(v)))
+            m.lines.append("  putOf<i16, W>(c, @cast<usize>(@cast<isize>(first) + %s * step), packWords<W>(shiftOf<i32, W>(%s.add(round), by), shiftOf<i32, W>(%s.add(round), by)))" % (g[2], *m.wide(v)))
         else:
             assert v[0] == "W"
-            m.lines.append(f"  put<i16>(c, base + {g[1]} * stride, {v[1]})")
+            m.lines.append(f"  putOf<i16, W>(c, base + {g[1]} * stride, {v[1]})")
     size = re.search(r"\d+", name)[0]
     if isOdd:
-        return f"[[gnu::noinline]]\npub fn _adst{size}(c: &mut [I16x8], base: usize, stride: usize, first: usize, step: isize, round: I32x4, by: u32) {{\n" + "\n".join(m.lines) + "\n}\n"
-    head = f"[[gnu::noinline]]\npub fn dct{size}{'Half' if isHalf else ''}(c: &mut [I16x8], base: usize, stride: usize) {{\n"
+        return f"[[gnu::noinline]]\npub fn _adst{size}<W>(c: &mut [Vector<i16, W>], base: usize, stride: usize, first: usize, step: isize, round: Vector<i32, W>, by: u32) {{\n" + "\n".join(m.lines) + "\n}\n"
+    head = f"[[gnu::noinline]]\npub fn dct{size}{'Half' if isHalf else ''}<W>(c: &mut [Vector<i16, W>], base: usize, stride: usize) {{\n"
     return head + "\n".join(calls + m.lines) + "\n}\n"
 
 
 out = source[:source.index("\nimport ")].rstrip().replace("//!", "//")
 out += """
 // Generated by tools/tables/av1_transforms.py from itx_1d.silk.
-//! The transforms of `itx_1d` for 8 rows or columns at once with 8 bits a sample. `c` has a vector for each number of a row or
-//! column. The transforms that do not clip their results shift them here, before they become 16 bits: `(v + round) >> by`.
-import av_core { I16x8, I32x4, narrowShifted, put, take }
-import std.simd.vector {
-  SIMD_ADD, SIMD_ASHR, SIMD_CAST, SIMD_INTERLEAVE_HIGH, SIMD_INTERLEAVE_LOW, SIMD_MUL_ADD_PAIRS, SIMD_NARROW_SIGNED, SIMD_SADD_SATURATE,
-  SIMD_SSUB_SATURATE, SIMD_SUB
-}
+//! The transforms of `itx_1d` for as many rows or columns at once as a vector has numbers, with 8 bits a sample. `c` has a vector for
+//! each number of a row or column. The transforms that do not clip their results shift them here, before they become 16 bits: `(v + round) >> by`.
+import av_core { packWords, putOf, shiftOf, unpackHigh, unpackLow }
+import std.simd.vector { SIMD_ADD, SIMD_ASHR, SIMD_CAST, SIMD_MUL_ADD_PAIRS, SIMD_SADD_SATURATE, SIMD_SSUB_SATURATE, SIMD_SUB, Vector }
 
 """
 for size in (4, 8, 16, 32):
