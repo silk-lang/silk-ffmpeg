@@ -198,3 +198,12 @@ silk fmt "$here/../../packages/codecs/rv60/src/tables.silk"
 
 (cd "$here/../.." && python3 -I tools/tables/speech.py "$1")
 silk fmt "$here/../../packages/codecs/speech_speex_evrc_qcelp/src/tables.silk"
+
+python3 -I "$here/qdm_ralf.py" "$1"
+silk fmt "$here"/../../packages/codecs/qdm_ralf/src/{ralf_tables,qdm2_tables}.silk
+
+python3 -I "$here/audio_special.py" "$1/libavutil"
+silk fmt "$here/../../packages/filters/audio_special/src/cga_font.silk"
+
+python3 -I "$here/gpl_signature.py" "$1" "$here/../../packages/gpl/filters/src/signature_tables.silk"
+silk fmt "$here/../../packages/gpl/filters/src/signature_tables.silk"
