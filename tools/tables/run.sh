@@ -207,3 +207,9 @@ silk fmt "$here/../../packages/filters/audio_special/src/cga_font.silk"
 
 python3 -I "$here/gpl_signature.py" "$1" "$here/../../packages/gpl/filters/src/signature_tables.silk"
 silk fmt "$here/../../packages/gpl/filters/src/signature_tables.silk"
+
+python3 -I "$here/colour.py" "$1"
+silk fmt "$here/../../packages/filters/colour/src/palette_tables.silk"
+
+python3 -I "$here/smush.py" "$1/libavcodec"
+silk fmt "$here/../../packages/codecs/smush_codecs/src/tables.silk"
