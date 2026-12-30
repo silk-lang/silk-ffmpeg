@@ -1,0 +1,657 @@
+/*
+ * Enhanced Variable Rate Codec, Service Option 3 decoder
+ * Copyright (c) 2013 Paul B Mahol
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Verbatim port of libavcodec/evrcdec.c (FFmpeg 9.1): `evrc` audio decoder.
+import av_bits { BigEndian, BitReader }
+import av_core {
+  AnyDecoder, AudioFrame, ChannelLayout, CodecParams, Decoder, DecoderDesc, DecoderOpening,
+  Env, Error, FrameSink, OptionDesc, Packet, Padded, setOptions
+}
+import std.math
+import tables {
+  EVRC_ENERGY_QUANT, EVRC_ESTIMATION_DELAY, EVRC_LSPQ_FULL_CODEBOOK1, EVRC_LSPQ_FULL_CODEBOOK2,
+  EVRC_LSPQ_FULL_CODEBOOK3, EVRC_LSPQ_FULL_CODEBOOK4, EVRC_LSPQ_HALF_CODEBOOK1,
+  EVRC_LSPQ_HALF_CODEBOOK2, EVRC_LSPQ_HALF_CODEBOOK3, EVRC_LSPQ_QUANT_CODEBOOK1,
+  EVRC_LSPQ_QUANT_CODEBOOK2, EVRC_PITCH_GAIN_VQ, EVRC_SUBFRAME_SIZES
+}
+
+fn weightedSum(out: &mut [f32], a: &[f32], b: &[f32], wa: f32, wb: f32) {
+  for (var i: usize = 0; i < out.len; i++) out[i] = wa * a[i] + wb * b[i]
+}
+
+const M_PI_F64: f64 = 3.14159265358979323846
+const MIN_LSP_SEP: f32 = @cast<f32>(0.05 / (2.0 * M_PI_F64))
+const MIN_DELAY: i32 = 20
+const MAX_DELAY: i32 = 120
+const NB_SUBFRAMES: usize = 3
+const SUBFRAME_SIZE: usize = 54
+const FILTER_ORDER: usize = 10
+const ACB_SIZE: usize = 128
+
+const RATE_ERRS: i32 = -1
+const SILENCE: i32 = 0
+const RATE_QUANT: i32 = 1
+const RATE_QUARTER: i32 = 2
+const RATE_HALF: i32 = 3
+const RATE_FULL: i32 = 4
+
+struct PfCoeff { tilt: f32, ltgain: f32, p1: f32, p2: f32 }
+
+const PF_COEFFS: [5]PfCoeff = {
+  { 0.0f32, 0.0f32, 0.0f32, 0.0f32 },
+  { 0.0f32, 0.0f32, 0.57f32, 0.57f32 },
+  { 0.0f32, 0.0f32, 0.0f32, 0.0f32 },
+  { 0.35f32, 0.50f32, 0.50f32, 0.75f32 },
+  { 0.20f32, 0.50f32, 0.57f32, 0.75f32 },
+}
+
+const LSP_INTERP: [3]f32 = { 0.1667f32, 0.5f32, 0.8333f32 }
+const DELAY_INTERP: [5]f32 = { 0.0f32, 0.3313f32, 0.6625f32, 1.0f32, 1.0f32 }
+
+struct EvrcOpts { postfilter: bool }
+
+const EVRC_OPTIONS: [1]OptionDesc = {
+  { .name = "postfilter", .field = "postfilter", .kind = .Bool, .usual = .Number(1) },
+}
+
+struct EvrcFrame {
+  lpcFlag: u8,
+  lsp: [4]u16,
+  pitchDelay: u8,
+  delayDiff: u8,
+  acbGain: [3]u8,
+  fcbShape: [3][4]u16,
+  fcbGain: [3]u8,
+  energyGain: u8,
+  tty: u8,
+}
+
+fn frameIsZero(f: &EvrcFrame) -> bool {
+  if (f.lpcFlag != 0 || f.pitchDelay != 0 || f.delayDiff != 0 || f.energyGain != 0 || f.tty != 0) return false
+  for (var i: usize = 0; i < 4; i++) if (f.lsp[i] != 0) return false
+  for (var i: usize = 0; i < 3; i++) {
+    if (f.acbGain[i] != 0 || f.fcbGain[i] != 0) return false
+    for (var j: usize = 0; j < 4; j++) if (f.fcbShape[i][j] != 0) return false
+  }
+  return true
+}
+
+fn lrintfF32(v: f32) -> i32 {
+  const x = @cast<f64>(v)
+  const fl = math.floor(x)
+  const d = x - fl
+  if (d > 0.5) return @cast<i32>(fl + 1.0)
+  if (d < 0.5) return @cast<i32>(fl)
+  const fi = @cast<i64>(fl)
+  return @cast<i32>((fi & 1) != 0 ? (fi + 1) : fi)
+}
+
+fn clipF32(v: f32, lo: f32, hi: f32) -> f32 {
+  if (v < lo) return lo
+  if (v > hi) return hi
+  return v
+}
+
+fn absF32(v: f32) -> f32 { return v < 0.0f32 ? -v : v }
+
+fn bufSize2Bitrate(sz: usize) -> i32 {
+  if (sz == 23) return RATE_FULL
+  if (sz == 11) return RATE_HALF
+  if (sz == 6) return RATE_QUARTER
+  if (sz == 3) return RATE_QUANT
+  if (sz == 1) return SILENCE
+  return RATE_ERRS
+}
+
+owned struct EvrcDec {
+  params: CodecParams,
+  postfilter: bool,
+  bitrate: i32,
+  lastValidBitrate: i32,
+  frame: EvrcFrame,
+  lspf: [FILTER_ORDER]f32,
+  prevLspf: [FILTER_ORDER]f32,
+  synthesis: [FILTER_ORDER]f32,
+  pfFir: [FILTER_ORDER]f32,
+  pfIir: [FILTER_ORDER]f32,
+  pfResidual: [ACB_SIZE + SUBFRAME_SIZE]f32,
+  pitchDelay: f32,
+  prevPitchDelay: f32,
+  avgAcbGain: f32,
+  avgFcbGain: f32,
+  pitch: [ACB_SIZE + FILTER_ORDER + SUBFRAME_SIZE]f32,
+  pitchBack: [ACB_SIZE]f32,
+  interpCoeffs: [136]f32,
+  energyVec: [NB_SUBFRAMES]f32,
+  fadeScale: f32,
+  last: f32,
+  prevEnergyGain: u8,
+  prevErrorFlag: bool,
+}
+
+fn open(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  var opts: EvrcOpts = { .postfilter = true }
+  try setOptions<EvrcOpts>(o.alloc, &mut opts, EVRC_OPTIONS[..], o.options)
+  var p = o.params.share()
+  p.layout = ChannelLayout.usual(1)
+  p.sampleFormat = .Flt
+  if (p.sampleRate == 0) p.sampleRate = 8000
+  var prevLspf: [FILTER_ORDER]f32 = {}
+  for (var i: usize = 0; i < FILTER_ORDER; i++) prevLspf[i] = @cast<f32>(i + 1) * 0.048f32
+  var coeffs: [136]f32 = {}
+  const denom = 2.0 / 17.0
+  var idx: usize = 0
+  for (var i: i32 = 0; i < 8; i++) {
+    const tt = (@cast<f64>(i) - 4.0) / 8.0
+    for (var n: i32 = -8; n <= 8; n++) {
+      const arg1 = M_PI_F64 * 0.9 * (tt - @cast<f64>(n))
+      const arg2 = M_PI_F64 * (tt - @cast<f64>(n))
+      var v: f64 = 0.9
+      if (arg1 != 0.0) v *= (0.54 + 0.46 * math.cos(arg2 * denom)) * math.sin(arg1) / arg1
+      coeffs[idx] = @cast<f32>(v)
+      idx++
+    }
+  }
+  return AnyDecoder.new<EvrcDec>(o.alloc, {
+    .params = p, .postfilter = opts.postfilter, .bitrate = RATE_QUANT, .lastValidBitrate = RATE_QUANT,
+    .frame = {}, .lspf = {}, .prevLspf = prevLspf, .synthesis = {}, .pfFir = {}, .pfIir = {},
+    .pfResidual = {}, .pitchDelay = 0.0f32, .prevPitchDelay = 40.0f32,
+    .avgAcbGain = 0.0f32, .avgFcbGain = 0.0f32, .pitch = {}, .pitchBack = {},
+    .interpCoeffs = coeffs, .energyVec = {}, .fadeScale = 1.0f32, .last = 0.0f32,
+    .prevEnergyGain = 0, .prevErrorFlag = false,
+  })
+}
+
+fn unpackFrame(e: &mut EvrcDec, br: &mut BitReader<BigEndian>) {
+  e.frame = {}
+  if (e.bitrate == RATE_FULL) {
+    e.frame.lpcFlag = @cast<u8>(br.readBit())
+    e.frame.lsp[0] = @cast<u16>(br.read(6))
+    e.frame.lsp[1] = @cast<u16>(br.read(6))
+    e.frame.lsp[2] = @cast<u16>(br.read(9))
+    e.frame.lsp[3] = @cast<u16>(br.read(7))
+    e.frame.pitchDelay = @cast<u8>(br.read(7))
+    e.frame.delayDiff = @cast<u8>(br.read(5))
+    for (var s: usize = 0; s < 3; s++) {
+      e.frame.acbGain[s] = @cast<u8>(br.read(3))
+      e.frame.fcbShape[s][0] = @cast<u16>(br.read(8))
+      e.frame.fcbShape[s][1] = @cast<u16>(br.read(8))
+      e.frame.fcbShape[s][2] = @cast<u16>(br.read(8))
+      e.frame.fcbShape[s][3] = @cast<u16>(br.read(11))
+      e.frame.fcbGain[s] = @cast<u8>(br.read(5))
+    }
+    e.frame.tty = @cast<u8>(br.readBit())
+  } else if (e.bitrate == RATE_HALF) {
+    e.frame.lsp[0] = @cast<u16>(br.read(7))
+    e.frame.lsp[1] = @cast<u16>(br.read(7))
+    e.frame.lsp[2] = @cast<u16>(br.read(8))
+    e.frame.pitchDelay = @cast<u8>(br.read(7))
+    for (var s: usize = 0; s < 3; s++) {
+      e.frame.acbGain[s] = @cast<u8>(br.read(3))
+      e.frame.fcbShape[s][0] = @cast<u16>(br.read(10))
+      e.frame.fcbGain[s] = @cast<u8>(br.read(4))
+    }
+  } else if (e.bitrate == RATE_QUANT) {
+    e.frame.lsp[0] = @cast<u16>(br.read(4))
+    e.frame.lsp[1] = @cast<u16>(br.read(4))
+    e.frame.energyGain = @cast<u8>(br.read(8))
+  }
+}
+
+fn decodeLspf(e: &mut EvrcDec) -> bool {
+  var k: usize = 0
+  if (e.bitrate == RATE_FULL) {
+    const idx0 = @cast<usize>(e.frame.lsp[0])
+    const idx1 = @cast<usize>(e.frame.lsp[1])
+    const idx2 = @cast<usize>(e.frame.lsp[2])
+    const idx3 = @cast<usize>(e.frame.lsp[3])
+    for (var j: usize = 0; j < 2; j++) {
+      e.lspf[k] = EVRC_LSPQ_FULL_CODEBOOK1[idx0][j]
+      k++
+    }
+    for (var j: usize = 0; j < 2; j++) {
+      e.lspf[k] = EVRC_LSPQ_FULL_CODEBOOK2[idx1][j]
+      k++
+    }
+    for (var j: usize = 0; j < 3; j++) {
+      e.lspf[k] = EVRC_LSPQ_FULL_CODEBOOK3[idx2][j]
+      k++
+    }
+    for (var j: usize = 0; j < 3; j++) {
+      e.lspf[k] = EVRC_LSPQ_FULL_CODEBOOK4[idx3][j]
+      k++
+    }
+    for (var i: usize = 1; i < FILTER_ORDER; i++) if (e.lspf[i] <= e.lspf[i - 1]) return false
+    if (e.lspf[2] - e.lspf[1] <= MIN_LSP_SEP || e.lspf[4] - e.lspf[3] <= MIN_LSP_SEP || e.lspf[7] - e.lspf[6] <= MIN_LSP_SEP) return false
+  } else if (e.bitrate == RATE_HALF) {
+    const idx0 = @cast<usize>(e.frame.lsp[0])
+    const idx1 = @cast<usize>(e.frame.lsp[1])
+    const idx2 = @cast<usize>(e.frame.lsp[2])
+    for (var j: usize = 0; j < 3; j++) {
+      e.lspf[k] = EVRC_LSPQ_HALF_CODEBOOK1[idx0][j]
+      k++
+    }
+    for (var j: usize = 0; j < 3; j++) {
+      e.lspf[k] = EVRC_LSPQ_HALF_CODEBOOK2[idx1][j]
+      k++
+    }
+    for (var j: usize = 0; j < 4; j++) {
+      e.lspf[k] = EVRC_LSPQ_HALF_CODEBOOK3[idx2][j]
+      k++
+    }
+    for (var i: usize = 1; i < FILTER_ORDER; i++) if (e.lspf[i] <= e.lspf[i - 1]) return false
+    if (e.lspf[3] - e.lspf[2] <= MIN_LSP_SEP || e.lspf[6] - e.lspf[5] <= MIN_LSP_SEP) return false
+  } else {
+    const idx0 = @cast<usize>(e.frame.lsp[0])
+    const idx1 = @cast<usize>(e.frame.lsp[1])
+    for (var j: usize = 0; j < 5; j++) {
+      e.lspf[k] = EVRC_LSPQ_QUANT_CODEBOOK1[idx0][j]
+      k++
+    }
+    for (var j: usize = 0; j < 5; j++) {
+      e.lspf[k] = EVRC_LSPQ_QUANT_CODEBOOK2[idx1][j]
+      k++
+    }
+    for (var i: usize = 1; i < FILTER_ORDER; i++) if (e.lspf[i] <= e.lspf[i - 1]) return false
+    if (e.lspf[5] - e.lspf[4] <= MIN_LSP_SEP) return false
+  }
+  return true
+}
+
+fn decodePredictorCoeffs(ilspf: &[FILTER_ORDER]f32, ilpc: &mut [FILTER_ORDER]f32) {
+  var lsp: [FILTER_ORDER]f64 = {}
+  for (var i: usize = 0; i < FILTER_ORDER; i++) lsp[i] = math.cos(2.0 * M_PI_F64 * @cast<f64>(ilspf[i]))
+  var a: [6]f32 = {}
+  var b: [6]f32 = {}
+  var a1: [5]f32 = {}
+  var a2: [5]f32 = {}
+  var b1: [5]f32 = {}
+  var b2: [5]f32 = {}
+  for (var k: usize = 0; k <= FILTER_ORDER; k++) {
+    a[0] = k < 2 ? 0.25f32 : 0.0f32
+    b[0] = k < 2 ? (k < 1 ? 0.25f32 : -0.25f32) : 0.0f32
+    for (var i: usize = 0; i < 5; i++) {
+      a[i + 1] = a[i] - 2.0f32 * @cast<f32>(lsp[i * 2]) * a1[i] + a2[i]
+      b[i + 1] = b[i] - 2.0f32 * @cast<f32>(lsp[i * 2 + 1]) * b1[i] + b2[i]
+      a2[i] = a1[i]
+      a1[i] = a[i]
+      b2[i] = b1[i]
+      b1[i] = b[i]
+    }
+    if (k > 0) ilpc[k - 1] = 2.0f32 * (a[5] + b[5])
+  }
+}
+
+fn blIntrp(coeffs: &[136]f32, pitch: &mut [ACB_SIZE + FILTER_ORDER + SUBFRAME_SIZE]f32, exIdx: usize, delay: f32) {
+  var offset = lrintfF32(delay)
+  var t = @cast<i32>((@cast<f32>(offset) - delay + 0.5f32) * 8.0f32 + 0.5f32)
+  if (t == 8) {
+    t = 0
+    offset--
+  }
+  const fBase = @cast<isize>(exIdx) - @cast<isize>(offset) - 8
+  const cIdx = @cast<usize>(t * 17)
+  var sum: f32 = 0.0f32
+  for (var i: usize = 0; i < 17; i++) {
+    const fi = fBase + @cast<isize>(i)
+    if (fi >= 0 && fi < @cast<isize>(ACB_SIZE + FILTER_ORDER + SUBFRAME_SIZE)) {
+      sum += coeffs[cIdx + i] * pitch[@cast<usize>(fi)]
+    }
+  }
+  pitch[exIdx] = sum
+}
+
+fn acbExcitation(coeffs: &[136]f32, pitch: &mut [ACB_SIZE + FILTER_ORDER + SUBFRAME_SIZE]f32, gain: f32, delay: &[3]f32, length: usize) {
+  const invl = 1.0f32 / @cast<f32>(length)
+  var denom = (delay[1] - delay[0]) * invl
+  for (var i: usize = 0; i < length; i++) {
+    blIntrp(coeffs, pitch, ACB_SIZE + i, delay[0] + @cast<f32>(i) * denom)
+  }
+  denom = (delay[2] - delay[1]) * invl
+  for (var i: usize = length; i < length + 10; i++) {
+    blIntrp(coeffs, pitch, ACB_SIZE + i, delay[1] + @cast<f32>(i - length) * denom)
+  }
+  for (var i: usize = 0; i < length; i++) pitch[ACB_SIZE + i] *= gain
+}
+
+fn fcbExcitation(bitrate: i32, cb: &[4]u16, exc: &mut [SUBFRAME_SIZE + 6]f32, pitchGain: f32, pitchLag: usize, sfSz: usize) {
+  for (var i: usize = 0; i < SUBFRAME_SIZE + 6; i++) exc[i] = 0.0f32
+  if (bitrate == RATE_FULL) {
+    const offset = @cast<usize>((cb[3] >> 9) & 3)
+    for (var i: usize = 0; i < 3; i++) {
+      const f = @cast<usize>(cb[i] & 0x7f)
+      const p1 = (f / 11) * 5 + ((i + offset) % 5)
+      const p2 = (f % 11) * 5 + ((i + offset) % 5)
+      const v: f32 = (cb[i] & 0x80) != 0 ? -1.0f32 : 1.0f32
+      exc[p1] = v
+      if (p2 < p1) exc[p2] = -v
+      else exc[p2] += v
+    }
+    const f3 = @cast<usize>(cb[3] & 0x7f)
+    const p1 = (f3 / 11) * 5 + ((3 + offset) % 5)
+    const p2 = (f3 % 11) * 5 + ((4 + offset) % 5)
+    exc[p1] = (cb[3] & 0x100) != 0 ? -1.0f32 : 1.0f32
+    exc[p2] = (cb[3] & 0x80) != 0 ? -1.0f32 : 1.0f32
+  } else {
+    const fi = cb[0]
+    const sgn: f32 = (fi & 0x200) != 0 ? -1.0f32 : 1.0f32
+    exc[@cast<usize>((fi & 7) * 7 + 4)] += sgn
+    exc[@cast<usize>(((fi >> 3) & 7) * 7 + 2)] -= sgn
+    exc[@cast<usize>(((fi >> 6) & 7) * 7)] += sgn
+  }
+  const pg = clipF32(pitchGain, 0.2f32, 0.9f32)
+  for (var i: usize = pitchLag; i < sfSz; i++) exc[i] += pg * exc[i - pitchLag]
+}
+
+fn synthesisFilter(inBuf: &[f32], coefs: &[FILTER_ORDER]f32, mem: &mut [FILTER_ORDER]f32, len: usize, out: &mut [f32]) {
+  for (var i: usize = 0; i < len; i++) {
+    var s = inBuf[i]
+    var j: usize = FILTER_ORDER - 1
+    while (j > 0) {
+      s -= coefs[j] * mem[j]
+      mem[j] = mem[j - 1]
+      j--
+    }
+    s -= coefs[0] * mem[0]
+    mem[0] = s
+    out[i] = s
+  }
+}
+
+fn bandwidthExpansion(out: &mut [FILTER_ORDER]f32, inBuf: &[FILTER_ORDER]f32, gamma: f32) {
+  var fac = @cast<f64>(gamma)
+  for (var i: usize = 0; i < FILTER_ORDER; i++) {
+    out[i] = @cast<f32>(@cast<f64>(inBuf[i]) * fac)
+    fac *= @cast<f64>(gamma)
+  }
+}
+
+fn residualFilter(out: &mut [f32], inBuf: &[f32], coef: &[FILTER_ORDER]f32, mem: &mut [FILTER_ORDER]f32, len: usize) {
+  for (var i: usize = 0; i < len; i++) {
+    var sum = inBuf[i]
+    var j: usize = FILTER_ORDER - 1
+    while (j > 0) {
+      sum += coef[j] * mem[j]
+      mem[j] = mem[j - 1]
+      j--
+    }
+    sum += coef[0] * mem[0]
+    mem[0] = inBuf[i]
+    out[i] = sum
+  }
+}
+
+fn postfilterFn(e: &mut EvrcDec, inBuf: &[f32], coeff: &[FILTER_ORDER]f32, out: &mut [f32], idx: i32, pfc: PfCoeff, len: usize) {
+  var wc1: [FILTER_ORDER]f32 = {}
+  var wc2: [FILTER_ORDER]f32 = {}
+  bandwidthExpansion(&mut wc1, coeff, pfc.p1)
+  bandwidthExpansion(&mut wc2, coeff, pfc.p2)
+  var sum2: f32 = 0.0f32
+  for (var i: usize = 0; i + 1 < len; i++) sum2 += inBuf[i] * inBuf[i + 1]
+  const tilt = sum2 < 0.0f32 ? 0.0f32 : pfc.tilt
+  var scratch: [SUBFRAME_SIZE]f32 = {}
+  for (var i: usize = 0; i < len; i++) {
+    scratch[i] = inBuf[i] - tilt * e.last
+    e.last = inBuf[i]
+  }
+  residualFilter(e.pfResidual[ACB_SIZE..], scratch[..len], &wc1, &mut e.pfFir, len)
+  var best = idx
+  var sum1: f32 = 0.0f32
+  const lo = MIN_DELAY < (idx - 3) ? MIN_DELAY : (idx - 3)
+  const hi = MAX_DELAY > (idx + 3) ? MAX_DELAY : (idx + 3)
+  for (var d = lo; d <= hi; d++) {
+    if (d <= 0 || d > @cast<i32>(ACB_SIZE)) continue
+    sum2 = 0.0f32
+    const du = @cast<usize>(d)
+    for (var n: usize = ACB_SIZE; n < ACB_SIZE + len; n++) {
+      sum2 += e.pfResidual[n] * e.pfResidual[n - du]
+    }
+    if (sum2 > sum1) {
+      sum1 = sum2
+      best = d
+    }
+  }
+  sum1 = 0.0f32
+  sum2 = 0.0f32
+  const bu = @cast<usize>(best > 0 && best <= @cast<i32>(ACB_SIZE) ? best : MIN_DELAY)
+  for (var i: usize = ACB_SIZE; i < ACB_SIZE + len; i++) sum1 += e.pfResidual[i - bu] * e.pfResidual[i - bu]
+  for (var i: usize = ACB_SIZE; i < ACB_SIZE + len; i++) sum2 += e.pfResidual[i] * e.pfResidual[i - bu]
+  var temp: [SUBFRAME_SIZE]f32 = {}
+  if (sum2 * sum1 == 0.0f32 || e.bitrate == RATE_QUANT) {
+    for (var i: usize = 0; i < len; i++) temp[i] = e.pfResidual[ACB_SIZE + i]
+  } else {
+    var gamma = sum2 / sum1
+    if (gamma < 0.5f32) {
+      for (var i: usize = 0; i < len; i++) temp[i] = e.pfResidual[ACB_SIZE + i]
+    } else {
+      if (gamma > 1.0f32) gamma = 1.0f32
+      for (var i: usize = 0; i < len; i++) {
+        temp[i] = e.pfResidual[ACB_SIZE + i] + gamma * pfc.ltgain * e.pfResidual[ACB_SIZE + i - bu]
+      }
+    }
+  }
+  var mem = e.pfIir
+  var scr2: [SUBFRAME_SIZE]f32 = {}
+  synthesisFilter(temp[..len], &wc2, &mut mem, len, scr2[..len])
+  sum1 = 0.0f32
+  sum2 = 0.0f32
+  for (var i: usize = 0; i < len; i++) {
+    sum1 += inBuf[i] * inBuf[i]
+    sum2 += scr2[i] * scr2[i]
+  }
+  const gain: f32 = sum2 != 0.0f32 ? @cast<f32>(math.sqrt(@cast<f64>(sum1 / sum2))) : 1.0f32
+  for (var i: usize = 0; i < len; i++) temp[i] *= gain
+  synthesisFilter(temp[..len], &wc2, &mut e.pfIir, len, out[..len])
+  for (var i: usize = 0; i < ACB_SIZE; i++) e.pfResidual[i] = e.pfResidual[len + i]
+}
+
+fn interpDelay(dst: &mut [3]f32, cur: f32, prev: f32, idx: usize) {
+  dst[0] = (1.0f32 - DELAY_INTERP[idx]) * prev + DELAY_INTERP[idx] * cur
+  dst[1] = (1.0f32 - DELAY_INTERP[idx + 1]) * prev + DELAY_INTERP[idx + 1] * cur
+  dst[2] = (1.0f32 - DELAY_INTERP[idx + 2]) * prev + DELAY_INTERP[idx + 2] * cur
+}
+
+fn frameErasure(e: &mut EvrcDec, samples: &mut [160]f32) {
+  for (var i: usize = 0; i < FILTER_ORDER; i++) {
+    e.lspf[i] = e.bitrate != RATE_QUANT ? (e.prevLspf[i] * 0.875f32 + 0.125f32 * @cast<f32>(i + 1) * 0.048f32) : e.prevLspf[i]
+  }
+  if (e.prevErrorFlag) e.avgAcbGain *= 0.75f32
+  if (e.bitrate == RATE_FULL) {
+    for (var i: usize = 0; i < ACB_SIZE; i++) e.pitchBack[i] = e.pitch[i]
+  }
+  e.bitrate = e.lastValidBitrate == RATE_QUANT ? RATE_QUANT : RATE_FULL
+  var idelay: [3]f32 = { @cast<f32>(MIN_DELAY), @cast<f32>(MIN_DELAY), @cast<f32>(MIN_DELAY) }
+  if (e.bitrate == RATE_FULL || e.bitrate == RATE_HALF) {
+    e.pitchDelay = e.prevPitchDelay
+  } else {
+    var sum: f32 = 0.0f32
+    for (var i: usize = 0; i < NB_SUBFRAMES; i++) sum += EVRC_ENERGY_QUANT[@cast<usize>(e.prevEnergyGain)][i]
+    sum = @cast<f32>(math.pow(10.0, @cast<f64>(sum / 3.0f32)))
+    for (var i: usize = 0; i < NB_SUBFRAMES; i++) e.energyVec[i] = sum
+  }
+  if (absF32(e.pitchDelay - e.prevPitchDelay) > 15.0f32) e.prevPitchDelay = e.pitchDelay
+  var sOff: usize = 0
+  for (var i: usize = 0; i < NB_SUBFRAMES; i++) {
+    const sfSz = @cast<usize>(EVRC_SUBFRAME_SIZES[i])
+    var ilspf: [FILTER_ORDER]f32 = {}
+    weightedSum(ilspf[..], e.prevLspf[..], e.lspf[..], 1.0f32 - LSP_INTERP[i], LSP_INTERP[i])
+    if (e.bitrate != RATE_QUANT) {
+      if (e.avgAcbGain < 0.3f32) {
+        idelay[0] = EVRC_ESTIMATION_DELAY[i]
+        idelay[1] = EVRC_ESTIMATION_DELAY[i + 1]
+        idelay[2] = EVRC_ESTIMATION_DELAY[i + 2]
+      } else {
+        interpDelay(&mut idelay, e.pitchDelay, e.prevPitchDelay, i)
+      }
+    }
+    const pitchLag = lrintfF32((idelay[1] + idelay[0]) * 0.5f32)
+    var ilpc: [FILTER_ORDER]f32 = {}
+    decodePredictorCoeffs(&ilspf, &mut ilpc)
+    if (e.bitrate != RATE_QUANT) {
+      acbExcitation(&e.interpCoeffs, &mut e.pitch, e.avgAcbGain, &idelay, sfSz)
+      for (var j: usize = 0; j < sfSz; j++) e.pitch[ACB_SIZE + j] *= e.fadeScale
+      e.fadeScale = e.fadeScale - 0.05f32 > 0.0f32 ? (e.fadeScale - 0.05f32) : 0.0f32
+    } else {
+      for (var j: usize = 0; j < sfSz; j++) e.pitch[ACB_SIZE + j] = e.energyVec[i]
+    }
+    for (var j: usize = 0; j < ACB_SIZE; j++) e.pitch[j] = e.pitch[sfSz + j]
+    if (e.bitrate != RATE_QUANT && e.avgAcbGain < 0.4f32) {
+      const f = 0.1f32 * e.avgFcbGain
+      for (var j: usize = 0; j < sfSz; j++) e.pitch[ACB_SIZE + j] += f
+    } else if (e.bitrate == RATE_QUANT) {
+      for (var j: usize = 0; j < sfSz; j++) e.pitch[ACB_SIZE + j] = e.energyVec[i]
+    }
+    var tmp: [SUBFRAME_SIZE + 6]f32 = {}
+    synthesisFilter(e.pitch[ACB_SIZE..ACB_SIZE + sfSz], &ilpc, &mut e.synthesis, sfSz, tmp[..sfSz])
+    postfilterFn(e, tmp[..sfSz], &ilpc, samples[sOff..sOff + sfSz], pitchLag, PF_COEFFS[@cast<usize>(e.bitrate)], sfSz)
+    sOff += sfSz
+  }
+}
+
+fn writeF32(dst: &mut [u8], off: usize, v: f32) {
+  const b = @bitcast<u32>(v)
+  dst[off] = @cast<u8>(b)
+  dst[off + 1] = @cast<u8>(b >> 8)
+  dst[off + 2] = @cast<u8>(b >> 16)
+  dst[off + 3] = @cast<u8>(b >> 24)
+}
+
+impl Decoder for EvrcDec {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn flush(self: &mut Self) {}
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn decode(self: &mut Self, env: &Env, pkt: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const buf = data.bytes()
+    var off: usize = 0
+    var br = bufSize2Bitrate(buf.len)
+    if (br >= 0 && buf.len > 0) {
+      const claim = @cast<i32>(buf[0])
+      if (br > claim) br = claim
+      else if (br < claim) br = RATE_ERRS
+      off = 1
+    } else {
+      br = bufSize2Bitrate(buf.len + 1)
+    }
+    self.bitrate = br
+    var errorFlag = self.bitrate == RATE_ERRS || self.bitrate <= SILENCE || self.bitrate == RATE_QUARTER
+      || (self.bitrate == RATE_QUANT && self.lastValidBitrate == RATE_FULL && !self.prevErrorFlag)
+    if (!errorFlag) {
+      var reader = try BitReader<BigEndian>.new(data.after(off))
+      unpackFrame(self, &mut reader)
+      if (self.bitrate != RATE_QUANT) {
+        if (frameIsZero(&self.frame)) errorFlag = true
+      } else if (self.frame.lsp[0] == 0xf && self.frame.lsp[1] == 0xf && self.frame.energyGain == 0xff) {
+        errorFlag = true
+      }
+      if (!errorFlag && !decodeLspf(self)) errorFlag = true
+    }
+    var idelay: [3]f32 = { @cast<f32>(MIN_DELAY), @cast<f32>(MIN_DELAY), @cast<f32>(MIN_DELAY) }
+    if (!errorFlag && (self.bitrate == RATE_FULL || self.bitrate == RATE_HALF)) {
+      if (self.frame.pitchDelay > @cast<u8>(MAX_DELAY - MIN_DELAY)) {
+        errorFlag = true
+      } else {
+        self.pitchDelay = @cast<f32>(@cast<i32>(self.frame.pitchDelay) + MIN_DELAY)
+        if (self.frame.delayDiff != 0) {
+          const p = @cast<i32>(self.pitchDelay) - @cast<i32>(self.frame.delayDiff) + 16
+          if (p < MIN_DELAY || p > MAX_DELAY) errorFlag = true
+        }
+      }
+      if (!errorFlag) {
+        if (self.frame.delayDiff != 0 && self.bitrate == RATE_FULL && self.prevErrorFlag) {
+          for (var i: usize = 0; i < ACB_SIZE; i++) self.pitch[i] = self.pitchBack[i]
+          var d = self.prevPitchDelay
+          self.prevPitchDelay = d - @cast<f32>(self.frame.delayDiff) + 16.0f32
+          if (absF32(self.pitchDelay - d) > 15.0f32) d = self.pitchDelay
+          for (var i: usize = 0; i < NB_SUBFRAMES; i++) {
+            const sfSz = @cast<usize>(EVRC_SUBFRAME_SIZES[i])
+            interpDelay(&mut idelay, d, self.prevPitchDelay, i)
+            acbExcitation(&self.interpCoeffs, &mut self.pitch, self.avgAcbGain, &idelay, sfSz)
+            for (var j: usize = 0; j < ACB_SIZE; j++) self.pitch[j] = self.pitch[sfSz + j]
+          }
+        }
+        if (absF32(self.pitchDelay - self.prevPitchDelay) > 15.0f32) self.prevPitchDelay = self.pitchDelay
+        self.avgAcbGain = 0.0f32
+        self.avgFcbGain = 0.0f32
+      }
+    } else if (!errorFlag) {
+      for (var i: usize = 0; i < NB_SUBFRAMES; i++) {
+        self.energyVec[i] = @cast<f32>(math.pow(10.0, @cast<f64>(EVRC_ENERGY_QUANT[@cast<usize>(self.frame.energyGain)][i])))
+      }
+      self.prevEnergyGain = self.frame.energyGain
+    }
+    var samples: [160]f32 = {}
+    if (errorFlag) {
+      frameErasure(self, &mut samples)
+    } else {
+      var sOff: usize = 0
+      for (var i: usize = 0; i < NB_SUBFRAMES; i++) {
+        const sfSz = @cast<usize>(EVRC_SUBFRAME_SIZES[i])
+        var ilspf: [FILTER_ORDER]f32 = {}
+        weightedSum(ilspf[..], self.prevLspf[..], self.lspf[..], 1.0f32 - LSP_INTERP[i], LSP_INTERP[i])
+        if (self.bitrate != RATE_QUANT) interpDelay(&mut idelay, self.pitchDelay, self.prevPitchDelay, i)
+        const pitchLag = lrintfF32((idelay[1] + idelay[0]) * 0.5f32)
+        var ilpc: [FILTER_ORDER]f32 = {}
+        decodePredictorCoeffs(&ilspf, &mut ilpc)
+        if (self.frame.lpcFlag != 0 && self.prevErrorFlag) {
+          var expLpc: [FILTER_ORDER]f32 = {}
+          bandwidthExpansion(&mut expLpc, &ilpc, 0.75f32)
+          ilpc = expLpc
+        }
+        var tmp: [SUBFRAME_SIZE + 6]f32 = {}
+        if (self.bitrate != RATE_QUANT) {
+          const f = @cast<f32>(math.exp((self.bitrate == RATE_HALF ? 0.5 : 0.25) * @cast<f64>(@cast<i32>(self.frame.fcbGain[i]) + 1)))
+          const acbSum = EVRC_PITCH_GAIN_VQ[@cast<usize>(self.frame.acbGain[i])]
+          self.avgAcbGain += acbSum / 3.0f32
+          self.avgFcbGain += f / 3.0f32
+          acbExcitation(&self.interpCoeffs, &mut self.pitch, acbSum, &idelay, sfSz)
+          fcbExcitation(self.bitrate, &self.frame.fcbShape[i], &mut tmp, acbSum, @cast<usize>(pitchLag > 0 ? pitchLag : 1), sfSz)
+          for (var j: usize = 0; j < sfSz; j++) self.pitch[ACB_SIZE + j] += f * tmp[j]
+          self.fadeScale = self.fadeScale + 0.2f32 < 1.0f32 ? (self.fadeScale + 0.2f32) : 1.0f32
+        } else {
+          for (var j: usize = 0; j < sfSz; j++) self.pitch[ACB_SIZE + j] = self.energyVec[i]
+        }
+        for (var j: usize = 0; j < ACB_SIZE; j++) self.pitch[j] = self.pitch[sfSz + j]
+        if (self.postfilter) {
+          synthesisFilter(self.pitch[ACB_SIZE..ACB_SIZE + sfSz], &ilpc, &mut self.synthesis, sfSz, tmp[..sfSz])
+          postfilterFn(self, tmp[..sfSz], &ilpc, samples[sOff..sOff + sfSz], pitchLag, PF_COEFFS[@cast<usize>(self.bitrate)], sfSz)
+        } else {
+          synthesisFilter(self.pitch[ACB_SIZE..ACB_SIZE + sfSz], &ilpc, &mut self.synthesis, sfSz, samples[sOff..sOff + sfSz])
+        }
+        sOff += sfSz
+      }
+    }
+    self.prevLspf = self.lspf
+    self.prevErrorFlag = errorFlag
+    self.lastValidBitrate = self.bitrate
+    if (self.bitrate != RATE_QUANT) self.prevPitchDelay = self.pitchDelay
+    var af = try AudioFrame.new(env.alloc, .Flt, ChannelLayout.usual(1), self.params.sampleRate, 160)
+    af.pts = pkt.pts
+    const dst = match af.data.bytesMut() { .Some(b) => b, .None => { return .Err(.OutOfMemory) }, }
+    for (var i: usize = 0; i < 160; i++) writeF32(dst, i * 4, samples[i] / 32768.0f32)
+    try out.frame(.Audio(af))
+    return .Ok(buf.len)
+  }
+}
+
+pub const EVRC_DECODER: DecoderDesc = {
+  .name = "evrc", .codec = .Evrc, .license = 0, .flags = 0,
+  .options = EVRC_OPTIONS[..], .filters = "", .open = open,
+}
