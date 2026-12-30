@@ -288,7 +288,7 @@ def make(name, level):
             m.lines.append(f"  putOf<i16, W>(c, base + {g[1]} * stride, {v[1]})")
     if isOdd:
         return f"[[gnu::noinline]]\npub fn _adst{size}<W>(c: &mut [Vector<i16, W>], base: usize, stride: usize, first: usize, step: isize, round: Vector<i32, W>, by: u32) {{\n" + "\n".join(m.lines) + "\n}\n"
-    head = f"[[gnu::noinline]]\npub fn {named(size, level)}<W>(c: &mut [Vector<i16, W>], base: usize, stride: usize) {{\n"
+    head = f"[[gnu::always_inline]]\npub fn {named(size, level)}<W>(c: &mut [Vector<i16, W>], base: usize, stride: usize) {{\n"
     return head + "\n".join(calls + m.lines) + "\n}\n"
 
 
