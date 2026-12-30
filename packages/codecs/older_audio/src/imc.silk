@@ -1,0 +1,683 @@
+/*
+ * IMC compatible decoder
+ * Copyright (c) 2002-2004 Maxim Poliakovski
+ * Copyright (c) 2006 Benjamin Larsson
+ * Copyright (c) 2006 Konstantin Shishkov
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/imc.c (FFmpeg 9.1): both IMC and IAC decoders.
+import av_bits { BigEndian, BitReader, Column, Vlc }
+import av_core {
+  AnyDecoder, AudioFrame, Buffer, ChannelLayout, CodecParams, Decoder, DECODER_CHANNEL_CONF, DecoderDesc, DecoderOpening, Env, Error,
+  FrameSink, Packet, Padded
+}
+import av_dsp { floatDsp, sineWindow }
+import av_tx { Transform, TransformKind }
+import older_audio_tables {
+  IMC_BAND_TAB, IMC_CB_SELECT, IMC_CYCL_TAB, IMC_CYCL_TAB2, IMC_EXP_TAB, IMC_HUFF_LENS, IMC_HUFF_SIZES, IMC_HUFF_SYMS,
+  IMC_QUANTIZER1, IMC_QUANTIZER2, IMC_WEIGHTS1, IMC_WEIGHTS2, IMC_X_TAB
+}
+import std.math { atan, exp2, log2, pow, sqrt }
+
+const IMC_BLOCK_SIZE: usize = 64
+const BANDS: usize = 32
+const COEFFS: usize = 256
+const IMC_VLC_BITS: u32 = 9
+
+fn freq2bark(freq: f64) -> f64 {
+  const f = freq / 7500.0
+  return 3.5 * atan(f * f) + 13.0 * atan(freq * 0.00076)
+}
+fn clipF32Range(v: f32, lo: i32, hi: i32) -> i32 {
+  if (v < @cast<f32>(lo)) return lo
+  if (v > @cast<f32>(hi)) return hi
+  return @cast<i32>(v)
+}
+
+struct ImcCh {
+  oldFloor: [32]f32,
+  flc1: [32]f32,
+  flc2: [32]f32,
+  flc3: [32]f32,
+  flc4: [32]f32,
+  flc5: [32]f32,
+  flc6: [32]f32,
+  cwDec: [256]f32,
+  bandWidthT: [32]i32,
+  bitsBandT: [32]i32,
+  cwLenT: [256]i32,
+  levlBuf: [32]i32,
+  bandFlags: [32]i32,
+  sumLenArr: [32]i32,
+  skipFlagRaw: [32]i32,
+  skipFlagBits: [32]i32,
+  skipFlagCount: [32]i32,
+  skipFlags: [256]i32,
+  codewords: [256]i32,
+  reset: bool,
+  prevWin: [128]f32,
+}
+
+owned struct ImcDec {
+  params: CodecParams,
+  isIac: bool,
+  ch: [2]ImcCh,
+  sine: [256]f32,
+  sqrtTab: [30]f32,
+  mdct: Transform<f32>,
+  cyclTab: [32]i8,
+  cyclTab2: [32]i8,
+  w1: [31]f32,
+  w2: [31]f32,
+  coef0Pos: usize,
+  vlcs: [16]Option<Vlc>,
+}
+
+fn initImcCh() -> ImcCh {
+  var c: ImcCh = {}
+  c.reset = true
+  for (var i: usize = 0; i < BANDS; i++) c.oldFloor[i] = 1.0f32
+  return c
+}
+
+fn openImcDec(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  var p = o.params.share()
+  const isIac = p.codec == .Iac
+  if (isIac && p.sampleRate > 96000) return .Err(.PatchWelcome)
+  if (!isIac) p.layout = ChannelLayout.usual(1)
+  if (p.layout.channels > 2 || p.layout.channels < 1) return .Err(.PatchWelcome)
+  p.sampleFormat = .Fltp
+  var sine: [256]f32 = {}
+  sineWindow(sine[..])
+  const s2 = sqrt(2.0)
+  for (var i: usize = 0; i < COEFFS; i++) sine[i] = @cast<f32>(@cast<f64>(sine[i]) * s2)
+  var sqrtTab: [30]f32 = {}
+  for (var i: usize = 0; i < 30; i++) sqrtTab[i] = @cast<f32>(sqrt(@cast<f64>(i)))
+  var ct = IMC_CYCL_TAB
+  var ct2 = IMC_CYCL_TAB2
+  var w1 = IMC_WEIGHTS1
+  var w2 = IMC_WEIGHTS2
+  if (isIac) {
+    var fmin: [32]f64 = {}
+    var fmid: [32]f64 = {}
+    var fmax: [32]f64 = {}
+    const scale = @cast<f64>(p.sampleRate) / 1024.0
+    const nyq = @cast<f64>(p.sampleRate) * 0.5
+    var prevBark = 0.0
+    for (var i: usize = 0; i < 32; i++) {
+      const freq = @cast<f64>(@cast<u32>(IMC_BAND_TAB[i]) + @cast<u32>(IMC_BAND_TAB[i + 1]) - 1u32) * scale
+      const bark = freq2bark(freq)
+      if (i > 0) {
+        const tb = bark - prevBark
+        w1[i - 1] = @cast<f32>(exp2(-1.0 * tb * 3.32192809488736234787))
+        w2[i - 1] = @cast<f32>(exp2(-2.7 * tb * 3.32192809488736234787))
+      }
+      prevBark = bark
+      fmid[i] = freq
+      var tf = freq
+      while (tf < nyq) {
+        tf += 0.5
+        if (freq2bark(tf) > bark + 0.5) break
+      }
+      fmax[i] = tf
+      tf = freq
+      while (tf > 0.0) {
+        tf -= 0.5
+        if (freq2bark(tf) <= bark - 0.5) break
+      }
+      fmin[i] = tf
+    }
+    for (var i: usize = 0; i < 32; i++) {
+      var j: isize = 31
+      while (j > 0 && fmax[i] <= fmid[@cast<usize>(j)]) j--
+      ct[i] = @cast<i8>(j + 1)
+      var j2: isize = 0
+      while (j2 < 32 && fmin[i] >= fmid[@cast<usize>(j2)]) j2++
+      ct2[i] = @cast<i8>(j2 - 1)
+    }
+  }
+  const mdct = try Transform<f32>.new(o.alloc, .Mdct, true, COEFFS, 1.0 / 16384.0, 0)
+  var vlcs: [16]Option<Vlc> = {}
+  for (var i: usize = 0; i < 4; i++) {
+    const sz = @cast<usize>(IMC_HUFF_SIZES[i])
+    for (var j: usize = 0; j < 4; j++) {
+      vlcs[i * 4 + j] = .Some(try Vlc.fromLengths(
+        o.alloc, IMC_VLC_BITS, Column.of<u8>(IMC_HUFF_SIZES[i] > 0 ? IMC_HUFF_LENS[i][j][0..sz] : IMC_HUFF_LENS[i][j][0..0]),
+        Column.of<u8>(IMC_HUFF_SYMS[i][j][0..sz]), 0, 0
+        ))
+    }
+  }
+  return AnyDecoder.new<ImcDec>(o.alloc, {
+    p, isIac, { initImcCh(), initImcCh() }, sine, sqrtTab, mdct, ct, ct2, w1, w2, 0, vlcs,
+  })
+}
+
+impl ImcDec {
+  fn calcCoeffs(self: &mut Self, ci: usize) {
+    var wt1: [32]f32 = {}
+    var wt2: [32]f32 = {}
+    var wt3: [32]f32 = {}
+    var f5: [32]f32 = {}
+    var f3: [32]f32 = {}
+    const bw = self.ch[ci].bandWidthT
+    const f1 = self.ch[ci].flc1
+    const f2 = self.ch[ci].flc2
+    for (var i: usize = 0; i < BANDS; i++) {
+      if (bw[i] != 0) {
+        wt1[i] = f1[i] * f1[i]
+        f3[i] = 2.0f32 * f2[i]
+      } else {
+        f3[i] = -30000.0f32
+      }
+      wt3[i] = @cast<f32>(@cast<f64>(bw[i]) * @cast<f64>(wt1[i]) * 0.01)
+      if (@cast<f64>(wt3[i]) <= 1.0e-30) wt3[i] = 0.0f32
+    }
+    for (var i: usize = 0; i < BANDS; i++) {
+      const lim = @cast<usize>(self.cyclTab[i])
+      var c2 = i
+      while (c2 < lim) {
+        f5[c2] += wt3[i]
+        c2++
+      }
+      if (c2 > 0) wt2[c2 - 1] += wt3[i]
+    }
+    var accum: f32 = 0.0f32
+    for (var i: usize = 1; i < BANDS; i++) {
+      accum = (wt2[i - 1] + accum) * self.w1[i - 1]
+      f5[i] += accum
+    }
+    wt2 = {}
+    for (var i: usize = 0; i < BANDS; i++) {
+      const lim = @cast<isize>(self.cyclTab2[i])
+      var c2: isize = @cast<isize>(i) - 1
+      while (c2 > lim) {
+        f5[@cast<usize>(c2)] += wt3[i]
+        c2--
+      }
+      if (c2 + 1 >= 0 && c2 + 1 < 32) wt2[@cast<usize>(c2 + 1)] += wt3[i]
+    }
+    accum = 0.0f32
+    var i: usize = BANDS - 1
+    while (i > 0) {
+      i--
+      accum = (wt2[i + 1] + accum) * self.w2[i]
+      f5[i] += accum
+    }
+    self.ch[ci].flc3 = f3
+    self.ch[ci].flc5 = f5
+  }
+  fn bitAlloc(self: &mut Self, ci: usize, sfc: u32, freeBits: i32, flag: usize) -> Result<void, Error> {
+    if (freeBits < 0) return .Err(.InvalidData)
+    const limit: f32 = -1.0e20f32
+    var highest: f32 = 0.0f32
+    for (var i: usize = 0; i < BANDS; i++) {
+      if (self.ch[ci].flc1[i] > highest) highest = self.ch[ci].flc1[i]
+    }
+    for (var i: usize = 0; i < BANDS - 1; i++) {
+      if (self.ch[ci].flc5[i] <= 0.0f32) return .Err(.InvalidData)
+      self.ch[ci].flc4[i] = self.ch[ci].flc3[i] - @cast<f32>(log2(@cast<f64>(self.ch[ci].flc5[i])))
+    }
+    self.ch[ci].flc4[BANDS - 1] = limit
+    highest *= 0.25f32
+    for (var i: usize = 0; i < BANDS; i++) {
+      const span = @cast<i32>(IMC_BAND_TAB[i + 1] - IMC_BAND_TAB[i])
+      var indx: isize = -1
+      if (span == self.ch[ci].bandWidthT[i]) indx = 0
+      if (span > self.ch[ci].bandWidthT[i]) indx = 1
+      if (span / 2 >= self.ch[ci].bandWidthT[i]) indx = 2
+      if (indx < 0) return .Err(.InvalidData)
+      const xi = (@cast<usize>(indx) * 2 + (self.ch[ci].flc1[i] < highest ? 1usize : 0usize)) * 2 + flag
+      self.ch[ci].flc4[i] += IMC_X_TAB[xi]
+    }
+    if ((sfc & 2u32) != 0) {
+      for (var i: usize = 0; i < 4; i++) self.ch[ci].flc4[i] = limit
+    }
+    const startB: usize = (sfc & 2u32) != 0 ? 4 : 0
+    var iacc: i32 = 0
+    var summa: f32 = 0.0f32
+    for (var i = startB; i < BANDS - 1; i++) {
+      iacc += self.ch[ci].bandWidthT[i]
+      summa += @cast<f32>(self.ch[ci].bandWidthT[i]) * self.ch[ci].flc4[i]
+    }
+    if (iacc == 0) return .Err(.InvalidData)
+    self.ch[ci].bandWidthT[BANDS - 1] = 0
+    summa = (summa * 0.5f32 - @cast<f32>(freeBits)) / @cast<f32>(iacc)
+    var t1: i32 = 0
+    var t2: i32 = 1
+    var summer: i32 = 0
+    for (var i: usize = 0; i < BANDS / 2; i++) {
+      const rres = summer - freeBits
+      if (rres >= -8 && rres <= 8) break
+      summer = 0
+      iacc = 0
+      for (var j = startB; j < BANDS; j++) {
+        const cwlen = clipF32Range((self.ch[ci].flc4[j] * 0.5f32) - summa + 0.5f32, 0, 6)
+        self.ch[ci].bitsBandT[j] = cwlen
+        summer += self.ch[ci].bandWidthT[j] * cwlen
+        if (cwlen > 0) iacc += self.ch[ci].bandWidthT[j]
+      }
+      var flg = t2
+      t2 = freeBits < summer ? -1 : 1
+      if (i == 0) flg = t2
+      if (flg != t2) t1++
+      if (iacc == 0) break
+      summa = @cast<f32>(summer - freeBits) / @cast<f32>((t1 + 1) * iacc) + summa
+    }
+    for (var i = startB; i < BANDS; i++) {
+      for (var j = @cast<usize>(IMC_BAND_TAB[i]); j < @cast<usize>(IMC_BAND_TAB[i + 1]); j++) {
+        self.ch[ci].cwLenT[j] = self.ch[ci].bitsBandT[i]
+      }
+    }
+    var wt: [32]f32 = {}
+    if (freeBits > summer) {
+      for (var i: usize = 0; i < BANDS; i++) {
+        wt[i] = self.ch[ci].bitsBandT[i] == 6 ? limit : (@cast<f32>(self.ch[ci].bitsBandT[i] * -2) + self.ch[ci].flc4[i] - 0.415f32)
+      }
+      highest = 0.0f32
+      while (freeBits > summer && highest > limit) {
+        var fi: usize = 0
+        highest = limit
+        for (var i: usize = 0; i < BANDS; i++) {
+          if (wt[i] > highest) {
+            highest = wt[i]
+            fi = i
+          }
+        }
+        if (highest > limit) {
+          wt[fi] -= 2.0f32
+          self.ch[ci].bitsBandT[fi]++
+          if (self.ch[ci].bitsBandT[fi] == 6) wt[fi] = limit
+          for (var j = @cast<usize>(IMC_BAND_TAB[fi]); j < @cast<usize>(IMC_BAND_TAB[fi + 1]) && freeBits > summer; j++) {
+            self.ch[ci].cwLenT[j]++
+            summer++
+          }
+        }
+      }
+    }
+    if (freeBits < summer) {
+      for (var i: usize = 0; i < BANDS; i++) {
+        wt[i] = self.ch[ci].bitsBandT[i] != 0 ? (@cast<f32>(self.ch[ci].bitsBandT[i] * -2) + self.ch[ci].flc4[i] + 1.585f32) : 1.0e20f32
+      }
+      if ((sfc & 2u32) != 0) {
+        for (var i: usize = 0; i < 4; i++) wt[i] = 1.0e20f32
+      }
+      while (freeBits < summer) {
+        var lowest: f32 = 1.0e10f32
+        var li: usize = 0
+        for (var i: usize = 0; i < BANDS; i++) {
+          if (wt[i] < lowest) {
+            lowest = wt[i]
+            li = i
+          }
+        }
+        wt[li] = lowest + 2.0f32
+        self.ch[ci].bitsBandT[li]--
+        if (self.ch[ci].bitsBandT[li] == 0) wt[li] = 1.0e20f32
+        for (var j = @cast<usize>(IMC_BAND_TAB[li]); j < @cast<usize>(IMC_BAND_TAB[li + 1]) && freeBits < summer; j++) {
+          if (self.ch[ci].cwLenT[j] > 0) {
+            self.ch[ci].cwLenT[j]--
+            summer--
+          }
+        }
+      }
+    }
+    return .Ok()
+  }
+  fn decodeBlock(self: &mut Self, gb: &mut BitReader<BigEndian>, ci: usize) -> Result<void, Error> {
+    const hdr = gb.read(9)
+    if ((hdr & 0x18u32) != 0) return .Err(.InvalidData)
+    const sfc = gb.read(3)
+    if ((sfc & 4u32) != 0) self.ch[ci].reset = true
+    if (self.ch[ci].reset) {
+      for (var i: usize = 0; i < BANDS; i++) self.ch[ci].oldFloor[i] = 1.0f32
+      self.ch[ci].cwDec = {}
+      self.ch[ci].reset = false
+    }
+    const flag = @cast<usize>(gb.read(1))
+    if ((sfc & 1u32) != 0) {
+      self.coef0Pos = @cast<usize>(gb.read(5))
+      self.ch[ci].levlBuf[0] = @cast<i32>(gb.read(7))
+      for (var i: usize = 1; i < BANDS; i++) self.ch[ci].levlBuf[i] = @cast<i32>(gb.read(4))
+      const pos = self.coef0Pos
+      var tmp = @cast<f32>(20000.0 / pow(2.0, @cast<f64>(self.ch[ci].levlBuf[0]) * 0.18945))
+      var tmp2 = @cast<f32>(log2(@cast<f64>(tmp)))
+      self.ch[ci].flc1[pos] = tmp
+      self.ch[ci].flc2[pos] = tmp2
+      var li: usize = 1
+      for (var i: usize = 0; i < BANDS; i++) {
+        if (i == pos) continue
+        const lv = self.ch[ci].levlBuf[li]
+        li++
+        self.ch[ci].flc1[i] = tmp * @cast<f32>(pow(10.0, -@cast<f64>(lv) * 0.4375))
+        self.ch[ci].flc2[i] = @cast<f32>(@cast<f64>(tmp2) - 1.4533435415 * @cast<f64>(lv))
+      }
+    } else {
+      const s = @cast<usize>(sfc >> 1)
+      const start: usize = (sfc & 4u32) != 0 ? 1 : 0
+      if (start != 0) self.ch[ci].levlBuf[0] = @cast<i32>(gb.read(7))
+      for (var i = start; i < BANDS; i++) {
+        const sel = @cast<usize>(IMC_CB_SELECT[s][i])
+        const vi = s * 4 + sel
+        var lv: i32 = 0
+        if let .Some(v) = &self.vlcs[vi] {
+          lv = gb.readVlc(v.table(), IMC_VLC_BITS, 2)
+        }
+        if (lv == 17) lv += @cast<i32>(gb.read(4))
+        self.ch[ci].levlBuf[i] = lv
+      }
+      if ((sfc & 4u32) != 0) {
+        var tmp = @cast<f32>(20000.0 / exp2(@cast<f64>(self.ch[ci].levlBuf[0]) * 0.18945))
+        var tmp2 = @cast<f32>(log2(@cast<f64>(tmp)))
+        self.ch[ci].flc1[0] = tmp
+        self.ch[ci].flc2[0] = tmp2
+        for (var i: usize = 1; i < BANDS; i++) {
+          var lv = self.ch[ci].levlBuf[i]
+          if (lv == 16) {
+            self.ch[ci].flc1[i] = 1.0f32
+            self.ch[ci].flc2[i] = 0.0f32
+          } else {
+            if (lv < 17) lv -= 7
+            else if (lv <= 24) lv -= 32
+            else lv -= 16
+            tmp *= IMC_EXP_TAB[@cast<usize>(15 + lv)]
+            tmp2 = @cast<f32>(@cast<f64>(tmp2) + 0.83048 * @cast<f64>(lv))
+            self.ch[ci].flc1[i] = tmp
+            self.ch[ci].flc2[i] = tmp2
+          }
+        }
+      } else {
+        for (var i: usize = 0; i < BANDS; i++) {
+          const lv = self.ch[ci].levlBuf[i]
+          if (lv >= 0 && lv < 16) {
+            self.ch[ci].flc1[i] = IMC_EXP_TAB[@cast<usize>(8 + lv)] * self.ch[ci].oldFloor[i]
+            self.ch[ci].flc2[i] = @cast<f32>(@cast<f64>(lv - 7) * 0.83048 + @cast<f64>(self.ch[ci].flc2[i]))
+          } else {
+            self.ch[ci].flc1[i] = self.ch[ci].oldFloor[i]
+          }
+        }
+      }
+    }
+    for (var i: usize = 0; i < BANDS; i++) {
+      if (self.ch[ci].flc1[i] > 2147483647.0f32) return .Err(.InvalidData)
+    }
+    self.ch[ci].oldFloor = self.ch[ci].flc1
+    if ((sfc & 1u32) != 0) {
+      for (var i: usize = 0; i < BANDS; i++) {
+        self.ch[ci].bandWidthT[i] = @cast<i32>(IMC_BAND_TAB[i + 1] - IMC_BAND_TAB[i])
+        self.ch[ci].bandFlags[i] = 0
+        self.ch[ci].flc3[i] = self.ch[ci].flc2[i] * 2.0f32
+        self.ch[ci].flc5[i] = 1.0f32
+      }
+    } else {
+      for (var i: usize = 0; i < BANDS; i++) {
+        self.ch[ci].bandWidthT[i] = self.ch[ci].levlBuf[i] == 16 ? 0 : @cast<i32>(IMC_BAND_TAB[i + 1] - IMC_BAND_TAB[i])
+      }
+      self.ch[ci].bandFlags = {}
+      for (var i: usize = 0; i < BANDS - 1; i++) {
+        if (self.ch[ci].bandWidthT[i] != 0) self.ch[ci].bandFlags[i] = @cast<i32>(gb.read(1))
+      }
+      self.calcCoeffs(ci)
+    }
+    var bitsCount: i32 = 0
+    if ((sfc & 2u32) != 0) {
+      bitsCount += 15
+      self.ch[ci].bitsBandT[0] = 5
+      self.ch[ci].cwLenT[0] = 5
+      self.ch[ci].cwLenT[1] = 5
+      self.ch[ci].cwLenT[2] = 5
+      for (var i: usize = 1; i < 4; i++) {
+        const bb: i32 = (sfc & 1u32) != 0 ? 5 : (self.ch[ci].levlBuf[i] == 16 ? 0 : 5)
+        self.ch[ci].bitsBandT[i] = bb
+        for (var j = @cast<usize>(IMC_BAND_TAB[i]); j < @cast<usize>(IMC_BAND_TAB[i + 1]); j++) {
+          self.ch[ci].cwLenT[j] = bb
+          bitsCount += bb
+        }
+      }
+    }
+    if (self.isIac) {
+      if (self.ch[ci].bandWidthT[BANDS - 1] != 0) bitsCount += 1
+      if ((sfc & 2u32) == 0) bitsCount += 16
+    }
+    match self.bitAlloc(ci, sfc, 512 - bitsCount - @cast<i32>(gb.position()), flag) {
+      .Ok(_) => {},
+      .Err(e) => {
+        self.ch[ci].reset = true
+        return .Err(e)
+      },
+    }
+    if ((sfc & 1u32) != 0) {
+      for (var i: usize = 0; i < BANDS; i++) self.ch[ci].skipFlags[i] = 0
+    } else {
+      // imc_refine_bit_allocation
+      for (var i: usize = 0; i < BANDS; i++) {
+        self.ch[ci].sumLenArr[i] = 0
+        self.ch[ci].skipFlagRaw[i] = 0
+        for (var j = @cast<usize>(IMC_BAND_TAB[i]); j < @cast<usize>(IMC_BAND_TAB[i + 1]); j++) {
+          self.ch[ci].sumLenArr[i] += self.ch[ci].cwLenT[j]
+        }
+        const span = @cast<f64>(IMC_BAND_TAB[i + 1] - IMC_BAND_TAB[i])
+        if (self.ch[ci].bandFlags[i] != 0 && @cast<i32>(span * 1.5) > self.ch[ci].sumLenArr[i] && self.ch[ci].sumLenArr[i] > 0) {
+          self.ch[ci].skipFlagRaw[i] = 1
+        }
+      }
+      self.ch[ci].skipFlagBits = {}
+      self.ch[ci].skipFlagCount = {}
+      for (var i: usize = 0; i < BANDS; i++) {
+        if (self.ch[ci].bandFlags[i] == 0 || self.ch[ci].bandWidthT[i] == 0) continue
+        const b0 = @cast<usize>(IMC_BAND_TAB[i])
+        const b1 = @cast<usize>(IMC_BAND_TAB[i + 1])
+        if (self.ch[ci].skipFlagRaw[i] == 0) {
+          self.ch[ci].skipFlagBits[i] = @cast<i32>(b1 - b0)
+          for (var j = b0; j < b1; j++) {
+            const sf = @cast<i32>(gb.read(1))
+            self.ch[ci].skipFlags[j] = sf
+            if (sf != 0) self.ch[ci].skipFlagCount[i]++
+          }
+        } else {
+          var j = b0
+          while (j + 1 < b1) {
+            if (gb.read(1) == 0) {
+              self.ch[ci].skipFlagBits[i]++
+              self.ch[ci].skipFlags[j] = 1
+              self.ch[ci].skipFlags[j + 1] = 1
+              self.ch[ci].skipFlagCount[i] += 2
+            } else if (gb.read(1) != 0) {
+              self.ch[ci].skipFlagBits[i] += 2
+              self.ch[ci].skipFlags[j] = 0
+              self.ch[ci].skipFlags[j + 1] = 1
+              self.ch[ci].skipFlagCount[i]++
+            } else {
+              self.ch[ci].skipFlagBits[i] += 3
+              self.ch[ci].skipFlags[j + 1] = 0
+              if (gb.read(1) == 0) {
+                self.ch[ci].skipFlags[j] = 1
+                self.ch[ci].skipFlagCount[i]++
+              } else {
+                self.ch[ci].skipFlags[j] = 0
+              }
+            }
+            j += 2
+          }
+          if (j < b1) {
+            self.ch[ci].skipFlagBits[i]++
+            const sf = @cast<i32>(gb.read(1))
+            self.ch[ci].skipFlags[j] = sf
+            if (sf != 0) self.ch[ci].skipFlagCount[i]++
+          }
+        }
+      }
+      var summer: i32 = 0
+      for (var i: usize = 0; i < BANDS; i++) {
+        const b0 = @cast<usize>(IMC_BAND_TAB[i])
+        const b1 = @cast<usize>(IMC_BAND_TAB[i + 1])
+        self.ch[ci].flc6[i] = self.ch[ci].flc1[i]
+        if (self.ch[ci].bandFlags[i] != 0 && @cast<i32>(b1 - b0) != self.ch[ci].skipFlagCount[i]) {
+          const den = @cast<usize>(@cast<i32>(b1 - b0) - self.ch[ci].skipFlagCount[i])
+          self.ch[ci].flc6[i] *= self.sqrtTab[b1 - b0] / self.sqrtTab[den]
+        }
+        if (self.ch[ci].bandFlags[i] != 0) {
+          for (var j = b0; j < b1; j++) {
+            if (self.ch[ci].skipFlags[j] != 0) {
+              summer += self.ch[ci].cwLenT[j]
+              self.ch[ci].cwLenT[j] = 0
+            }
+          }
+          summer -= self.ch[ci].skipFlagBits[i]
+        }
+      }
+      // imc_adjust_bit_allocation
+      var wt: [32]f32 = {}
+      for (var i: usize = 0; i < BANDS; i++) {
+        wt[i] = self.ch[ci].bitsBandT[i] == 6 ? -1.0e20f32 : (@cast<f32>(self.ch[ci].bitsBandT[i] * -2) + self.ch[ci].flc4[i] - 0.415f32)
+      }
+      var corrected: i32 = 0
+      var highest: f32 = 0.0f32
+      while (corrected < summer && highest > -1.0e20f32) {
+        highest = -1.0e20f32
+        var fi: usize = 0
+        for (var i: usize = 0; i < BANDS; i++) {
+          if (wt[i] > highest) {
+            highest = wt[i]
+            fi = i
+          }
+        }
+        if (highest > -1.0e20f32) {
+          wt[fi] -= 2.0f32
+          self.ch[ci].bitsBandT[fi]++
+          if (self.ch[ci].bitsBandT[fi] == 6) wt[fi] = -1.0e20f32
+          for (var j = @cast<usize>(IMC_BAND_TAB[fi]); j < @cast<usize>(IMC_BAND_TAB[fi + 1]) && corrected < summer; j++) {
+            if (self.ch[ci].skipFlags[j] == 0 && self.ch[ci].cwLenT[j] < 6) {
+              self.ch[ci].cwLenT[j]++
+              corrected++
+            }
+          }
+        }
+      }
+    }
+    for (var i: usize = 0; i < BANDS; i++) {
+      self.ch[ci].sumLenArr[i] = 0
+      for (var j = @cast<usize>(IMC_BAND_TAB[i]); j < @cast<usize>(IMC_BAND_TAB[i + 1]); j++) {
+        if (self.ch[ci].skipFlags[j] == 0) self.ch[ci].sumLenArr[i] += self.ch[ci].cwLenT[j]
+      }
+    }
+    self.ch[ci].codewords = {}
+    for (var i: usize = 0; i < BANDS; i++) {
+      if (self.ch[ci].sumLenArr[i] == 0) continue
+      if (self.ch[ci].bandFlags[i] != 0 || self.ch[ci].bandWidthT[i] != 0) {
+        for (var j = @cast<usize>(IMC_BAND_TAB[i]); j < @cast<usize>(IMC_BAND_TAB[i + 1]); j++) {
+          const cl = self.ch[ci].cwLenT[j]
+          var cw: i32 = 0
+          if (cl > 0 && (self.ch[ci].bandFlags[i] == 0 || self.ch[ci].skipFlags[j] == 0)) {
+            if (@cast<i32>(gb.position()) + cl <= 512) cw = @cast<i32>(gb.read(@cast<u32>(cl)))
+          }
+          self.ch[ci].codewords[j] = cw
+        }
+      }
+    }
+    // inverse_quant_coeff
+    for (var i: usize = 0; i < BANDS; i++) {
+      for (var j = @cast<usize>(IMC_BAND_TAB[i]); j < @cast<usize>(IMC_BAND_TAB[i + 1]); j++) {
+        self.ch[ci].cwDec[j] = 0.0f32
+        const cl = self.ch[ci].cwLenT[j]
+        if (cl <= 0 || self.ch[ci].skipFlags[j] != 0) continue
+        const maxSz = 1i32 << @cast<u32>(cl)
+        const mid = maxSz >> 1
+        const cw = self.ch[ci].codewords[j]
+        if (cw < 0 || cw >= maxSz) {
+          self.ch[ci].reset = true
+          return .Err(.InvalidData)
+        }
+        if (cl >= 4) {
+          const qi = @cast<usize>((sfc & 2u32) >> 1)
+          self.ch[ci].cwDec[j] = cw >= mid ? (IMC_QUANTIZER2[qi][@cast<usize>(cw - 8)] * self.ch[ci].flc6[i]) : (-IMC_QUANTIZER2[qi][@cast<usize>(maxSz - cw - 9)] * self.ch[ci].flc6[i])
+        } else {
+          const qi = @cast<usize>(((sfc & 2u32) >> 1) | @cast<u32>(self.ch[ci].bandFlags[i] << 1))
+          self.ch[ci].cwDec[j] = cw >= mid ? (IMC_QUANTIZER1[qi][@cast<usize>(cw - 1)] * self.ch[ci].flc6[i]) : (-IMC_QUANTIZER1[qi][@cast<usize>(maxSz - 2 - cw)] * self.ch[ci].flc6[i])
+        }
+      }
+    }
+    self.ch[ci].skipFlags = {}
+    return .Ok()
+  }
+}
+
+impl Decoder for ImcDec {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn decode(self: &mut Self, env: &Env, _: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const b = data.bytes()
+    const nch = @cast<usize>(self.params.layout.channels)
+    if (b.len < IMC_BLOCK_SIZE * nch) return .Err(.InvalidData)
+    var f = try AudioFrame.new(env.alloc, .Fltp, self.params.layout, self.params.sampleRate, @cast<u32>(COEFFS))
+    if let .Some(dst0) = f.samplePlanesMut<f32>() {
+      var dst = dst0
+      for (var ci: usize = 0; ci < nch; ci++) {
+        var bswapped: [72]u8 = {}
+        var w: usize = 0
+        while (w < IMC_BLOCK_SIZE) {
+          bswapped[w] = b[ci * IMC_BLOCK_SIZE + w + 1]
+          bswapped[w + 1] = b[ci * IMC_BLOCK_SIZE + w]
+          w += 2
+        }
+        const bsBuf = try Buffer.from(env.alloc, bswapped[..IMC_BLOCK_SIZE])
+        var gb = try BitReader<BigEndian>.new(bsBuf.padded())
+        try self.decodeBlock(&mut gb, ci)
+        var temp: [256]f32 = {}
+        try self.mdct.run(temp[..], self.ch[ci].cwDec[..], 1)
+        const dr = dst.row(ci)
+        (floatDsp<f32>().overlap)(dr[0..COEFFS], self.ch[ci].prevWin[..], temp[0..128], self.sine[..])
+        for (var k: usize = 0; k < 128; k++) self.ch[ci].prevWin[k] = temp[128 + k]
+      }
+      if (nch == 2) {
+        var tmp0: [256]f32 = {}
+        var tmp1: [256]f32 = {}
+        {
+          const r0 = dst.row(0)
+          for (var k: usize = 0; k < COEFFS; k++) tmp0[k] = r0[k]
+        }
+        {
+          const r1 = dst.row(1)
+          for (var k: usize = 0; k < COEFFS; k++) tmp1[k] = r1[k]
+        }
+        (floatDsp<f32>().butterflies)(tmp0[..], tmp1[..])
+        {
+          const r0 = dst.row(0)
+          for (var k: usize = 0; k < COEFFS; k++) r0[k] = tmp0[k]
+        }
+        {
+          const r1 = dst.row(1)
+          for (var k: usize = 0; k < COEFFS; k++) r1[k] = tmp1[k]
+        }
+      }
+    }
+    try out.frame(.Audio(f))
+    return .Ok(IMC_BLOCK_SIZE * nch)
+  }
+  fn drain(self: &mut Self, _: &Env, _: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn flush(self: &mut Self) {
+    self.ch[0].reset = true
+    self.ch[1].reset = true
+  }
+}
+
+pub const IMC_DECODER: DecoderDesc = {
+  .name = "imc", .codec = .Imc, .license = 0, .flags = DECODER_CHANNEL_CONF, .open = openImcDec,
+}
+pub const IAC_DECODER: DecoderDesc = {
+  .name = "iac", .codec = .Iac, .license = 0, .open = openImcDec,
+}
