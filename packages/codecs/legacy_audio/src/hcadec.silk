@@ -1,0 +1,483 @@
+/*
+ * Copyright (c) 2020 Paul B Mahol
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Verbatim port of libavcodec/hcadec.c (FFmpeg 9.1): `hca` decoder.
+// Zero unsafe, zero globals.
+import av_bits { BigEndian, BitReader }
+import simple_pcm { newAudioOut }
+import av_core {
+  AnyDecoder, AudioFrame, CodecId, CodecParams, Decoder, DecoderDesc, DecoderOpening, Env,
+  Error, FrameSink, noMemory, Packet, Padded
+}
+import av_tx { Transform }
+import hca_tables {
+  ATH_BASE_CURVE, DEQUANTIZER_SCALING_TABLE, INTENSITY_RATIO_TABLE, MAX_BITS_TABLE,
+  QUANT_SPECTRUM_BITS, QUANT_SPECTRUM_VALUE, QUANT_STEP_SIZE, SCALE_CONVERSION_TABLE,
+  SCALE_TABLE, WINDOW
+}
+import std.collections.vec { Vec }
+
+const MAX_CHANNELS: usize = 16
+const HCA_MASK: u32 = 0x7F7F7F7Fu32
+const SCALE_CONV_BIAS: i32 = 64
+
+fn rdBe16(b: &[u8], o: usize) -> u32 { return (@cast<u32>(b[o]) << 8) | @cast<u32>(b[o + 1]) }
+fn rdBe32(b: &[u8], o: usize) -> u32 {
+  return (@cast<u32>(b[o]) << 24) | (@cast<u32>(b[o + 1]) << 16) | (@cast<u32>(b[o + 2]) << 8) | @cast<u32>(b[o + 3])
+}
+fn rdBe64(b: &[u8], o: usize) -> u64 {
+  return (@cast<u64>(rdBe32(b, o)) << 32) | @cast<u64>(rdBe32(b, o + 4))
+}
+fn rdLe32(b: &[u8], o: usize) -> u32 {
+  return @cast<u32>(b[o]) | (@cast<u32>(b[o + 1]) << 8) | (@cast<u32>(b[o + 2]) << 16) | (@cast<u32>(b[o + 3]) << 24)
+}
+fn clipI32(v: i32, lo: i32, hi: i32) -> i32 {
+  if (v < lo) return lo
+  if (v > hi) return hi
+  return v
+}
+fn ceil2(a: u32, b: u32) -> u32 {
+  if (b == 0) return 0
+  return a / b + ((a % b) != 0 ? 1 : 0)
+}
+
+fn cipher56Row(r: &mut [16]u8, keyIn: u8) {
+  const mul = ((@cast<i32>(keyIn) & 1) << 3) | 5
+  const add = (@cast<i32>(keyIn) & 0xE) | 1
+  var k = @cast<i32>(keyIn >> 4)
+  for (var i: usize = 0; i < 16; i++) {
+    k = (k * mul + add) & 15
+    r[i] = @cast<u8>(k)
+  }
+}
+
+fn cipherInit(cipher: &mut [256]u8, ciphType: i32, keyIn: u64, subkey: u16) {
+  if (ciphType == 0) {
+    for (var i: usize = 0; i < 256; i++) cipher[i] = @cast<u8>(i)
+    return
+  }
+  if (ciphType != 56 || keyIn == 0) return
+  var keycode = keyIn
+  if (subkey != 0) {
+    const inv = ((~@cast<u32>(subkey)) & 0xFFFFu32) + 2u32
+    keycode = keycode * ((@cast<u64>(subkey) << 16) | @cast<u64>(inv & 0xFFFFu32))
+  }
+  if (keycode != 0) keycode -= 1
+  var kc: [7]u8 = {}
+  for (var r: usize = 0; r < 7; r++) {
+    kc[r] = @cast<u8>(keycode & 255)
+    keycode >>= 8
+  }
+  const seed: [16]u8 = {
+    kc[1], kc[1] ^ kc[6], kc[2] ^ kc[3], kc[2],
+    kc[2] ^ kc[1], kc[3] ^ kc[4], kc[3], kc[3] ^ kc[2],
+    kc[4] ^ kc[5], kc[4], kc[4] ^ kc[3], kc[5] ^ kc[6],
+    kc[5], kc[5] ^ kc[4], kc[6] ^ kc[1], kc[6],
+  }
+  var baseR: [16]u8 = {}
+  cipher56Row(&mut baseR, kc[0])
+  var base: [256]u8 = {}
+  for (var r: usize = 0; r < 16; r++) {
+    var baseC: [16]u8 = {}
+    cipher56Row(&mut baseC, seed[r])
+    const nb = baseR[r] << 4
+    for (var c: usize = 0; c < 16; c++) base[r * 16 + c] = nb | baseC[c]
+  }
+  var x: usize = 0
+  var pos: usize = 1
+  for (var i: usize = 0; i < 256; i++) {
+    x = (x + 17) & 255
+    if (base[x] != 0 && base[x] != 255 && pos < 255) {
+      cipher[pos] = base[x]
+      pos++
+    }
+  }
+  cipher[0] = 0
+  cipher[255] = 255
+}
+
+struct HcaChannel {
+  base: [128]f32,
+  factors: [128]f32,
+  imdctIn: [128]f32,
+  imdctOut: [128]f32,
+  imdctPrev: [128]f32,
+  scaleFactors: [128]i8,
+  scale: [128]u8,
+  intensity: [8]u8,
+  hfrStart: usize,
+  count: usize,
+  chanType: i32,
+}
+
+owned struct HcaDec {
+  params: CodecParams,
+  ch: [16]HcaChannel,
+  ath: [128]u8,
+  cipher: [256]u8,
+  key: u64,
+  subkey: u16,
+  athType: i32,
+  ciphType: i32,
+  hfrGroupCount: u32,
+  trackCount: u8,
+  channelConfig: u8,
+  totalBandCount: u8,
+  baseBandCount: u8,
+  stereoBandCount: u8,
+  bandsPerHfrGroup: u8,
+  inited: bool,
+  tx: Transform<f32>,
+}
+
+fn initHca(self: &mut HcaDec, ext: &[u8]) -> Result<void, Error> {
+  self.inited = false
+  self.ath = {}
+  self.cipher = {}
+  self.key = 0
+  self.subkey = 0
+  self.ciphType = 0
+  if (ext.len < 36) return .Err(.InvalidData)
+  const ver = rdBe16(ext, 6)
+  self.athType = ver >= 0x200 ? 0 : 1
+  if ((rdBe32(ext, 8) & HCA_MASK) != 0x666D7400u32) return .Err(.InvalidData) // 'fmt\0'
+  var pos: usize = 24
+  const chunk = rdBe32(ext, pos) & HCA_MASK
+  pos += 4
+  if (chunk == 0x636F6D70u32) { // 'comp'
+    if (ext.len - pos < 12) return .Err(.InvalidData)
+    pos += 4
+    self.trackCount = ext[pos]
+    self.channelConfig = ext[pos + 1]
+    self.totalBandCount = ext[pos + 2]
+    self.baseBandCount = ext[pos + 3]
+    self.stereoBandCount = ext[pos + 4]
+    self.bandsPerHfrGroup = ext[pos + 5]
+    pos += 8
+  } else if (chunk == 0x64656300u32) { // 'dec\0'
+    if (ext.len - pos < 8) return .Err(.InvalidData)
+    pos += 4
+    self.totalBandCount = ext[pos] + 1
+    self.baseBandCount = ext[pos + 1] + 1
+    self.trackCount = ext[pos + 2] >> 4
+    self.channelConfig = ext[pos + 2] & 15
+    if (ext[pos + 3] == 0) self.baseBandCount = self.totalBandCount
+    self.stereoBandCount = self.totalBandCount - self.baseBandCount
+    self.bandsPerHfrGroup = 0
+    pos += 4
+  } else {
+    return .Err(.InvalidData)
+  }
+  if (@cast<usize>(self.totalBandCount) > 128) return .Err(.InvalidData)
+  while (ext.len - pos >= 4) {
+    const ck = rdBe32(ext, pos) & HCA_MASK
+    pos += 4
+    if (ck == 0x76627200u32 || ck == 0x72766100u32) { // 'vbr\0' | 'rva\0'
+      if (ext.len - pos < 4) break
+      pos += 4
+    } else if (ck == 0x61746800u32) { // 'ath\0'
+      if (ext.len - pos < 2) break
+      self.athType = @cast<i32>(rdBe16(ext, pos))
+      pos += 2
+    } else if (ck == 0x636F6D6Du32) { // 'comm'
+      if (pos >= ext.len) break
+      const skip = @cast<usize>(ext[pos]) * 8 + 1
+      if (ext.len - pos < skip) break
+      pos += skip
+    } else if (ck == 0x63697068u32) { // 'ciph'
+      if (ext.len - pos < 2) break
+      self.ciphType = @cast<i32>(rdBe16(ext, pos))
+      pos += 2
+    } else if (ck == 0x6C6F6F70u32) { // 'loop'
+      if (ext.len - pos < 12) break
+      pos += 12
+    } else {
+      break
+    }
+  }
+  if (ext.len - pos >= 10) {
+    pos = ext.len - 10
+    self.key = rdBe64(ext, pos)
+    self.subkey = @cast<u16>(rdBe16(ext, pos + 8))
+  }
+  cipherInit(&mut self.cipher, self.ciphType, self.key, self.subkey)
+  if (self.athType == 1) {
+    var acc: u32 = 0
+    for (var i: usize = 0; i < 128; i++) {
+      acc += self.params.sampleRate
+      const idx = acc >> 13
+      if (idx >= 654) {
+        for (var j = i; j < 128; j++) self.ath[j] = 0xFF
+        break
+      }
+      self.ath[i] = ATH_BASE_CURVE[@cast<usize>(idx)]
+    }
+  } else if (self.athType != 0) {
+    return .Err(.InvalidData)
+  }
+  if (self.trackCount == 0) self.trackCount = 1
+  const nch = @cast<usize>(self.params.layout.channels)
+  var r: [16]i32 = {}
+  const b = nch / @cast<usize>(self.trackCount)
+  if (self.stereoBandCount != 0 && b > 1) {
+    for (var i: usize = 0; i < @cast<usize>(self.trackCount); i++) {
+      const base = i * b
+      if (base + 1 >= 16) break
+      if (b == 2 || b == 3) {
+        r[base] = 1
+        r[base + 1] = 2
+      } else if (b == 4) {
+        r[base] = 1
+        r[base + 1] = 2
+        if (self.channelConfig == 0 && base + 3 < 16) {
+          r[base + 2] = 1
+          r[base + 3] = 2
+        }
+      } else if (b == 5) {
+        r[base] = 1
+        r[base + 1] = 2
+        if (self.channelConfig <= 2 && base + 4 < 16) {
+          r[base + 3] = 1
+          r[base + 4] = 2
+        }
+      } else if (b == 6 || b == 7) {
+        r[base] = 1
+        r[base + 1] = 2
+        if (base + 5 < 16) {
+          r[base + 4] = 1
+          r[base + 5] = 2
+        }
+      } else if (b == 8) {
+        r[base] = 1
+        r[base + 1] = 2
+        if (base + 7 < 16) {
+          r[base + 4] = 1
+          r[base + 5] = 2
+          r[base + 6] = 1
+          r[base + 7] = 2
+        }
+      }
+    }
+  }
+  if (self.totalBandCount < self.baseBandCount) return .Err(.InvalidData)
+  const diff = @cast<u32>(self.totalBandCount) - (@cast<u32>(self.baseBandCount) + @cast<u32>(self.stereoBandCount))
+  const hfrGc = ceil2(diff, @cast<u32>(self.bandsPerHfrGroup))
+  if (@cast<u32>(self.baseBandCount) + @cast<u32>(self.stereoBandCount) + hfrGc > 128) return .Err(.InvalidData)
+  self.hfrGroupCount = hfrGc
+  for (var i: usize = 0; i < nch; i++) {
+    self.ch[i].chanType = r[i]
+    self.ch[i].count = @cast<usize>(self.baseBandCount) + (r[i] != 2 ? @cast<usize>(self.stereoBandCount) : 0)
+    self.ch[i].hfrStart = @cast<usize>(self.baseBandCount) + @cast<usize>(self.stereoBandCount)
+    self.ch[i].imdctPrev = {}
+    if (self.ch[i].count > 128) return .Err(.InvalidData)
+  }
+  self.inited = true
+  return .Ok()
+}
+
+fn openHca(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  if (o.params.layout.channels == 0 || @cast<usize>(o.params.layout.channels) > MAX_CHANNELS) return .Err(.InvalidArgument)
+  var p = o.params.share()
+  p.sampleFormat = .Fltp
+  const tx = try Transform<f32>.new(o.alloc, .Mdct, true, 128, 1.0 / 8.0, 0)
+  var dec: HcaDec = {
+    .params = move p, .ch = {}, .ath = {}, .cipher = {}, .key = 0, .subkey = 0,
+    .athType = 0, .ciphType = 0, .hfrGroupCount = 0, .trackCount = 0, .channelConfig = 0,
+    .totalBandCount = 0, .baseBandCount = 0, .stereoBandCount = 0, .bandsPerHfrGroup = 0,
+    .inited = false, .tx = move tx,
+  }
+  if let .Some(ev) = &o.params.extradata {
+    const eb = ev.bytes()
+    if (eb.len != 0) {
+      if (eb.len < 36) return .Err(.InvalidData)
+      try initHca(&mut dec, eb)
+    }
+  }
+  return AnyDecoder.new<HcaDec>(o.alloc, move dec)
+}
+
+fn unpackCh(self: &mut HcaDec, ci: usize, gb: &mut BitReader<BigEndian>, pnl: i32) {
+  const db = gb.read(3)
+  const cnt = self.ch[ci].count
+  if (db > 5) {
+    for (var i: usize = 0; i < cnt; i++) self.ch[ci].scaleFactors[i] = @cast<i8>(gb.read(6))
+  } else if (db != 0) {
+    var factor = @cast<i32>(gb.read(6))
+    const maxV = (1i32 << db) - 1
+    const half = maxV >> 1
+    self.ch[ci].scaleFactors[0] = @cast<i8>(factor)
+    for (var i: usize = 1; i < cnt; i++) {
+      const d = @cast<i32>(gb.read(db))
+      if (d == maxV) factor = @cast<i32>(gb.read(6))
+      else factor += d - half
+      factor = clipI32(factor, 0, 63)
+      self.ch[ci].scaleFactors[i] = @cast<i8>(factor)
+    }
+  } else {
+    self.ch[ci].scaleFactors = {}
+  }
+  if (self.ch[ci].chanType == 2) {
+    const iv0 = @cast<u8>(gb.read(4))
+    self.ch[ci].intensity[0] = iv0
+    if (iv0 < 15) {
+      for (var i: usize = 1; i < 8; i++) self.ch[ci].intensity[i] = @cast<u8>(gb.read(4))
+    }
+  } else {
+    const hs = self.ch[ci].hfrStart
+    for (var i: usize = 0; i < @cast<usize>(self.hfrGroupCount); i++) {
+      self.ch[ci].scaleFactors[hs + i] = @cast<i8>(gb.read(6))
+    }
+  }
+  for (var i: usize = 0; i < cnt; i++) {
+    var sc = @cast<i32>(self.ch[ci].scaleFactors[i])
+    if (sc != 0) {
+      sc = @cast<i32>(self.ath[i]) + ((pnl + @cast<i32>(i)) >> 8) - ((sc * 5) >> 1) + 2
+      sc = @cast<i32>(SCALE_TABLE[@cast<usize>(clipI32(sc, 0, 58))])
+    }
+    self.ch[ci].scale[i] = @cast<u8>(sc)
+  }
+  for (var i = cnt; i < 128; i++) self.ch[ci].scale[i] = 0
+  for (var i: usize = 0; i < cnt; i++) {
+    self.ch[ci].base[i] = DEQUANTIZER_SCALING_TABLE[@cast<usize>(self.ch[ci].scaleFactors[i])] *
+      QUANT_STEP_SIZE[@cast<usize>(self.ch[ci].scale[i])]
+  }
+}
+
+impl Decoder for HcaDec {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn decode(self: &mut Self, env: &Env, pkt: &Packet, dataIn: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const bRaw = dataIn.bytes()
+    if (bRaw.len <= 8) return .Err(.InvalidData)
+    var offset: usize = 0
+    if (!(bRaw[0] == 0xFF && bRaw[1] == 0xFF)) {
+      if (rdLe32(bRaw, 0) != 0x00414348u32) return .Err(.InvalidData) // MKTAG('H','C','A',0)
+      const hsz = @cast<usize>(rdBe16(bRaw, 6))
+      if (hsz > bRaw.len) return .Err(.InvalidData)
+      try initHca(self, bRaw[..hsz])
+      offset = hsz
+      if (offset == bRaw.len) return .Ok(bRaw.len)
+    }
+    if (!self.inited) return .Err(.InvalidData)
+    var sc = Vec<u8>.new(env.alloc.asAllocRef())
+    _ = try (sc.pushSlice(bRaw[offset..]) |> Result.mapErr(noMemory))
+    if (self.key != 0 || self.subkey != 0) {
+      for (var i: usize = 0; i < sc.len(); i++) {
+        const mapped = self.cipher[@cast<usize>(sc.asSlice()[i])]
+        sc.asMutSlice()[i] = mapped
+      }
+    }
+    const payLen = sc.len()
+    _ = try (sc.pushRepeated(0, 64) |> Result.mapErr(noMemory))
+    const pad = match Padded.from(sc.asSlice(), payLen) { .Some(p) => p, .None => { return .Err(.InvalidData) }, }
+    var gb = try BitReader<BigEndian>.new(pad)
+    if (gb.read(16) != 0xFFFFu32) return .Err(.InvalidData)
+    const nch = @cast<usize>(self.params.layout.channels)
+    var af = try newAudioOut(env, &self.params, 1024, pkt)
+    const pnl = (@cast<i32>(gb.read(9)) << 8) - @cast<i32>(gb.read(7))
+    for (var ci: usize = 0; ci < nch; ci++) unpackCh(self, ci, &mut gb, pnl)
+    if let .Some(pls0) = af.samplePlanesMut<f32>() {
+      var pls = pls0
+      for (var sub: usize = 0; sub < 8; sub++) {
+        for (var ci: usize = 0; ci < nch; ci++) {
+          const cnt = self.ch[ci].count
+          for (var i: usize = 0; i < cnt; i++) {
+            const scv = @cast<usize>(self.ch[ci].scale[i])
+            const nb = @cast<u32>(MAX_BITS_TABLE[scv])
+            var v = @cast<i32>(nb > 0 ? gb.read(nb) : 0)
+            var factor: f32 = 0.0f32
+            if (scv > 7) {
+              v = (1 - ((v & 1) << 1)) * (v >> 1)
+              if (v == 0) gb.skip(-1)
+              factor = @cast<f32>(v)
+            } else {
+              const qi = @cast<usize>(v) + (scv << 4)
+              const delta = @cast<i32>(QUANT_SPECTRUM_BITS[qi]) - @cast<i32>(nb)
+              if (delta != 0) gb.skip(delta)
+              factor = @cast<f32>(QUANT_SPECTRUM_VALUE[qi])
+            }
+            self.ch[ci].factors[i] = factor
+          }
+          for (var i = cnt; i < 128; i++) self.ch[ci].factors[i] = 0.0f32
+          for (var i: usize = 0; i < 128; i++) self.ch[ci].imdctIn[i] = self.ch[ci].factors[i] * self.ch[ci].base[i]
+        }
+        // reconstruct_hfr
+        const startBand = @cast<usize>(self.stereoBandCount) + @cast<usize>(self.baseBandCount)
+        const bph = @cast<usize>(self.bandsPerHfrGroup)
+        const totB = @cast<usize>(self.totalBandCount)
+        if (bph > 0) {
+          for (var ci: usize = 0; ci < nch; ci++) {
+            if (self.ch[ci].chanType == 2) continue
+            const hs = self.ch[ci].hfrStart
+            var k = startBand
+            var l = @cast<isize>(startBand) - 1
+            for (var gi: usize = 0; gi < @cast<usize>(self.hfrGroupCount); gi++) {
+              for (var j: usize = 0; j < bph && k < totB && l >= 0; j++) {
+                const ul = @cast<usize>(l)
+                const diff = clipI32(@cast<i32>(self.ch[ci].scaleFactors[hs + gi]) - @cast<i32>(self.ch[ci].scaleFactors[ul]), -64, 63)
+                self.ch[ci].imdctIn[k] = SCALE_CONVERSION_TABLE[@cast<usize>(SCALE_CONV_BIAS + diff)] * self.ch[ci].imdctIn[ul]
+                k++
+                l--
+              }
+            }
+            self.ch[ci].imdctIn[127] = 0.0f32
+          }
+        }
+        // apply_intensity_stereo
+        if (self.stereoBandCount != 0) {
+          const bc = @cast<usize>(self.totalBandCount) - @cast<usize>(self.baseBandCount)
+          const bbc = @cast<usize>(self.baseBandCount)
+          for (var ci: usize = 0; ci + 1 < nch; ci++) {
+            if (self.ch[ci].chanType != 1) continue
+            const rl = INTENSITY_RATIO_TABLE[@cast<usize>(self.ch[ci + 1].intensity[sub])]
+            const rr = rl - 2.0f32
+            for (var i: usize = 0; i < bc && bbc + i < 128; i++) {
+              const x = self.ch[ci].imdctIn[bbc + i]
+              self.ch[ci + 1].imdctIn[bbc + i] = x * rr
+              self.ch[ci].imdctIn[bbc + i] = x * rl
+            }
+          }
+        }
+        // run_imdct + vector_fmul_window
+        for (var ci: usize = 0; ci < nch; ci++) {
+          try self.tx.runOver(self.ch[ci].imdctOut[..], self.ch[ci].imdctIn[..], 1)
+          const pOff = sub * 128
+          const dst = pls.row(ci)
+          for (var j: usize = 0; j < 64; j++) {
+            const rev = 63 - j
+            const s0 = self.ch[ci].imdctPrev[64 + j]
+            const s1 = self.ch[ci].imdctOut[rev]
+            const wi = WINDOW[j]
+            const wj = WINDOW[127 - j]
+            dst[pOff + j] = s0 * wj - s1 * wi
+            dst[pOff + 127 - j] = s0 * wi + s1 * wj
+          }
+          for (var j: usize = 0; j < 128; j++) self.ch[ci].imdctPrev[j] = self.ch[ci].imdctOut[j]
+        }
+      }
+    }
+    af.pts = pkt.pts
+    try out.frame(.Audio(af))
+    return .Ok(bRaw.len)
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn flush(self: &mut Self) {}
+}
+
+pub const HCA_DECODER: DecoderDesc = { .name = "hca", .codec = .Hca, .license = 0, .flags = 0, .open = openHca }
