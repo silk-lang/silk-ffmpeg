@@ -23,12 +23,13 @@
 // Port of libavformat/aviobuf.c, of av_get_packet of utils.c and of ff_format_shift_data of mux_utils.c (FFmpeg 9.1), as far as packages
 // need them.
 //! Bytes in and out. What a program reads from and writes to is its own business: core has only these interfaces.
-import buffer { copyBytes }
+import buffer { Buffer, copyBytes, OpenFile }
 import error { Error, noMemory }
 import owner { isSome }
 import packet { Packet, PACKET_CORRUPT }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef, SyncAllocRef }
+import std.sync.arc { Arc }
 test import text { sameText }
 test import std.testing { expectEqual, expectErr, expectFalse, expectOk, expectTrue, testAlloc }
 
@@ -38,6 +39,8 @@ pub interface Input {
   fn size(self: &mut Self) -> Option<u64>
   /// Fills as much of `out` as is there, at least one byte. 0 at the end.
   fn readAt(self: &mut Self, offset: u64, out: &mut [u8]) -> Result<usize, Error>
+  /// Whether short reads at any place are cheap, as in a file of this computer. `Reader` then only reads what somebody asks for.
+  fn isNear(self: &Self) -> bool
 }
 
 pub interface Output {
@@ -46,16 +49,22 @@ pub interface Output {
   fn create(self: &mut Self) -> Result<void, Error>
   /// Adds bytes at the end.
   fn write(self: &mut Self, bytes: &[u8]) -> Result<void, Error>
+  /// The same for all of a buffer. An output that writes later can keep a share of it and need not copy.
+  fn give(self: &mut Self, b: &Buffer) -> Result<void, Error>
   /// Replaces bytes that were written before, which a muxer does with sizes in a header. `NotSeekable` for a pipe.
   fn rewrite(self: &mut Self, offset: u64, bytes: &[u8]) -> Result<void, Error>
   fn isSeekable(self: &Self) -> bool
   /// Fills as much of `out` as is there, with bytes that were written before. A muxer that has to put something in front of them moves
   /// them, see `Writer.makeRoom`. `NotSeekable` for a pipe.
   fn readBack(self: &mut Self, offset: u64, out: &mut [u8]) -> Result<usize, Error>
+  /// Moves everything from `at` on `size` bytes back, for an index in front of the data. What is in the gap then is for the caller to
+  /// replace. False when the output leaves that to `Writer.makeRoom`. With a `size` of 0 it is a promise in front of the data: this is the
+  /// place, and the size comes when everything is written, so an output that can hold the data back need not move them.
+  fn makeRoom(self: &mut Self, at: u64, size: u64) -> Result<bool, Error>
 }
 
 /// Input that is already in memory.
-pub struct MemoryInput<'a> { pub bytes: &'a [u8]}
+pub struct MemoryInput<'a> { pub bytes: &'a [u8] }
 fn readFrom(bytes: &[u8], offset: u64, out: &mut [u8]) -> usize {
   if (offset >= bytes.len) return 0
   const rest = bytes[@cast<usize>(offset)..]
@@ -63,6 +72,7 @@ fn readFrom(bytes: &[u8], offset: u64, out: &mut [u8]) -> usize {
   return out.len < rest.len ? out.len : rest.len
 }
 impl<'a> Input for MemoryInput<'a> {
+  fn isNear(self: &Self) -> bool { return false }
   fn size(self: &mut Self) -> Option<u64> { return .Some(self.bytes.len) }
   fn readAt(self: &mut Self, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
     return .Ok(readFrom(self.bytes, offset, out))
@@ -74,6 +84,7 @@ impl MemoryOutput {
   pub fn new(a: AllocRef) -> Self { return { Vec<u8>.new(a) } }
 }
 impl Output for MemoryOutput {
+  fn give(self: &mut Self, b: &Buffer) -> Result<void, Error> { return self.write(b.bytes()) }
   fn create(self: &mut Self) -> Result<void, Error> { return .Ok() }
   fn write(self: &mut Self, bytes: &[u8]) -> Result<void, Error> {
     return match self.bytes.pushSlice(bytes) {
@@ -90,11 +101,15 @@ impl Output for MemoryOutput {
   fn readBack(self: &mut Self, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
     return .Ok(readFrom(self.bytes.asSlice(), offset, out))
   }
+  fn makeRoom(self: &mut Self, _at: u64, _size: u64) -> Result<bool, Error> { return .Ok(false) }
 }
 
 const BUFFER_SIZE: usize = 32768
 /// `SHORT_SEEK_THRESHOLD`.
 const SHORT_SEEK: u64 = 32768
+/// The first read at a new place of an input that is near, and what `Reader.read` does not read around the buffer.
+const FIRST_READ: usize = 4096
+const SHORT_READ: usize = 1024
 
 /// The state of an `AVIOContext`. A demuxer keeps it and lends it an `Input` for each call, see `Reader`.
 pub owned struct ReadBuffer {
@@ -103,15 +118,23 @@ pub owned struct ReadBuffer {
   _start: u64,
   _filled: usize,
   _at: usize,
+  /// Of the filled part, `_from.._to` was read. That is all of it, unless the input is near: then the rest is read when somebody comes there.
+  /// `_at` is never in front of it or behind it.
+  _from: usize,
+  _to: usize,
+  /// How much is read next.
+  _step: usize,
   _isEnd: bool,
   _error: Option<Error>,
+  /// The input as a file of the system, when nobody will look at the data of packets.
+  _file: Option<Arc<OpenFile>>,
 }
 
 impl ReadBuffer {
   pub fn new(a: AllocRef) -> Result<Self, Error> {
+    // The room comes with the first read, since a short input does not need all of it.
     return .Ok({
-      ._bytes = try (Vec<u8>.zeroed(a, BUFFER_SIZE) |> Result.mapErr(noMemory)), ._start = 0, ._filled = 0, ._at = 0, ._isEnd = false,
-      ._error = .None,
+      ._bytes = Vec<u8>.new(a), ._start = 0, ._filled = 0, ._at = 0, ._from = 0, ._to = 0, ._step = FIRST_READ, ._isEnd = false, ._error = .None, ._file = .None
     })
   }
 
@@ -119,7 +142,10 @@ impl ReadBuffer {
   fn fill(self: &mut Self, input: &mut dyn Input) -> bool {
     var n: usize = 0
     // `ffio_fdopen`: a pipe has twice the room, so that a demuxer can go back further.
-    const usual: usize = isSome(&input.size()) ? BUFFER_SIZE : 2 * BUFFER_SIZE
+    // A file that says it is empty can have something all the same, such as those of `/proc`.
+    const usual: usize = match input.size() {
+      .Some(n) => n > 0 && n < BUFFER_SIZE ? @cast<usize>(n) : BUFFER_SIZE, .None => 2 * BUFFER_SIZE,
+    }
     if (self._bytes.len() < usual) {
       if let .Err(_) = self._bytes.pushRepeated(0, usual - self._bytes.len()) { self._error = .Some(.OutOfMemory) }
     }
@@ -129,8 +155,19 @@ impl ReadBuffer {
     if (to == 0 && self._at != 0 && !self._isEnd && self._bytes.len() > usual) {
       self._bytes.truncate(usual)
       self._start += self._filled
-      self._filled = 0
-      self._at = 0
+      self._empty()
+    }
+    if (to == 0 && input.isNear() && !isSome(&self._error)) {
+      const at = self._start + self._filled
+      const total = input.size() |> Option.unwrapOr(0u64)
+      if (total > at) {
+        self._start = at
+        self._filled = total - at < usual ? @cast<usize>(total - at) : usual
+        self._at = 0
+        self._from = 0
+        self._to = 0
+        return true
+      }
     }
     if let .None = self._error {
       const most = self._bytes.len() - to
@@ -146,7 +183,86 @@ impl ReadBuffer {
     if (to == 0) self._start += self._filled
     self._filled = to + n
     self._at = to
+    self._from = 0
+    self._to = self._filled
     return true
+  }
+
+  fn _empty(self: &mut Self) {
+    self._filled = 0
+    self._at = 0
+    self._from = 0
+    self._to = 0
+    self._step = FIRST_READ
+  }
+  /// Goes to a place in what is filled.
+  fn _goTo(self: &mut Self, at: usize) {
+    self._at = at
+    if (at >= self._from && at <= self._to) return
+    self._from = at
+    self._to = at
+    self._step = FIRST_READ
+  }
+  /// Reads what comes next, at least `least` bytes if as many are in what is filled. False when nothing comes: the input is shorter than it said.
+  fn _load(self: &mut Self, input: &mut dyn Input, least: usize) -> bool {
+    const have = self._to
+    const wanted = self._at + (least > self._step ? least : self._step)
+    const end = wanted < self._filled ? wanted : self._filled
+    if (self._step < BUFFER_SIZE) self._step *= 2
+    while (self._to < end && self._to < self._at + least) {
+      const n = self._readTo(input, self._start + self._to, self._to, end)
+      if (n == 0) {
+        self._filled = self._to
+        break
+      }
+      self._to += n
+    }
+    return self._to > have
+  }
+  /// From now on the packets of an input that is near only say where in `file` their data is.
+  pub fn setFile(self: &mut Self, file: Option<Arc<OpenFile>>) { self._file = file }
+  pub fn hasLostData(self: &Self) -> bool { return match &self._file { .Some(f) => f.get().hasFailed(), .None => false, } }
+
+  /// Reads to `out` what `read` would fill the buffer for, without the buffer, and leaves that where it would be then. Returns how much came.
+  fn _around(self: &mut Self, input: &mut dyn Input, out: &mut [u8]) -> usize {
+    const from = self._start + self._at
+    const end = from + out.len
+    const total = input.size() |> Option.unwrapOr(0u64)
+    var start = self._start
+    var filled: u64 = self._filled
+    while (start + filled < end && start + filled < total && end - (start + filled) <= BUFFER_SIZE) {
+      start += filled
+      filled = total - start < BUFFER_SIZE ? total - start : @cast<u64>(BUFFER_SIZE)
+    }
+    const want = @cast<usize>((end < start + filled ? end : start + filled) - from)
+    var got: usize = 0
+    while (got < want) {
+      const n = match input.readAt(from + got, out[got..want]) {
+        .Ok(n) => n,
+        .Err(e) => {
+          self._error = .Some(e)
+          0usize
+        },
+      }
+      if (n == 0) break
+      got += n
+    }
+    self._empty()
+    // An input that is shorter than it said ends there.
+    self._start = got == want ? start : from + got
+    if (got == want) self._filled = @cast<usize>(filled)
+    self._goTo(@cast<usize>(from + got - self._start))
+    return got
+  }
+  fn _readTo(self: &mut Self, input: &mut dyn Input, at: u64, from: usize, to: usize) -> usize {
+    if (isSome(&self._error)) return 0
+    return match input.readAt(at, self._bytes.asMutSlice()[from..to]) {
+      .Ok(n) => n,
+      .Err(e) => {
+        self._error = .Some(e)
+        0usize
+      },
+    }
   }
 }
 
@@ -169,6 +285,8 @@ impl<'a> Reader<'a> {
   pub fn reach(self: &Self) -> u64 { return self._buffer._start + self._buffer._filled }
   /// `avio_feof`: a read went past the end since the last `seek`.
   pub fn isEnd(self: &Self) -> bool { return self._buffer._isEnd }
+  /// What was read already of the bytes from here on. `skip` goes behind those that somebody used.
+  pub fn ahead(self: &Self) -> &[u8] { return self._buffer._bytes.asSlice()[self._buffer._at..self._buffer._to] }
   /// The error that stopped the input, if there was one.
   pub fn check(self: &Self) -> Result<void, Error> {
     return match self._buffer._error {
@@ -183,7 +301,7 @@ impl<'a> Reader<'a> {
   pub fn seek(self: &mut Self, to: u64) {
     const start = self._buffer._start
     if (to >= start && to - start <= self._buffer._filled) {
-      self._buffer._at = @cast<usize>(to - start)
+      self._buffer._goTo(@cast<usize>(to - start))
       self._buffer._isEnd = false
       return
     }
@@ -191,21 +309,19 @@ impl<'a> Reader<'a> {
     const b = self._buffer
     if (to >= start && (isPipe || to - start <= @cast<u64>(b._filled) + SHORT_SEEK)) {
       while (b._start + b._filled < to) { if (!b.fill(self._input)) return }
-      b._at = @cast<usize>(to - b._start)
+      b._goTo(@cast<usize>(to - b._start))
     } else if (isPipe) return
     else if (to < start && start - to < b._filled >> 1 && to > 0) {
       // A short way back. More bytes in front of it are read, too, since the next one is likely to be there.
       const half: u64 = b._filled >> 1
       b._start = start - (half < start ? half : start)
-      b._filled = 0
-      b._at = 0
+      b._empty()
       b._isEnd = false
       _ = b.fill(self._input)
       return self.seek(to)
     } else {
       b._start = to
-      b._filled = 0
-      b._at = 0
+      b._empty()
     }
     b._isEnd = false
   }
@@ -234,6 +350,8 @@ impl<'a> Reader<'a> {
     b._start += b._at
     b._filled = have
     b._at = 0
+    b._from = 0
+    b._to = have
     if (@cast<usize>(size) + BUFFER_SIZE <= b._bytes.len()) return .Ok()
     _ = try (b._bytes.pushRepeated(0, @cast<usize>(size) + BUFFER_SIZE - b._bytes.len()) |> Result.mapErr(noMemory))
     return .Ok()
@@ -247,7 +365,7 @@ impl<'a> Reader<'a> {
     var have: usize = 0
     while (have < out.len) {
       if (b._at == b._filled) {
-        if (out.len - have > b._bytes.len()) {
+        if (out.len - have > (b._bytes.len() < BUFFER_SIZE ? BUFFER_SIZE : b._bytes.len())) {
           // A big read goes around the buffer.
           const from = b._start + b._filled
           const n = match self._input.readAt(from, out[have..]) {
@@ -259,14 +377,23 @@ impl<'a> Reader<'a> {
           }
           if (n == 0) break
           b._start = from + n
-          b._filled = 0
-          b._at = 0
+          b._empty()
           have += n
           continue
         }
         if (!b.fill(self._input)) break
       }
-      const from = b._bytes.asSlice()[b._at..b._filled]
+      if (b._at == b._to) {
+        const left = out.len - have
+        if (left >= SHORT_READ) {
+          const n = b._around(self._input, out[have..])
+          if (n == 0) break
+          have += n
+          continue
+        }
+        if (!b._load(self._input, left)) break
+      }
+      const from = b._bytes.asSlice()[b._at..b._to]
       const n = from.len < out.len - have ? from.len : out.len - have
       copyBytes(out[have..][..n], from)
       b._at += n
@@ -279,9 +406,22 @@ impl<'a> Reader<'a> {
   /// `avio_r8`.
   pub fn byte(self: &mut Self) -> u32 {
     const b = self._buffer
-    if (b._at == b._filled && !b.fill(self._input)) return 0
+    if (b._at == b._to) {
+      if (b._at == b._filled && !b.fill(self._input)) return 0
+      if (b._at == b._to && !b._load(self._input, 1)) {
+        b._isEnd = true
+        return 0
+      }
+    }
     b._at++
     return b._bytes.asSlice()[b._at - 1]
+  }
+  /// The next `n` bytes when they are read already, or nothing. A table has many numbers, and most of them are there as a whole.
+  fn ready(self: &mut Self, n: usize) -> &[u8] {
+    const b = self._buffer
+    if (b._to - b._at < n) return {}
+    b._at += n
+    return b._bytes.asSlice()[b._at - n..][..n]
   }
   /// `avio_rl16` and so on.
   pub fn le16(self: &mut Self) -> u32 {
@@ -293,6 +433,8 @@ impl<'a> Reader<'a> {
     return low | self.byte() << 16
   }
   pub fn le32(self: &mut Self) -> u32 {
+    const r = self.ready(4)
+    if (r.len == 4) return @cast<u32>(r[0]) | @cast<u32>(r[1]) << 8 | @cast<u32>(r[2]) << 16 | @cast<u32>(r[3]) << 24
     const low = self.le16()
     return low | self.le16() << 16
   }
@@ -309,6 +451,8 @@ impl<'a> Reader<'a> {
     return high << 8 | self.byte()
   }
   pub fn be32(self: &mut Self) -> u32 {
+    const r = self.ready(4)
+    if (r.len == 4) return @cast<u32>(r[0]) << 24 | @cast<u32>(r[1]) << 16 | @cast<u32>(r[2]) << 8 | @cast<u32>(r[3])
     const high = self.be16()
     return high << 16 | self.be16()
   }
@@ -326,8 +470,14 @@ impl<'a> Reader<'a> {
     if let .Some(total) = self.size() {
       const left = total > from ? total - from : 0
       if (left < want) want = @cast<usize>(left)
+      if (want == size && size != 0 && !isSome(&self._buffer._error)) if let .Some(f) = &self._buffer._file {
+        var p = Packet.over(try Buffer.unread(a, f, from, size))
+        self.seek(from + size)
+        p.position = .Some(from)
+        return .Ok(p)
+      }
     }
-    var p = try Packet.new(a, want)
+    var p = Packet.over(try Buffer.unwritten(a, want))
     var have: usize = 0
     if let .Some(out) = p.data.bytesMut() { have = self.read(out) }
     if (have < size) self._buffer._isEnd = true
@@ -351,10 +501,14 @@ impl<'a> Reader<'a> {
       try self.check()
       return .Err(.EndOfFile)
     }
-    const all = b._bytes.asSlice()[b._at..b._filled]
+    if (b._to < b._filled) _ = b._load(self._input, b._filled - b._at)
+    const all = b._bytes.asSlice()[b._at..b._to]
+    if (all.len == 0) {
+      try self.check()
+      return .Err(.EndOfFile)
+    }
     const n = all.len < size ? all.len : size
-    var p = try Packet.new(a, n)
-    if let .Some(out) = p.data.bytesMut() { copyBytes(out, all[..n]) }
+    var p = Packet.over(try Buffer.from(a, all[..n]))
     b._at += n
     p.position = .Some(from)
     return .Ok(p)
@@ -370,6 +524,10 @@ pub owned struct WriteBuffer {
   _failure: Option<Error>,
 }
 const WRITE_SIZE: usize = 32768
+/// Smaller buffers are copied.
+const GIVEN_SIZE: usize = 4096
+/// How much `makeRoom` moves at once.
+const MOVE_SIZE: usize = 262144
 
 impl WriteBuffer {
   pub fn new(a: AllocRef) -> Self { return { ._bytes = Vec<u8>.new(a), ._start = 0, ._at = 0, ._failure = .None } }
@@ -435,6 +593,17 @@ impl<'a> Writer<'a> {
       rest = rest[n..]
     }
     if (rest.len == 0) return
+    if (rest.len >= WRITE_SIZE && self._buffer._at == self._buffer._start + self._buffer._bytes.len()) {
+      // It would leave the buffer at once.
+      self.flush()
+      if let .None = self._buffer._failure {
+        const r = self._output.write(rest)
+        self.fail(r)
+      }
+      self._buffer._start += rest.len
+      self._buffer._at += rest.len
+      return
+    }
     const at = @cast<usize>(self._buffer._at - self._buffer._start)
     const inside = self._buffer._bytes.len() - at
     const old = inside < rest.len ? inside : rest.len
@@ -444,6 +613,25 @@ impl<'a> Writer<'a> {
     if (self._buffer._bytes.len() >= WRITE_SIZE) self.flush()
   }
 
+  /// `write` for all of a buffer: the data of a packet.
+  pub fn give(self: &mut Self, b: &Buffer) {
+    if (b.len() < GIVEN_SIZE && !isSome(&b.place()) || self._buffer._at != self._buffer._start + self._buffer._bytes.len()) return self.write(b.bytes())
+    self.flush()
+    if let .None = self._buffer._failure {
+      const r = self._output.give(b)
+      self.fail(r)
+    }
+    self._buffer._start += b.len()
+    self._buffer._at += b.len()
+  }
+
+  /// Says that `makeRoom` will be called for the place where the writer is, see `Output.makeRoom`.
+  pub fn expectRoom(self: &mut Self) {
+    self.flush()
+    if (isSome(&self._buffer._failure) || self._buffer._at != self._buffer._start) return
+    if let .Err(e) = self._output.makeRoom(self._buffer._at, 0) { self.fail(.Err(e)) }
+  }
+
   /// `ff_format_shift_data`: moves everything from `at` on `size` bytes back, for an index in front of the data. What is in the gap then
   /// is for the caller to replace. The next byte still goes to the end.
   pub fn makeRoom(self: &mut Self, a: AllocRef, at: u64, size: u64) -> Result<void, Error> {
@@ -451,17 +639,23 @@ impl<'a> Writer<'a> {
     try self.check()
     const b = self._buffer
     if (b._at != b._start || at > b._start) return .Err(.InvalidArgument)
+    if (size == 0) return .Ok()
+    if (try self._output.makeRoom(at, size)) {
+      b._start += size
+      b._at += size
+      return .Ok()
+    }
     const end = b._start
-    var chunk = try (Vec<u8>.zeroed(a, WRITE_SIZE) |> Result.mapErr(noMemory))
-    for (var left = size; left != 0; left -= left < WRITE_SIZE ? left : @cast<u64>(WRITE_SIZE)) {
-      self.write(chunk.asSlice()[..left < WRITE_SIZE ? @cast<usize>(left) : WRITE_SIZE])
+    var chunk = try (Vec<u8>.zeroed(a, MOVE_SIZE) |> Result.mapErr(noMemory))
+    for (var left = size; left != 0; left -= left < MOVE_SIZE ? left : @cast<u64>(MOVE_SIZE)) {
+      self.write(chunk.asSlice()[..left < MOVE_SIZE ? @cast<usize>(left) : MOVE_SIZE])
     }
     self.flush()
     try self.check()
     // From the end, so that nothing is lost.
     var to = end
     while (to > at) {
-      const n: usize = to - at < WRITE_SIZE ? @cast<usize>(to - at) : WRITE_SIZE
+      const n: usize = to - at < MOVE_SIZE ? @cast<usize>(to - at) : MOVE_SIZE
       const part = chunk.asMutSlice()[..n]
       to -= n
       var have: usize = 0
@@ -502,6 +696,7 @@ pub const fn tag(letters: &[u8]) -> u32 {
 /// Gives a few bytes at a time, as a socket does, and an error at 40000.
 struct Slow {}
 impl Input for Slow {
+  fn isNear(self: &Self) -> bool { return false }
   fn size(self: &mut Self) -> Option<u64> { return .None }
   fn readAt(self: &mut Self, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
     if (offset >= 40000) return .Err(.Io(5))

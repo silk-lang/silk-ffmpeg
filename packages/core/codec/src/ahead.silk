@@ -1,0 +1,350 @@
+/*
+ * Frame multithreading support functions
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Takes the place of libavcodec/pthread_frame.c (FFmpeg 9.1) for sound, where C decodes one packet after the other.
+//! Packets that a decoder of sound gets before anybody asks for their frames, on other threads.
+//!
+//! The packets are cut into chunks. A chunk of a codec whose frames need only a few packets in front of them gets a decoder of its own, which
+//! decodes these packets first. In any other chunk, or when that does not work out, the decoder goes on that the chunk before it had. So the
+//! frames, the errors and the messages are those of one decoder that gets one packet after the other.
+import av_core {
+  AheadDesc, AnyDecoder, AnyWork, CodecParams, Decoder, DecoderDesc, DecoderOpening, DecodeSettings, Dictionary, Env, Error, Executor, Fifo, Frame,
+  FrameSink, isSome, Log, noMemory, Packet, Padded, Progress, Rational, Turns, Work
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { replace }
+import std.sync.arc { Arc }
+import std.sync.locks { Mutex }
+
+/// A line of a decoder: what `Log.say` or `Log.tell` got.
+owned struct Message { text: Vec<u8>, isTold: bool }
+
+/// One call of `Decoder.decode`.
+pub owned struct Call { pub frames: Fifo<Frame>, pub used: Result<usize, Error> }
+
+/// All calls for a packet, and what the decoder said and knew after them.
+pub owned struct Decoded { pub calls: Fifo<Call>, messages: Fifo<Message>, pub params: CodecParams }
+impl Decoded {
+  /// Says what the decoder said.
+  pub fn repeat(self: &mut Self, env: &Env) {
+    while let .Some(m) = self.messages.pop() {
+      if (m.isTold) env.tell(m.text.asSlice())
+      else env.say(m.text.asSlice())
+    }
+  }
+}
+
+/// Keeps the messages of a decoder until it is their turn.
+struct Recorder { messages: Mutex<Fifo<Message>>, alloc: SyncAllocRef }
+impl Recorder {
+  fn note(self: &Self, line: &[u8], isTold: bool) {
+    var text = Vec<u8>.new(self.alloc.asAllocRef())
+    var g = self.messages.lock()
+    // Without memory for it, a line is lost.
+    if let .Ok(_) = text.pushSlice(line) { _ = g.getMut().push({ .text = text, .isTold = isTold }) }
+  }
+}
+impl Log for Recorder {
+  fn say(self: &Self, line: &[u8]) { self.note(line, false) }
+  fn tell(self: &Self, line: &[u8]) { self.note(line, true) }
+}
+
+struct Frames<'a> { all: &'a mut Fifo<Frame> }
+impl<'a> FrameSink for Frames<'a> {
+  fn frame(self: &mut Self, f: Frame) -> Result<void, Error> { return self.all.push(f) }
+}
+
+/// Stands where a decoder was that went to another thread.
+owned struct Away { known: CodecParams }
+impl Decoder for Away {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.known }
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> { return .Err(.InvalidArgument) }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Err(.InvalidArgument) }
+  fn flush(self: &mut Self) {}
+}
+pub fn away(a: SyncAllocRef, known: &CodecParams) -> Result<AnyDecoder, Error> { return AnyDecoder.new<Away>(a, { .known = known.share() }) }
+
+owned struct Body {
+  /// The decoder of this chunk before it runs, and afterwards the one that has decoded everything up to its end.
+  decoder: Option<AnyDecoder>,
+  /// Decoders that nobody needs any more.
+  spare: Vec<AnyDecoder>,
+  /// The packets, behind `warmUp` ones that only make the decoder ready.
+  packets: Vec<Packet>,
+  warmUp: usize,
+  results: Fifo<Decoded>,
+  /// There was no memory.
+  failure: Option<Error>,
+  before: Option<Arc<Chunk>>,
+}
+// SAFETY: only a decoder whose descriptor has `ahead` gets here, and such a decoder owns everything that it uses.
+unsafe impl Send for Body {}
+owned struct Chunk { body: Body, ended: Progress }
+// SAFETY: see `bodyOf`.
+unsafe impl Sync for Chunk {}
+/// Only for the job of the chunk before `ended`, and only for those who have waited for that afterwards: the next chunk may take `decoder`, and `Ahead` the
+/// rest. `Ahead` takes a decoder that is left when the next chunk has ended too.
+fn bodyOf(c: &Arc<Chunk>) -> *Body { return unsafe { @cast<*Body>(@cast<*const Body>(&c.get().body)) } }
+
+/// `decode_simple_internal` for one packet, without what the driver does with the frames.
+fn decodeAll(a: SyncAllocRef, jobs: &dyn Executor, any: &mut AnyDecoder, packet: &Packet) -> Result<Decoded, Error> {
+  const recorder: Recorder = { .messages = Mutex<Fifo<Message>>.new(Fifo<Message>.new(a)), .alloc = a }
+  const env = Env.new(a, jobs).withLog(&recorder)
+  var calls = Fifo<Call>.new(a)
+  var p = packet.share()
+  const all = packet.padded()
+  var at: usize = 0
+  while (true) {
+    var frames = Fifo<Frame>.new(a)
+    var sink: Frames = { &mut frames }
+    const used: Result<usize, Error> = match any.get() {
+      .Whole(d) => d.decode(&env, &p, all.after(at), &mut sink), .Steps(_) => .Err(.InvalidArgument),
+    }
+    var isEnd = true
+    if let .Ok(n) = &used {
+      isEnd = *n == 0 || *n >= all.len() - at
+      if (!isEnd) at += *n
+    }
+    try calls.push({ .frames = frames, .used = used })
+    if (isEnd) break
+    p.pts = .None
+    p.dts = .None
+  }
+  var messages = Fifo<Message>.new(a)
+  {
+    var g = recorder.messages.lock()
+    while let .Some(m) = g.getMut().pop() { try messages.push(m) }
+  }
+  return .Ok({ .calls = calls, .messages = messages, .params = any.params().share() })
+}
+
+/// Whether nothing was wrong with a packet, and one call took it all.
+fn isPlain(d: &Decoded) -> bool {
+  if (d.calls.len() != 1 || !d.messages.isEmpty()) return false
+  return match d.calls.at(0) {
+    .Some(c) => match &c.used { .Ok(_) => true, .Err(_) => false, },
+    .None => false,
+  }
+}
+fn isSameSound(a: &CodecParams, b: &CodecParams) -> bool {
+  return a.sampleRate == b.sampleRate && a.layout.channels == b.layout.channels && a.sampleFormat == b.sampleFormat && a.bitsPerRawSample == b.bitsPerRawSample &&
+    a.bitRate == b.bitRate
+}
+
+impl Body {
+  /// Tries the chunk with a decoder of its own. False when the frames could be others than those of a decoder that got all packets.
+  fn tryAlone(self: &mut Self, a: SyncAllocRef, jobs: &dyn Executor, d: &mut AnyDecoder) -> Result<bool, Error> {
+    const known = d.params().share()
+    for (var i: usize = 0; i < self.packets.len(); i++) {
+      const r = try decodeAll(a, jobs, d, &self.packets.asSlice()[i])
+      if (!isPlain(&r) || !isSameSound(&known, &r.params)) return .Ok(false)
+      if (i >= self.warmUp) try self.results.push(r)
+    }
+    return .Ok(true)
+  }
+
+  fn decode(self: &mut Self, a: SyncAllocRef, jobs: &dyn Executor) -> Result<void, Error> {
+    var own = replace(&mut self.decoder, .None)
+    if let .Some(d) = &mut own {
+      if (try self.tryAlone(a, jobs, d)) {
+        self.decoder = own
+        return .Ok()
+      }
+      self.results.clear()
+    }
+    if let .Some(d) = own { _ = self.spare.push(d) }
+    if let .Some(b) = &self.before {
+      b.get().ended.await(1, jobs.waiter())
+      // SAFETY: that chunk has ended, and this is the next one.
+      self.decoder = unsafe { replace(&mut (*bodyOf(b)).decoder, .None) }
+    }
+    if let .Some(d) = &mut self.decoder {
+      for (var i = self.warmUp; i < self.packets.len(); i++) try self.results.push(try decodeAll(a, jobs, d, &self.packets.asSlice()[i]))
+      return .Ok()
+    }
+    return .Err(.InvalidArgument)
+  }
+}
+
+/// The decoder that a chunk has left, once it and the next one have ended.
+fn decoderOf(c: &Arc<Chunk>) -> Option<AnyDecoder> {
+  // SAFETY: as in `bodyOf`.
+  return unsafe { replace(&mut (*bodyOf(c)).decoder, .None) }
+}
+
+owned struct Running { chunk: Arc<Chunk>, alloc: SyncAllocRef }
+impl Work for Running {
+  fn run(self: &mut Self, jobs: &dyn Executor) {
+    {
+      // SAFETY: this is the job, and it has not ended.
+      const b = unsafe { &mut *bodyOf(&self.chunk) }
+      if let .Err(e) = b.decode(self.alloc, jobs) { b.failure = .Some(e) }
+      b.before = .None
+      b.packets.clear()
+    }
+    self.chunk.get().ended.count()
+  }
+}
+
+/// What a new decoder for a chunk is made with.
+pub owned struct Origin {
+  pub desc: &'static DecoderDesc, pub settings: DecodeSettings, pub unit: Rational, pub mayBeAlone: bool
+}
+
+pub owned struct Ahead {
+  _alloc: SyncAllocRef,
+  _origin: Origin,
+  _desc: AheadDesc,
+  /// What the decoder knew when this began.
+  _known: CodecParams,
+  _chunks: Fifo<Arc<Chunk>>,
+  /// The chunk whose results are next or were the last ones.
+  _last: Arc<Chunk>,
+  _results: Fifo<Decoded>,
+  /// The packets of the next chunk, behind some that are in chunks already.
+  _packets: Vec<Packet>,
+  _old: usize,
+  _spare: Vec<AnyDecoder>,
+  /// For the chunks if each one needs the one before it.
+  _isChain: bool,
+  _turns: Turns,
+  /// How many packets have no results yet that somebody took.
+  _count: usize,
+}
+
+/// Packets that stay for the decoders of later chunks.
+const HISTORY: usize = 32
+
+impl Ahead {
+  /// `d` has decoded everything so far.
+  pub fn new(a: SyncAllocRef, origin: Origin, desc: AheadDesc, d: AnyDecoder) -> Result<Self, Error> {
+    var decoder = d
+    const isChain = !origin.mayBeAlone || !isSome(&desc.before)
+    const known = decoder.params().share()
+    const body: Body = {
+      .decoder = .Some(decoder), .spare = Vec<AnyDecoder>.new(a.asAllocRef()), .packets = Vec<Packet>.new(a.asAllocRef()), .warmUp = 0, .results = Fifo<Decoded>.new(a),
+      .failure = .None, .before = .None
+    }
+    const first: Chunk = { .body = body, .ended = Progress.new() }
+    first.ended.count()
+    return .Ok({
+      ._alloc = a, ._origin = origin, ._desc = desc, ._known = known, ._chunks = Fifo<Arc<Chunk>>.new(a),
+      ._last = try (Arc.new(a, first) |> Result.mapErr(noMemory)), ._results = Fifo<Decoded>.new(a), ._packets = Vec<Packet>.new(a.asAllocRef()), ._old = 0,
+      ._spare = Vec<AnyDecoder>.new(a.asAllocRef()), ._isChain = isChain, ._turns = try Turns.new(a), ._count = 0,
+    })
+  }
+
+  /// Whether the frames of a packet that came here are still there or to come.
+  pub fn isBusy(self: &Self) -> bool { return self._count != 0 }
+
+  /// The next packet of the stream.
+  pub fn add(self: &mut Self, env: &Env, p: Packet) -> Result<void, Error> {
+    _ = try (self._packets.push(p) |> Result.mapErr(noMemory))
+    self._count++
+    if (self._packets.len() - self._old >= self._desc.packets) try self.start(env)
+    return .Ok()
+  }
+
+  /// A decoder that knows nothing of the stream yet.
+  fn fresh(self: &mut Self) -> Result<AnyDecoder, Error> {
+    if let .Some(d) = self._spare.pop() {
+      var again = d
+      again.flush()
+      *again.params() = self._known.share()
+      return .Ok(again)
+    }
+    var options = Dictionary.new()
+    var o: DecoderOpening = {
+      .alloc = self._alloc, .params = &self._known, .timeUnit = self._origin.unit, .settings = self._origin.settings, .options = &mut options
+    }
+    const open = self._origin.desc.open
+    return open(&mut o)
+  }
+
+  /// Starts to decode what there is.
+  pub fn start(self: &mut Self, env: &Env) -> Result<void, Error> {
+    const all = self._packets.len()
+    if (all == self._old) return .Ok()
+    var decoder: Option<AnyDecoder> = .None
+    var warmUp: usize = 0
+    if (self._origin.mayBeAlone) if let .Some(before) = self._desc.before {
+      if let .Some(n) = before(self._packets.asSlice(), self._old) {
+        warmUp = n
+        decoder = .Some(try self.fresh())
+      }
+    }
+    var packets = Vec<Packet>.new(self._alloc.asAllocRef())
+    for (var i = self._old - warmUp; i < all; i++) _ = try (packets.push(self._packets.asSlice()[i].share()) |> Result.mapErr(noMemory))
+    const n = self._chunks.len()
+    const before = match self._chunks.at(n == 0 ? 0 : n - 1) { .Some(c) => c.clone(), .None => self._last.clone(), }
+    const body: Body = {
+      .decoder = decoder, .spare = Vec<AnyDecoder>.new(self._alloc.asAllocRef()), .packets = packets, .warmUp = warmUp, .results = Fifo<Decoded>.new(self._alloc),
+      .failure = .None, .before = .Some(before)
+    }
+    const c = try (Arc.new(self._alloc, Chunk { .body = body, .ended = Progress.new() }) |> Result.mapErr(noMemory))
+    const r: Running = { .chunk = c.clone(), .alloc = self._alloc }
+    const w = try AnyWork.new(self._alloc, r)
+    try self._chunks.push(c)
+    const given = self._isChain ? try self._turns.start(env.jobs, w) : env.jobs.start(w)
+    if let .Some(back) = given {
+      var mine = back
+      mine.run(env.jobs)
+    }
+    // Only the last packets stay.
+    if (all > HISTORY) {
+      var kept = Vec<Packet>.new(self._alloc.asAllocRef())
+      for (var i = all - HISTORY; i < all; i++) _ = try (kept.push(self._packets.asSlice()[i].share()) |> Result.mapErr(noMemory))
+      self._packets = kept
+    }
+    self._old = self._packets.len()
+    return .Ok()
+  }
+
+  /// The results of the oldest packet, whose chunk ends first if it has to.
+  pub fn take(self: &mut Self, env: &Env) -> Result<Decoded, Error> {
+    if (self._results.isEmpty()) {
+      if (self._chunks.isEmpty()) try self.start(env)
+      const c = match self._chunks.pop() { .Some(x) => x, .None => { return .Err(.InvalidArgument) }, }
+      c.get().ended.await(1, env.waiter())
+      // Nobody needs the decoder of the chunk before it any more.
+      if let .Some(d) = decoderOf(&self._last) { _ = self._spare.push(d) }
+      // SAFETY: the chunk has ended, and nobody else looks at these three.
+      unsafe {
+        const b = bodyOf(&c)
+        if let .Some(e) = (*b).failure { return .Err(e) }
+        while let .Some(d) = (*b).spare.pop() { _ = self._spare.push(d) }
+        self._results = replace(&mut (*b).results, Fifo<Decoded>.new(self._alloc))
+      }
+      self._last = c
+    }
+    self._count--
+    return match self._results.pop() { .Some(r) => .Ok(r), .None => .Err(.InvalidArgument), }
+  }
+
+  /// The decoder with all packets behind it. What was not taken is lost.
+  pub fn finish(self: &mut Self, env: &Env) -> Option<AnyDecoder> {
+    while let .Some(c) = self._chunks.pop() {
+      c.get().ended.await(1, env.waiter())
+      self._last = c
+    }
+    return decoderOf(&self._last)
+  }
+}
