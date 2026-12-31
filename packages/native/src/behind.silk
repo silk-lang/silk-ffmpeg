@@ -3,7 +3,9 @@ import av_core { Buffer, copyBytes, Error, Fifo, noMemory }
 import std.collections.vec { Vec }
 import std.mem.allocator { SyncAllocRef }
 import std.mem.ops { replace }
+import std.mem.system { SystemAllocator }
 import std.sync { Arc, Condvar, Mutex }
+import std.sync.raw_mutex { RawMutex }
 import std.thread { JoinHandle, spawnWith }
 import std.time { Instant }
 
@@ -96,9 +98,64 @@ fn writeParts(descriptor: i32, bytes: &[u8], shares: &[Share]) -> Result<void, E
 /// Memory of a piece that is written. Who fills it again drops the shares: memory that a thread frees for another one costs both a lock.
 owned struct Spare { bytes: Vec<u8>, shares: Vec<Share> }
 owned struct State {
-  waiting: Fifo<Piece>, spare: Vec<Spare>, isBusy: bool, isEnding: bool, hasFailed: bool
+  descriptor: i32, waiting: Fifo<Piece>, spare: Vec<Spare>, isBusy: bool, isEnding: bool, hasFailed: bool
 }
-owned struct Desk { state: Mutex<State>, hasWork: Condvar, isDone: Condvar, descriptor: i32 }
+owned struct Desk { state: Mutex<State>, hasWork: Condvar, isDone: Condvar }
+
+/// A thread that writes, and its memory. A segmented stream has a file every few seconds, and each would touch 4 MiB of new pages, so one
+/// that has nothing to do waits here for the next file. Its memory is from the system, since it outlives who asked for it.
+owned struct Crew { desk: Arc<Desk>, handle: JoinHandle<bool>, piece: Vec<u8> }
+static _idleLock: RawMutex
+static _idle: Option<Crew> = .None
+
+/// Puts `c` where the one waits, and gives what was there.
+fn swapIdle(c: Option<Crew>) -> Option<Crew> {
+  // SAFETY: nobody uses `_idle` without the lock.
+  unsafe {
+    _idleLock.lock()
+    const old = replace(&mut _idle, c)
+    _idleLock.unlock()
+    return old
+  }
+}
+
+/// Whether a thread is there already, so that it is worth less to go on without one.
+pub fn isWaiting() -> bool {
+  // SAFETY: as above.
+  unsafe {
+    _idleLock.lock()
+    const is = match &_idle { .Some(_) => true, .None => false, }
+    _idleLock.unlock()
+    return is
+  }
+}
+
+impl Crew {
+  fn new() -> Result<Self, Error> {
+    const a = SystemAllocator.new().syncAllocRef()
+    var state: State = {
+      .descriptor = -1, .waiting = Fifo<Piece>.new(a), .spare = Vec<Spare>.new(a.asAllocRef()), .isBusy = false, .isEnding = false, .hasFailed = false,
+    }
+    for (var i: usize = 0; i < PIECES; i++) {
+      const room = try (Vec<u8>.withCapacity(a.asAllocRef(), PIECE) |> Result.mapErr(noMemory))
+      _ = try (state.spare.push({ room, Vec<Share>.new(a.asAllocRef()) }) |> Result.mapErr(noMemory))
+    }
+    const own = match state.spare.pop() { .Some(x) => x.bytes, .None => Vec<u8>.new(a.asAllocRef()), }
+    const desk = try (Arc.new(a, Desk { Mutex.new(state), Condvar.new(), Condvar.new() }) |> Result.mapErr(noMemory))
+    // `EAGAIN`.
+    const h = match spawnWith(a, desk.clone(), serve) { .Ok(x) => x, .Err(_) => { return .Err(.Io(11)) }, }
+    return .Ok({ desk, h, own })
+  }
+  /// Ends the thread, which has no work left.
+  fn end(self: Self) {
+    {
+      var s = self.desk.get().state.lock()
+      s.getMut().isEnding = true
+    }
+    self.desk.get().hasWork.notifyAll()
+    _ = self.handle.join()
+  }
+}
 
 /// The thread and what it has not got yet. The descriptor must stay open until this is gone.
 pub owned struct Behind {
@@ -115,6 +172,7 @@ fn serve(shared: Arc<Desk>) -> bool {
   while (true) {
     var piece: Option<Piece> = .None
     var isSkipped = false
+    var descriptor = -1i32
     {
       var s = d.state.lock()
       if let .Some(b) = replace(&mut done, .None) {
@@ -130,12 +188,13 @@ fn serve(shared: Arc<Desk>) -> bool {
       piece = s.getMut().waiting.pop()
       s.getMut().isBusy = true
       isSkipped = s.get().hasFailed
+      descriptor = s.get().descriptor
     }
     if let .Some(p) = piece {
       // Nothing goes behind a gap.
       const r: Result<void, Error> = isSkipped ? .Ok() : match p.at {
-        .Some(at) => writeAllAt(d.descriptor, p.bytes.asSlice(), at),
-        .None => writeParts(d.descriptor, p.bytes.asSlice(), p.shares.asSlice()),
+        .Some(at) => writeAllAt(descriptor, p.bytes.asSlice(), at),
+        .None => writeParts(descriptor, p.bytes.asSlice(), p.shares.asSlice()),
       }
       if let .Err(_) = r {
         var s = d.state.lock()
@@ -148,20 +207,16 @@ fn serve(shared: Arc<Desk>) -> bool {
 }
 
 impl Behind {
-  pub fn start(a: SyncAllocRef, descriptor: i32) -> Result<Self, Error> {
-    var state: State = {
-      .waiting = Fifo<Piece>.new(a), .spare = Vec<Spare>.new(a.asAllocRef()), .isBusy = false, .isEnding = false, .hasFailed = false,
+  pub fn start(descriptor: i32) -> Result<Self, Error> {
+    const c = match swapIdle(.None) { .Some(c) => c, .None => try Crew.new(), }
+    {
+      var s = c.desk.get().state.lock()
+      s.getMut().descriptor = descriptor
+      s.getMut().hasFailed = false
     }
-    for (var i: usize = 0; i < PIECES; i++) {
-      const room = try (Vec<u8>.withCapacity(a.asAllocRef(), PIECE) |> Result.mapErr(noMemory))
-      _ = try (state.spare.push({ room, Vec<Share>.new(a.asAllocRef()) }) |> Result.mapErr(noMemory))
-    }
-    const own = match state.spare.pop() { .Some(x) => x.bytes, .None => Vec<u8>.new(a.asAllocRef()), }
-    const desk = try (Arc.new(a, Desk { Mutex.new(state), Condvar.new(), Condvar.new(), descriptor }) |> Result.mapErr(noMemory))
-    // `EAGAIN`.
-    const h = match spawnWith(a, desk.clone(), serve) { .Ok(x) => x, .Err(_) => { return .Err(.Io(11)) }, }
+    const a = SystemAllocator.new().syncAllocRef()
     return .Ok({
-      a, desk, .Some(h), own, Vec<Share>.new(a.asAllocRef()), Instant.now(), 0, NOWHERE
+      a, c.desk, .Some(c.handle), c.piece, Vec<Share>.new(a.asAllocRef()), Instant.now(), 0, NOWHERE
     })
   }
 
@@ -199,8 +254,9 @@ impl Behind {
     const from = end - self.held()
     _ = try (self._shares.push({ b.share(), self._piece.len() }) |> Result.mapErr(noMemory))
     self._shared += b.len()
-    return self.held() < PIECE ? .Ok() : self.give(.None, from)
+    return self.held() < PIECE && !self.isLate() ? .Ok() : self.give(.None, from)
   }
+  fn isLate(self: &Self) -> bool { return Instant.now().ns - self._given.ns > PATIENCE }
 
   /// Adds bytes at the end of the file, which is at `end` without them. An error can be one of earlier bytes.
   pub fn write(self: &mut Self, bytes: &[u8], end: u64) -> Result<void, Error> {
@@ -216,7 +272,7 @@ impl Behind {
         from += PIECE
       }
     }
-    if (self.held() != 0 && Instant.now().ns - self._given.ns > PATIENCE) return self.give(.None, from)
+    if (self.held() != 0 && self.isLate()) return self.give(.None, from)
     return .Ok()
   }
 
@@ -245,12 +301,19 @@ impl Behind {
 
   /// Waits until the file has everything.
   pub fn flush(self: &mut Self) -> Result<void, Error> {
-    // Where that belongs does not matter any more when this is over.
-    if (self.held() != 0) try self.give(.None, 0)
     const d = self._desk.get()
     var s = d.state.lock()
     while (s.get().isBusy || !s.get().waiting.isEmpty()) d.isDone.wait(&mut s)
     self._from = NOWHERE
+    if (self.held() != 0) {
+      // The thread has nothing to do, and to wake it takes longer than this.
+      if (!s.get().hasFailed) {
+        if let .Err(_) = writeParts(s.get().descriptor, self._piece.asSlice(), self._shares.asSlice()) { s.getMut().hasFailed = true }
+      }
+      self._piece.clear()
+      self._shares.clear()
+      self._shared = 0
+    }
     return s.get().hasFailed ? .Err(IO_ERROR) : .Ok()
   }
 }
@@ -261,9 +324,14 @@ impl Drop for Behind {
     _ = self.flush()
     {
       var s = self._desk.get().state.lock()
-      s.getMut().isEnding = true
+      s.getMut().descriptor = -1
+      // They belong to who gave them.
+      const all = s.getMut().spare.asMutSlice()
+      for (var i: usize = 0; i < all.len; i++) all[i].shares.clear()
     }
-    self._desk.get().hasWork.notifyAll()
-    if let .Some(h) = replace(&mut self._handle, .None) { _ = h.join() }
+    self._piece.clear()
+    const h = match replace(&mut self._handle, .None) { .Some(h) => h, .None => { return }, }
+    const a = self._alloc.asAllocRef()
+    if let .Some(other) = swapIdle(.Some({ self._desk.clone(), h, replace(&mut self._piece, Vec<u8>.new(a)) })) { other.end() }
   }
 }
