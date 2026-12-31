@@ -91,8 +91,8 @@ python3 -I tools/bench/run.py --inputs DIR --rounds 10 asm=PATH/TO/ffmpeg port=a
   times over: each time more took 0.107 s against 0.120 (`crop`, `pad`, `hflip`, `fade`), 0.163 against 0.250 (`transpose`) and 0.051 against 0.077 (to Matroska) with Direct. Only reading raw video is as fast as in C.
 - The module from LLVM is faster than that of Direct in long jobs with video, and slower where the start counts.
 - All jobs gave the same packets or samples as C, for LLVM, Direct and both modules (`--check C`; AV1 against dav1d by the checksum of the pictures). FFmpeg in wasm gives others than C for AAC, MPEG-4 encoding and the film.
-- FATE, with the 2 cases of `cases-damage.json`, gave 2,003 of 2,007 on each of these: LLVM, Direct, Direct with bounds checks in both halves, Direct with bounds checks and `--also=none`, `noVectors`, and the modules from Direct and from LLVM. The 4 are `vsynth_lena-mov-bgr24`,
-  `-mov-bpp15`, `-mov-bpp16` and `vsynth_lena-v410`, which failed before, too. The 18 cases of AV1 pass with LLVM and Direct. The first program ran 659 cases of FATE on an emulated CPU without AVX2 (`qemu-x86_64 -cpu Nehalem`), all with the right result.
+- FATE at `2e58f45`, with `cases-damage.json` and `cases-encoders.json`, gave 2,021 of 2,021 on each of these: LLVM, Direct, and the program from LLVM held to its versions for SSE4.2 and for any x86-64, on the same CPU.
+  Four cases with `vsynth_lena` that failed before had an empty input, which `tools/oracle/reference.sh` now makes again.
 - About 7,200 damaged files at `964bc67` (4,000 of them H.264, the others of the other formats of the table and a few more), and 1,500 of H.264 at `147741b`, gave the same with AVX2 and bounds checks, with Direct and bounds checks, and with `noVectors`, and none ended a program.
 - The thumbnail does not decode the pictures before the one that it wants when no other picture and no filter needs them.
 - With the compiler 13290 there is no second program, `gblur` and the encoder for FLAC take two times as long in wasm, and the module from LLVM fails for its small stack (`wasm_llvm_stack` in [COMPILER.md](COMPILER.md)).
@@ -784,7 +784,8 @@ In the small file the two slices of a row share a column of chroma, so only the 
 
 `make fate-list` of the reference build names 6,020 tests. `tests/fate/cases.json` has 1,755 of them as data: all commands, inputs and expected output, 75 for the first filters (tier `0f`), 1,623 for tier 1 and 57 for encoders. All 1,755 pass on the reference build through
 the same runner, so a case that fails on the port is a difference of the port. `cases-av1.json` adds 18 AV1 files, since FFmpeg has no AV1 decoder in C. `cases-damage.json` has 2 with damaged H.264, which the files of FATE
-do not find; `tools/oracle/gen_damage_cases.py` makes it and its references with FFmpeg in C.
+do not find; `tools/oracle/gen_damage_cases.py` makes it and its references with FFmpeg in C. `cases-encoders.json` has 14, one for each encoder of the MPEG family, with checksums for 173 settings and for two passes;
+`tools/oracle/gen_encoder_cases.py` makes it in the same way.
 
 ```sh
 sh tools/oracle/reference.sh PATH/TO/ffmpeg-9.1     # once: the reference build and the generated inputs, in $SILK_FFMPEG_CACHE
