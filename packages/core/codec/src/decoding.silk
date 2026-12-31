@@ -33,9 +33,11 @@ import av_core {
   noMemory, Packet, PacketSink, ParamChange, Picture, PictureType, Progress, Rational, rescaleTime, setPictureProperties, setSoundProperties,
   Sequential, SkipSamples, StepSink, Subtitle, SubtitleContent, VideoFrame, Work, findOption, isSome
 }
+import ahead { Ahead, away }
 import chain { FilterChain }
 import recoding { Recoding }
 import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { replace }
 import std.sync.arc { Arc }
 import std.sync.atomic { AtomicU32, Ordering }
 
@@ -140,6 +142,9 @@ pub owned struct Decoding {
   _steps: Option<Erased<Fifo<Step>>>,
   _exif: Option<ExifPart>,
   _recoding: Recoding,
+  /// The packets that are decoded before their turn. Then `_decoder` only stands for the real one.
+  _ahead: Option<Ahead>,
+  _hasOptions: bool,
   /// `frame_num`, and the packets or parts of them that were damaged.
   pub frames: u64,
   pub errors: u64,
@@ -268,6 +273,7 @@ impl Decoding {
     var known = settings
     known.hasFrameThreads = settings.hasFrameThreads && !settings.isAlone && env.jobs.workers() > 1
     // The filters change the packets, but the decoder still gets the parameters of the container.
+    const hasOptions = options.len() != 0
     const checkedParams = try checked(desc, params, &settings)
     var o: DecoderOpening = {
       .alloc = a, .params = &checkedParams, .timeUnit = unit, .settings = known, .options = options
@@ -283,7 +289,7 @@ impl Decoding {
     var exif: Option<ExifPart> = .None
     for (var i: usize = 0; i < sets.len; i++) if let .Some(e) = sets[i].exif { exif = .Some(e) }
     return .Ok({
-      ._exif = exif, ._recoding = recoding, ._decoder = d, ._desc = desc, ._parts = *parts, ._chain = chain, ._settings = known, ._unit = unit, ._guess = {}, ._skip = 0, ._steps = .None, .frames = 0,
+      ._exif = exif, ._recoding = recoding, ._decoder = d, ._desc = desc, ._parts = *parts, ._chain = chain, ._settings = known, ._unit = unit, ._guess = {}, ._skip = 0, ._steps = .None, ._ahead = .None, ._hasOptions = hasOptions, .frames = 0,
       .errors = 0, .lastError = .None,
     })
   }
@@ -300,6 +306,62 @@ impl Decoding {
     return self._settings.isAlone ? { env.alloc, &ALONE, env.log, env.files } : { env.alloc, env.jobs, env.log, env.files }
   }
 
+  /// How many packets this decoder can have before their turn, or 0. Others may be thrown away until they are used.
+  pub fn mostAhead(self: &mut Self, given: &Env) -> usize {
+    const workers: usize = given.jobs.workers()
+    if (workers < 2 || self._settings.isAlone || self._recoding.isOn() || isSome(&self._chain)) return 0
+    // The first packets say what the container did not.
+    if (self.frames == 0) return 0
+    return match self._desc.ahead { .Some(d) => d.packets * (workers + 2), .None => 0, }
+  }
+
+  /// Begins to decode a packet that `packet` will get later. All packets come here in their order, once one did. An empty one never does. Only
+  /// for a decoder with `mostAhead`.
+  pub fn ahead(self: &mut Self, given: &Env, packet: &Packet) -> Result<void, Error> {
+    const env = &self.envOf(given)
+    if (!isSome(&self._ahead)) {
+      const desc = match self._desc.ahead { .Some(d) => d, .None => { return .Err(.InvalidArgument) }, }
+      const stand = try away(env.alloc, self._decoder.params())
+      const real = replace(&mut self._decoder, stand)
+      self._ahead = .Some(try Ahead.new(env.alloc, {
+        .desc = self._desc, .settings = self._settings, .unit = self._unit, .mayBeAlone = !self._hasOptions
+      }, desc, real))
+    }
+    if let .Some(a) = &mut self._ahead { return a.add(env, packet.share()) }
+    return .Ok()
+  }
+
+  /// No packet follows those that `ahead` got.
+  pub fn endAhead(self: &mut Self, given: &Env) -> Result<void, Error> {
+    const env = &self.envOf(given)
+    if let .Some(a) = &mut self._ahead { return a.start(env) }
+    return .Ok()
+  }
+
+  /// Takes the decoder back.
+  fn settle(self: &mut Self, env: &Env) {
+    var back: Option<AnyDecoder> = .None
+    if let .Some(a) = &mut self._ahead { back = a.finish(env) }
+    if let .Some(d) = back { self._decoder = d }
+    self._ahead = .None
+  }
+
+  /// `_one` for a packet that `ahead` had.
+  fn takeAhead(self: &mut Self, env: &Env, packet: &Packet, out: &mut dyn FrameSink) -> Result<void, Error> {
+    var r = match &mut self._ahead { .Some(a) => try a.take(env), .None => { return .Ok() }, }
+    r.repeat(env)
+    *self._decoder.params() = r.params.share()
+    var p = packet.share()
+    while let .Some(c) = r.calls.pop() {
+      var call = c
+      if let .Err(e) = call.used { return self._check(.Err(e)) }
+      while let .Some(f) = call.frames.pop() { try self._give(env, f, &p, .Some(&p), out) }
+      p.pts = .None
+      p.dts = .None
+    }
+    return .Ok()
+  }
+
   /// `avcodec_send_packet` and `avcodec_receive_frame` until there is nothing more. A damaged packet costs its frames and is counted in
   /// `errors`. Only an error of `out` or of the memory comes back.
   pub fn packet(self: &mut Self, given: &Env, packet: &Packet, out: &mut dyn FrameSink) -> Result<void, Error> {
@@ -310,6 +372,11 @@ impl Decoding {
         const run = c.packet
         return run(self, env, packet, out)
       }
+    }
+    if (isSome(&self._ahead)) {
+      const isBusy = match &self._ahead { .Some(a) => a.isBusy(), .None => false, }
+      if (isBusy) return self.takeAhead(env, packet, out)
+      self.settle(env)
     }
     return self._one(env, packet, out)
   }
@@ -323,6 +390,7 @@ impl Decoding {
         try run(self, env, out)
       }
     }
+    self.settle(env)
     const none = try Packet.new(env.alloc, 0)
     match self._decoder.get() {
       .Whole(d) => {
@@ -347,6 +415,7 @@ impl Decoding {
   /// `avcodec_flush_buffers`, after a seek.
   pub fn flush(self: &mut Self, given: &Env) {
     const env = &self.envOf(given)
+    self.settle(env)
     if let .Some(p) = self._parts.steps {
       const flush = p.flush
       flush(self, env)
