@@ -20,7 +20,7 @@ What works gives what FFmpeg gives, bit for bit; [docs/TESTING.md](docs/TESTING.
 | Programs | `ffmpeg` and `ffprobe` (incl. `-print_graphs` / `-print_graphs_file`), a module for browsers and node (`mp4.wasm` and `webm.wasm`), a player as a small module |
 
 151 of 152 packages have code (reported by `python3 -I tools/scaffold/scaffold.py --status`). [docs/PACKAGES.md](docs/PACKAGES.md) lists all.
-The whole of FFmpeg 9.1 has 2,219 components in [docs/inventory/components.tsv](docs/inventory/components.tsv); `ffmpeg -components` reports 1,477 LGPL components here (including `lavfi`, which counts as a device), plus 30 optional GPL filters in `packages/gpl/filters` (1,507 total registered; 1,474 matched in `components.tsv`: 314/314 of tier 1, 589/628 of tier 2, 384/431 of tier 3, 187/506 of tier 4).
+The whole of FFmpeg 9.1 has 2,219 components in [docs/inventory/components.tsv](docs/inventory/components.tsv); `ffmpeg -components` reports 1,459 unique LGPL components (`1,477` raw lines, including `lavfi`, which counts as a device; `FILTER_UNITS_BSF` and `TRACE_HEADERS_BSF` are each printed 10 times), plus 30 optional GPL filters in `packages/gpl/filters` (1,489 unique combined; **1,487/2,219** matched in `components.tsv`: 314/314 of tier 1, 592/628 of tier 2, 392/431 of tier 3, 189/506 of tier 4).
 [docs/ROADMAP.md](docs/ROADMAP.md) says in which order the others come. Legacy formats are last.
 
 ## Build
