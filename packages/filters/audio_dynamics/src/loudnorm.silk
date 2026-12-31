@@ -21,16 +21,17 @@
 // Port of libavfilter/af_loudnorm.c (FFmpeg 9.1).
 //! `loudnorm` EBU R128 loudness normalization filter.
 import av_core {
-  AnyFilter, Closing, Env, Error, Filter, FilterCreation, FilterDesc, FilterSetup, fixedText, FormatQuery, Frame, Line, noMemory,
-  OptionDesc, Pads, sameText, setOptions, startsWith
+  AnyFilter, Closing, Env, Error, Filter, FilterCreation, FilterDesc, FilterSetup, fixedText, FormatQuery, Frame, HAS_VECTORS, isZero, Line, load, noMemory,
+  OptionDesc, Pads, sameText, setOptions, startsWith, store, U8x16
 }
 import av_graph { newSound, ONE_AUDIO, passRefusal, Report }
 import common {
   absD, M_PI, optBool, optConst, optF64, optInt, optStr, roundInt, soundLike
 }
-import ebur128 { Ebur128 }
+import ebur128 { Ebur128, loudnessOf, MOST_WAITING }
 import std.collections.vec { Vec }
 import std.math
+import std.simd.vector { Vector }
 
 const FT_FIRST: i32 = 0
 const FT_INNER: i32 = 1
@@ -99,6 +100,10 @@ fn frameSizeMs(sr: usize, msec: usize) -> usize {
   return fs + (fs % 2)
 }
 
+/// What an entry of `delta` waits for: the loudness of 3 s, which is at `place` among those that `r128In` still adds up. The entry has no use before the 9th
+/// frame behind it.
+struct Late { index: usize, place: usize, global: f64, threshold: f64 }
+
 owned struct LoudNorm {
   opts: LoudOpts,
   frameType: i32,
@@ -130,6 +135,8 @@ owned struct LoudNorm {
   sr: usize,
   r128In: Option<Ebur128>,
   r128Out: Option<Ebur128>,
+  late: [8]Late,
+  lateCount: usize,
 }
 
 impl LoudNorm {
@@ -157,18 +164,85 @@ impl LoudNorm {
   }
 }
 
+type Two = Vector<f64, u128>
+[[gnu::always_inline]]
+fn above(v: Two, most: Two, least: Two) -> U8x16 {
+  return v.greaterMask(most).bitcast<u8>().bitOr(v.lessMask(least).bitcast<u8>())
+}
+
 /// How many numbers there are in front of the first one that is above `limit` or below its negative.
 [[gnu::noinline]]
 fn quietIn(s: &[f64], limit: f64) -> usize {
   var i: usize = 0
+  static if (HAS_VECTORS) {
+    const most = Two.splat(limit)
+    const least = Two.splat(-limit)
+    for (; i + 4 <= s.len; i += 4) {
+      const v = load<f64>(s, i)
+      const w = load<f64>(s, i + 2)
+      if (!isZero(above(v, most, least).bitOr(above(w, most, least)))) break
+    }
+  }
   while (i < s.len && !(absD(s[i]) > limit)) i++
   return i
+}
+
+/// `to` becomes `from` with a gain that goes from `gain` to `next` within `count` samples, of which the first one here is `at`, and then the one of `offset`.
+[[gnu::noinline]]
+fn amplify(to: &mut [f64], from: &[f64], nch: usize, at: usize, count: usize, gain: f64, next: f64, offset: f64) {
+  const step = next - gain
+  var i: usize = 0
+  var n = at
+  if (HAS_VECTORS && nch == 2) {
+    const first = Two.splat(gain)
+    const steps = Two.splat(step)
+    const all = Two.splat(@cast<f64>(count))
+    const last = Two.splat(offset)
+    const two = Two.splat(2.0)
+    const places: [2]f64 = { @cast<f64>(n), @cast<f64>(n + 1) }
+    var place = load<f64>(places[..], 0)
+    for (; i + 4 <= from.len; i += 4) {
+      const g = first.add(place.divide(all).multiply(steps))
+      store<f64>(load<f64>(from, i).multiply(g.interleaveLow(g)).multiply(last), to, i)
+      store<f64>(load<f64>(from, i + 2).multiply(g.interleaveHigh(g)).multiply(last), to, i + 2)
+      place = place.add(two)
+    }
+    n = at + i / 2
+  }
+  for (; i < from.len; i += nch) {
+    const g = gain + (@cast<f64>(n) / @cast<f64>(count)) * step
+    for (var c: usize = 0; c < nch; c++) to[i + c] = from[i + c] * g * offset
+    n++
+  }
+}
+
+/// `to` becomes `from`, with nothing above `ceil` or below its negative.
+[[gnu::noinline]]
+fn clipInto(to: &mut [f64], from: &[f64], ceil: f64) {
+  var i: usize = 0
+  static if (HAS_VECTORS) {
+    const most = Two.splat(ceil)
+    const least = Two.splat(-ceil)
+    for (; i + 2 <= from.len; i += 2) {
+      const v = load<f64>(from, i)
+      store<f64>(Two.blend(v.greaterMask(most), most, Two.blend(v.lessMask(least), least, v)), to, i)
+    }
+  }
+  for (; i < from.len; i++) {
+    const v = from[i]
+    to[i] = absD(v) > ceil ? ceil * (v < 0.0 ? -1.0 : 1.0) : v
+  }
 }
 
 /// Multiplies a whole sample.
 [[gnu::always_inline]]
 fn scaleAt(buf: &mut [f64], at: usize, nch: usize, by: f64) {
   for (var c: usize = 0; c < nch; c++) buf[at + c] *= by
+}
+
+fn fewer(a: usize, b: usize) -> usize { return a < b ? a : b }
+fn copy(to: &mut [f64], from: &[f64]) {
+  for (var i: usize = 0; i < from.len; i++) to[i] = from[i]
 }
 
 /// The place behind a sample in a ring of `size` numbers.
@@ -232,6 +306,30 @@ fn findPeakBuf(
 }
 
 impl LoudNorm {
+  /// The gains of the frames that waited for a loudness.
+  fn settle(self: &mut Self) {
+    const energies: [8]f64 = match &mut self.r128In { .Some(r) => r.settle(), .None => { return }, }
+    for (var i: usize = 0; i < self.lateCount; i++) {
+      const e = self.late[i]
+      const st = loudnessOf(energies[e.place])
+      if (!self.aboveThresh) {
+        if (st > self.opts.measured_thresh) self.prevDelta *= 1.0058
+        const stOut = match &mut self.r128Out { .Some(r) => r.loudnessShortterm(), .None => -70.0, }
+        if (stOut >= self.opts.i) self.aboveThresh = true
+      }
+      if (st < e.threshold || st <= -70.0 || !self.aboveThresh) {
+        self.delta[e.index] = self.prevDelta
+      } else {
+        const diff = st - e.global
+        const halfLra = self.opts.lra / 2.0
+        const envG = absD(diff) < halfLra ? diff : halfLra * (diff < 0.0 ? -1.0 : 1.0)
+        self.delta[e.index] = math.pow(10.0, (envG + (self.opts.i - st)) / 20.0)
+      }
+      self.prevDelta = self.delta[e.index]
+    }
+    self.lateCount = 0
+  }
+
   fn truePeakLimiter(self: &mut Self, dst: &mut [f64], ns: i32) {
     const nch = self.nch
     const lsz = self.limSize
@@ -326,13 +424,14 @@ impl LoudNorm {
         }
       }
     }
-    for (var n: usize = 0; n < @cast<usize>(ns); n++) {
-      for (var c: usize = 0; c < nch; c++) {
-        var v = buf[idx + c]
-        if (absD(v) > ceil) v = ceil * (v < 0.0 ? -1.0 : 1.0)
-        dst[n * nch + c] = v
-      }
-      idx = after(idx, nch, lsz)
+    const all = @cast<usize>(ns) * nch
+    var n: usize = 0
+    while (n < all) {
+      const run = fewer(all - n, lsz - idx)
+      clipInto(dst[n..][..run], buf[idx..][..run], ceil)
+      n += run
+      idx += run
+      if (idx == lsz) idx = 0
     }
   }
   fn runChunk(self: &mut Self, env: &Env, src: &[f64], ns: usize, pts: i64, pads: &mut dyn Pads) -> Result<void, Error> {
@@ -340,7 +439,13 @@ impl LoudNorm {
     const ol = pads.output(0)
     const sf100 = frameSizeMs(self.sr, 100)
     const sf3000 = frameSizeMs(self.sr, 3000)
-    if let .Some(rin) = &mut self.r128In { rin.addFrames(src, ns) }
+    // C always measures. Nobody can see that of what comes in once the gains are known, or that of what goes out once it was loud enough.
+    const isShown = self.opts.print_format != 0
+    if (isShown || self.frameType == FT_FIRST || self.frameType == FT_INNER) if let .Some(rin) = &mut self.r128In {
+      rin.setFull(isShown || self.frameType == FT_FIRST)
+      rin.addFrames(src, ns)
+    }
+    if let .Some(rout) = &mut self.r128Out { rout.setFull(isShown) }
 
     if (self.frameType == FT_FIRST && ns < sf3000) {
       const global = match &self.r128In { .Some(r) => r.loudnessGlobal(), .None => -70.0, }
@@ -391,7 +496,7 @@ impl LoudNorm {
         var _dp2 = _dp
         const dst = _dp2.row(0)
         self.truePeakLimiter(dst, @cast<i32>(sf100))
-        if let .Some(rout) = &mut self.r128Out { rout.addFrames(dst, sf100) }
+        if (isShown || !self.aboveThresh) if let .Some(rout) = &mut self.r128Out { rout.addFrames(dst, sf100) }
       }
       self.frameType = FT_INNER
       return pads.give(0, .Audio(out))
@@ -400,15 +505,17 @@ impl LoudNorm {
     if (self.frameType == FT_INNER) {
       const gain = self.gauss((self.index + 10) % 30)
       const gainNext = self.gauss((self.index + 11) % 30)
-      for (var n: usize = 0; n < ns; n++) {
-        const g = gain + (@cast<f64>(n) / @cast<f64>(ns)) * (gainNext - gain)
-        for (var c: usize = 0; c < nch; c++) {
-          self.buf.asMutSlice()[self.prevBufIdx + c] = src[n * nch + c]
-          self.limBuf.asMutSlice()[self.limIdx + c] = self.buf.asSlice()[self.bufIdx + c] * g * self.offset
-        }
-        self.limIdx = after(self.limIdx, nch, self.limSize)
-        self.prevBufIdx = after(self.prevBufIdx, nch, self.bufSize)
-        self.bufIdx = after(self.bufIdx, nch, self.bufSize)
+      var n: usize = 0
+      while (n < ns) {
+        // What is read is 210 ms in front of what is written, so a run of up to 100 ms does not read what it writes.
+        const run = fewer(fewer((ns - n) * nch, self.limSize - self.limIdx), fewer(self.bufSize - self.prevBufIdx, self.bufSize - self.bufIdx))
+        const to = self.limBuf.asMutSlice()[self.limIdx..][..run]
+        amplify(to, self.buf.asSlice()[self.bufIdx..][..run], nch, n, ns, gain, gainNext, self.offset)
+        copy(self.buf.asMutSlice()[self.prevBufIdx..][..run], src[n * nch..][..run])
+        n += run / nch
+        self.limIdx = (self.limIdx + run) % self.limSize
+        self.prevBufIdx = (self.prevBufIdx + run) % self.bufSize
+        self.bufIdx = (self.bufIdx + run) % self.bufSize
       }
       const sub = (sf100 - ns) * nch
       self.limIdx = (self.limIdx + sub) % self.limSize
@@ -418,25 +525,15 @@ impl LoudNorm {
         var _dp2 = _dp
         const dst = _dp2.row(0)
         self.truePeakLimiter(dst, @cast<i32>(ns))
-        if let .Some(rout) = &mut self.r128Out { rout.addFrames(dst, ns) }
+        if (isShown || !self.aboveThresh) if let .Some(rout) = &mut self.r128Out { rout.addFrames(dst, ns) }
       }
-      const global = match &self.r128In { .Some(r) => r.loudnessGlobal(), .None => -70.0, }
-      const st = match &mut self.r128In { .Some(r) => r.loudnessShortterm(), .None => -70.0, }
-      const rel = match &self.r128In { .Some(r) => r.relativeThreshold(), .None => -70.0, }
-      if (!self.aboveThresh) {
-        if (st > self.opts.measured_thresh) self.prevDelta *= 1.0058
-        const stOut = match &mut self.r128Out { .Some(r) => r.loudnessShortterm(), .None => -70.0, }
-        if (stOut >= self.opts.i) self.aboveThresh = true
+      if let .Some(r) = &mut self.r128In {
+        self.late[self.lateCount] = {
+          .index = self.index, .place = r.askShort(), .global = r.loudnessGlobal(), .threshold = r.relativeThreshold()
+        }
+        self.lateCount++
       }
-      if (st < rel || st <= -70.0 || !self.aboveThresh) {
-        self.delta[self.index] = self.prevDelta
-      } else {
-        const diff = st - global
-        const halfLra = self.opts.lra / 2.0
-        const envG = absD(diff) < halfLra ? diff : halfLra * (diff < 0.0 ? -1.0 : 1.0)
-        self.delta[self.index] = math.pow(10.0, (envG + (self.opts.i - st)) / 20.0)
-      }
-      self.prevDelta = self.delta[self.index]
+      if (!self.aboveThresh || self.late[self.lateCount - 1].place + 2 >= MOST_WAITING) self.settle()
       self.index = (self.index + 1) % 30
       self.prevNbSamples = ns
       return pads.give(0, .Audio(out))
@@ -472,7 +569,7 @@ impl LoudNorm {
           dOff += sf100 * nch
           i++
         }
-        if let .Some(rout) = &mut self.r128Out { rout.addFrames(dst, ns) }
+        if (isShown) if let .Some(rout) = &mut self.r128Out { rout.addFrames(dst, ns) }
       }
       return pads.give(0, .Audio(out))
     }
@@ -484,7 +581,7 @@ impl LoudNorm {
       var _dp2 = _dp
       const dst = _dp2.row(0)
       for (var i: usize = 0; i < ns * nch; i++) dst[i] = src[i] * self.offset
-      if let .Some(rout) = &mut self.r128Out { rout.addFrames(dst, ns) }
+      if (isShown) if let .Some(rout) = &mut self.r128Out { rout.addFrames(dst, ns) }
     }
     return pads.give(0, .Audio(out))
   }
@@ -630,6 +727,8 @@ impl LoudNorm {
 impl Closing for LoudNorm {
   fn close(self: &mut Self, env: &Env) {
     if (self.opts.print_format == 0) return
+    if let .Some(m) = &mut self.r128In { _ = m.settle() }
+    if let .Some(m) = &mut self.r128Out { _ = m.settle() }
     var r = Report.new(env.alloc)
     if let .Err(_) = self.summary(env, &mut r) { return }
     if (r.asSlice().len == 0) return
@@ -680,7 +779,7 @@ fn openLoudNorm(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
     Vec<f64>.new(c.alloc.asAllocRef()), 0, 0, 0,
     Vec<f64>.new(c.alloc.asAllocRef()), 0, 0,
     Vec<f64>.new(c.alloc.asAllocRef()), LS_OUT, 0, 0, 0, 0, 0, {}, {}, {}, 0.0, 1, {}, false, 0, 0, 192000,
-    .None, .None,
+    .None, .None, {}, 0,
   })
 }
 
