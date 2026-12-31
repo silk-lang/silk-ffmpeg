@@ -17,7 +17,7 @@ The reference is FFmpeg 9.1, built in plain C. Where C gives exact output, the p
 ## Speed of what people do most
 
 47 jobs, by `tools/bench/run.py` with the files of `tools/bench/inputs.sh`. Seconds of CPU time with one CPU for each run and one job at a time, the smallest of the runs in turn with the others, on a virtual Xeon with AVX-512.
-The port is `964bc67`, built with the compiler of silk-lang/silk at `3c2f10d`, which no release has yet. C is FFmpeg 9.1 without assembly, and "with assembly" is the same source with it, which takes AVX2 and AVX-512 where the CPU has them.
+The port is `147741b`, built with the compiler of silk-lang/silk at `101cdf2a8`, which no release has yet. C is FFmpeg 9.1 without assembly, and "with assembly" is the same source with it, which takes AVX2 and AVX-512 where the CPU has them.
 "With assembly" and "AVX2" are the smallest of 16 runs, measured together, and the others the smallest of 4, measured later. Wasm is the module that `silk build` makes (Direct) in node, and its times have the start, about 0.17 s.
 
 **AVX2** is LLVM with vectors of 256 bits. It is not what `silk build` makes: it runs only on a CPU with AVX2, FMA and BMI2 (x86-64-v3), and does not look whether it has one. The compiler 13290-23af84aff411 cannot build it.
@@ -30,63 +30,64 @@ python3 -I tools/bench/run.py --inputs DIR --lanes 1 --rounds 16 asm=PATH/TO/ffm
 
 | | C | with assembly | AVX2 | AVX2 / assembly | LLVM | Direct | wasm |
 | --- | -: | -: | -: | -: | -: | -: | -: |
-| start, 0.1 s of sound | 0.006 | 0.007 | 0.006 | 0.89 | 0.006 | 0.005 | 0.17 |
-| h264 decode 1080p | 1.91 | 0.84 | 0.81 | 0.96 | 0.97 | 1.24 | 1.91 |
-| h264+aac film decode | 5.43 | 2.48 | 2.38 | 0.96 | 2.79 | 3.67 | 5.47 |
-| hevc decode 1080p | 2.52 | 1.09 | 0.96 | 0.88 | 1.40 | 1.60 | 2.52 |
-| vp9 decode 1080p | 2.47 | 0.80 | 0.75 | 0.94 | 0.99 | 1.29 | 2.01 |
-| av1 decode 1080p | 4.83 | 0.95 | 0.91 | 0.95 | 2.15 | 2.45 | 3.64 |
-| prores decode 1080p | 0.79 | 0.63 | 0.48 | 0.77 | 0.53 | 0.61 | 1.09 |
-| mjpeg decode 1080p | 0.55 | 0.35 | 0.27 | 0.77 | 0.32 | 0.39 | 0.71 |
-| aac decode | 0.33 | 0.26 | 0.19 | 0.73 | 0.19 | 0.24 | 0.62 |
-| mp3 decode | 0.36 | 0.30 | 0.28 | 0.93 | 0.26 | 0.32 | 0.70 |
-| opus decode | 0.65 | 0.56 | 0.51 | 0.90 | 0.47 | 0.57 | 1.02 |
-| vorbis decode | 0.46 | 0.37 | 0.24 | 0.65 | 0.26 | 0.32 | 0.76 |
-| flac decode | 0.28 | 0.24 | 0.15 | 0.63 | 0.20 | 0.21 | 0.49 |
-| aac encode | 1.47 | 1.52 | 1.20 | 0.79 | 1.21 | 1.51 | 2.11 |
-| opus encode | 2.99 | 2.76 | 0.97 | 0.35 | 0.92 | 1.15 | 1.75 |
-| flac encode | 0.44 | 0.38 | 0.30 | 0.78 | 0.37 | 0.49 | 0.84 |
-| mjpeg encode 1080p | 1.73 | 0.79 | 0.61 | 0.78 | 0.78 | 0.87 | 1.46 |
-| mpeg4 encode 1080p | 0.72 | 0.34 | 0.33 | 0.97 | 0.40 | 0.66 | 1.37 |
-| png encode 1080p | 2.49 | 2.31 | 1.02 | 0.44 | 1.03 | 1.29 | 2.02 |
-| gif 480p | 0.19 | 0.16 | 0.14 | 0.86 | 0.14 | 0.17 | 0.53 |
-| scale 1080p to 720p | 1.11 | 0.15 | 0.10 | 0.66 | 0.27 | 0.42 | 0.56 |
-| scale 1080p to 720p bilinear | 0.64 | 0.12 | 0.082 | 0.66 | 0.26 | 0.41 | 0.50 |
-| yuv420p to rgb24 | 0.21 | 0.11 | 0.083 | 0.78 | 0.14 | 0.16 | 0.51 |
-| yuv420p to rgba | 0.19 | 0.11 | 0.086 | 0.78 | 0.11 | 0.14 | 0.53 |
-| rgb24 to yuv420p | 0.65 | 0.20 | 0.100 | 0.50 | 0.27 | 0.32 | 0.59 |
-| overlay with alpha | 0.087 | 0.064 | 0.050 | 0.78 | 0.053 | 0.055 | 0.41 |
-| crop, pad, flip, fade | 0.31 | 0.26 | 0.12 | 0.45 | 0.12 | 0.22 | 0.54 |
-| transpose | 0.20 | 0.14 | 0.095 | 0.68 | 0.092 | 0.12 | 0.42 |
-| resample 44.1 to 48 kHz | 0.37 | 0.14 | 0.12 | 0.88 | 0.17 | 0.23 | 0.55 |
-| volume and mix | 0.19 | 0.16 | 0.11 | 0.68 | 0.11 | 0.14 | 0.50 |
-| remux mp4 to mkv | 0.048 | 0.039 | 0.031 | 0.79 | 0.030 | 0.031 | 0.33 |
-| remux mp4 to ts | 0.036 | 0.038 | 0.028 | 0.75 | 0.028 | 0.029 | 0.32 |
-| thumbnail jpeg | 1.67 | 0.77 | 0.77 | 1.00 | 0.86 | 1.13 | 1.92 |
-| film to mpeg4+aac 480p | 6.02 | 2.06 | 1.84 | 0.89 | 2.47 | 3.63 | 4.91 |
-| mpeg2 decode 1080p | 0.34 | 0.20 | 0.17 | 0.85 | 0.22 | 0.28 | 0.65 |
-| mpeg4 decode 1080p | 0.30 | 0.20 | 0.16 | 0.79 | 0.20 | 0.25 | 0.61 |
-| vp8 decode 1080p | 1.27 | 0.36 | 0.34 | 0.95 | 0.42 | 0.66 | 1.13 |
-| ac3 decode | 0.29 | 0.21 | 0.19 | 0.90 | 0.20 | 0.30 | 0.66 |
-| ac3 encode | 0.19 | 0.16 | 0.14 | 0.87 | 0.15 | 0.18 | 0.53 |
-| prores encode 1080p | 0.73 | 0.61 | 0.31 | 0.52 | 0.38 | 0.37 | 1.09 |
-| loudnorm | 2.74 | 2.31 | 1.03 | 0.45 | 1.11 | 1.25 | 2.11 |
-| equalizer | 0.15 | 0.14 | 0.13 | 0.88 | 0.17 | 0.16 | 0.48 |
-| yadif 1080p | 1.60 | 0.32 | 0.18 | 0.58 | 0.31 | 0.35 | 0.87 |
-| gblur 1080p | 0.56 | 0.18 | 0.14 | 0.74 | 0.21 | 0.23 | 0.58 |
-| unsharp 1080p | 0.79 | 0.77 | 0.13 | 0.17 | 0.14 | 0.18 | 0.56 |
-| xfade 1080p | 3.46 | 0.51 | 0.40 | 0.78 | 0.92 | 1.19 | 1.67 |
-| ssim 1080p | 0.24 | 0.11 | 0.093 | 0.83 | 0.11 | 0.11 | 0.45 |
+| start, 0.1 s of sound | 0.007 | 0.006 | 0.005 | 0.94 | 0.006 | 0.007 | 0.22 |
+| h264 decode 1080p | 2.08 | 0.89 | 0.87 | 0.97 | 1.06 | 1.37 | 2.06 |
+| h264+aac film decode | 5.87 | 2.58 | 2.53 | 0.98 | 3.04 | 3.99 | 5.90 |
+| hevc decode 1080p | 2.73 | 1.14 | 1.02 | 0.90 | 1.51 | 1.73 | 2.74 |
+| vp9 decode 1080p | 2.61 | 0.82 | 0.80 | 0.97 | 1.06 | 1.39 | 2.18 |
+| av1 decode 1080p | 5.02 | 1.00 | 0.98 | 0.98 | 2.29 | 2.61 | 3.94 |
+| prores decode 1080p | 0.81 | 0.62 | 0.48 | 0.77 | 0.56 | 0.63 | 1.16 |
+| mjpeg decode 1080p | 0.59 | 0.33 | 0.25 | 0.77 | 0.35 | 0.41 | 0.78 |
+| aac decode | 0.35 | 0.25 | 0.18 | 0.74 | 0.20 | 0.26 | 0.70 |
+| mp3 decode | 0.39 | 0.29 | 0.28 | 0.95 | 0.27 | 0.34 | 0.78 |
+| opus decode | 0.68 | 0.55 | 0.49 | 0.88 | 0.50 | 0.60 | 1.10 |
+| vorbis decode | 0.48 | 0.35 | 0.25 | 0.71 | 0.28 | 0.34 | 0.83 |
+| flac decode | 0.29 | 0.24 | 0.15 | 0.62 | 0.20 | 0.22 | 0.54 |
+| aac encode | 1.54 | 1.50 | 1.13 | 0.75 | 1.25 | 1.54 | 2.19 |
+| opus encode | 3.04 | 2.73 | 0.97 | 0.36 | 0.97 | 1.14 | 1.87 |
+| flac encode | 0.47 | 0.38 | 0.29 | 0.78 | 0.39 | 0.52 | 0.93 |
+| mjpeg encode 1080p | 1.80 | 0.76 | 0.57 | 0.75 | 0.79 | 0.88 | 1.65 |
+| mpeg4 encode 1080p | 0.78 | 0.35 | 0.33 | 0.96 | 0.43 | 0.71 | 1.53 |
+| png encode 1080p | 2.61 | 2.34 | 1.04 | 0.45 | 1.07 | 1.34 | 2.21 |
+| gif 480p | 0.21 | 0.17 | 0.15 | 0.87 | 0.16 | 0.19 | 0.60 |
+| scale 1080p to 720p | 1.16 | 0.16 | 0.10 | 0.65 | 0.29 | 0.44 | 0.62 |
+| scale 1080p to 720p bilinear | 0.66 | 0.13 | 0.085 | 0.67 | 0.27 | 0.42 | 0.54 |
+| yuv420p to rgb24 | 0.22 | 0.11 | 0.086 | 0.77 | 0.15 | 0.16 | 0.56 |
+| yuv420p to rgba | 0.20 | 0.11 | 0.090 | 0.79 | 0.12 | 0.15 | 0.58 |
+| rgb24 to yuv420p | 0.68 | 0.21 | 0.12 | 0.56 | 0.28 | 0.34 | 0.65 |
+| overlay with alpha | 0.094 | 0.068 | 0.053 | 0.78 | 0.061 | 0.063 | 0.49 |
+| crop, pad, flip, fade | 0.35 | 0.26 | 0.13 | 0.48 | 0.13 | 0.24 | 0.61 |
+| transpose | 0.22 | 0.14 | 0.099 | 0.71 | 0.097 | 0.12 | 0.48 |
+| resample 44.1 to 48 kHz | 0.39 | 0.14 | 0.12 | 0.89 | 0.19 | 0.24 | 0.60 |
+| volume and mix | 0.20 | 0.16 | 0.11 | 0.71 | 0.12 | 0.14 | 0.58 |
+| remux mp4 to mkv | 0.051 | 0.037 | 0.031 | 0.84 | 0.033 | 0.034 | 0.37 |
+| remux mp4 to ts | 0.038 | 0.037 | 0.028 | 0.78 | 0.030 | 0.032 | 0.37 |
+| thumbnail jpeg | 1.76 | 0.78 | 0.67 | 0.86 | 0.81 | 1.05 | 1.83 |
+| film to mpeg4+aac 480p | 6.24 | 2.11 | 1.88 | 0.89 | 2.59 | 3.75 | 5.11 |
+| mpeg2 decode 1080p | 0.36 | 0.20 | 0.17 | 0.87 | 0.23 | 0.30 | 0.71 |
+| mpeg4 decode 1080p | 0.32 | 0.20 | 0.15 | 0.79 | 0.20 | 0.25 | 0.66 |
+| vp8 decode 1080p | 1.33 | 0.35 | 0.34 | 0.95 | 0.44 | 0.69 | 1.20 |
+| ac3 decode | 0.31 | 0.21 | 0.19 | 0.91 | 0.21 | 0.31 | 0.73 |
+| ac3 encode | 0.20 | 0.16 | 0.14 | 0.88 | 0.16 | 0.19 | 0.58 |
+| prores encode 1080p | 0.77 | 0.63 | 0.31 | 0.49 | 0.38 | 0.38 | 1.18 |
+| loudnorm | 2.79 | 2.49 | 1.14 | 0.46 | 1.12 | 1.24 | 2.23 |
+| equalizer | 0.14 | 0.14 | 0.13 | 0.91 | 0.16 | 0.15 | 0.50 |
+| yadif 1080p | 1.61 | 0.32 | 0.19 | 0.58 | 0.30 | 0.34 | 0.87 |
+| gblur 1080p | 0.56 | 0.20 | 0.15 | 0.76 | 0.20 | 0.20 | 0.59 |
+| unsharp 1080p | 0.79 | 0.82 | 0.15 | 0.18 | 0.14 | 0.18 | 0.59 |
+| xfade 1080p | 3.44 | 0.57 | 0.45 | 0.79 | 0.91 | 1.19 | 1.71 |
+| ssim 1080p | 0.23 | 0.12 | 0.11 | 0.86 | 0.10 | 0.11 | 0.47 |
 
-- The program for AVX2 took less time than FFmpeg with assembly in all 47 jobs, 0.73 times as much in the mean (geometric), and 0.41 times that of C.
-- LLVM with 128 bits takes 0.92 times the time of the assembly and is faster in 27 jobs, Direct 1.13 times and in 17. Against C these are 0.51 and 0.63 times, and wasm 1.55 times. Slower than C by more than 2 %: `equalizer` with LLVM and Direct, and
-  the encoder for FLAC and the decoder for AC-3 with Direct.
-- **The thumbnail is a draw, and some video is close.** 30 pairs of runs, one right after the other, gave these ratios of AVX2 to assembly in the middle: thumbnail 0.99 (faster in 26 of 30), H.264 0.96 and 0.98 (30 and 30), VP8 0.97 (30), VP9 0.97 (25), MP3 0.97
-  (29), AV1 0.98 (25). With 14 rounds or fewer, AV1 and the thumbnail each lost one full measurement. Other CPUs were not measured, nor more than one thread.
+- The program for AVX2 took less time than FFmpeg with assembly in all 47 jobs, 0.74 times as much in the mean (geometric), and 0.40 times that of C.
+- **What `silk build` makes does not.** LLVM with 128 bits takes 0.95 times the time of the assembly and is faster in 22 jobs, Direct 1.17 times and in 14. Against C these are 0.51 and 0.63 times, and wasm 1.61 times. Slower than C by more than 2 %:
+  `equalizer` with LLVM and Direct, and the start and the encoder for FLAC with Direct.
+- **Some video is close**, so these also ran in 30 pairs, one right after the other. AVX2 to assembly in the middle, and how many of 30 were faster: H.264 0.97 (27), the film 0.95 (27), the encoder for MPEG-4 0.96 (29), VP9 0.97 (24), VP8 0.96 (29),
+  AV1 0.92 (27), MP3 0.96 (28), the thumbnail 0.86 (29), HEVC 0.89 (29). The start is 4.56 ms against 5.09 in the middle of 400 runs. Other CPUs were not measured, nor more than one thread.
+- The thumbnail does not decode the pictures before the one that it wants when no other picture and no filter needs them. The start needs the compiler named above: one before it puts a copy of each large table into every unit that reads it, and the program for AVX2 took 5.45 ms.
 - AV1 in the first two columns is dav1d 1.5.3, which FFmpeg calls, without and with its assembly.
 - All 47 jobs gave the same packets or samples as C, for AVX2, LLVM, Direct and wasm (`--check C`; AV1 against dav1d by the checksum of the pictures).
-- FATE gave 2,001 of 2,005 on each of these: AVX2, AVX2 with bounds checks, Direct with bounds checks, Direct, `noVectors`, and the module. The 4 are `vsynth_lena-mov-bgr24`, `-mov-bpp15`, `-mov-bpp16` and `vsynth_lena-v410`, which failed before, too.
-- About 7,200 damaged files (4,000 of them H.264, the others of the other formats of the table and a few more) gave the same with AVX2 and bounds checks, with Direct and bounds checks, and with `noVectors`, and none ended a program.
+- FATE, with the 2 cases of `cases-damage.json`, gave 2,003 of 2,007 on each of these: AVX2, AVX2 with bounds checks, Direct with bounds checks, Direct, `noVectors`, and the module. The 4 are `vsynth_lena-mov-bgr24`, `-mov-bpp15`, `-mov-bpp16` and `vsynth_lena-v410`, which failed before, too.
+- About 7,200 damaged files at `964bc67` (4,000 of them H.264, the others of the other formats of the table and a few more), and 1,500 of H.264 at `147741b`, gave the same with AVX2 and bounds checks, with Direct and bounds checks, and with `noVectors`, and none ended a program.
 - With the compiler 13290, the encoder for FLAC takes 2.1 s in wasm instead of 0.84, and `gblur` 1.2 s instead of 0.58: it takes vectors of floats apart.
 
 The two parts below are from before, at `0fcc490` or earlier.
@@ -750,7 +751,8 @@ In the small file the two slices of a row share a column of chroma, so only the 
 ## FATE
 
 `make fate-list` of the reference build names 6,020 tests. `tests/fate/cases.json` has 1,755 of them as data: all commands, inputs and expected output, 75 for the first filters (tier `0f`), 1,623 for tier 1 and 57 for encoders. All 1,755 pass on the reference build through
-the same runner, so a case that fails on the port is a difference of the port. `cases-av1.json` adds 18 AV1 files, since FFmpeg has no AV1 decoder in C.
+the same runner, so a case that fails on the port is a difference of the port. `cases-av1.json` adds 18 AV1 files, since FFmpeg has no AV1 decoder in C. `cases-damage.json` has 2 with damaged H.264, which the files of FATE
+do not find; `tools/oracle/gen_damage_cases.py` makes it and its references with FFmpeg in C.
 
 ```sh
 sh tools/oracle/reference.sh PATH/TO/ffmpeg-9.1     # once: the reference build and the generated inputs, in $SILK_FFMPEG_CACHE
