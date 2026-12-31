@@ -414,6 +414,8 @@ interface Output {
   fn rewrite(self, offset: u64, bytes: &[u8]) -> Result<void, Error>
   fn isSeekable(self) -> bool
   fn readBack(self, offset: u64, out: &mut [u8]) -> Result<usize, Error>
+  fn give(self, b: &Buffer) -> Result<void, Error>          // like write; may keep a share, or copy from the file where b.place() is
+  fn makeRoom(self, at: u64, size: u64) -> Result<bool, Error>  // for an index in front: size 0 announces it; false: the Writer moves the data
 }
 interface Executor {
   fn workers(self) -> u32
