@@ -174,6 +174,15 @@ How the four large codecs fit. This was read from their C code. Programs with th
 Threads inside one picture are `forEach(env.jobs, n, &job)`, in both kinds of decoder. A task can use it too: an executor lets a thread that waits for its own jobs do them.
 `transcode` turns frame threads on when the program lends more than one thread, as the command line of FFmpeg does.
 
+C decodes sound one packet after the other. Here a decoder whose descriptor has `ahead` can have its packets before their turn, in chunks of about a millisecond
+of work: `ahead.silk` in `av_codec`. A frame of FLAC needs no other one, and one of MP3 a few in front of it, so each chunk has a decoder of its own. Where that is not sure, and
+always for AAC and Opus, a chunk goes on with the decoder of the chunk before it, which still leaves the graphs and the encoders a thread for themselves. Messages and errors wait
+for the turn of their packet. `Session.read` reads the packets, and only from a file with a size and a single stream that is decoded. With one thread nothing of this happens.
+
+Work that needs what the work before it left goes through `Turns` in `av_core`, which keeps one thread busy with it: chunks of AAC and Opus, and the batches of frames that
+`aresample` converts beside its graph when the rate changes. Those are always three batches behind what comes in, so the order of the frames says nothing about the threads.
+A filter may only keep frames back like this when `Env.mayWait` says so, which a graph allows with `allowWaiting`. Whoever drops such a graph before its sources end calls `settle` first.
+
 ### What is frozen
 
 `Decoder`, `StepDecoder`, `Encoder`, `Parser`, `PacketFilter`, `Demuxer`, `Muxer`, `Filter`, `FrameFilter`, their descriptors, and the drivers around them are frozen: a change needs a commit of its own that moves all callers. Each of them has

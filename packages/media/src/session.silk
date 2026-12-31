@@ -108,7 +108,18 @@ pub owned struct Source {
   /// `-stream_loop`: how often it comes again, less than 0 for without an end.
   pub loops: i32,
   pub hasEnded: bool,
+  /// What was read before its turn, because a decoder can work on it already.
+  pub early: Fifo<Early>,
+  pub earlyBytes: usize,
 }
+
+/// What came of reading: a packet with its guessed time, or nothing at the end of the file or after an error.
+pub owned struct Early {
+  pub packet: Option<Packet>, pub guess: i64, pub failure: Option<Error>, pub isFatal: bool
+}
+fn endWith(failure: Option<Error>, isFatal: bool) -> Early { return { .packet = .None, .guess = NO_TIME, .failure = failure, .isFatal = isFatal } }
+/// The bytes of packets that may be read before their turn.
+const MOST_EARLY: usize = 4 << 20
 
 pub owned struct Part {
   pub filtering: Filtering,
@@ -286,8 +297,8 @@ impl Route {
     return .Ok()
   }
 
-  /// `enc_open` with the first frame, or with what the graph knows when there was none.
-  fn open(self: &mut Self, env: &Env, shape: &Link, sides: &FrameSides, f: Option<&Frame>, rawBits: u32, unit: Rational, rate: Rational) -> Result<void, Error> {
+  /// `enc_open` with the first frame, or with what the graph knows when there was none. `isOnly` when nothing else is written at the same time.
+  fn open(self: &mut Self, env: &Env, shape: &Link, sides: &FrameSides, f: Option<&Frame>, rawBits: u32, unit: Rational, rate: Rational, isOnly: bool) -> Result<void, Error> {
     const d = match self.encoder { .Some(e) => e, .None => { return .Err(.InvalidArgument) }, }
     var p = CodecParams.new(d.codec)
     p.bitsPerRawSample = rawBits
@@ -328,6 +339,7 @@ impl Route {
     }
     if let .Some(n) = self.sampleBits { p.bitsPerRawSample = n }
     self.settings.timeUnit = unit
+    self.settings.mayWait = isOnly && !isSome(&self.ofFrames) && !isSome(&self.ofPackets) && !isSome(&self.ofMuxer)
     var options = self.options.share()
     var e = try Encoding.after(env.alloc, d, &p, self.settings, true, &mut options, self.log.given.asSlice())
     var s = Stream.new(e.params().share(), unit)
@@ -522,7 +534,7 @@ impl Session {
             },
             .Shape(l) => {
               const route = &mut self.routes.asMutSlice()[r]
-              if (!isSome(&route.encoding)) try route.open(w.env, &l, self.parts.asSlice()[at].filtering.sidesOf(output), .None, 0, l.kind == MediaKind.Audio ? l.timeUnit : ownUnit, rate)
+              if (!isSome(&route.encoding)) try route.open(w.env, &l, self.parts.asSlice()[at].filtering.sidesOf(output), .None, 0, l.kind == MediaKind.Audio ? l.timeUnit : ownUnit, rate, false)
             },
             .End => {
               isEnd = true
@@ -554,11 +566,12 @@ impl Session {
 
   /// `send_to_enc`. False when the stream takes no more.
   fn toEncoder(self: &mut Self, w: &mut Work, graph: u32, output: u32, at: u32, f: Frame, rawBits: u32, unit: Rational, rate: Rational) -> Result<bool, Error> {
+    const isOnly = self.routes.len() == 1 && !isSome(&self.targets.asSlice()[self.routes.asSlice()[at].target].mostBytes)
     const r = &mut self.routes.asMutSlice()[at]
     if (!r.isFed) return .Ok(false)
     if (!isSome(&r.encoding)) {
       const shape = shapeOf(&f)
-      try r.open(w.env, &shape, self.parts.asSlice()[graph].filtering.sidesOf(output), .Some(&f), rawBits, unit, rate)
+      try r.open(w.env, &shape, self.parts.asSlice()[graph].filtering.sidesOf(output), .Some(&f), rawBits, unit, rate, isOnly)
       var size: u32 = 0
       if let .Some(e) = &mut r.encoding { if (r.kind == MediaKind.Audio) size = e.params().frameSize }
       if let .Some(line) = r.encodeLine {
@@ -689,21 +702,100 @@ impl Session {
     return 0
   }
 
+  /// The only stream of a file that is decoded, when its decoder can work on packets before their turn.
+  fn earlyStream(self: &mut Self, w: &mut Work, at: u32) -> Option<u32> {
+    if (self.strict.xerror) return .None
+    const s = &mut self.sources.asMutSlice()[at]
+    if (s.loops != 0) return .None
+    var found: Option<u32> = .None
+    for (var i: u32 = 0; i < s.tracks.len(); i++) {
+      const t = &mut s.tracks.asMutSlice()[i]
+      if (isSome(&t.filters)) return .None
+      if let .Some(d) = &mut t.decoding {
+        if (isSome(&found) || d.mostAhead(w.env) == 0) return .None
+        found = .Some(i)
+      }
+    }
+    if (!isSome(&found)) return .None
+    for (var i: u32 = 0; i < self.routes.len(); i++) {
+      const r = &self.routes.asSlice()[i]
+      if (isSome(&r.encoder)) continue
+      if let .Some(o) = r.source { if let .Stream(f, _) = o { if (f == at) return .None } }
+    }
+    // Whoever writes to a pipe may wait for what comes of it.
+    return isSome(&w.inputs.input(at).size()) ? found : .None
+  }
+
+  /// The next packet of a file, with the time that it gets. None when there is nothing yet.
+  fn fetch(self: &mut Self, w: &mut Work, at: u32) -> Result<Option<Early>, Error> {
+    var p = match self.sources.asMutSlice()[at].file.next(w.env, w.inputs.input(at)) {
+      .Ok(p) => match p { .Some(x) => x, .None => { return .Ok(.Some(endWith(.None, false))) }, },
+      .Err(e) => {
+        if (e.isKind(.OutOfMemory)) return .Err(e)
+        if (isAgain(e)) return .Ok(.None)
+        if (self.strict.xerror) return .Err(e)
+        return .Ok(.Some(endWith(.Some(e), false)))
+      },
+    }
+    var guess = NO_TIME
+    const stream = p.stream
+    if (stream < self.sources.asSlice()[at].tracks.len() && !self.isFinished(at, stream)) {
+      const s = &mut self.sources.asMutSlice()[at]
+      if (self.strict.xerror && (p.flags & PACKET_CORRUPT) != 0) return .Err(.InvalidData)
+      guess = try s.times.packet(&s.file.file, &mut p, .None, s.tracks.asSlice()[stream].forced)
+    }
+    return .Ok(.Some({ .packet = .Some(p), .guess = guess, .failure = .None, .isFatal = false }))
+  }
+
+  /// Reads packets before their turn, as many as the decoder of `stream` takes, and gives them to it.
+  fn readEarly(self: &mut Self, w: &mut Work, at: u32, stream: u32) -> Result<void, Error> {
+    while (true) {
+      const s = &self.sources.asSlice()[at]
+      const n = s.early.len()
+      if (n != 0) if let .Some(last) = s.early.at(n - 1) { if (!isSome(&last.packet)) return .Ok() }
+      if (s.earlyBytes >= MOST_EARLY) return .Ok()
+      const d = match &mut self.sources.asMutSlice()[at].tracks.asMutSlice()[stream].decoding { .Some(x) => x, .None => { return .Ok() }, }
+      if (n >= d.mostAhead(w.env)) return .Ok()
+      const e: Early = match self.fetch(w, at) {
+        .Ok(x) => match x { .Some(y) => y, .None => { return .Ok() }, },
+        .Err(x) => endWith(.Some(x), true),
+      }
+      const s = &mut self.sources.asMutSlice()[at]
+      const hasNoTimes = (s.file.desc.flags & DEMUXER_NO_TIMES) != 0
+      if let .Some(d) = &mut s.tracks.asMutSlice()[stream].decoding {
+        if let .Some(p) = &e.packet {
+          s.earlyBytes += p.data.len()
+          if (p.stream == stream && p.data.len() != 0) {
+            var q = p.share()
+            if (hasNoTimes) {
+              q.pts = .None
+              q.dts = .None
+            }
+            try d.ahead(w.env, &q)
+          }
+        } else try d.endAhead(w.env)
+      }
+      try s.early.push(e)
+    }
+  }
+
+  fn next(self: &mut Self, w: &mut Work, at: u32) -> Result<Option<Early>, Error> {
+    if let .Some(stream) = self.earlyStream(w, at) { try self.readEarly(w, at, stream) }
+    const s = &mut self.sources.asMutSlice()[at]
+    const e = match s.early.pop() { .Some(e) => e, .None => { return self.fetch(w, at) }, }
+    if let .Some(p) = &e.packet { s.earlyBytes -= p.data.len() }
+    if (e.isFatal) if let .Some(x) = e.failure { return .Err(x) }
+    return .Ok(.Some(e))
+  }
+
   /// `input_thread` and `decoder_thread` for the next packet of a file.
   fn read(self: &mut Self, w: &mut Work, at: u32) -> Result<void, Error> {
     // Everybody who reads it has been told that it has ended.
     if (self.sources.asSlice()[at].hasEnded) return .Err(.InvalidData)
-    var next: Option<Packet> = .None
-    match self.sources.asMutSlice()[at].file.next(w.env, w.inputs.input(at)) {
-      .Ok(p) => { next = p },
-      .Err(e) => {
-        if (e.isKind(.OutOfMemory)) return .Err(e)
-        if (isAgain(e)) return .Ok()
-        if (self.strict.xerror) return .Err(e)
-        self.failure = .Some(e)
-      },
-    }
-    var p = match next {
+    const early = match try self.next(w, at) { .Some(e) => e, .None => { return .Ok() }, }
+    if let .Some(e) = early.failure { self.failure = .Some(e) }
+    const guess = early.guess
+    var p = match early.packet {
       .Some(x) => x,
       .None => { return self.endPass(w, at) },
     }
@@ -715,7 +807,6 @@ impl Session {
     const s = &mut self.sources.asMutSlice()[at]
     if (self.strict.xerror && (p.flags & PACKET_CORRUPT) != 0) return .Err(.InvalidData)
     const unit = s.file.stream(stream).timeUnit
-    const guess = try s.times.packet(&s.file.file, &mut p, .None, s.tracks.asSlice()[stream].forced)
     const now = p.pts
     if let .Some(t) = now { try self.beat(w, at, t, unit) }
     const s = &mut self.sources.asMutSlice()[at]
