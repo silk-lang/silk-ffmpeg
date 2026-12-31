@@ -117,6 +117,30 @@ What is left, by profiles: waiting for the picture that a block comes from (VP9)
 
 ## Results of milestones 5, 6, and 7
 
+### Milestone 7 wave 5 (`integrate/milestone-7-wave5`)
+
+Silk `13266-8c185387645f`, x86-64 Linux, node 22, HeadlessChrome 158, `-j 1`, plain-C FFmpeg 9.1 reference. Merges `port/mjpeg-tier4` (5/5 -> 10/10), `port/text-subtitles-tier4` (6/6 -> 25/25), `port/dxv-notchlc-vbn-tier4` (4/4 -> 7/7), `port/filters-video-tier4` (4/4 -> 71/71), `port/wma-tier4` (`xma1`/`xma2` -> 6/9), and `port/flv-swf-tier4` (`kux`/`avm2` -> 7/7).
+
+| Check | Result |
+| --- | --- |
+| `bash -n tools/tables/run.sh`, `sh -n tools/oracle/run.sh`, `scaffold.py --check`, `notice.py --check` | all exit 0 |
+| `tools/tables/wmapro.py` + `silk fmt` | zero-diff reproducible |
+| Rule 7 (`av_gpl_filters` isolation) | only `packages/all_gpl/silk.toml` depends on `av_gpl_filters`; LGPL `apps/ffmpeg -components` excludes all 13 GPL filters added in M6/M7 |
+| Builds (6 modified libs + all 7 app targets) | `ffmpeg` (`-O3 -fbounds-checks`, `1,811`), `ffprobe` (`1,799`), `seek` (`1,767`), `player.wasm` (`145`), `mp4.wasm` (`310`), `webm.wasm` (`401`), `av.wasm` (`1,797`) (all exit 0) |
+| `silk test -j 1` / `packages/net/http` `silk test -j 1` | `av_all_gpl` 40/40, `av_native` 40/40, `conformance` 92/92 / `av_net_http` 43/43 |
+| `node apps/web/test.mjs apps/web/out/av.wasm` | 38 samples decoded, copied, written, played and sought; 5,248 KiB |
+| `node apps/npm/browser_test.mjs /usr/bin/google-chrome` | 3/3 MP4/M4A pass (`seek`, `WebCodecs`, `stopped`, `own`) |
+| Cross-component checks (native `-O3 -fbounds-checks` + `av.wasm`) | 8/8 exact: `vbn` raw (`768B`) & dxt5 (`1,024B`) e2e, `avm2` file mux (`1,159B`), `kux` auto-probe (`234B`), `pal75bars` (`4,608B`), `pal100bars` (`4,608B`), `colorspectrum` (`36,864B`), `colorchart` (`4,608B`) |
+| FATE `cases-av1.json`: native (`-O3 -fbounds-checks`) / wasm | **18 of 18** / **18 of 18** |
+| Targeted wasm oracles (`apps/web/out/av.wasm`, `-O3 -fbounds-checks`) | `^fifo` **1 of 1**; `aiff\|caf\|w64\|(^\|[-_])au([-_]\|$)\|voc\|sln` **10 of 10** |
+| FATE `cases.json` (unfiltered, incl. `AVDEVICE`): native (`-O3 -fbounds-checks`, 7 disjoint slices) | **2,005 of 2,005** (`^[a-e]` 277, `^[f-g]` 253, `^h` 424, `^[i-l]` 90, `^[m-r]` 235, `^s` 394, `^[t-z]` 332; 0 failures, incl. `fifo-muxer-h264`) |
+
+**Component counts:** `python3 -I tools/scaffold/scaffold.py --status` reports **151 of 152** packages with code. `apps/ffmpeg -components` reports **1,482** unique LGPL components (`1,500` raw lines: `BSF` 69 raw / 51 unique because `FILTER_UNITS_BSF` and `TRACE_HEADERS_BSF` are each printed 10 times, `DECODER` 392, `DEMUXER` 241, `ENCODER` 160, `FILTER` 377, `INDEV` 1, `MUXER` 163, `PARSER` 65, `PROTOCOL` 32), plus **30** optional GPL filters in `packages/gpl/filters` (**1,512** unique combined; **1,510 of 2,219** matched in `docs/inventory/components.tsv`: 314/314 tier 1, 592/628 tier 2, 392/431 tier 3, 212/506 tier 4).
+
+**Sizes** (`raw` / `gzip` bytes): `apps/player/out/player.wasm` `219,258` / `95,603` (0 B raw growth vs `d5649d8`); `apps/npm/mp4.wasm` `1,638,804` / `618,923` (0 B raw growth vs `d5649d8`); `apps/npm/webm.wasm` `1,401,385` / `494,230` (0 B raw growth vs `d5649d8`); `apps/web/out/av.wasm` `28,302,876` / `9,258,957`; `apps/ffmpeg` (`-O3 -fbounds-checks`) `54,474,496` / `17,879,897`.
+
+**Honest note:** on stdout pipes, `avm2` matches `REF == PORT` (`1,159B`, `ndiff=0`), while `apps/web/cli.mjs` wraps stdout as a seekable memory file so `avm2` backpatches `file_size`/`frame_count`; writing to files gives `REF == PORT == av.wasm` (`1,159B`, 0 diffs). The full unfiltered wasm FATE oracle was last run on `261c542` (`2,000 of 2,000` runnable).
+
 ### Milestone 7 wave 4 (`integrate/milestone-7-wave4`)
 
 Silk `13266-8c185387645f`, x86-64 Linux, node 22, HeadlessChrome 158, `-j 1`, plain-C FFmpeg 9.1 reference. Merges `port/legacy-formats` (24/157 tier-4, 151st/152 package), `port/older-formats-tier4` (4/4 -> 57/57), `port/legacy-audio-part2` (+3 -> 25/29), `port/filters-colour-part3` (+5 -> 40/43), `port/legacy-video-part2` (+10 -> 33/134), and `port/filters-video-special-part2` (+10 -> 23/41), on top of completed milestones 5 and 6 and earlier milestone 7 waves.
