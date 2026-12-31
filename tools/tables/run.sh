@@ -231,3 +231,9 @@ silk fmt "$here/../../packages/codecs/legacy_video/src/brender_pal.silk"
 
 python3 -I "$here/wmapro.py" "$1/libavcodec" > "$here/../../packages/codecs/wma/src/wmapro_tables.silk"
 silk fmt "$here/../../packages/codecs/wma/src/wmapro_tables.silk"
+
+python3 -I "$here/vp4.py" "$1"
+silk fmt "$here/../../packages/codecs/vp3_theora/src/vp4data.silk"
+
+python3 -I "$here/vp7.py" "$1/libavcodec" > "$here/../../packages/codecs/vp8_webp/src/vp7_tables.silk"
+silk fmt "$here/../../packages/codecs/vp8_webp/src/vp7_tables.silk"
