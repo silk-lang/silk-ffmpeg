@@ -13,6 +13,8 @@ cd "$cache/build"
 make -j"${JOBS:-2}"
 make -j"${JOBS:-2}" tests/tiny_psnr tests/audiomatch libavformat/tests/seek
 # Some inputs are made from samples. Run this again after fetch_samples.py to get those.
+# The programs leave an empty file when a sample is missing, and make takes that for a result.
+[ ! -d tests/data ] || find tests/data -type f -empty -delete
 # shellcheck disable=SC2046
 make -k -j"${JOBS:-2}" $(cat "$here/../../tests/fate/generated-inputs.txt") 2> "$cache/inputs.log" ||
   echo "Some generated inputs are missing, mostly those that need samples: see $cache/inputs.log"
