@@ -23,14 +23,19 @@
 import av_bits { BigEndian, BitWriter }
 import av_codec { samplesToTime }
 import av_core {
-  AnyEncoder, AudioFrame, Buffer, CodecParams, Encoder, ENCODER_DELAY, ENCODER_ENDS, ENCODER_SMALL_LAST_FRAME, EncoderDesc, EncoderOpening, Env,
-  Error, Frame, log2, noMemory, OptionDesc, Packet, PacketSink, Rational, SampleFormat, setOptions
+  AnyEncoder, AnyWork, AudioFrame, Buffer, CodecParams, Encoder, ENCODER_DELAY, ENCODER_ENDS, ENCODER_LATE, ENCODER_SMALL_LAST_FRAME, EncoderDesc, EncoderOpening, Env,
+  Error, Executor, Fifo, Frame, HAS_VECTORS, hasWideVectors, log2, noMemory, OptionDesc, Packet, PacketSink, Progress, Rational, SampleFormat, setOptions, Work
 }
-import av_dsp { FlacEncoderDsp, flacEncoderDsp, Lpc, LpcMethod, MAX_LPC_ORDER }
+import av_dsp {
+  encodeWords, fitsHalves, FlacEncoderDsp, flacEncoderDsp, foldResiduals, Lpc, LpcMethod, MAX_LPC_ORDER, riceCodePairs, stereoResiduals, sumShifted
+}
 import av_hash { crc, CrcId, Md5 }
 import av_headers { FLAC_BLOCKS, FLAC_INFO_SIZE, FLAC_MAX_BLOCK, FLAC_MAX_CHANNELS, FLAC_MIN_BLOCK, FLAC_RATES }
+import std.collections.slice { splitAt }
 import std.collections.vec { Vec }
 import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { replace }
+import std.sync.arc { Arc }
 
 const CONSTANT: u32 = 0
 const VERBATIM: u32 = 1
@@ -195,9 +200,12 @@ struct Search<'a> {
   /// The residuals as `rice` writes them, and the bits of each part of the block with each parameter.
   folded: &'a mut [u32],
   sums: &'a mut [u64],
+  /// The samples again, when none is further from zero than `mostSample` and that is not too much for 16 bits.
+  words: &'a mut [i16],
+  mostSample: u32,
+  hasWords: bool,
+  isWide: bool,
 }
-
-fn fold(v: i32) -> u32 { return @cast<u32>(v << 1 ^ v >> 31) }
 
 /// `rice_encode_count`.
 fn riceBits(sum: u64, n: i32, k: u32) -> u64 {
@@ -208,9 +216,14 @@ fn riceBits(sum: u64, n: i32, k: u32) -> u64 {
 fn bestParam(sum: u64, n: i32, most: u32) -> u32 {
   const half = @cast<u64>(n >> 1)
   if (sum <= half) return 0
-  const each = (sum - half) / @cast<u64>(n)
-  const k = log2(each > 0x7FFFFFFF ? 0x7FFFFFFFu32 : @cast<u32>(each))
-  return k < most ? k : most
+  // The logarithm of `(sum - half) / n` without a division, which this would be the most of the work of.
+  const rest = sum - half
+  const count = @cast<u64>(n)
+  const k = 63 - @cast<i32>(@clz(rest)) - @cast<i32>(log2(@cast<u32>(n)))
+  if (k <= 0) return 0
+  // Less than 1 << 31 is what C limits it to, and `most` is below that.
+  if (k > @cast<i32>(most)) return most
+  return (count << k) > rest ? @cast<u32>(k) - 1 : @cast<u32>(k)
 }
 
 /// `get_max_p_order`.
@@ -289,13 +302,13 @@ fn lpcResidualChecked<T>(res: &mut [i32], x: &[T], coefs: &[i32], shift: i32) ->
 
 impl<'a> Search<'a> {
   /// `subframe_count_exact`.
+  /// The residuals are those that `rice` was called for.
   fn count(self: &Self, order: usize) -> u64 {
     const s = &*self.sub
     const n = self.samples.len
     var count: u64 = 8 + s.wasted
     if (s.kind == CONSTANT) return count + s.bits
     if (s.kind == VERBATIM) return count + n * s.bits
-    const res: &[i32] = self.residual
     count += order * s.bits + 2 + 4
     if (s.kind == LPC) count += 4 + 5 + order * @cast<usize>(self.settings.lpcCoeffPrecision)
     const size = n >> s.rice.order
@@ -305,9 +318,8 @@ impl<'a> Search<'a> {
       const k: u32 = s.rice.params[p]
       count += s.rice.bits
       if (at < end) {
-        const part = res[at..end]
-        count += part.len * (1 + k)
-        for (var i: usize = 0; i < part.len; i++) count += fold(part[i]) >> k
+        count += (end - at) * (1 + k)
+        count += sumShifted(self.isWide, self.folded[at..end], k)
       }
       at = end
       end = end + size < n ? end + size : n
@@ -360,8 +372,7 @@ impl<'a> Search<'a> {
     const rows: u32 = isExact ? highest + 1 : 1
 
     const folded = self.folded[..n]
-    const res = self.residual[..n]
-    for (var i = order; i < n; i++) folded[i] = fold(res[i])
+    if (order < n) foldResiduals(self.isWide, folded[order..], self.residual[order..n])
 
     // `calc_sum_top`
     const size = n >> most
@@ -374,7 +385,7 @@ impl<'a> Search<'a> {
         if (at < end) {
           const part = folded[at..end]
           if (isExact) sum = (1 + k) * part.len
-          for (var j: usize = 0; j < part.len; j++) sum += part[j] >> k
+          sum += sumShifted(self.isWide, part, k)
           at = end
         }
         row[i] = sum
@@ -414,6 +425,10 @@ impl<'a> Search<'a> {
     most = (most >> shift) + @cast<u64>(top)
     if (bits > 32) return lpcResidualChecked<i64>(self.residual, self.wide, coefs, shift)
     if (most > 0x7FFFFFFF) return lpcResidualChecked<i32>(self.residual, self.samples, coefs, shift)
+    if (self.hasWords && fitsHalves(coefs, self.mostSample)) {
+      encodeWords(self.isWide, self.residual, self.words, coefs, shift)
+      return true
+    }
     const isNarrow = bits + @cast<u32>(self.settings.lpcCoeffPrecision) + log2(@cast<u32>(coefs.len)) <= 32
     if (isNarrow) (self.dsp.lpc16)(self.residual, self.samples, coefs, shift)
     else (self.dsp.lpc32)(self.residual, self.samples, coefs, shift)
@@ -444,7 +459,7 @@ impl<'a> Search<'a> {
   }
 
   /// `encode_residual_ch`: chooses how to code the subframe, and gives its bits.
-  fn run(self: &mut Self, lpc: &mut Option<Lpc>, isPlain: bool) -> u64 {
+  fn run(self: &mut Self, lpc: &mut Option<Lpc>, coefs: &mut [MAX_LPC_ORDER][MAX_LPC_ORDER]i32, isPlain: bool) -> u64 {
     const n = self.samples.len
     const s = self.settings
     if (self.isConstant()) {
@@ -455,7 +470,7 @@ impl<'a> Search<'a> {
     }
     if (isPlain || n < 5) return self.verbatim()
     if (s.lpcType == TYPE_NONE || s.lpcType == TYPE_FIXED || n <= @cast<usize>(s.maxPredictionOrder)) return self.runFixed()
-    if let .Some(l) = lpc { return self.runLpc(l) }
+    if let .Some(l) = lpc { return self.runLpc(l, coefs) }
     return self.verbatim()
   }
 
@@ -486,12 +501,27 @@ impl<'a> Search<'a> {
     return self.count(order)
   }
 
-  fn runLpc(self: &mut Self, lpc: &mut Lpc) -> u64 {
+  /// Makes `words`.
+  fn narrow(self: &mut Self) {
+    const x: &[i32] = self.samples
+    var most: u32 = 0
+    for (var i: usize = 0; i < x.len; i++) {
+      const v = @cast<u32>(x[i] < 0 ? -x[i] : x[i])
+      most = v > most ? v : most
+    }
+    if (most > 0x7FFF) return
+    const to = self.words[..x.len]
+    for (var i: usize = 0; i < x.len; i++) to[i] = @cast<i16>(x[i])
+    self.mostSample = most
+    self.hasWords = true
+  }
+
+  fn runLpc(self: &mut Self, lpc: &mut Lpc, coefs: &mut [MAX_LPC_ORDER][MAX_LPC_ORDER]i32) -> u64 {
     self.sub.kind = LPC
     const s = self.settings
     // Without the lowest bit, a side channel of 33 bits fits into what looks for the coefficients.
     if (self.sub.bits == 33) for (var i: usize = 0; i < self.samples.len; i++) self.samples[i] = @cast<i32>(self.wide[i] >> 1)
-    var coefs: [MAX_LPC_ORDER][MAX_LPC_ORDER]i32 = {}
+    else if (HAS_VECTORS) self.narrow()
     var shift: [MAX_LPC_ORDER]i32 = {}
     const least = s.minPredictionOrder
     const most = s.maxPredictionOrder
@@ -500,7 +530,7 @@ impl<'a> Search<'a> {
       self.samples, @cast<usize>(least), @cast<u32>(s.lpcPasses), method == BY_ESTIMATE,
       {
       .precision = @cast<u32>(s.lpcCoeffPrecision), .minShift = 0, .maxShift = 15, .zeroShift = 0
-    }, &mut coefs, &mut shift
+    }, coefs, &mut shift
     )
     // The orders below count from 0.
     if (method > BY_ESTIMATE && method <= BY_8_LEVELS) {
@@ -606,25 +636,45 @@ fn usualBlock(rate: u32, time: u32) -> u32 {
   return block
 }
 
-/// `FlacEncodeContext`.
-owned struct FlacEncoder {
-  params: CodecParams,
-  unit: Rational,
+/// What all coders of a stream have in common.
+struct Plain {
   settings: Settings,
+  format: SampleFormat,
   channels: usize,
   bits: u32,
-  bitsCode: u32,
   rateCode: u32,
   rateValue: u32,
   maxBlock: usize,
-  /// The largest frame that is allowed, and the sizes of the frames that were written.
+  isWide: bool,
+}
+impl Plain {
+  fn coder(self: &Self, a: SyncAllocRef) -> Result<Coder, Error> {
+    const s = &self.settings
+    const block = self.maxBlock
+    const channels = self.channels
+    var lpc: Option<Lpc> = .None
+    if (s.lpcType > TYPE_FIXED) {
+      const method: LpcMethod = s.lpcType == TYPE_CHOLESKY ? LpcMethod.Cholesky : LpcMethod.Levinson
+      lpc = .Some(try Lpc.withVectors(a, block, @cast<usize>(s.maxPredictionOrder), method, self.isWide))
+    }
+    var coefs = Vec<[MAX_LPC_ORDER][MAX_LPC_ORDER]i32>.new(a.asAllocRef())
+    _ = try (coefs.push({}) |> Result.mapErr(noMemory))
+    return .Ok({
+      .plain = *self, .number = 0, .limit = 0, .block = 0, .blockCode = 0, .stereo = INDEPENDENT, .subs = {}, .samples = try zeros<i32>(a, channels * block),
+      .residual = try zeros<i32>(a, channels * block), .wide = try zeros<i64>(a, self.bits == 32 && channels == 2 ? block : 0),
+      .words = try zeros<i16>(a, block), .folded = try zeros<u32>(a, block), .sums = try zeros<u64>(a, ROWS * MAX_PARTITIONS),
+      .coefs = coefs, .lpc = lpc, .dsp = flacEncoderDsp(),
+    })
+  }
+}
+
+/// What `FlacEncodeContext` has for one frame. Each frame that is encoded at the same time has its own.
+owned struct Coder {
+  plain: Plain,
+  /// The number of the frame, and how many bytes it may have.
+  number: u32,
   limit: u32,
-  smallest: u32,
-  largest: u32,
-  frames: u32,
-  count: u64,
-  md5: Md5,
-  /// The block of the last frame, and its code in the header.
+  /// Its block, and the code of that in the header.
   block: usize,
   blockCode: u32,
   stereo: i32,
@@ -635,8 +685,34 @@ owned struct FlacEncoder {
   wide: Vec<i64>,
   folded: Vec<u32>,
   sums: Vec<u64>,
+  words: Vec<i16>,
+  /// Room for the coefficients of all orders.
+  coefs: Vec<[MAX_LPC_ORDER][MAX_LPC_ORDER]i32>,
   lpc: Option<Lpc>,
   dsp: FlacEncoderDsp,
+}
+
+/// `FlacEncodeContext`.
+owned struct FlacEncoder {
+  params: CodecParams,
+  unit: Rational,
+  /// Frames can be encoded before those in front of them are done.
+  mayWait: bool,
+  /// `Coder.limit` of the next frame.
+  limit: u32,
+  /// The block of the last frame.
+  block: usize,
+  smallest: u32,
+  largest: u32,
+  frames: u32,
+  count: u64,
+  sum: Arc<Sum>,
+  /// Those that no frame uses.
+  coders: Vec<Coder>,
+  plain: Plain,
+  /// Frames that no job has yet, and jobs whose packets are not out yet.
+  gathered: Vec<Waiting>,
+  running: Fifo<Arc<Block>>,
   isDone: bool,
   next: Option<i64>,
 }
@@ -674,20 +750,18 @@ fn open(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> {
   params.bitsPerRawSample = bits
   const block: usize = params.frameSize
   const a = o.alloc
-  var lpc: Option<Lpc> = .None
-  if (s.lpcType > TYPE_FIXED) {
-    const method: LpcMethod = s.lpcType == TYPE_CHOLESKY ? LpcMethod.Cholesky : LpcMethod.Levinson
-    lpc = .Some(try Lpc.new(a, block, @cast<usize>(s.maxPredictionOrder), method))
-  }
   const limit = plainSize(params.frameSize, channels, bits)
-  var e: FlacEncoder = {
-    .params = params, .unit = o.settings.timeUnit, .settings = s, .channels = channels, .bits = bits, .bitsCode = bits == 16 ? 4 : bits == 24 ? 6 : 7,
-    .rateCode = code, .rateValue = value, .maxBlock = block, .limit = limit, .smallest = 0, .largest = limit, .frames = 0, .count = 0,
-    .md5 = Md5.new(), .block = 0, .blockCode = 0, .stereo = INDEPENDENT, .subs = {}, .samples = try zeros<i32>(a, channels * block),
-    .residual = try zeros<i32>(a, channels * block), .wide = try zeros<i64>(a, bits == 32 && channels == 2 ? block : 0),
-    .folded = try zeros<u32>(a, block), .sums = try zeros<u64>(a, ROWS * MAX_PARTITIONS), .lpc = lpc, .dsp = flacEncoderDsp(), .isDone = false,
-    .next = .Some(0),
+  const plain: Plain = {
+    .settings = s, .format = params.sampleFormat, .channels = channels, .bits = bits, .rateCode = code, .rateValue = value, .maxBlock = block, .isWide = hasWideVectors()
   }
+  const sum: Sum = { .md5 = Md5.new(), .ended = Progress.new() }
+  var e: FlacEncoder = {
+    .params = params, .unit = o.settings.timeUnit, .mayWait = o.settings.mayWait, .limit = limit, .block = 0, .smallest = 0, .largest = limit, .frames = 0,
+    .count = 0, .sum = try (Arc.new(a, sum) |> Result.mapErr(noMemory)), .coders = Vec<Coder>.new(a.asAllocRef()), .plain = plain,
+    .gathered = Vec<Waiting>.new(a.asAllocRef()), .running = Fifo<Arc<Block>>.new(a), .isDone = false, .next = .Some(0),
+  }
+  // Without memory for the first one, the encoder does not open.
+  _ = try (e.coders.push(try plain.coder(a)) |> Result.mapErr(noMemory))
   const noSum: [16]u8 = {}
   const info = e.streamInfo(&noSum)
   e.params.extradata = .Some(try Buffer.from(a, info[..]))
@@ -711,36 +785,86 @@ fn putUtf8(w: &mut BitWriter<BigEndian>, v: u32) {
   }
 }
 
-/// `set_sr_golomb_flac`.
-[[gnu::always_inline]]
-fn putResidual(w: &mut BitWriter<BigEndian>, v: i32, k: u32) {
-  const u = fold(v)
-  var e = @cast<u64>(u >> k) + 1
-  while (e > 31) {
-    w.put(31, 0)
-    e -= 31
-  }
-  w.put(@cast<u32>(e) + k, 1u64 << k | (u & ((1u32 << k) - 1)))
-}
-
 impl FlacEncoder {
   /// `write_streaminfo`.
   fn streamInfo(self: &Self, sum: &[16]u8) -> [FLAC_INFO_SIZE]u8 {
     var info: [FLAC_INFO_SIZE]u8 = {}
     var w = BitWriter<BigEndian>.new(info[..18])
-    w.put(16, self.maxBlock)
-    w.put(16, self.maxBlock)
+    w.put(16, self.plain.maxBlock)
+    w.put(16, self.plain.maxBlock)
     w.put(24, self.smallest)
     w.put(24, self.largest)
     w.put(20, self.params.sampleRate)
-    w.put(3, self.channels - 1)
-    w.put(5, self.bits - 1)
+    w.put(3, self.plain.channels - 1)
+    w.put(5, self.plain.bits - 1)
     w.put(36, self.count & 0xFFFFFFFFF)
     w.flush()
     for (var i: usize = 0; i < 16; i++) info[18 + i] = sum[i]
     return info
   }
+}
 
+/// The sum of all samples, which only the job of one frame after the other may touch: that of the frame `ended` counts to.
+owned struct Sum { md5: Md5, ended: Progress }
+// SAFETY: see above. `FlacEncoder` looks at `md5` when all frames have ended.
+unsafe impl Sync for Sum {}
+fn sumOf(s: &Sum) -> *Md5 { return unsafe { @cast<*Md5>(@cast<*const Md5>(&s.md5)) } }
+
+owned struct Waiting { frame: Frame, number: u32, limit: u32 }
+
+/// Some frames on their way. Until `ended` they belong to their job, and afterwards to `FlacEncoder`.
+owned struct Block {
+  coder: Option<Coder>,
+  frames: Vec<Waiting>,
+  packets: Fifo<Packet>,
+  failure: Option<Error>,
+  ended: Progress,
+}
+// SAFETY: see above.
+unsafe impl Sync for Block {}
+unsafe impl Send for Block {}
+fn blockOf(b: &Arc<Block>) -> *Block { return unsafe { @cast<*Block>(@cast<*const Block>(b.get())) } }
+
+impl Block {
+  fn encode(self: &mut Self, a: SyncAllocRef, sum: &Sum, jobs: &dyn Executor) -> Result<void, Error> {
+    const all = self.frames.asSlice()
+    if let .Some(c) = &mut self.coder {
+      var result: Result<void, Error> = .Ok()
+      for (var i: usize = 0; i < all.len; i++) {
+        const w = &all[i]
+        if let .Audio(from) = &w.frame {
+          match c.encode(a, from, w.number, w.limit) {
+            .Ok(p) => { if let .Ok(_) = result { result = self.packets.push(p) } }, .Err(e) => { result = .Err(e) },
+          }
+        }
+      }
+      // Whoever comes next waits for this, so it has to happen also after an error.
+      for (var i: usize = 0; i < all.len; i++) {
+        sum.ended.await(all[i].number, jobs.waiter())
+        // SAFETY: the frames before this one have ended with it.
+        if let .Audio(from) = &all[i].frame { c.count(unsafe { &mut *sumOf(sum) }, from) }
+        sum.ended.count()
+      }
+      return result
+    }
+    return .Err(.InvalidArgument)
+  }
+}
+
+owned struct Running { block: Arc<Block>, sum: Arc<Sum>, alloc: SyncAllocRef }
+impl Work for Running {
+  fn run(self: &mut Self, jobs: &dyn Executor) {
+    {
+      // SAFETY: this is the job, and it has not ended.
+      const b = unsafe { &mut *blockOf(&self.block) }
+      if let .Err(e) = b.encode(self.alloc, self.sum.get(), jobs) { b.failure = .Some(e) }
+      b.frames.clear()
+    }
+    self.block.get().ended.count()
+  }
+}
+
+impl Coder {
   /// `init_frame`.
   fn start(self: &mut Self, n: usize) {
     self.block = n
@@ -751,52 +875,78 @@ impl FlacEncoder {
         break
       }
     }
-    for (var c: usize = 0; c < self.channels; c++) {
+    for (var c: usize = 0; c < self.plain.channels; c++) {
       const s = &mut self.subs[c]
       s.wasted = 0
-      s.bits = self.bits
-      s.rice.bits = self.bits > 16 ? 5 : 4
+      s.bits = self.plain.bits
+      s.rice.bits = self.plain.bits > 16 ? 5 : 4
     }
   }
 
-  /// `copy_samples` and `update_md5_sum`.
+  /// `copy_samples`.
   fn take<T>(self: &mut Self, from: &[T]) {
-    const channels = self.channels
-    const max = self.maxBlock
-    static if (Type.same<T, i32>()) { const shift = 32 - self.bits }
+    const channels = self.plain.channels
+    const max = self.plain.maxBlock
+    static if (Type.same<T, i32>()) { const shift = 32 - self.plain.bits }
     else { const shift: u32 = 0 }
     const all = self.samples.asMutSlice()
-    for (var c: usize = 0; c < channels; c++) {
+    if (channels == 2) {
+      const n = self.block
+      const halves = splitAt(all, max)
+      const left = halves.head[..n]
+      const right = halves.tail[..n]
+      const pairs = from[..2 * n]
+      for (var i: usize = 0; i < n; i++) {
+        left[i] = @cast<i32>(pairs[2 * i]) >> shift
+        right[i] = @cast<i32>(pairs[2 * i + 1]) >> shift
+      }
+    } else for (var c: usize = 0; c < channels; c++) {
       const to = all[c * max..][..self.block]
       for (var i: usize = 0; i < to.len; i++) to[i] = @cast<i32>(from[i * channels + c]) >> shift
     }
+  }
+
+  /// `update_md5_sum`.
+  fn count(self: &Self, md5: &mut Md5, from: &AudioFrame) {
+    if (from.format == SampleFormat.S16) {
+      if let .Some(p) = from.samplePlanes<i16>() { self.countSamples<i16>(md5, p.row(0)) }
+    } else if let .Some(p) = from.samplePlanes<i32>() { self.countSamples<i32>(md5, p.row(0)) }
+  }
+  fn countSamples<T>(self: &Self, md5: &mut Md5, from: &[T]) {
+    static if (Type.same<T, i32>()) { const shift = 32 - self.plain.bits }
+    else { const shift: u32 = 0 }
+    static if (Type.same<T, i16>()) {
+      // SAFETY: these are the bytes of the samples, and all targets have the lowest one first, as the format wants it.
+      md5.update(unsafe { { .ptr = @cast<*const u8>(from.ptr), .len = 2 * from.len } })
+      return
+    }
     var bytes: [768]u8 = {}
-    const size: usize = self.bits / 8
+    const size: usize = self.plain.bits / 8
     var at: usize = 0
     for (var i: usize = 0; i < from.len; i++) {
       const v = @cast<i32>(from[i]) >> shift
       for (var j: usize = 0; j < size; j++) bytes[at + j] = @cast<u8>(v >> (8 * @cast<i32>(j)) & 255)
       at += size
       if (at == 768) {
-        self.md5.update(bytes[..])
+        md5.update(bytes[..])
         at = 0
       }
     }
-    self.md5.update(bytes[..at])
+    md5.update(bytes[..at])
   }
 
   /// `channel_decorrelation`.
   fn decorrelate(self: &mut Self) {
     self.stereo = INDEPENDENT
-    if (self.channels != 2) return
+    if (self.plain.channels != 2) return
     const n = self.block
-    const max = self.maxBlock
+    const max = self.plain.maxBlock
     const x = self.samples.asMutSlice()
-    if (self.settings.chMode < 0) self.stereo = bestStereo(x[..n], x[max..][..n], (1u32 << self.subs[0].rice.bits) - 2, self.bits)
-    else self.stereo = self.settings.chMode
+    if (self.plain.settings.chMode < 0) self.stereo = bestStereo(x[..n], x[max..][..n], (1u32 << self.subs[0].rice.bits) - 2, self.plain.bits, self.plain.isWide)
+    else self.stereo = self.plain.settings.chMode
     if (self.stereo == INDEPENDENT) return
     self.subs[self.stereo == RIGHT_SIDE ? 0 : 1].bits++
-    if (self.bits == 32) {
+    if (self.plain.bits == 32) {
       const wide = self.wide.asMutSlice()[..n]
       for (var i: usize = 0; i < n; i++) {
         const l = @cast<i64>(x[i])
@@ -817,9 +967,9 @@ impl FlacEncoder {
 
   /// `remove_wasted_bits`. As in C, a channel without them ends it for the next ones too.
   fn removeWasted(self: &mut Self) {
-    for (var c: usize = 0; c < self.channels; c++) {
+    for (var c: usize = 0; c < self.plain.channels; c++) {
       const s = &mut self.subs[c]
-      const x = self.samples.asMutSlice()[c * self.maxBlock..][..self.block]
+      const x = self.samples.asMutSlice()[c * self.plain.maxBlock..][..self.block]
       var v: u64 = 0
       if (s.bits > 32) {
         const wide = self.wide.asSlice()[..self.block]
@@ -842,22 +992,22 @@ impl FlacEncoder {
     var bits: u64 = 32 + 8
     var number: [8]u8 = {}
     var w = BitWriter<BigEndian>.new(number[..])
-    putUtf8(&mut w, self.frames)
+    putUtf8(&mut w, self.number)
     bits += w.count()
     if (self.blockCode == 6) bits += 8
     else if (self.blockCode == 7) bits += 16
-    if (self.rateCode == 12) bits += 8
-    else if (self.rateCode > 12) bits += 16
+    if (self.plain.rateCode == 12) bits += 8
+    else if (self.plain.rateCode > 12) bits += 16
     const n = self.block
-    for (var c: usize = 0; c < self.channels; c++) {
-      const at = c * self.maxBlock
+    for (var c: usize = 0; c < self.plain.channels; c++) {
+      const at = c * self.plain.maxBlock
       const wide: &[i64] = self.wide.asSlice()
       var search: Search = {
-        .settings = &self.settings, .dsp = self.dsp, .sub = &mut self.subs[c], .samples = self.samples.asMutSlice()[at..][..n],
+        .settings = &self.plain.settings, .dsp = self.dsp, .sub = &mut self.subs[c], .samples = self.samples.asMutSlice()[at..][..n],
         .wide = wide.len != 0 ? wide[..n] : wide, .residual = self.residual.asMutSlice()[at..][..n], .folded = self.folded.asMutSlice()[..n],
-        .sums = self.sums.asMutSlice(),
+        .sums = self.sums.asMutSlice(), .words = self.words.asMutSlice()[..n], .mostSample = 0, .hasWords = false, .isWide = self.plain.isWide,
       }
-      bits += search.run(&mut self.lpc, isPlain)
+      bits += search.run(&mut self.lpc, &mut self.coefs.asMutSlice()[0], isPlain)
     }
     return @cast<usize>((bits + 7) / 8 + 2)
   }
@@ -868,19 +1018,19 @@ impl FlacEncoder {
     // `write_frame_header`
     w.put(16, 0xFFF8)
     w.put(4, self.blockCode)
-    w.put(4, self.rateCode)
-    w.put(4, self.stereo == INDEPENDENT ? self.channels - 1 : @cast<usize>(self.stereo) + FLAC_MAX_CHANNELS - 1)
-    w.put(3, self.bitsCode)
+    w.put(4, self.plain.rateCode)
+    w.put(4, self.stereo == INDEPENDENT ? self.plain.channels - 1 : @cast<usize>(self.stereo) + FLAC_MAX_CHANNELS - 1)
+    w.put(3, (self.plain.bits == 16 ? 4 : self.plain.bits == 24 ? 6 : 7))
     w.put(1, 0)
-    putUtf8(&mut w, self.frames)
+    putUtf8(&mut w, self.number)
     if (self.blockCode == 6) w.put(8, self.block - 1)
     else if (self.blockCode == 7) w.put(16, self.block - 1)
-    if (self.rateCode == 12) w.put(8, self.rateValue)
-    else if (self.rateCode > 12) w.put(16, self.rateValue)
+    if (self.plain.rateCode == 12) w.put(8, self.plain.rateValue)
+    else if (self.plain.rateCode > 12) w.put(16, self.plain.rateValue)
     w.flush()
     const head = crc(CrcId.N8Atm, 0, w.written())
     w.put(8, head)
-    for (var c: usize = 0; c < self.channels; c++) self.writeSubframe(&mut w, c)
+    for (var c: usize = 0; c < self.plain.channels; c++) self.writeSubframe(&mut w, c)
     w.flush()
     const sum = crc(CrcId.N16Ansi, 0, w.written())
     w.put(8, sum & 255)
@@ -893,7 +1043,7 @@ impl FlacEncoder {
   fn writeSubframe(self: &Self, w: &mut BitWriter<BigEndian>, c: usize) {
     const s = &self.subs[c]
     const n = self.block
-    const res = self.residual.asSlice()[c * self.maxBlock..][..n]
+    const res = self.residual.asSlice()[c * self.plain.maxBlock..][..n]
     const wide = self.wide.asSlice()
     const isWide = s.bits == 33
     w.put(1, 0)
@@ -904,11 +1054,13 @@ impl FlacEncoder {
     for (var i: usize = 0; i < plain; i++) w.putSigned(s.bits, isWide ? wide[i] : @cast<i64>(res[i]))
     if (s.kind < FIXED) return
     if (s.kind == LPC) {
-      const precision = @cast<u32>(self.settings.lpcCoeffPrecision)
+      const precision = @cast<u32>(self.plain.settings.lpcCoeffPrecision)
       w.put(4, precision - 1)
       w.putSigned(5, s.shift)
       for (var i: usize = 0; i < s.order; i++) w.putSigned(precision, s.coefs[i])
     }
+    var codes: [64]u64 = {}
+    var bits: [64]u64 = {}
     w.put(2, s.rice.bits - 4)
     w.put(4, @cast<u32>(s.rice.order))
     const size = n >> s.rice.order
@@ -917,17 +1069,46 @@ impl FlacEncoder {
     for (var p: usize = 0; p < 1usize << s.rice.order; p++) {
       const k: u32 = s.rice.params[p]
       w.put(s.rice.bits, k)
-      for (; at < end; at++) putResidual(w, res[at], k)
+      if (at < end) {
+        while (at < end) {
+          const part = res[at..end - at < 128 ? end : at + 128]
+          const pairs = riceCodePairs(self.plain.isWide, part, k, codes[..], bits[..])
+          w.putAll(codes[..pairs], bits[..pairs])
+          w.putRice(part[2 * pairs..], k)
+          at += part.len
+        }
+      }
       end = end + size < n ? end + size : n
     }
+  }
+  /// `flac_encode_frame` for the frame `number`, which may have `limit` bytes.
+  fn encode(self: &mut Self, a: SyncAllocRef, from: &AudioFrame, number: u32, limit: u32) -> Result<Packet, Error> {
+    self.number = number
+    self.limit = limit
+    self.start(from.samples)
+    if (from.format == SampleFormat.S16) {
+      if let .Some(p) = from.samplePlanes<i16>() { self.take<i16>(p.row(0)) }
+    } else if let .Some(p) = from.samplePlanes<i32>() { self.take<i32>(p.row(0)) }
+    self.decorrelate()
+    self.removeWasted()
+    var size = self.choose(false)
+    if (size > self.limit) size = self.choose(true)
+    // SAFETY: `write` fills it from the start on, and the rest is not part of the packet.
+    var p = Packet.over(try unsafe { Buffer.toFill(a, size) })
+    var done: usize = 0
+    if let .Some(to) = p.data.bytesMut() { done = self.write(to) }
+    if (done > size) @trap()
+    p.data.shorten(done)
+    return .Ok(p)
   }
 }
 
 /// `estimate_stereo_mode`: from the residuals of the second order.
-fn bestStereo(left: &[i32], right: &[i32], most: u32, bits: u32) -> i32 {
+fn bestStereo(left: &[i32], right: &[i32], most: u32, bits: u32, isWide: bool) -> i32 {
   const n = left.len
   var sums: [4]u64 = {}
-  if (bits < 30) {
+  if (HAS_VECTORS && bits == 16) sums = stereoResiduals(isWide, left, right)
+  else if (bits < 30) {
     for (var i: usize = 2; i < n; i++) {
       const l = left[i] - 2 * left[i - 1] + left[i - 2]
       const r = right[i] - 2 * right[i - 1] + right[i - 2]
@@ -957,47 +1138,81 @@ fn bestStereo(left: &[i32], right: &[i32], most: u32, bits: u32) -> i32 {
   return @cast<i32>(best)
 }
 
+/// How many frames go to another thread at once.
+const TOGETHER: usize = 4
+
+impl FlacEncoder {
+  /// Starts to encode what there is.
+  fn begin(self: &mut Self, env: &Env) -> Result<void, Error> {
+    if (self.gathered.len() == 0) return .Ok()
+    const c = match self.coders.pop() { .Some(x) => x, .None => try self.plain.coder(env.alloc), }
+    const block: Block = {
+      .coder = .Some(c), .frames = replace(&mut self.gathered, Vec<Waiting>.new(env.alloc.asAllocRef())), .packets = Fifo<Packet>.new(env.alloc), .failure = .None,
+      .ended = Progress.new()
+    }
+    const b = try (Arc.new(env.alloc, block) |> Result.mapErr(noMemory))
+    const r: Running = { .block = b.clone(), .sum = self.sum.clone(), .alloc = env.alloc }
+    const w = try AnyWork.new(env.alloc, r)
+    try self.running.push(b)
+    if let .Some(back) = self.mayWait ? env.jobs.start(w) : Option<AnyWork>.Some(w) {
+      var mine = back
+      mine.run(env.jobs)
+    }
+    return .Ok()
+  }
+
+  /// Gives the packets of the oldest job, which ends first if it has to.
+  fn give(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> {
+    const b = match self.running.pop() { .Some(x) => x, .None => { return .Ok() }, }
+    b.get().ended.await(1, env.waiter())
+    // SAFETY: its job has ended.
+    const its = unsafe { &mut *blockOf(&b) }
+    if let .Some(c) = replace(&mut its.coder, .None) { _ = self.coders.push(c) }
+    while let .Some(p) = its.packets.pop() {
+      const size = @cast<u32>(p.data.len())
+      if (size > self.largest) self.largest = size
+      if (size < self.smallest) self.smallest = size
+      try out.packet(p)
+    }
+    return match its.failure { .Some(e) => .Err(e), .None => .Ok(), }
+  }
+}
+
 impl Encoder for FlacEncoder {
   fn params(self: &Self) -> &CodecParams { return &self.params }
 
-  /// `flac_encode_frame`.
+  /// `flac_encode_frame`. No frame needs another one, so with several threads as many are on their way.
   fn encode(self: &mut Self, env: &Env, f: &Frame, out: &mut dyn PacketSink) -> Result<void, Error> {
     const from: &AudioFrame = match f {
       .Audio(s) => s,
       .Video(_) | .Subtitle(_) => { return .Err(.InvalidArgument) },
     }
     const n: usize = from.samples
-    if (n == 0 || n > self.maxBlock || from.layout.channels != self.channels || from.format != self.params.sampleFormat) return .Err(.InvalidArgument)
+    const plain = &self.plain
+    if (n == 0 || n > plain.maxBlock || from.layout.channels != plain.channels || from.format != self.params.sampleFormat) return .Err(.InvalidArgument)
     // A smaller last frame has a smaller limit.
-    if (n < self.block) self.limit = plainSize(from.samples, @cast<u32>(self.channels), self.bits)
-    self.start(n)
-    if (from.format == SampleFormat.S16) {
-      if let .Some(p) = from.samplePlanes<i16>() { self.take<i16>(p.row(0)) }
-    } else if let .Some(p) = from.samplePlanes<i32>() { self.take<i32>(p.row(0)) }
-    self.decorrelate()
-    self.removeWasted()
-    var size = self.choose(false)
-    if (size > self.limit) size = self.choose(true)
-    var p = try Packet.new(env.alloc, size)
-    var done: usize = 0
-    if let .Some(to) = p.data.bytesMut() { done = self.write(to) }
-    if (done > size) @trap()
-    p.data.shorten(done)
+    if (n < self.block) self.limit = plainSize(from.samples, @cast<u32>(plain.channels), plain.bits)
+    self.block = n
+    _ = try (self.gathered.push({ .frame = f.share(), .number = self.frames, .limit = self.limit }) |> Result.mapErr(noMemory))
     self.frames++
     self.count += n
-    if (done > self.largest) self.largest = @cast<u32>(done)
-    if (done < self.smallest) self.smallest = @cast<u32>(done)
     self.next = match from.pts {
       .Some(t) => .Some(t + samplesToTime(@cast<i64>(n), self.params.sampleRate, self.unit)), .None => .None,
     }
-    return out.packet(p)
+    if (self.gathered.len() >= (self.mayWait ? TOGETHER : 1)) try self.begin(env)
+    const most: usize = self.mayWait ? 2 * env.jobs.workers() : 0
+    while (self.running.len() > most) try self.give(env, out)
+    return .Ok()
   }
 
   /// The header with what is only known at the end, as side data of a packet without data.
   fn drain(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> {
+    try self.begin(env)
+    while (!self.running.isEmpty()) try self.give(env, out)
     if (self.isDone) return .Ok()
     self.isDone = true
-    const digest = self.md5.finish()
+    // SAFETY: all frames have ended.
+    const digest = unsafe { (*sumOf(self.sum.get())).finish() }
     var sum: [16]u8 = {}
     for (var i: usize = 0; i < 16; i++) sum[i] = digest.bytes[i]
     const info = self.streamInfo(&sum)
@@ -1013,6 +1228,6 @@ impl Encoder for FlacEncoder {
 const FORMATS: [2]SampleFormat = { .S16, .S32 }
 
 pub const FLAC_ENCODER: EncoderDesc = {
-  .name = "flac", .codec = .Flac, .license = 0, .flags = ENCODER_DELAY | ENCODER_SMALL_LAST_FRAME | ENCODER_ENDS, .options = OPTIONS[..],
+  .name = "flac", .codec = .Flac, .license = 0, .flags = ENCODER_DELAY | ENCODER_LATE | ENCODER_SMALL_LAST_FRAME | ENCODER_ENDS, .options = OPTIONS[..],
   .sampleFormats = FORMATS[..], .open = open,
 }
