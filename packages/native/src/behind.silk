@@ -1,18 +1,20 @@
 //! Writes to a file from a thread of its own, so that a program can go on while the system copies what it has written.
-import av_core { Buffer, copyBytes, Error, Fifo, noMemory }
+import av_core { Buffer, copyBytes, Error, Fifo, FilePlace, noMemory }
 import std.collections.vec { Vec }
-import std.mem.allocator { SyncAllocRef }
 import std.mem.ops { replace }
 import std.mem.system { SystemAllocator }
 import std.sync { Arc, Condvar, Mutex }
-import std.sync.atomic { AtomicU32, Ordering }
 import std.sync.raw_mutex { RawMutex }
 import std.thread { JoinHandle, spawnWith }
 import std.time { Instant }
 
 extern fn write(descriptor: i32, from: *const void, size: usize) -> isize
 extern fn writev(descriptor: i32, parts: *const Part, count: i32) -> isize
+extern fn pread(descriptor: i32, to: *void, size: usize, at: i64) -> isize
 extern fn pwrite(descriptor: i32, from: *const void, size: usize, at: i64) -> isize
+static if (Target.os == TargetOs.Linux) {
+  extern fn sendfile(to: i32, from: i32, at: *i64, size: usize) -> isize
+}
 
 /// `EIO`: C does not say more about a failed write either.
 const IO_ERROR: Error = .Io(5)
@@ -49,69 +51,238 @@ const PIECES: usize = 8
 const PATIENCE: u64 = 20000000
 const NOWHERE: u64 = 0xFFFFFFFFFFFFFFFF
 
-/// Bytes for the end of the file, or for the place `at`. Each share goes in front of byte `at` of these.
-owned struct Piece { bytes: Vec<u8>, at: Option<u64>, shares: Vec<Share> }
-owned struct Share { b: Buffer, at: usize }
-
 /// `iovec`.
 [[zeroable]]
 struct Part { from: *const u8, size: usize }
 /// As many as a call takes on all systems.
 const PARTS: usize = 256
 
-/// Puts bytes and shares where the file is, one behind the other.
-fn writeParts(descriptor: i32, bytes: &[u8], shares: &[Share]) -> Result<void, Error> {
-  if (shares.len == 0) return writeAll(descriptor, bytes)
-  var parts: [256]Part = {}
-  var from: usize = 0
-  var next: usize = 0
-  while (next < shares.len || from < bytes.len) {
-    var n: usize = 0
-    while (n + 2 <= PARTS && (next < shares.len || from < bytes.len)) {
-      const to = next < shares.len ? shares[next].at : bytes.len
-      if (to > from) {
-        parts[n] = { .from = bytes[from..].ptr, .size = to - from }
-        n++
-        from = to
-      }
-      if (next < shares.len) {
-        const b = shares[next].b.bytes()
-        parts[n] = { .from = b.ptr, .size = b.len }
-        n++
-        next++
-      }
-    }
-    var first: usize = 0
-    while (first < n) {
-      // SAFETY: each part is of a slice with that size, which lives until this returns.
-      const done = unsafe { writev(descriptor, parts[first..n].ptr, @cast<i32>(n - first)) }
-      if (done <= 0) return .Err(IO_ERROR)
-      var left = @cast<usize>(done)
-      while (first < n && left >= parts[first].size) {
-        left -= parts[first].size
-        first++
-      }
-      if (left != 0) parts[first] = { .from = unsafe { parts[first].from + left }, .size = parts[first].size - left }
+/// How much of another file is in memory at once. It stays in the caches of a core.
+const WINDOW: usize = 256 << 10
+
+/// From this size on a place goes from file to file inside of the system.
+const DIRECT: u64 = 64 << 10
+
+/// Puts bytes of another file where the file is, without a copy of them in this program. Returns how many: less than `size` when the system
+/// does not do that for these two files or something is wrong, and then the usual way finds out what.
+fn sendAll(descriptor: i32, from: i32, at: u64, size: u64) -> u64 {
+  var done: u64 = 0
+  static if (Target.os == TargetOs.Linux) {
+    while (done < size) {
+      if (at + done > 0x7FFFFFFFFFFFFFFF) break
+      var i = @cast<i64>(at + done)
+      const left = size - done
+      // SAFETY: it writes only to `i`.
+      const n = unsafe { sendfile(descriptor, from, &mut i, @cast<usize>(left < 1 << 30 ? left : 1 << 30)) }
+      if (n <= 0) break
+      done += @cast<u64>(n)
     }
   }
-  return .Ok()
+  return done
 }
-/// Memory of a piece that is written. Who fills it again drops the shares: memory that a thread frees for another one costs both a lock.
-owned struct Spare { bytes: Vec<u8>, shares: Vec<Share> }
+
+/// A buffer, or as many of them as follow each other in a file. It goes in front of byte `at` of the others.
+owned struct Share { b: Buffer, at: usize, size: u64, place: Option<FilePlace> }
+
+/// What comes to a file one behind the other: bytes, buffers, and places in other files.
+pub owned struct Parts {
+  pub bytes: Vec<u8>, _shares: Vec<Share>,
+  /// How much it is, and how much of that is not in memory.
+  _size: u64, _away: u64,
+}
+impl Parts {
+  /// Its memory is from the system, since a thread can have it for longer than who asked for it.
+  pub fn new() -> Self {
+    const a = SystemAllocator.new().syncAllocRef().asAllocRef()
+    return { Vec<u8>.new(a), Vec<Share>.new(a), 0, 0 }
+  }
+  pub fn clear(self: &mut Self) {
+    self.bytes.clear()
+    self._shares.clear()
+    self._size = 0
+    self._away = 0
+  }
+  pub fn size(self: &Self) -> u64 { return self._size }
+  pub fn inMemory(self: &Self) -> u64 { return self._size - self._away }
+  /// The work that it is, as bytes in memory. What is away takes no room, but whoever writes it has to begin some time.
+  pub fn weight(self: &Self) -> u64 { return self._size - self._away + (self._away >> 2) }
+
+  pub fn add(self: &mut Self, bytes: &[u8]) -> Result<void, Error> {
+    self._size += bytes.len
+    _ = try (self.bytes.pushSlice(bytes) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+  /// All of a buffer, which nobody changes while it has another owner.
+  pub fn share(self: &mut Self, b: &Buffer) -> Result<void, Error> {
+    // To write nothing is no error, but `writev` answers with 0 to both.
+    if (b.len() == 0) return .Ok()
+    const place = b.place()
+    const at = self.bytes.len()
+    self._size += b.len()
+    if let .Some(p) = place {
+      self._away += b.len()
+      const n = self._shares.len()
+      if (n != 0) {
+        const last = &mut self._shares.asMutSlice()[n - 1]
+        // It keeps the other file open, so the number is still that of the same one.
+        if let .Some(q) = last.place {
+          if (last.at == at && q.descriptor == p.descriptor && q.at + last.size == p.at) {
+            last.size += b.len()
+            return .Ok()
+          }
+        }
+      }
+    }
+    _ = try (self._shares.push({ b.share(), at, b.len(), place }) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+
+  /// Replaces what is at `at`, when that is in front of all buffers.
+  pub fn replaceAt(self: &mut Self, at: u64, bytes: &[u8]) -> bool {
+    const end = self._shares.len() != 0 ? self._shares.asSlice()[0].at : self.bytes.len()
+    if (at > end || bytes.len > end - at) return false
+    copyBytes(self.bytes.asMutSlice()[@cast<usize>(at)..], bytes)
+    return true
+  }
+
+  /// Puts everything where the file is. `window` is memory that it can keep for the next time.
+  pub fn writeTo(self: &Self, descriptor: i32, window: &mut Vec<u8>) -> Result<void, Error> {
+    const all = self._shares.asSlice()
+    if (all.len == 0) return writeAll(descriptor, self.bytes.asSlice())
+    if (self._away != 0 && window.len() == 0) {
+      // SAFETY: bytes are valid with every value, and only those come out of it that were read before.
+      unsafe { _ = try (window.extendUninitialized(WINDOW) |> Result.mapErr(noMemory)) }
+    }
+    const bytes = self.bytes.asSlice()
+    var out: Gathered = {
+      .descriptor = descriptor, .window = window.asMutSlice(), .parts = {}, .places = {}, .count = 0, .file = -1, .first = 0, .end = 0, .away = 0
+    }
+    var from: usize = 0
+    for (var i: usize = 0; i < all.len; i++) {
+      const s = &all[i]
+      if (s.at > from) try out.memory(bytes[from..s.at])
+      from = s.at
+      if let .Some(p) = s.place {
+        var at = p.at
+        var left = s.size
+        if (left >= DIRECT) {
+          try out.write()
+          const n = sendAll(descriptor, p.descriptor, at, left)
+          at += n
+          left -= n
+        }
+        while (left != 0) {
+          const n = try out.place(p.descriptor, at, left)
+          at += n
+          left -= n
+        }
+      } else try out.memory(s.b.bytes())
+    }
+    if (from < bytes.len) try out.memory(bytes[from..])
+    return out.write()
+  }
+}
+
+/// Parts for one call. Those that are away are within one window of their file, in any order: a muxer writes packets in the order of their
+/// times, and that is nearly the one in which they come.
+struct Gathered<'a> {
+  descriptor: i32, window: &'a mut [u8],
+  /// A part that is away has no `from` yet, and is at `places`.
+  parts: [256]Part, places: [256]u64, count: usize,
+  /// The file, or less than 0 while nothing is away, and the bytes from the first place to the end of the last one.
+  file: i32, first: u64, end: u64, away: u64,
+}
+impl<'a> Gathered<'a> {
+  fn memory(self: &mut Self, b: &[u8]) -> Result<void, Error> {
+    if (self.count == PARTS) try self.write()
+    self.parts[self.count] = { .from = b.ptr, .size = b.len }
+    self.count++
+    return .Ok()
+  }
+  /// At most `size` bytes at `at` of a file. Returns how many.
+  fn place(self: &mut Self, file: i32, at: u64, size: u64) -> Result<u64, Error> {
+    const first = self.file < 0 || at < self.first ? at : self.first
+    const end = self.file < 0 ? at : self.end
+    const isOther = self.file >= 0 && self.file != file
+    if (self.count == PARTS || isOther || at - first >= WINDOW || end - first > WINDOW) {
+      try self.write()
+      return self.place(file, at, size)
+    }
+    const room = first + WINDOW - at
+    const n = size < room ? size : room
+    self.parts[self.count] = { .from = nullptr, .size = @cast<usize>(n) }
+    self.places[self.count] = at
+    self.count++
+    self.file = file
+    self.first = first
+    self.end = at + n > end ? at + n : end
+    self.away += n
+    return .Ok(n)
+  }
+  /// Brings what is away to the window: all at once when little else is between, and else each part that does not follow the one before.
+  fn read(self: &mut Self) -> Result<void, Error> {
+    if (self.file < 0) return .Ok()
+    const span = @cast<usize>(self.end - self.first)
+    const isWhole = self.away >= span - (span >> 2)
+    // It was long enough when the packets were made.
+    if (isWhole && readAllAt(self.file, self.first, self.window[..span]) != span) return .Err(IO_ERROR)
+    for (var i: usize = 0; i < self.count; i++) {
+      if (self.parts[i].from != nullptr) continue
+      const at = @cast<usize>(self.places[i] - self.first)
+      const n = self.parts[i].size
+      if (!isWhole && readAllAt(self.file, self.places[i], self.window[at..][..n]) != n) return .Err(IO_ERROR)
+      self.parts[i].from = self.window[at..].ptr
+    }
+    self.file = -1
+    self.away = 0
+    return .Ok()
+  }
+  fn write(self: &mut Self) -> Result<void, Error> {
+    try self.read()
+    var first: usize = 0
+    const n = self.count
+    while (first < n) {
+      // SAFETY: each part is of a slice with that size, which lives until this returns.
+      const done = unsafe { writev(self.descriptor, self.parts[first..n].ptr, @cast<i32>(n - first)) }
+      if (done <= 0) return .Err(IO_ERROR)
+      var left = @cast<usize>(done)
+      while (first < n && left >= self.parts[first].size) {
+        left -= self.parts[first].size
+        first++
+      }
+      if (left != 0) self.parts[first] = {
+        .from = unsafe { self.parts[first].from + left }, .size = self.parts[first].size - left
+      }
+    }
+    self.count = 0
+    return .Ok()
+  }
+}
+
+/// `pread` until `out` is full or the file ends.
+pub fn readAllAt(descriptor: i32, at: u64, out: &mut [u8]) -> usize {
+  var got: usize = 0
+  while (got < out.len && at + got <= 0x7FFFFFFFFFFFFFFF) {
+    // SAFETY: a slice gives its real length.
+    const n = unsafe { pread(descriptor, out[got..].ptr, out.len - got, @cast<i64>(at + got)) }
+    if (n <= 0) break
+    got += @cast<usize>(n)
+  }
+  return got
+}
+
+/// Parts for the end of the file, or bytes for the place `at`.
+owned struct Piece { parts: Parts, at: Option<u64> }
 owned struct State {
-  descriptor: i32, waiting: Fifo<Piece>, spare: Vec<Spare>, isBusy: bool, isEnding: bool, hasFailed: bool
+  descriptor: i32, waiting: Fifo<Piece>,
+  /// Pieces that are written. Who fills one again drops the buffers: memory that a thread frees for another one costs both a lock.
+  spare: Vec<Parts>, isBusy: bool, isEnding: bool, hasFailed: bool
 }
-owned struct Desk {
-  state: Mutex<State>, hasWork: Condvar, isDone: Condvar,
-  /// How many pieces wait, for a look without the lock.
-  count: AtomicU32
-}
-/// How long the thread looks for work before it sleeps. To wake it takes about as long, and the program pays a part of that.
-const LOOK: u64 = 50000
+owned struct Desk { state: Mutex<State>, hasWork: Condvar, isDone: Condvar }
 
 /// A thread that writes, and its memory. A segmented stream has a file every few seconds, and each would touch 4 MiB of new pages, so one
 /// that has nothing to do waits here for the next file. Its memory is from the system, since it outlives who asked for it.
-owned struct Crew { desk: Arc<Desk>, handle: JoinHandle<bool>, piece: Vec<u8> }
+owned struct Crew { desk: Arc<Desk>, handle: JoinHandle<bool>, piece: Parts }
 static _idleLock: RawMutex
 static _idle: Option<Crew> = .None
 
@@ -141,14 +312,15 @@ impl Crew {
   fn new() -> Result<Self, Error> {
     const a = SystemAllocator.new().syncAllocRef()
     var state: State = {
-      .descriptor = -1, .waiting = Fifo<Piece>.new(a), .spare = Vec<Spare>.new(a.asAllocRef()), .isBusy = false, .isEnding = false, .hasFailed = false,
+      .descriptor = -1, .waiting = Fifo<Piece>.new(a), .spare = Vec<Parts>.new(a.asAllocRef()), .isBusy = false, .isEnding = false, .hasFailed = false,
     }
     for (var i: usize = 0; i < PIECES; i++) {
-      const room = try (Vec<u8>.withCapacity(a.asAllocRef(), PIECE) |> Result.mapErr(noMemory))
-      _ = try (state.spare.push({ room, Vec<Share>.new(a.asAllocRef()) }) |> Result.mapErr(noMemory))
+      var one = Parts.new()
+      one.bytes = try (Vec<u8>.withCapacity(a.asAllocRef(), PIECE) |> Result.mapErr(noMemory))
+      _ = try (state.spare.push(one) |> Result.mapErr(noMemory))
     }
-    const own = match state.spare.pop() { .Some(x) => x.bytes, .None => Vec<u8>.new(a.asAllocRef()), }
-    const desk = try (Arc.new(a, Desk { Mutex.new(state), Condvar.new(), Condvar.new(), AtomicU32.new(0) }) |> Result.mapErr(noMemory))
+    const own = match state.spare.pop() { .Some(x) => x, .None => Parts.new(), }
+    const desk = try (Arc.new(a, Desk { Mutex.new(state), Condvar.new(), Condvar.new() }) |> Result.mapErr(noMemory))
     // `EAGAIN`.
     const h = match spawnWith(a, desk.clone(), serve) { .Ok(x) => x, .Err(_) => { return .Err(.Io(11)) }, }
     return .Ok({ desk, h, own })
@@ -166,16 +338,17 @@ impl Crew {
 
 /// The thread and what it has not got yet. The descriptor must stay open until this is gone.
 pub owned struct Behind {
-  _alloc: SyncAllocRef, _desk: Arc<Desk>, _handle: Option<JoinHandle<bool>>, _piece: Vec<u8>, _shares: Vec<Share>, _given: Instant,
-  /// How many bytes the shares have.
-  _shared: usize,
+  _desk: Arc<Desk>, _handle: Option<JoinHandle<bool>>, _parts: Parts, _given: Instant,
+  /// For what is written without the thread, at the end.
+  _window: Vec<u8>,
   /// The first place of the file that may not have its bytes yet.
   _from: u64,
 }
 
 fn serve(shared: Arc<Desk>) -> bool {
   const d = shared.get()
-  var done: Option<Spare> = .None
+  var window = Vec<u8>.new(SystemAllocator.new().syncAllocRef().asAllocRef())
+  var done: Option<Parts> = .None
   while (true) {
     var piece: Option<Piece> = .None
     var isSkipped = false
@@ -189,10 +362,6 @@ fn serve(shared: Arc<Desk>) -> bool {
         d.isDone.notifyAll()
       }
     }
-    if (d.count.load(Ordering.Relaxed) == 0) {
-      const from = Instant.now().ns
-      while (d.count.load(Ordering.Relaxed) == 0 && Instant.now().ns - from < LOOK) {}
-    }
     {
       var s = d.state.lock()
       while (s.get().waiting.isEmpty()) {
@@ -200,7 +369,6 @@ fn serve(shared: Arc<Desk>) -> bool {
         d.hasWork.wait(&mut s)
       }
       piece = s.getMut().waiting.pop()
-      _ = d.count.fetchSub(1, Ordering.Relaxed)
       s.getMut().isBusy = true
       isSkipped = s.get().hasFailed
       descriptor = s.get().descriptor
@@ -208,21 +376,22 @@ fn serve(shared: Arc<Desk>) -> bool {
     if let .Some(p) = piece {
       // Nothing goes behind a gap.
       const r: Result<void, Error> = isSkipped ? .Ok() : match p.at {
-        .Some(at) => writeAllAt(descriptor, p.bytes.asSlice(), at),
-        .None => writeParts(descriptor, p.bytes.asSlice(), p.shares.asSlice()),
+        .Some(at) => writeAllAt(descriptor, p.parts.bytes.asSlice(), at),
+        .None => p.parts.writeTo(descriptor, &mut window),
       }
       if let .Err(_) = r {
         var s = d.state.lock()
         s.getMut().hasFailed = true
       }
-      done = .Some({ p.bytes, p.shares })
+      done = .Some(p.parts)
     }
   }
   return true
 }
 
 impl Behind {
-  pub fn start(descriptor: i32) -> Result<Self, Error> {
+  /// `parts` go to the end of the file first. They stay with the caller when there is no thread.
+  pub fn start(descriptor: i32, parts: &mut Parts) -> Result<Self, Error> {
     const c = match swapIdle(.None) { .Some(c) => c, .None => try Crew.new(), }
     {
       var s = c.desk.get().state.lock()
@@ -231,7 +400,7 @@ impl Behind {
     }
     const a = SystemAllocator.new().syncAllocRef()
     return .Ok({
-      a, c.desk, .Some(c.handle), c.piece, Vec<Share>.new(a.asAllocRef()), Instant.now(), 0, NOWHERE
+      c.desk, .Some(c.handle), replace(parts, c.piece), Instant.now(), Vec<u8>.new(a.asAllocRef()), NOWHERE
     })
   }
 
@@ -239,72 +408,67 @@ impl Behind {
   fn give(self: &mut Self, at: Option<u64>, from: u64) -> Result<void, Error> {
     if (from < self._from) self._from = from
     const d = self._desk.get()
-    var old: Option<Spare> = .None
+    var old: Option<Parts> = .None
     var r: Result<void, Error> = .Ok()
+    const parts = replace(&mut self._parts, Parts.new())
     {
       var s = d.state.lock()
       while (s.get().spare.isEmpty()) d.isDone.wait(&mut s)
       old = s.getMut().spare.pop()
-      const bytes = replace(&mut self._piece, Vec<u8>.new(self._alloc.asAllocRef()))
-      const shares = replace(&mut self._shares, Vec<Share>.new(self._alloc.asAllocRef()))
-      r = s.getMut().waiting.push({ bytes, at, shares })
-      if let .Ok(_) = r { _ = d.count.fetchAdd(1, Ordering.Relaxed) }
+      r = s.getMut().waiting.push({ parts, at })
       d.hasWork.notifyOne()
       if (s.get().hasFailed) r = .Err(IO_ERROR)
     }
     if let .Some(x) = old {
-      self._piece = x.bytes
-      self._piece.clear()
-      self._shares = x.shares
-      self._shares.clear()
+      self._parts = x
+      self._parts.clear()
     }
-    self._shared = 0
     self._given = Instant.now()
     return r
   }
 
-  fn held(self: &Self) -> usize { return self._piece.len() + self._shared }
-
   /// `write` for all of a buffer, which nobody changes while it has another owner.
   pub fn share(self: &mut Self, b: &Buffer, end: u64) -> Result<void, Error> {
-    const from = end - self.held()
-    _ = try (self._shares.push({ b.share(), self._piece.len() }) |> Result.mapErr(noMemory))
-    self._shared += b.len()
-    return self.held() < PIECE && !self.isLate() ? .Ok() : self.give(.None, from)
+    try self._parts.share(b)
+    return self.goOn(end + b.len())
+  }
+  /// Hands over the piece when it is time for that. The file ends at `end` with it.
+  pub fn goOn(self: &mut Self, end: u64) -> Result<void, Error> {
+    return self._parts.weight() < PIECE && !self.isLate() ? .Ok() : self.give(.None, end - self._parts.size())
   }
   fn isLate(self: &Self) -> bool { return Instant.now().ns - self._given.ns > PATIENCE }
 
   /// Adds bytes at the end of the file, which is at `end` without them. An error can be one of earlier bytes.
   pub fn write(self: &mut Self, bytes: &[u8], end: u64) -> Result<void, Error> {
-    var from = end - self.held()
+    var from = end - self._parts.size()
     var rest = bytes
     while (rest.len != 0) {
-      const left = PIECE - self.held()
+      // What was there when it started can be more.
+      const have = self._parts.bytes.len()
+      const left = have < PIECE ? PIECE - have : 0
       const n: usize = rest.len < left ? rest.len : left
-      _ = try (self._piece.pushSlice(rest[..n]) |> Result.mapErr(noMemory))
+      try self._parts.add(rest[..n])
       rest = rest[n..]
-      if (self.held() == PIECE) {
+      if (self._parts.weight() >= PIECE) {
+        const size = self._parts.size()
         try self.give(.None, from)
-        from += PIECE
+        from += size
       }
     }
-    if (self.held() != 0 && self.isLate()) return self.give(.None, from)
+    if (self._parts.size() != 0 && self.isLate()) return self.give(.None, from)
     return .Ok()
   }
 
   /// Replaces bytes of the file, which ends at `end` with what was given to `write`.
   pub fn rewrite(self: &mut Self, at: u64, bytes: &[u8], end: u64) -> Result<void, Error> {
-    const from = end - self.held()
-    if (self._shared == 0 && at >= from && at <= end && bytes.len <= end - at) {
-      copyBytes(self._piece.asMutSlice()[@cast<usize>(at - from)..], bytes)
-      return .Ok()
-    }
-    if (self.held() != 0) try self.give(.None, from)
+    const from = end - self._parts.size()
+    if (at >= from && self._parts.replaceAt(at - from, bytes)) return .Ok()
+    if (self._parts.size() != 0) try self.give(.None, from)
     var rest = bytes
     var to = at
     while (rest.len != 0) {
       const n: usize = rest.len < PIECE ? rest.len : PIECE
-      _ = try (self._piece.pushSlice(rest[..n]) |> Result.mapErr(noMemory))
+      try self._parts.add(rest[..n])
       try self.give(.Some(to), to)
       rest = rest[n..]
       to += n
@@ -313,7 +477,7 @@ impl Behind {
   }
 
   /// Whether the file has all bytes in front of `to` already. It ends at `end`.
-  pub fn has(self: &Self, to: u64, end: u64) -> bool { return to <= self._from && to <= end - self.held() }
+  pub fn has(self: &Self, to: u64, end: u64) -> bool { return to <= self._from && to <= end - self._parts.size() }
 
   /// Waits until the file has everything.
   pub fn flush(self: &mut Self) -> Result<void, Error> {
@@ -321,14 +485,12 @@ impl Behind {
     var s = d.state.lock()
     while (s.get().isBusy || !s.get().waiting.isEmpty()) d.isDone.wait(&mut s)
     self._from = NOWHERE
-    if (self.held() != 0) {
+    if (self._parts.size() != 0) {
       // The thread has nothing to do, and to wake it takes longer than this.
       if (!s.get().hasFailed) {
-        if let .Err(_) = writeParts(s.get().descriptor, self._piece.asSlice(), self._shares.asSlice()) { s.getMut().hasFailed = true }
+        if let .Err(_) = self._parts.writeTo(s.get().descriptor, &mut self._window) { s.getMut().hasFailed = true }
       }
-      self._piece.clear()
-      self._shares.clear()
-      self._shared = 0
+      self._parts.clear()
     }
     return s.get().hasFailed ? .Err(IO_ERROR) : .Ok()
   }
@@ -343,11 +505,10 @@ impl Drop for Behind {
       s.getMut().descriptor = -1
       // They belong to who gave them.
       const all = s.getMut().spare.asMutSlice()
-      for (var i: usize = 0; i < all.len; i++) all[i].shares.clear()
+      for (var i: usize = 0; i < all.len; i++) all[i].clear()
     }
-    self._piece.clear()
+    self._parts.clear()
     const h = match replace(&mut self._handle, .None) { .Some(h) => h, .None => { return }, }
-    const a = self._alloc.asAllocRef()
-    if let .Some(other) = swapIdle(.Some({ self._desk.clone(), h, replace(&mut self._piece, Vec<u8>.new(a)) })) { other.end() }
+    if let .Some(other) = swapIdle(.Some({ self._desk.clone(), h, replace(&mut self._parts, Parts.new()) })) { other.end() }
   }
 }
