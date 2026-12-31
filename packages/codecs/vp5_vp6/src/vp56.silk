@@ -1,0 +1,1034 @@
+/*
+ * Copyright (C) 2006 Aurelien Jacobs <aurel@gnuage.org>
+ * Copyright (c) 2010 Fiona Glaser <fiona@x264.com>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/vp56.c, vp56.h, and vpx_rac.h/c (FFmpeg 9.1).
+// Uses owned byte buffers and a safe range decoder for zero unsafe code.
+import av_bits { Vlc }
+import av_core {
+  CodecParams, Error, FrameSink, noMemory, Padded, Packet, PixelFormat, VideoFrame
+}
+import av_dsp { h264ChromaDsp8, H264ChromaDsp }
+import dsp {
+  emulateEdgeSigned, putPixels8x8, vp3HLoopFilter12, vp3Idct10Add, vp3Idct10Put, vp3IdctAdd,
+  vp3IdctDcAdd, vp3IdctPut, vp3PutNoRndPixelsL2, vp3SetBoundingValues, vp3VLoopFilter12,
+  vp5EdgeFilterHor, vp5EdgeFilterVer
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import tables {
+  FRAME_CURRENT, FRAME_GOLDEN, FRAME_NONE, FRAME_PREVIOUS, VP56_AC_DEQUANT, VP56_B2P, VP56_B6TO4,
+  VP56_CANDIDATE_PREDICTOR_POS, VP56_DC_DEQUANT, VP56_FILTER_THRESHOLD, VP56_MB_TYPE_MODEL_MODEL,
+  VP56_PMBT_TREE, VP56_PMBTM_TREE, VP56_PRE_DEF_MB_TYPE_STATS, VP56_REFERENCE_FRAME, Vp56Tree, VPX_NORM_SHIFT, ZIGZAG_DIRECT
+}
+
+pub const VP56_SIZE_CHANGE: i32 = 1
+pub const MB_INTER_NOVEC_PF: usize = 0
+pub const MB_INTRA: usize = 1
+pub const MB_INTER_DELTA_PF: usize = 2
+pub const MB_INTER_V1_PF: usize = 3
+pub const MB_INTER_V2_PF: usize = 4
+pub const MB_INTER_NOVEC_GF: usize = 5
+pub const MB_INTER_DELTA_GF: usize = 6
+pub const MB_INTER_4V: usize = 7
+pub const MB_INTER_V1_GF: usize = 8
+pub const MB_INTER_V2_GF: usize = 9
+
+/// Verbatim safe port of `VPXRangeCoder` (`libavcodec/vpx_rac.h`/`.c`).
+fn pushU8(v: &mut Vec<u8>, x: u8) -> Result<void, Error> {
+  return match v.push(x) { .Ok(_) => .Ok(), .Err(_) => .Err(.OutOfMemory) }
+}
+fn reserveU8(v: &mut Vec<u8>, n: usize) -> Result<void, Error> {
+  return match v.reserve(n) { .Ok(_) => .Ok(), .Err(_) => .Err(.OutOfMemory) }
+}
+fn pushRefDc(v: &mut Vec<Vp56RefDc>, x: Vp56RefDc) -> Result<void, Error> {
+  return match v.push(x) { .Ok(_) => .Ok(), .Err(_) => .Err(.OutOfMemory) }
+}
+fn pushMb(v: &mut Vec<Vp56Macroblock>, x: Vp56Macroblock) -> Result<void, Error> {
+  return match v.push(x) { .Ok(_) => .Ok(), .Err(_) => .Err(.OutOfMemory) }
+}
+
+pub struct Vp56Rac {
+  high: u32,
+  bits: i32,
+  code: u32,
+  pos: usize,
+  len: usize,
+  endReached: u32,
+}
+
+pub fn racInit(buf: &mut Vec<u8>, src: &[u8]) -> Result<Vp56Rac, Error> {
+  if (src.len < 1) return .Err(.InvalidData)
+  buf.clear()
+  for (var i: usize = 0; i < src.len; i++) try pushU8(buf, src[i])
+  for (var i: usize = 0; i < 64; i++) try pushU8(buf, 0)
+  const b = buf.asSlice()
+  const code = (@cast<u32>(b[0]) << 16) | (@cast<u32>(b[1]) << 8) | @cast<u32>(b[2])
+  return .Ok({ .high = 255, .bits = -16, .code = code, .pos = 3, .len = src.len, .endReached = 0 })
+}
+
+pub fn racIsEnd(r: &mut Vp56Rac) -> bool {
+  if (r.len <= r.pos && r.bits >= 0) r.endReached += 1
+  return r.endReached > 10
+}
+
+fn racRenorm(r: &mut Vp56Rac, buf: &[u8]) -> u32 {
+  const shift: u32 = @cast<u32>(VPX_NORM_SHIFT[@cast<usize>(r.high)])
+  r.high <<= shift
+  var code = r.code << shift
+  var bits = r.bits + @cast<i32>(shift)
+  if (bits >= 0 && r.pos < r.len) {
+    const w = (@cast<u32>(buf[r.pos]) << 8) | @cast<u32>(buf[r.pos + 1])
+    code |= w << @cast<u32>(bits)
+    r.pos += 2
+    bits -= 16
+  }
+  r.bits = bits
+  return code
+}
+
+pub fn racGetProb(r: &mut Vp56Rac, buf: &[u8], prob: u8) -> i32 {
+  const code = racRenorm(r, buf)
+  const low = 1 + (((r.high - 1) * @cast<u32>(prob)) >> 8)
+  const lowShift = low << 16
+  if (code >= lowShift) {
+    r.high -= low
+    r.code = code - lowShift
+    return 1
+  }
+  r.high = low
+  r.code = code
+  return 0
+}
+
+pub fn racGet(r: &mut Vp56Rac, buf: &[u8]) -> i32 {
+  const code = racRenorm(r, buf)
+  const low = (r.high + 1) >> 1
+  const lowShift = low << 16
+  if (code >= lowShift) {
+    r.high -= low
+    r.code = code - lowShift
+    return 1
+  }
+  r.high = low
+  r.code = code
+  return 0
+}
+
+pub fn racGets(r: &mut Vp56Rac, buf: &[u8], bits: usize) -> i32 {
+  var v: i32 = 0
+  for (var i: usize = 0; i < bits; i++) v = (v << 1) | racGet(r, buf)
+  return v
+}
+
+pub fn racGetsNn(r: &mut Vp56Rac, buf: &[u8]) -> u8 {
+  const v = racGets(r, buf, 7) << 1
+  return @cast<u8>(v + (v == 0 ? 1 : 0))
+}
+
+pub fn racGetTree(r: &mut Vp56Rac, buf: &[u8], tree: &[Vp56Tree], probs: &[u8]) -> i32 {
+  var idx: usize = 0
+  while (tree[idx].val > 0) {
+    if (racGetProb(r, buf, probs[@cast<usize>(tree[idx].probIdx)]) != 0) idx += @cast<usize>(tree[idx].val)
+    else idx += 1
+  }
+  return -@cast<i32>(tree[idx].val)
+}
+
+/// Safe MSB-first bit reader over an owned zero-padded `Vec<u8>`.
+pub struct Vp6Bits {
+  pub bytePos: usize,
+  pub bitPos: u32,
+  pub bitLen: usize,
+}
+
+pub fn vp6BitsInit(dst: &mut Vec<u8>, src: &[u8]) -> Result<Vp6Bits, Error> {
+  dst.clear()
+  for (var i: usize = 0; i < src.len; i++) try pushU8(dst, src[i])
+  for (var i: usize = 0; i < 16; i++) try pushU8(dst, 0)
+  return .Ok({ .bytePos = 0, .bitPos = 0, .bitLen = src.len * 8 })
+}
+
+pub fn vp6BitsLeft(g: &Vp6Bits) -> i64 {
+  return @cast<i64>(g.bitLen) - @cast<i64>(g.bytePos * 8 + @cast<usize>(g.bitPos))
+}
+
+pub fn vp6ShowBits(g: &Vp6Bits, buf: &[u8], n: u32) -> u32 {
+  if (n == 0) return 0
+  var acc: u64 = 0
+  for (var i: usize = 0; i < 5; i++) acc = (acc << 8) | @cast<u64>(buf[g.bytePos + i])
+  const sh: u32 = 40 - g.bitPos - n
+  return @cast<u32>((acc >> sh) & ((1u64 << n) - 1))
+}
+
+pub fn vp6SkipBits(g: &mut Vp6Bits, n: u32) {
+  const total = g.bitPos + n
+  g.bytePos += @cast<usize>(total >> 3)
+  g.bitPos = total & 7
+}
+
+pub fn vp6ReadBits(g: &mut Vp6Bits, buf: &[u8], n: u32) -> u32 {
+  const v = vp6ShowBits(g, buf, n)
+  vp6SkipBits(g, n)
+  return v
+}
+
+pub fn vp6ReadVlc(g: &mut Vp6Bits, buf: &[u8], vlc: &Vlc, bits: u32, maxDepth: u32) -> i32 {
+  const tbl = vlc.table()
+  var idx = @cast<usize>(vp6ShowBits(g, buf, bits))
+  var e = tbl[idx]
+  var depth: u32 = 1
+  while (e.length < 0 && depth < maxDepth) {
+    vp6SkipBits(g, bits)
+    const subBits = @cast<u32>(-e.length)
+    idx = @cast<usize>(e.symbol) + @cast<usize>(vp6ShowBits(g, buf, subBits))
+    e = tbl[idx]
+    depth += 1
+  }
+  if (e.length <= 0) return -1
+  vp6SkipBits(g, @cast<u32>(e.length))
+  return @cast<i32>(e.symbol)
+}
+
+pub struct Vp56Mv {
+  pub x: i16,
+  pub y: i16,
+}
+
+pub struct Vp56RefDc {
+  pub notNullDc: u8,
+  pub refFrame: i32,
+  pub dcCoeff: i16,
+}
+
+pub struct Vp56Macroblock {
+  pub mbType: u8,
+  pub mv: Vp56Mv,
+}
+
+pub struct Vp56Model {
+  pub coeffReorder: [64]u8,
+  pub coeffIndexToPos: [64]u8,
+  pub coeffIndexToIdctSelector: [64]u8,
+  pub vectorSig: [2]u8,
+  pub vectorDct: [2]u8,
+  pub vectorPdi: [2][2]u8,
+  pub vectorPdv: [2][7]u8,
+  pub vectorFdv: [2][8]u8,
+  pub coeffDccv: [2][11]u8,
+  pub coeffRact: [2][3][6][11]u8,
+  pub coeffAcct: [2][3][3][6][5]u8,
+  pub coeffDcct: [2][36][5]u8,
+  pub coeffRunv: [2][14]u8,
+  pub mbType: [3][10][10]u8,
+  pub mbTypesStats: [3][10][2]u8,
+}
+
+pub fn rshift(v: i32, s: i32) -> i32 {
+  return v >= 0 ? (v + (1 << (s - 1))) >> s : -((-v + (1 << (s - 1))) >> s)
+}
+
+pub fn vp56Clip(v: i32, lo: i32, hi: i32) -> i32 {
+  return v < lo ? lo : (v > hi ? hi : v)
+}
+
+/// Owned 4-plane YUV/YUVA frame buffer (zero refcount aliasing, zero unsafe).
+pub owned struct Vp56Frame {
+  pub valid: bool,
+  pub isKey: bool,
+  pub interlaced: bool,
+  pub planes: [4]Vec<u8>,
+  pub stride: [4]usize,
+}
+
+fn newVp56Frame(a: SyncAllocRef) -> Vp56Frame {
+  return {
+    .valid = false, .isKey = false, .interlaced = false,
+    .planes = {
+      Vec<u8>.new(a.asAllocRef()), Vec<u8>.new(a.asAllocRef()),
+      Vec<u8>.new(a.asAllocRef()), Vec<u8>.new(a.asAllocRef()),
+    },
+    .stride = {},
+  }
+}
+
+fn allocVp56Frame(f: &mut Vp56Frame, w: i32, h: i32, hasAlpha: bool) -> Result<void, Error> {
+  const wu = @cast<usize>(w)
+  const hu = @cast<usize>(h)
+  const cw = @cast<usize>((w + 1) / 2)
+  const ch = @cast<usize>((h + 1) / 2)
+  const ws: [4]usize = { wu, cw, cw, hasAlpha ? wu : 0 }
+  const hs: [4]usize = { hu, ch, ch, hasAlpha ? hu : 0 }
+  for (var i: usize = 0; i < 4; i++) {
+    f.stride[i] = ws[i]
+    const need = ws[i] * hs[i]
+    f.planes[i].clear()
+    if (need > 0) {
+      try reserveU8(&mut f.planes[i], need)
+      for (var k: usize = 0; k < need; k++) try pushU8(&mut f.planes[i], 0)
+    }
+  }
+  f.valid = true
+  f.interlaced = false
+  return .Ok()
+}
+
+fn copyFrameSlot(frames: &mut [3]Vp56Frame, dstIdx: usize, srcIdx: usize) -> Result<void, Error> {
+  frames[dstIdx].valid = frames[srcIdx].valid
+  frames[dstIdx].isKey = frames[srcIdx].isKey
+  frames[dstIdx].interlaced = frames[srcIdx].interlaced
+  frames[dstIdx].stride = frames[srcIdx].stride
+  for (var i: usize = 0; i < 4; i++) {
+    const n = frames[srcIdx].planes[i].len()
+    frames[dstIdx].planes[i].clear()
+    if (n > 0) {
+      try reserveU8(&mut frames[dstIdx].planes[i], n)
+      for (var k: usize = 0; k < n; k++) {
+        const b = frames[srcIdx].planes[i].asSlice()[k]
+        try pushU8(&mut frames[dstIdx].planes[i], b)
+      }
+    }
+  }
+  return .Ok()
+}
+
+pub struct Vp56Hooks {
+  pub isVp5: bool,
+  pub coordDiv: &'static [6]i32,
+  pub parseHeader: *fn(&mut Vp56State, &[u8], &mut bool, &mut CodecParams) -> Result<i32, Error>,
+  pub defaultModelsInit: *fn(&mut Vp56State),
+  pub parseVectorModels: *fn(&mut Vp56State),
+  pub parseCoeffModels: *fn(&mut Vp56State, SyncAllocRef) -> Result<void, Error>,
+  pub parseVectorAdjustment: *fn(&mut Vp56State, &mut Vp56Mv),
+  pub parseCoeff: *fn(&mut Vp56State) -> Result<void, Error>,
+  pub filter: *fn(&mut Vp56State, &mut [u8], isize, &[u8], isize, isize, isize, Vp56Mv, i32, i32, bool),
+}
+
+pub fn defaultFilter(
+  _s: &mut Vp56State, dst: &mut [u8], dstOff: isize, src: &[u8], off1: isize, off2: isize,
+  stride: isize, _mv: Vp56Mv, _mask: i32, _select: i32, _luma: bool,
+) {
+  vp3PutNoRndPixelsL2(dst, dstOff, src, off1, off2, stride)
+}
+
+pub owned struct Vp56State {
+  pub params: CodecParams,
+  pub isVp5: bool,
+  pub hasAlpha: bool,
+  pub flip: isize,
+  pub frbi: usize,
+  pub srbi: usize,
+  pub idctScantable: [64]u8,
+  pub frames: [3]Vp56Frame,
+  pub codedW: i32,
+  pub codedH: i32,
+  pub dispW: i32,
+  pub dispH: i32,
+  pub planeW: [4]i32,
+  pub planeH: [4]i32,
+  pub mbW: i32,
+  pub mbH: i32,
+  pub absStride: [4]usize,
+  pub stride: [4]isize,
+  pub blockOffset: [6]isize,
+  pub edgeEmu: Vec<u8>,
+  pub edgeEmuOff: isize,
+  pub edgeStride: isize,
+  pub aboveBlocks: Vec<Vp56RefDc>,
+  pub leftBlock: [4]Vp56RefDc,
+  pub aboveBlockIdx: [6]usize,
+  pub macroblocks: Vec<Vp56Macroblock>,
+  pub prevDc: [3][3]i16,
+  pub blockCoeff: [6][64]i16,
+  pub idctSelector: [6]i32,
+  pub defReorderIsIl: bool,
+  pub quantizer: i32,
+  pub dequantDc: u16,
+  pub dequantAc: u16,
+  pub subVersion: i32,
+  pub goldenFrame: bool,
+  pub mbType: usize,
+  pub mv: [6]Vp56Mv,
+  pub vectorCandidate: [2]Vp56Mv,
+  pub vectorCandidatePos: i32,
+  pub filterHeader: i32,
+  pub deblockFiltering: bool,
+  pub filterSelection: i32,
+  pub filterMode: i32,
+  pub maxVectorLength: i32,
+  pub sampleVarianceThreshold: i32,
+  pub boundingValues: [256]i32,
+  pub coeffCtx: [4][64]u8,
+  pub coeffCtxLast: [4]usize,
+  pub interlaced: bool,
+  pub ilProb: i32,
+  pub ilBlock: bool,
+  pub coordDiv: &'static [6]i32,
+  pub model: Vp56Model,
+  pub useHuffman: bool,
+  pub c: Vp56Rac,
+  pub cBuf: Vec<u8>,
+  pub cc: Vp56Rac,
+  pub ccBuf: Vec<u8>,
+  pub useCc: bool,
+  pub gb: Vp6Bits,
+  pub gbBuf: Vec<u8>,
+  pub dccvVlc: [2]Option<Vlc>,
+  pub runvVlc: [2]Option<Vlc>,
+  pub ractVlc: [2][3][4]Option<Vlc>,
+  pub nbNull: [2][2]u32,
+  pub haveUndamagedFrame: bool,
+  pub discardFrame: bool,
+  pub h264Chroma: H264ChromaDsp<u8>,
+}
+
+pub fn initState(a: SyncAllocRef, p: CodecParams, flip: bool, hasAlpha: bool, isVp5: bool, coordDiv: &'static [6]i32) -> Vp56State {
+  var sc: [64]u8 = {}
+  for (var i: usize = 0; i < 64; i++) {
+    const z = @cast<u32>(ZIGZAG_DIRECT[i])
+    sc[i] = @cast<u8>((z >> 3) | ((z & 7) << 3))
+  }
+  const emptyRac: Vp56Rac = { .high = 255, .bits = -16, .code = 0, .pos = 0, .len = 0, .endReached = 0 }
+  const dw = @cast<i32>(p.width)
+  const dh = @cast<i32>(p.height)
+  return {
+    .params = p, .isVp5 = isVp5, .hasAlpha = hasAlpha,
+    .flip = flip ? -1 : 1, .frbi = flip ? 2 : 0, .srbi = flip ? 0 : 2,
+    .idctScantable = sc,
+    .frames = { newVp56Frame(a), newVp56Frame(a), newVp56Frame(a) },
+    .codedW = 0, .codedH = 0, .dispW = dw, .dispH = dh,
+    .planeW = {}, .planeH = {}, .mbW = 0, .mbH = 0, .absStride = {}, .stride = {}, .blockOffset = {},
+    .edgeEmu = Vec<u8>.new(a.asAllocRef()), .edgeEmuOff = 0, .edgeStride = 0,
+    .aboveBlocks = Vec<Vp56RefDc>.new(a.asAllocRef()),
+    .leftBlock = {}, .aboveBlockIdx = {},
+    .macroblocks = Vec<Vp56Macroblock>.new(a.asAllocRef()),
+    .prevDc = {}, .blockCoeff = {}, .idctSelector = {}, .defReorderIsIl = false,
+    .quantizer = -1, .dequantDc = 0, .dequantAc = 0, .subVersion = 0, .goldenFrame = false,
+    .mbType = 0, .mv = {}, .vectorCandidate = {}, .vectorCandidatePos = 0,
+    .filterHeader = 0, .deblockFiltering = true, .filterSelection = 0, .filterMode = 0,
+    .maxVectorLength = 0, .sampleVarianceThreshold = 0, .boundingValues = {},
+    .coeffCtx = {}, .coeffCtxLast = {},
+    .interlaced = false, .ilProb = 0, .ilBlock = false,
+    .coordDiv = coordDiv,
+    .model = {
+      .coeffReorder = {}, .coeffIndexToPos = {}, .coeffIndexToIdctSelector = {},
+      .vectorSig = {}, .vectorDct = {}, .vectorPdi = {}, .vectorPdv = {}, .vectorFdv = {},
+      .coeffDccv = {}, .coeffRact = {}, .coeffAcct = {}, .coeffDcct = {}, .coeffRunv = {},
+      .mbType = {}, .mbTypesStats = {},
+    },
+    .useHuffman = false,
+    .c = emptyRac, .cBuf = Vec<u8>.new(a.asAllocRef()),
+    .cc = emptyRac, .ccBuf = Vec<u8>.new(a.asAllocRef()), .useCc = false,
+    .gb = { .bytePos = 0, .bitPos = 0, .bitLen = 0 }, .gbBuf = Vec<u8>.new(a.asAllocRef()),
+    .dccvVlc = { .None, .None }, .runvVlc = { .None, .None },
+    .ractVlc = {
+      {
+        { .None, .None, .None, .None }, { .None, .None, .None, .None }, { .None, .None, .None, .None }
+      },
+      {
+        { .None, .None, .None, .None }, { .None, .None, .None, .None }, { .None, .None, .None, .None }
+      },
+    },
+    .nbNull = {}, .haveUndamagedFrame = false, .discardFrame = false,
+    .h264Chroma = h264ChromaDsp8(),
+  }
+}
+
+pub fn initDequant(s: &mut Vp56State, q: i32) {
+  if (s.quantizer != q) vp3SetBoundingValues(&mut s.boundingValues, VP56_FILTER_THRESHOLD[@cast<usize>(q)])
+  s.quantizer = q
+  s.dequantDc = VP56_DC_DEQUANT[@cast<usize>(q)] << 2
+  s.dequantAc = VP56_AC_DEQUANT[@cast<usize>(q)] << 2
+}
+
+fn getVectorsPredictors(s: &mut Vp56State, row: i32, col: i32, refFrame: usize) -> usize {
+  var nbPred: i32 = 0
+  var vect: [2]Vp56Mv = { { .x = 0, .y = 0 }, { .x = 0, .y = 0 } }
+  const mbs = s.macroblocks.asSlice()
+  for (var pos: usize = 0; pos < 12; pos++) {
+    const mx = col + VP56_CANDIDATE_PREDICTOR_POS[pos][0]
+    const my = row + VP56_CANDIDATE_PREDICTOR_POS[pos][1]
+    if (mx < 0 || mx >= s.mbW || my < 0 || my >= s.mbH) continue
+    const off = @cast<usize>(mx + s.mbW * my)
+    if (VP56_REFERENCE_FRAME[@cast<usize>(mbs[off].mbType)] != refFrame) continue
+    const mv = mbs[off].mv
+    if ((mv.x == vect[0].x && mv.y == vect[0].y) || (mv.x == 0 && mv.y == 0)) continue
+    vect[@cast<usize>(nbPred)] = mv
+    nbPred += 1
+    if (nbPred > 1) {
+      nbPred = -1
+      break
+    }
+    s.vectorCandidatePos = @cast<i32>(pos)
+  }
+  s.vectorCandidate = vect
+  return @cast<usize>(nbPred + 1)
+}
+
+fn parseMbTypeModels(s: &mut Vp56State) {
+  const cb = s.cBuf.asSlice()
+  for (var ctx: usize = 0; ctx < 3; ctx++) {
+    if (racGetProb(&mut s.c, cb, 174) != 0) {
+      const idx = @cast<usize>(racGets(&mut s.c, cb, 4))
+      s.model.mbTypesStats[ctx] = VP56_PRE_DEF_MB_TYPE_STATS[idx][ctx]
+    }
+    if (racGetProb(&mut s.c, cb, 254) != 0) {
+      for (var t: usize = 0; t < 10; t++) {
+        for (var i: usize = 0; i < 2; i++) {
+          if (racGetProb(&mut s.c, cb, 205) != 0) {
+            const sign = racGet(&mut s.c, cb)
+            var delta = racGetTree(&mut s.c, cb, VP56_PMBTM_TREE[..], VP56_MB_TYPE_MODEL_MODEL[..])
+            if (delta == 0) delta = 4 * racGets(&mut s.c, cb, 7)
+            const cur = @cast<i32>(s.model.mbTypesStats[ctx][t][i]) + ((delta ^ -sign) + sign)
+            s.model.mbTypesStats[ctx][t][i] = @cast<u8>(cur & 0xFF)
+          }
+        }
+      }
+    }
+  }
+  for (var ctx: usize = 0; ctx < 3; ctx++) {
+    var p: [10]i32 = {}
+    for (var t: usize = 0; t < 10; t++) p[t] = 100 * @cast<i32>(s.model.mbTypesStats[ctx][t][1])
+    for (var t: usize = 0; t < 10; t++) {
+      const st0 = @cast<i32>(s.model.mbTypesStats[ctx][t][0])
+      const st1 = @cast<i32>(s.model.mbTypesStats[ctx][t][1])
+      s.model.mbType[ctx][t][0] = @cast<u8>((255 - (255 * st0) / (1 + st0 + st1)) & 0xFF)
+      p[t] = 0
+      const p02 = p[0] + p[2]
+      const p34 = p[3] + p[4]
+      const p0234 = p02 + p34
+      const p17 = p[1] + p[7]
+      const p56 = p[5] + p[6]
+      const p89 = p[8] + p[9]
+      const p5689 = p56 + p89
+      const p156789 = p17 + p5689
+      s.model.mbType[ctx][t][1] = @cast<u8>((1 + (255 * p0234) / (1 + p0234 + p156789)) & 0xFF)
+      s.model.mbType[ctx][t][2] = @cast<u8>((1 + (255 * p02) / (1 + p0234)) & 0xFF)
+      s.model.mbType[ctx][t][3] = @cast<u8>((1 + (255 * p17) / (1 + p156789)) & 0xFF)
+      s.model.mbType[ctx][t][4] = @cast<u8>((1 + (255 * p[0]) / (1 + p02)) & 0xFF)
+      s.model.mbType[ctx][t][5] = @cast<u8>((1 + (255 * p[3]) / (1 + p34)) & 0xFF)
+      s.model.mbType[ctx][t][6] = @cast<u8>((1 + (255 * p[1]) / (1 + p17)) & 0xFF)
+      s.model.mbType[ctx][t][7] = @cast<u8>((1 + (255 * p56) / (1 + p5689)) & 0xFF)
+      s.model.mbType[ctx][t][8] = @cast<u8>((1 + (255 * p[5]) / (1 + p56)) & 0xFF)
+      s.model.mbType[ctx][t][9] = @cast<u8>((1 + (255 * p[8]) / (1 + p89)) & 0xFF)
+      p[t] = 100 * st1
+    }
+  }
+}
+
+fn decodeMv(s: &mut Vp56State, hooks: &Vp56Hooks, row: i32, col: i32) -> usize {
+  const ctx = getVectorsPredictors(s, row, col, FRAME_PREVIOUS)
+  const prev = s.mbType
+  const mt = s.model.mbType[ctx][prev]
+  if (racGetProb(&mut s.c, s.cBuf.asSlice(), mt[0]) == 0) {
+    s.mbType = @cast<usize>(racGetTree(&mut s.c, s.cBuf.asSlice(), VP56_PMBT_TREE[..], mt[..]))
+  }
+  const mbOff = @cast<usize>(row * s.mbW + col)
+  s.macroblocks.asMutSlice()[mbOff].mbType = @cast<u8>(s.mbType)
+  var vect: Vp56Mv = { .x = 0, .y = 0 }
+  if (s.mbType == MB_INTER_V1_PF) vect = s.vectorCandidate[0]
+  else if (s.mbType == MB_INTER_V2_PF) vect = s.vectorCandidate[1]
+  else if (s.mbType == MB_INTER_V1_GF) {
+    _ = getVectorsPredictors(s, row, col, FRAME_GOLDEN)
+    vect = s.vectorCandidate[0]
+  } else if (s.mbType == MB_INTER_V2_GF) {
+    _ = getVectorsPredictors(s, row, col, FRAME_GOLDEN)
+    vect = s.vectorCandidate[1]
+  } else if (s.mbType == MB_INTER_DELTA_PF) {
+    hooks.parseVectorAdjustment(s, &mut vect)
+  } else if (s.mbType == MB_INTER_DELTA_GF) {
+    _ = getVectorsPredictors(s, row, col, FRAME_GOLDEN)
+    hooks.parseVectorAdjustment(s, &mut vect)
+  } else if (s.mbType == MB_INTER_4V) {
+    var types: [4]usize = {}
+    for (var b: usize = 0; b < 4; b++) {
+      var tp = @cast<usize>(racGets(&mut s.c, s.cBuf.asSlice(), 2))
+      if (tp != 0) tp += 1
+      types[b] = tp
+    }
+    var sumX: i32 = 0
+    var sumY: i32 = 0
+    for (var b: usize = 0; b < 4; b++) {
+      var mvb: Vp56Mv = { .x = 0, .y = 0 }
+      if (types[b] == MB_INTER_DELTA_PF) hooks.parseVectorAdjustment(s, &mut mvb)
+      else if (types[b] == MB_INTER_V1_PF) mvb = s.vectorCandidate[0]
+      else if (types[b] == MB_INTER_V2_PF) mvb = s.vectorCandidate[1]
+      s.mv[b] = mvb
+      sumX += @cast<i32>(mvb.x)
+      sumY += @cast<i32>(mvb.y)
+    }
+    s.macroblocks.asMutSlice()[mbOff].mv = s.mv[3]
+    s.mv[4] = { .x = @cast<i16>(rshift(sumX, 2)), .y = @cast<i16>(rshift(sumY, 2)) }
+    s.mv[5] = s.mv[4]
+    return s.mbType
+  }
+  s.macroblocks.asMutSlice()[mbOff].mv = vect
+  for (var b: usize = 0; b < 6; b++) s.mv[b] = vect
+  return s.mbType
+}
+
+fn addPredictorsDc(s: &mut Vp56State, refFrame: usize) {
+  const idx = @cast<usize>(s.idctScantable[0])
+  const rf = @cast<i32>(refFrame)
+  const abLen = s.aboveBlocks.len()
+  var ab = s.aboveBlocks.asMutSlice()
+  for (var b: usize = 0; b < 6; b++) {
+    const ai = s.aboveBlockIdx[b]
+    const li = VP56_B6TO4[b]
+    var count: i32 = 0
+    var dc: i32 = 0
+    if (rf == s.leftBlock[li].refFrame) {
+      dc += @cast<i32>(s.leftBlock[li].dcCoeff)
+      count += 1
+    }
+    if (rf == ab[ai].refFrame) {
+      dc += @cast<i32>(ab[ai].dcCoeff)
+      count += 1
+    }
+    if (s.isVp5) {
+      if (count < 2 && ai >= 1 && rf == ab[ai - 1].refFrame) {
+        dc += @cast<i32>(ab[ai - 1].dcCoeff)
+        count += 1
+      }
+      if (count < 2 && ai + 1 < abLen && rf == ab[ai + 1].refFrame) {
+        dc += @cast<i32>(ab[ai + 1].dcCoeff)
+        count += 1
+      }
+    }
+    const pIdx = VP56_B2P[b]
+    if (count == 0) dc = @cast<i32>(s.prevDc[pIdx][refFrame])
+    else if (count == 2) dc /= 2
+    const val = @cast<i16>((@cast<i32>(s.blockCoeff[b][idx]) + dc) & 0xFFFF)
+    s.prevDc[pIdx][refFrame] = val
+    ab[ai].dcCoeff = val
+    ab[ai].refFrame = rf
+    s.leftBlock[li].dcCoeff = val
+    s.leftBlock[li].refFrame = rf
+    s.blockCoeff[b][idx] = @cast<i16>((@cast<i32>(val) * @cast<i32>(s.dequantDc)) & 0xFFFF)
+  }
+}
+
+fn idctPut(s: &mut Vp56State, dst: &mut [u8], off: isize, stride: isize, b: usize) {
+  const sel = s.idctSelector[b]
+  if (sel > 10 || sel == 1) vp3IdctPut(dst, off, stride, &mut s.blockCoeff[b])
+  else vp3Idct10Put(dst, off, stride, &mut s.blockCoeff[b])
+}
+
+fn idctAdd(s: &mut Vp56State, dst: &mut [u8], off: isize, stride: isize, b: usize) {
+  const sel = s.idctSelector[b]
+  if (sel > 10) vp3IdctAdd(dst, off, stride, &mut s.blockCoeff[b])
+  else if (sel > 1) vp3Idct10Add(dst, off, stride, &mut s.blockCoeff[b])
+  else vp3IdctDcAdd(dst, off, stride, &mut s.blockCoeff[b])
+}
+
+fn deblockFilter(s: &mut Vp56State, buf: &mut [u8], base: isize, stride: isize, dx: i32, dy: i32) {
+  if (s.isVp5) {
+    const t = VP56_FILTER_THRESHOLD[@cast<usize>(s.quantizer)]
+    if (dx != 0) vp5EdgeFilterHor(buf, base + @cast<isize>(10 - dx), stride, t)
+    if (dy != 0) vp5EdgeFilterVer(buf, base + stride * @cast<isize>(10 - dy), stride, t)
+  } else {
+    if (dx != 0) vp3HLoopFilter12(buf, base + @cast<isize>(10 - dx), stride, &s.boundingValues)
+    if (dy != 0) vp3VLoopFilter12(buf, base + stride * @cast<isize>(10 - dy), stride, &s.boundingValues)
+  }
+}
+
+fn mcBlock(
+  s: &mut Vp56State, hooks: &Vp56Hooks, b: usize, plane: usize,
+  dstPlane: &mut [u8], refPlane: &[u8], absStride: usize, stride: isize,
+  bx: i32, by: i32,
+) {
+  const mask = s.coordDiv[b] - 1
+  const mv = s.mv[b]
+  const dx = @cast<i32>(mv.x) / s.coordDiv[b]
+  const dy = @cast<i32>(mv.y) / s.coordDiv[b]
+  var x = bx
+  var y = by
+  if (b >= 4) {
+    x /= 2
+    y /= 2
+  }
+  x += dx - 2
+  y += dy - 2
+  const pw = s.planeW[plane]
+  const ph = s.planeH[plane]
+  var overlap: isize = 0
+  if ((@cast<i32>(mv.x) & mask) != 0) overlap += mv.x > 0 ? 1 : -1
+  if ((@cast<i32>(mv.y) & mask) != 0) overlap += mv.y > 0 ? stride : -stride
+  const dstOff = s.blockOffset[b]
+
+  const needEmu = (s.interlaced && s.ilBlock) || x < 0 || x + 12 >= pw || y < 0 || y + 12 >= ph || s.deblockFiltering
+  if (needEmu) {
+    const isIl = s.interlaced && s.ilBlock
+    const ew: i32 = 12
+    const eh: i32 = isIl ? 24 : 12
+    // Logical top-down scratch tile with positive stride 16 (avoids negative-stride aliasing).
+    var tile: [512]u8 = {}
+    const ts: isize = 16
+    emulateEdgeSigned(tile[..], 0, ts, refPlane, absStride, s.flip, ew, eh, x, isIl ? y - 2 : y, pw, ph)
+    const workStride: isize = isIl ? (2 * ts) : ts
+    const baseOff: isize = isIl ? (2 * ts) : 0
+    if (s.deblockFiltering) {
+      deblockFilter(s, tile[..], baseOff, workStride, dx & 7, dy & 7)
+    }
+    const tOff: isize = isIl ? (2 + 4 * ts) : (2 + 2 * ts)
+    var tOv: isize = 0
+    if ((@cast<i32>(mv.x) & mask) != 0) tOv += mv.x > 0 ? 1 : -1
+    if ((@cast<i32>(mv.y) & mask) != 0) tOv += mv.y > 0 ? workStride : -workStride
+    var outTile: [256]u8 = {}
+    if (tOv != 0) {
+      const savedFlip = s.flip
+      s.flip = 1
+      hooks.filter(s, outTile[..], 0, tile[..], tOff, tOff + tOv, workStride, mv, mask, s.filterSelection, b < 4)
+      s.flip = savedFlip
+      for (var ry: isize = 0; ry < 8; ry++) {
+        for (var rx: isize = 0; rx < 8; rx++) {
+          dstPlane[@cast<usize>(dstOff + ry * stride + rx)] = outTile[@cast<usize>(ry * workStride + rx)]
+        }
+      }
+    } else {
+      for (var ry: isize = 0; ry < 8; ry++) {
+        for (var rx: isize = 0; rx < 8; rx++) {
+          dstPlane[@cast<usize>(dstOff + ry * stride + rx)] = tile[@cast<usize>(tOff + ry * workStride + rx)]
+        }
+      }
+    }
+  } else {
+    const srcOff = dstOff + @cast<isize>(dy) * stride + @cast<isize>(dx)
+    if (overlap != 0) {
+      hooks.filter(s, dstPlane, dstOff, refPlane, srcOff, srcOff + overlap, stride, mv, mask, s.filterSelection, b < 4)
+    } else {
+      putPixels8x8(dstPlane, dstOff, refPlane, srcOff, stride)
+    }
+  }
+}
+
+fn renderMb(s: &mut Vp56State, hooks: &Vp56Hooks, row: i32, col: i32, isAlpha: bool, mbType: usize) {
+  const refFrame = VP56_REFERENCE_FRAME[mbType]
+  addPredictorsDc(s, refFrame)
+  if (mbType != MB_INTRA && !s.frames[refFrame].valid) return
+  const savedS0 = s.stride[0]
+  if (s.interlaced && s.ilBlock) {
+    s.blockOffset[2] -= s.stride[0] * 7
+    s.blockOffset[3] -= s.stride[0] * 7
+    s.stride[0] *= 2
+  }
+  const ab: usize = isAlpha ? 6 : 0
+  const bMax: usize = isAlpha ? 4 : 6
+  if (mbType == MB_INTRA) {
+    for (var b: usize = 0; b < bMax; b++) {
+      const plane = VP56_B2P[b + ab]
+      var blk: [64]i16 = s.blockCoeff[b]
+      const sel = s.idctSelector[b]
+      const off = s.blockOffset[b]
+      const st = s.stride[plane]
+      var dst = s.frames[FRAME_CURRENT].planes[plane].asMutSlice()
+      if (sel > 10 || sel == 1) vp3IdctPut(dst, off, st, &mut blk)
+      else vp3Idct10Put(dst, off, st, &mut blk)
+      s.blockCoeff[b] = blk
+    }
+  } else {
+    for (var b: usize = 0; b < bMax; b++) {
+      const plane = VP56_B2P[b + ab]
+      const absS = s.frames[refFrame].stride[plane]
+      const off = s.blockOffset[b]
+      const st = s.stride[plane]
+      if (mbType == MB_INTER_NOVEC_PF || mbType == MB_INTER_NOVEC_GF) {
+        var tile8: [64]u8 = {}
+        const rp = s.frames[refFrame].planes[plane].asSlice()
+        for (var ry: isize = 0; ry < 8; ry++) {
+          const rs = off + ry * st
+          for (var rx: isize = 0; rx < 8; rx++) tile8[@cast<usize>(ry * 8 + rx)] = rp[@cast<usize>(rs + rx)]
+        }
+        var cur = s.frames[FRAME_CURRENT].planes[plane].asMutSlice()
+        for (var ry: isize = 0; ry < 8; ry++) {
+          const ds = off + ry * st
+          for (var rx: isize = 0; rx < 8; rx++) cur[@cast<usize>(ds + rx)] = tile8[@cast<usize>(ry * 8 + rx)]
+        }
+      } else {
+        // Copy reference plane slice to avoid holding immutable+mutable borrow into s during hooks.filter!
+        const xOff: i32 = (b == 1 || b == 3) ? 8 : 0
+        const yOff: i32 = (b == 2 || b == 3) ? ((s.interlaced && s.ilBlock) ? 1 : 8) : 0
+
+        const pw = s.planeW[plane]
+        const ph = s.planeH[plane]
+        const mv = s.mv[b]
+        const mask = s.coordDiv[b] - 1
+        const dx = @cast<i32>(mv.x) / s.coordDiv[b]
+        const dy = @cast<i32>(mv.y) / s.coordDiv[b]
+        var mx = 16 * col + xOff
+        var my = 16 * row + yOff
+        if (b >= 4) {
+          mx /= 2
+          my /= 2
+        }
+        mx += dx - 2
+        my += dy - 2
+        const isIl = s.interlaced && s.ilBlock
+        const eh: i32 = isIl ? 24 : 12
+        var tile: [512]u8 = {}
+        const ts: isize = 16
+        emulateEdgeSigned(tile[..], 0, ts, s.frames[refFrame].planes[plane].asSlice(), absS, s.flip, 12, eh, mx, isIl ? my - 2 : my, pw, ph)
+        const workStride: isize = isIl ? (2 * ts) : ts
+        const baseOff: isize = isIl ? (2 * ts) : 0
+        if (s.deblockFiltering) {
+          deblockFilter(s, tile[..], baseOff, workStride, dx & 7, dy & 7)
+        }
+        const tOff: isize = isIl ? (2 + 4 * ts) : (2 + 2 * ts)
+        var tOv: isize = 0
+        if ((@cast<i32>(mv.x) & mask) != 0) tOv += mv.x > 0 ? 1 : -1
+        if ((@cast<i32>(mv.y) & mask) != 0) tOv += mv.y > 0 ? workStride : -workStride
+        var outTile: [256]u8 = {}
+        if (tOv != 0) {
+          const savedFlip = s.flip
+          s.flip = 1
+          hooks.filter(s, outTile[..], 0, tile[..], tOff, tOff + tOv, workStride, mv, mask, s.filterSelection, b < 4)
+          s.flip = savedFlip
+          var cur = s.frames[FRAME_CURRENT].planes[plane].asMutSlice()
+          for (var ry: isize = 0; ry < 8; ry++) {
+            for (var rx: isize = 0; rx < 8; rx++) cur[@cast<usize>(off + ry * st + rx)] = outTile[@cast<usize>(ry * workStride + rx)]
+          }
+        } else {
+          var cur = s.frames[FRAME_CURRENT].planes[plane].asMutSlice()
+          for (var ry: isize = 0; ry < 8; ry++) {
+            for (var rx: isize = 0; rx < 8; rx++) cur[@cast<usize>(off + ry * st + rx)] = tile[@cast<usize>(tOff + ry * workStride + rx)]
+          }
+        }
+      }
+      var blk: [64]i16 = s.blockCoeff[b]
+      const sel = s.idctSelector[b]
+      var dst = s.frames[FRAME_CURRENT].planes[plane].asMutSlice()
+      if (sel > 10) vp3IdctAdd(dst, off, st, &mut blk)
+      else if (sel > 1) vp3Idct10Add(dst, off, st, &mut blk)
+      else vp3IdctDcAdd(dst, off, st, &mut blk)
+      s.blockCoeff[b] = blk
+    }
+  }
+  if (isAlpha) {
+    s.blockCoeff[4][0] = 0
+    s.blockCoeff[5][0] = 0
+  }
+  if (s.interlaced && s.ilBlock) {
+    s.stride[0] = savedS0
+    s.blockOffset[2] += savedS0 * 7
+    s.blockOffset[3] += savedS0 * 7
+  }
+}
+
+fn sizeChanged(s: &mut Vp56State) -> Result<void, Error> {
+  for (var i: usize = 0; i < 4; i++) {
+    s.absStride[i] = s.frames[FRAME_CURRENT].stride[i]
+    s.stride[i] = s.flip * @cast<isize>(s.absStride[i])
+  }
+  s.planeW[0] = s.codedW
+  s.planeW[3] = s.codedW
+  s.planeW[1] = s.codedW / 2
+  s.planeW[2] = s.codedW / 2
+  s.planeH[0] = s.codedH
+  s.planeH[3] = s.codedH
+  s.planeH[1] = s.codedH / 2
+  s.planeH[2] = s.codedH / 2
+  s.haveUndamagedFrame = false
+  s.mbW = (s.codedW + 15) / 16
+  s.mbH = (s.codedH + 15) / 16
+  if (s.mbW <= 0 || s.mbH <= 0 || s.mbW > 1000 || s.mbH > 1000) return .Err(.InvalidData)
+  const abLen = @cast<usize>(4 * s.mbW + 6)
+  s.aboveBlocks.clear()
+  for (var i: usize = 0; i < abLen; i++) try pushRefDc(&mut s.aboveBlocks, { .notNullDc = 0, .refFrame = FRAME_NONE, .dcCoeff = 0 })
+  const mbLen = @cast<usize>(s.mbW * s.mbH)
+  s.macroblocks.clear()
+  for (var i: usize = 0; i < mbLen; i++) try pushMb(&mut s.macroblocks, { .mbType = 0, .mv = { .x = 0, .y = 0 } })
+  return .Ok()
+}
+
+fn decodeMbs(a: SyncAllocRef, s: &mut Vp56State, hooks: &Vp56Hooks, isAlpha: bool) -> Result<void, Error> {
+  const isKey = s.frames[FRAME_CURRENT].isKey
+  if (isKey) {
+    hooks.defaultModelsInit(s)
+    const mbs = s.macroblocks.asMutSlice()
+    for (var i: usize = 0; i < mbs.len; i++) mbs[i].mbType = @cast<u8>(MB_INTRA)
+  } else {
+    parseMbTypeModels(s)
+    hooks.parseVectorModels(s)
+    s.mbType = MB_INTER_NOVEC_PF
+  }
+  if let .Err(_) = hooks.parseCoeffModels(s, a) {
+    // Match FFmpeg 9.1 `goto next`!
+  } else {
+    if (s.interlaced) {
+      s.frames[FRAME_CURRENT].interlaced = true
+      s.ilProb = racGets(&mut s.c, s.cBuf.asSlice(), 8)
+    }
+    s.prevDc = {}
+    s.prevDc[1][FRAME_CURRENT] = 128
+    s.prevDc[2][FRAME_CURRENT] = 128
+    const abLen = s.aboveBlocks.len()
+    var ab = s.aboveBlocks.asMutSlice()
+    for (var i: usize = 0; i < abLen; i++) ab[i] = { .notNullDc = 0, .refFrame = FRAME_NONE, .dcCoeff = 0 }
+    ab[@cast<usize>(2 * s.mbW + 2)].refFrame = @cast<i32>(FRAME_CURRENT)
+    ab[@cast<usize>(3 * s.mbW + 4)].refFrame = @cast<i32>(FRAME_CURRENT)
+    const sy = @cast<isize>(s.absStride[0])
+    const suv = @cast<isize>(s.absStride[1])
+    const mbOff: isize = s.flip < 0 ? 7 : 0
+    var damaged = false
+    for (var mbRow: i32 = 0; mbRow < s.mbH; mbRow++) {
+      const mbRowFlip: isize = s.flip < 0 ? @cast<isize>(s.mbH - mbRow - 1) : @cast<isize>(mbRow)
+      for (var i: usize = 0; i < 4; i++) s.leftBlock[i] = { .notNullDc = 0, .refFrame = FRAME_NONE, .dcCoeff = 0 }
+      s.coeffCtx = {}
+      s.coeffCtxLast = { 24, 24, 24, 24 }
+      s.aboveBlockIdx[0] = 1
+      s.aboveBlockIdx[1] = 2
+      s.aboveBlockIdx[2] = 1
+      s.aboveBlockIdx[3] = 2
+      s.aboveBlockIdx[4] = @cast<usize>(2 * s.mbW + 3)
+      s.aboveBlockIdx[5] = @cast<usize>(3 * s.mbW + 5)
+      s.blockOffset[s.frbi] = (mbRowFlip * 16 + mbOff) * sy
+      s.blockOffset[s.srbi] = s.blockOffset[s.frbi] + 8 * sy
+      s.blockOffset[1] = s.blockOffset[0] + 8
+      s.blockOffset[3] = s.blockOffset[2] + 8
+      s.blockOffset[4] = (mbRowFlip * 8 + mbOff) * suv
+      s.blockOffset[5] = s.blockOffset[4]
+      for (var mbCol: i32 = 0; mbCol < s.mbW; mbCol++) {
+        if (!damaged) {
+          if (s.interlaced) {
+            var prob = s.ilProb
+            if (mbCol > 0) {
+              if (s.ilBlock) prob -= prob >> 1
+              else prob += (256 - prob) >> 1
+            }
+            s.ilBlock = racGetProb(&mut s.c, s.cBuf.asSlice(), @cast<u8>(prob & 0xFF)) != 0
+          }
+          const mbt = isKey ? MB_INTRA : decodeMv(s, hooks, mbRow, mbCol)
+          if let .Err(_) = hooks.parseCoeff(s) {
+            damaged = true
+            if (!s.haveUndamagedFrame) {
+              s.discardFrame = true
+              return .Err(.InvalidData)
+            }
+          } else {
+            renderMb(s, hooks, mbRow, mbCol, isAlpha, mbt)
+          }
+        }
+        if (damaged) {
+          const mbt = isKey ? MB_INTRA : MB_INTER_NOVEC_PF
+          if (!isKey) {
+            s.mbType = MB_INTER_NOVEC_PF
+            s.macroblocks.asMutSlice()[@cast<usize>(mbRow * s.mbW + mbCol)] = { .mbType = 0, .mv = { .x = 0, .y = 0 } }
+            for (var b: usize = 0; b < 6; b++) s.mv[b] = { .x = 0, .y = 0 }
+          }
+          renderMb(s, hooks, mbRow, mbCol, isAlpha, mbt)
+        }
+        for (var y: usize = 0; y < 4; y++) {
+          s.aboveBlockIdx[y] += 2
+          s.blockOffset[y] += 16
+        }
+        for (var uv: usize = 4; uv < 6; uv++) {
+          s.aboveBlockIdx[uv] += 1
+          s.blockOffset[uv] += 8
+        }
+      }
+    }
+    if (!damaged) s.haveUndamagedFrame = true
+  }
+  if (isKey || s.goldenFrame) try copyFrameSlot(&mut s.frames, FRAME_GOLDEN, FRAME_CURRENT)
+  try copyFrameSlot(&mut s.frames, FRAME_PREVIOUS, FRAME_CURRENT)
+  return .Ok()
+}
+
+pub owned struct Vp56Decoder {
+  pub ch: [2]Vp56State,
+  pub hooks: Vp56Hooks,
+}
+
+pub fn decodeFrame(
+  dec: &mut Vp56Decoder, a: SyncAllocRef, pkt: &Packet, data: Padded, out: &mut dyn FrameSink,
+) -> Result<usize, Error> {
+  const raw = data.bytes()
+  var off: usize = 0
+  var rem: usize = raw.len
+  var alphaOff: usize = rem
+  const hasAlpha = dec.ch[0].hasAlpha
+  if (hasAlpha) {
+    if (rem < 3) return .Err(.InvalidData)
+    alphaOff = (@cast<usize>(raw[0]) << 16) | (@cast<usize>(raw[1]) << 8) | @cast<usize>(raw[2])
+    off = 3
+    rem -= 3
+    if (rem < alphaOff) return .Err(.InvalidData)
+  }
+  var isKey = false
+  var p0 = dec.ch[0].params.share()
+  const res = try dec.hooks.parseHeader(&mut dec.ch[0], raw[off..off + alphaOff], &mut isKey, &mut p0)
+  dec.ch[0].params = p0
+  dec.ch[0].frames[FRAME_CURRENT].isKey = isKey
+  if (res == VP56_SIZE_CHANGE) {
+    for (var i: usize = 0; i < 3; i++) {
+      dec.ch[0].frames[i].valid = false
+      if (hasAlpha) dec.ch[1].frames[i].valid = false
+    }
+    dec.ch[0].frames[FRAME_CURRENT].isKey = true
+  }
+  try allocVp56Frame(&mut dec.ch[0].frames[FRAME_CURRENT], dec.ch[0].codedW, dec.ch[0].codedH, false)
+  if (res == VP56_SIZE_CHANGE) try sizeChanged(&mut dec.ch[0])
+  if (hasAlpha) {
+    dec.ch[1].codedW = dec.ch[0].codedW
+    dec.ch[1].codedH = dec.ch[0].codedH
+    try allocVp56Frame(&mut dec.ch[1].frames[FRAME_CURRENT], dec.ch[0].codedW, dec.ch[0].codedH, true)
+    if (res == VP56_SIZE_CHANGE) try sizeChanged(&mut dec.ch[1])
+    var aKey = false
+    var p1 = dec.ch[1].params.share()
+    const aRes = try dec.hooks.parseHeader(&mut dec.ch[1], raw[off + alphaOff..off + rem], &mut aKey, &mut p1)
+    dec.ch[1].params = p1
+    dec.ch[1].frames[FRAME_CURRENT].isKey = aKey
+    if (aRes != 0) return .Err(.InvalidData)
+  }
+  dec.ch[0].discardFrame = false
+  try decodeMbs(a, &mut dec.ch[0], &dec.hooks, false)
+  if (dec.ch[0].discardFrame) return .Err(.InvalidData)
+  if (hasAlpha) {
+    dec.ch[1].discardFrame = false
+    try decodeMbs(a, &mut dec.ch[1], &dec.hooks, true)
+    if (dec.ch[1].discardFrame) return .Err(.InvalidData)
+  }
+  const dw = @cast<u32>(dec.ch[0].dispW > 0 ? dec.ch[0].dispW : dec.ch[0].codedW)
+  const dh = @cast<u32>(dec.ch[0].dispH > 0 ? dec.ch[0].dispH : dec.ch[0].codedH)
+  const fmt: PixelFormat = hasAlpha ? .Yuva420p : .Yuv420p
+  var frame = try VideoFrame.new(a, fmt, dw, dh)
+  const cw = @cast<usize>((dw + 1) / 2)
+  const ch = @cast<usize>((dh + 1) / 2)
+  const ws: [4]usize = { @cast<usize>(dw), cw, cw, hasAlpha ? @cast<usize>(dw) : 0 }
+  const hs: [4]usize = { @cast<usize>(dh), ch, ch, hasAlpha ? @cast<usize>(dh) : 0 }
+  for (var p: usize = 0; p < (hasAlpha ? 4 : 3); p++) {
+    const srcF = p == 3 ? &dec.ch[1].frames[FRAME_PREVIOUS] : &dec.ch[0].frames[FRAME_PREVIOUS]
+    const sBytes = srcF.planes[p].asSlice()
+    const sStride = srcF.stride[p]
+    if let .Some(dp0) = frame.planeMut<u8>(@cast<u32>(p)) {
+      var dp = dp0
+      for (var y: usize = 0; y < hs[p]; y++) {
+        var row = dp.row(y)
+        const sOff = y * sStride
+        for (var x: usize = 0; x < ws[p]; x++) row[x] = sBytes[sOff + x]
+      }
+    }
+  }
+  frame.isKey = dec.ch[0].frames[FRAME_PREVIOUS].isKey
+  frame.kind = frame.isKey ? .I : .P
+  frame.pts = pkt.pts
+  try out.frame(.Video(frame))
+  return .Ok(raw.len)
+}

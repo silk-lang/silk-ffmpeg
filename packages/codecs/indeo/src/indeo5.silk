@@ -1,0 +1,524 @@
+/*
+ * Indeo Video Interactive version 5 decoder
+ * Copyright (c) 2009 Maxim Poliakovski
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Verbatim port of libavcodec/indeo5.c (FFmpeg 9.1). Zero unsafe, zero globals.
+import av_bits { BitReader, LittleEndian }
+import av_core {
+  AnyDecoder, CodecParams, Decoder, DecoderDesc, DecoderOpening, Env, Error,
+  FrameSink, Packet, Padded, PixelFormat, VideoFrame
+}
+import av_dsp { ZIGZAG }
+import ivi {
+  alignBitsLe, applyRvMapCorr, decHuffDesc, decodeTileBlocks, decTileDataSize,
+  emptyHuffTab, initPlanes, initRvMaps, initStaticVlcs, initTiles, IviBandDesc,
+  IviHuffTab, IviPicConfig, IviPlaneDesc, IviRvMap, IviStaticVlcs, outputPlane,
+  picConfigCmp, processEmptyTile, readHuff, scaleMv, toSigned
+}
+import ivi_dsp { recompose53 }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef, SyncAllocRef }
+import tables {
+  IVI5_BASE_QUANT_4X4_INTER, IVI5_BASE_QUANT_4X4_INTRA, IVI5_BASE_QUANT_8X8_INTER,
+  IVI5_BASE_QUANT_8X8_INTRA, IVI5_COMMON_PIC_SIZES, IVI5_SCALE_QUANT_4X4_INTER,
+  IVI5_SCALE_QUANT_4X4_INTRA, IVI5_SCALE_QUANT_8X8_INTER, IVI5_SCALE_QUANT_8X8_INTRA,
+  IVI_DIRECT_SCAN_4X4, IVI_HORIZONTAL_SCAN_8X8, IVI_VERTICAL_SCAN_8X8
+}
+
+const FRAMETYPE_INTRA: i32 = 0
+const FRAMETYPE_INTER: i32 = 1
+const FRAMETYPE_INTER_SCAL: i32 = 2
+const FRAMETYPE_INTER_NOREF: i32 = 3
+const FRAMETYPE_NULL: i32 = 4
+
+fn skipHdrExt(gb: &mut BitReader<LittleEndian>) -> Result<void, Error> {
+  while (true) {
+    const len = @cast<usize>(gb.read(8))
+    if (len == 0) break
+    if (len * 8 > @cast<usize>(gb.left())) return .Err(.InvalidData)
+    gb.skip(@cast<u32>(len * 8))
+  }
+  return .Ok()
+}
+
+owned struct Indeo5Decoder {
+  alloc: SyncAllocRef,
+  params: CodecParams,
+  statics: IviStaticVlcs,
+  rvmaps: [9]IviRvMap,
+  planes: [3]IviPlaneDesc,
+  hasPlanes: bool,
+  picConf: IviPicConfig,
+  isScalable: bool,
+  gopInvalid: bool,
+  gopFlags: u32,
+  frameFlags: u32,
+  frameType: i32,
+  prevFrameType: i32,
+  frameNum: u32,
+  picGlobQuant: i32,
+  mbVlc: IviHuffTab,
+  dstBuf: usize,
+  refBuf: usize,
+  ref2Buf: usize,
+  bufSwitch: usize,
+  interScal: bool,
+}
+
+fn decodeGopHdr(self: &mut Indeo5Decoder, gb: &mut BitReader<LittleEndian>) -> Result<void, Error> {
+  self.gopFlags = @cast<u32>(gb.read(8))
+  if ((self.gopFlags & 1) != 0) gb.skip(16)
+  if ((self.gopFlags & 0x20) != 0) return .Err(.PatchWelcome) // protected
+  var tileSz: usize = 0
+  if ((self.gopFlags & 0x40) != 0) {
+    tileSz = 64usize << @cast<u32>(gb.read(2))
+    if (tileSz > 256) return .Err(.InvalidData)
+  }
+  const lb = @cast<usize>(gb.read(2)) * 3 + 1
+  const cb = @cast<usize>(gb.readBit()) * 3 + 1
+  const isScal = lb != 1 || cb != 1
+  if (isScal && (lb != 4 || cb != 1)) return .Err(.InvalidData)
+  const psi = @cast<usize>(gb.read(4))
+  var pw: usize = 0
+  var ph: usize = 0
+  if (psi == 15) {
+    ph = @cast<usize>(gb.read(13))
+    pw = @cast<usize>(gb.read(13))
+  } else {
+    ph = @cast<usize>(IVI5_COMMON_PIC_SIZES[psi * 2 + 1]) << 2
+    pw = @cast<usize>(IVI5_COMMON_PIC_SIZES[psi * 2]) << 2
+  }
+  if ((self.gopFlags & 2) != 0) return .Err(.PatchWelcome) // YV12
+  if (pw == 0 || ph == 0 || pw > 4096 || ph > 4096) return .Err(.InvalidData)
+  const tw = tileSz == 0 ? pw : tileSz
+  const th = tileSz == 0 ? ph : tileSz
+  const cfg: IviPicConfig = {
+    .picWidth = pw, .picHeight = ph,
+    .chromaWidth = (pw + 3) >> 2, .chromaHeight = (ph + 3) >> 2,
+    .tileWidth = tw, .tileHeight = th,
+    .lumaBands = lb, .chromaBands = cb,
+  }
+  var blkChg = false
+  if (!self.hasPlanes || picConfigCmp(&cfg, &self.picConf) || self.gopInvalid) {
+    self.planes = try initPlanes(self.alloc, &cfg, false)
+    self.hasPlanes = true
+    self.picConf = cfg
+    self.isScalable = isScal
+    blkChg = true
+  }
+  for (var p: usize = 0; p < 2; p++) {
+    const nb = p == 0 ? lb : cb
+    for (var i: usize = 0; i < nb; i++) {
+      var bd = &mut self.planes[p].bands.asMutSlice()[i]
+      bd.isHalfpel = gb.readBit() != 0
+      const mbBit = gb.readBit() == 0
+      const blkSize: usize = 8usize >> @cast<u32>(gb.readBit())
+      const mbSize: usize = blkSize << @cast<u32>(mbBit ? 1 : 0)
+      if (p == 0 && blkSize == 4) return .Err(.PatchWelcome)
+      if (mbSize != bd.mbSize || blkSize != bd.blkSize) {
+        bd.mbSize = mbSize
+        bd.blkSize = blkSize
+        blkChg = true
+      }
+      if (gb.readBit() != 0) return .Err(.PatchWelcome) // extended transform
+      const sw = (p << 2) + i
+      if (sw == 0) {
+        bd.transformId = 4
+        bd.transformSize = 8
+        for (var k: usize = 0; k < 64; k++) bd.scan[k] = ZIGZAG[k]
+      } else if (sw == 1) {
+        bd.transformId = 5
+        bd.transformSize = 8
+        for (var k: usize = 0; k < 64; k++) bd.scan[k] = IVI_VERTICAL_SCAN_8X8[k]
+      } else if (sw == 2) {
+        bd.transformId = 6
+        bd.transformSize = 8
+        for (var k: usize = 0; k < 64; k++) bd.scan[k] = IVI_HORIZONTAL_SCAN_8X8[k]
+      } else if (sw == 3) {
+        bd.transformId = 3
+        bd.transformSize = 8
+        for (var k: usize = 0; k < 64; k++) bd.scan[k] = IVI_HORIZONTAL_SCAN_8X8[k]
+      } else {
+        bd.transformId = 11
+        bd.transformSize = 4
+        for (var k: usize = 0; k < 16; k++) bd.scan[k] = IVI_DIRECT_SCAN_4X4[k]
+      }
+      bd.is2dTrans = bd.transformId == 4 || bd.transformId == 11
+      if (bd.transformSize != bd.blkSize) return .Err(.InvalidData)
+      const qm = p == 0 ? (lb > 1 ? i + 1 : 0) : 5
+      bd.quantMat = qm
+      bd.hasScale = true
+      if (bd.blkSize == 8) {
+        if (qm >= 5) return .Err(.InvalidData)
+        for (var k: usize = 0; k < 64; k++) {
+          bd.intraBase[k] = IVI5_BASE_QUANT_8X8_INTRA[qm][k]
+          bd.interBase[k] = IVI5_BASE_QUANT_8X8_INTER[qm][k]
+        }
+        for (var k: usize = 0; k < 24; k++) {
+          bd.intraScale[k] = IVI5_SCALE_QUANT_8X8_INTRA[qm][k]
+          bd.interScale[k] = IVI5_SCALE_QUANT_8X8_INTER[qm][k]
+        }
+      } else {
+        for (var k: usize = 0; k < 16; k++) {
+          bd.intraBase[k] = IVI5_BASE_QUANT_4X4_INTRA[k]
+          bd.interBase[k] = IVI5_BASE_QUANT_4X4_INTER[k]
+        }
+        for (var k: usize = 0; k < 24; k++) {
+          bd.intraScale[k] = IVI5_SCALE_QUANT_4X4_INTRA[k]
+          bd.interScale[k] = IVI5_SCALE_QUANT_4X4_INTER[k]
+        }
+      }
+      if (gb.read(2) != 0) return .Err(.InvalidData)
+    }
+  }
+  for (var i: usize = 0; i < cb; i++) {
+    const b1 = &self.planes[1].bands.asSlice()[i]
+    const mbSz = b1.mbSize
+    const blkSz = b1.blkSize
+    const hp = b1.isHalfpel
+    const tid = b1.transformId
+    const tsz = b1.transformSize
+    const is2d = b1.is2dTrans
+    const sc = b1.scan
+    const iBase = b1.intraBase
+    const pBase = b1.interBase
+    const iSc = b1.intraScale
+    const pSc = b1.interScale
+    var b2 = &mut self.planes[2].bands.asMutSlice()[i]
+    b2.mbSize = mbSz
+    b2.blkSize = blkSz
+    b2.isHalfpel = hp
+    b2.transformId = tid
+    b2.transformSize = tsz
+    b2.is2dTrans = is2d
+    b2.scan = sc
+    b2.intraBase = iBase
+    b2.interBase = pBase
+    b2.hasScale = true
+    b2.intraScale = iSc
+    b2.interScale = pSc
+  }
+  if (blkChg) try initTiles(self.alloc, &mut self.planes, tw, th)
+  if ((self.gopFlags & 8) != 0) {
+    if (gb.read(3) != 0) return .Err(.InvalidData)
+    if (gb.readBit() != 0) gb.skip(24)
+  }
+  alignBitsLe(gb)
+  gb.skip(23)
+  if (gb.readBit() != 0) {
+    while ((gb.read(16) & 0x8000) != 0) {}
+  }
+  alignBitsLe(gb)
+  self.gopInvalid = false
+  return .Ok()
+}
+
+fn decodePicHdr(self: &mut Indeo5Decoder, gb: &mut BitReader<LittleEndian>) -> Result<void, Error> {
+  if (gb.read(5) != 0x1F) return .Err(.InvalidData)
+  self.prevFrameType = self.frameType
+  self.frameType = @cast<i32>(gb.read(3))
+  if (self.frameType >= 5) {
+    self.frameType = FRAMETYPE_INTRA
+    return .Err(.InvalidData)
+  }
+  self.frameNum = @cast<u32>(gb.read(8))
+  if (self.frameType == FRAMETYPE_INTRA) {
+    try decodeGopHdr(self, gb)
+    self.gopInvalid = false
+  }
+  if (self.frameType == FRAMETYPE_INTER_SCAL && !self.isScalable) {
+    self.frameType = FRAMETYPE_INTER
+    return .Err(.InvalidData)
+  }
+  if (self.frameType != FRAMETYPE_NULL) {
+    self.frameFlags = @cast<u32>(gb.read(8))
+    if ((self.frameFlags & 1) != 0) gb.skip(24) // pic_hdr_size
+    if ((self.frameFlags & 0x10) != 0) gb.skip(16) // checksum
+    if ((self.frameFlags & 0x20) != 0) try skipHdrExt(gb)
+    try decHuffDesc(self.alloc, gb, (self.frameFlags & 0x40) != 0, &mut self.mbVlc)
+    gb.skip(3)
+  }
+  alignBitsLe(gb)
+  return .Ok()
+}
+
+fn decodeBandHdr(self: &mut Indeo5Decoder, gb: &mut BitReader<LittleEndian>, pi: usize, bi: usize) -> Result<void, Error> {
+  var bd = &mut self.planes[pi].bands.asMutSlice()[bi]
+  const bf = gb.read(8)
+  if ((bf & 1) != 0) {
+    bd.isEmpty = true
+    return .Ok()
+  }
+  bd.isEmpty = false
+  if ((self.frameFlags & 0x80) != 0) gb.skip(24) // band data_size
+  bd.inheritMv = (bf & 2) != 0
+  bd.inheritQdelta = (bf & 8) != 0
+  bd.qdeltaPresent = (bf & 4) != 0
+  if (!bd.qdeltaPresent) bd.inheritQdelta = true
+  bd.numCorr = 0
+  if ((bf & 0x10) != 0) {
+    const nc = @cast<usize>(gb.read(8))
+    if (nc > 61) return .Err(.InvalidData)
+    bd.numCorr = nc
+    for (var i: usize = 0; i < nc * 2; i++) bd.corr[i] = @cast<u8>(gb.read(8))
+  }
+  bd.rvmapSel = (bf & 0x40) != 0 ? @cast<usize>(gb.read(3)) : 8
+  try decHuffDesc(self.alloc, gb, (bf & 0x80) != 0, &mut bd.blkVlc)
+  bd.checksumPresent = gb.readBit() != 0
+  if (bd.checksumPresent) bd.checksum = @cast<u32>(gb.read(16))
+  bd.globQuant = @cast<i32>(gb.read(5))
+  if ((bf & 0x20) != 0) {
+    alignBitsLe(gb)
+    try skipHdrExt(gb)
+  }
+  alignBitsLe(gb)
+  return .Ok()
+}
+
+fn decodeMbInfo(self: &mut Indeo5Decoder, gb: &mut BitReader<LittleEndian>, pi: usize, bi: usize, ti: usize) -> Result<void, Error> {
+  const refMbSize = self.planes[0].bands.asSlice()[0].mbSize
+  const mbSize = self.planes[pi].bands.asSlice()[bi].mbSize
+  const blkSize = self.planes[pi].bands.asSlice()[bi].blkSize
+  const pitch = self.planes[pi].bands.asSlice()[bi].pitch
+  const inheritMv = self.planes[pi].bands.asSlice()[bi].inheritMv
+  const inheritQd = self.planes[pi].bands.asSlice()[bi].inheritQdelta
+  const qdPres = self.planes[pi].bands.asSlice()[bi].qdeltaPresent
+  const tx = self.planes[pi].bands.asSlice()[bi].tiles.asSlice()[ti].xpos
+  const ty = self.planes[pi].bands.asSlice()[bi].tiles.asSlice()[ti].ypos
+  const tw = self.planes[pi].bands.asSlice()[bi].tiles.asSlice()[ti].width
+  const th = self.planes[pi].bands.asSlice()[bi].tiles.asSlice()[ti].height
+  const refTi = self.planes[pi].bands.asSlice()[bi].tiles.asSlice()[ti].refTileIdx
+  const blksPerMb: u32 = mbSize != blkSize ? 4 : 1
+  const mvScale = @cast<i32>(refMbSize >> 3) - @cast<i32>(mbSize >> 3)
+  var mvX: i32 = 0
+  var mvY: i32 = 0
+  var offs = ty * pitch + tx
+  var mbIdx: usize = 0
+  var y = ty
+  while (y < ty + th) {
+    var mbOff = offs
+    var x = tx
+    while (x < tx + tw) {
+      var refType: i32 = 0
+      var refQd: i32 = 0
+      var refMvX: i32 = 0
+      var refMvY: i32 = 0
+      var hasRef = false
+      if (refTi >= 0 && @cast<usize>(refTi) < self.planes[0].bands.asSlice()[0].tiles.len()) {
+        const rLen = self.planes[0].bands.asSlice()[0].tiles.asSlice()[@cast<usize>(refTi)].mbs.len()
+        if (mbIdx < rLen) {
+          const rmb = self.planes[0].bands.asSlice()[0].tiles.asSlice()[@cast<usize>(refTi)].mbs.asSlice()[mbIdx]
+          refType = rmb.mbType
+          refQd = rmb.qDelta
+          refMvX = rmb.mvX
+          refMvY = rmb.mvY
+          hasRef = true
+        }
+      }
+      var mbType: i32 = 0
+      var cbp: u32 = 0
+      var qDelta: i32 = 0
+      var curMvX: i32 = 0
+      var curMvY: i32 = 0
+      if (gb.readBit() != 0) {
+        if (self.frameType == FRAMETYPE_INTRA) return .Err(.InvalidData)
+        mbType = 1
+        cbp = 0
+        if (pi == 0 && bi == 0 && (self.frameFlags & 8) != 0) {
+          qDelta = toSigned(readHuff(gb, &self.statics, false, &self.mbVlc))
+        }
+        if (inheritMv && hasRef) {
+          curMvX = mvScale != 0 ? scaleMv(refMvX, mvScale) : refMvX
+          curMvY = mvScale != 0 ? scaleMv(refMvY, mvScale) : refMvY
+        }
+      } else {
+        if (inheritMv && hasRef) mbType = refType
+        else if (self.frameType == FRAMETYPE_INTRA) mbType = 0
+        else mbType = @cast<i32>(gb.readBit())
+        cbp = @cast<u32>(gb.read(blksPerMb))
+        if (qdPres) {
+          if (inheritQd) {
+            if (hasRef) qDelta = refQd
+          } else if (cbp != 0 || (pi == 0 && bi == 0 && (self.frameFlags & 8) != 0)) {
+            qDelta = toSigned(readHuff(gb, &self.statics, false, &self.mbVlc))
+          }
+        }
+        if (mbType != 0) {
+          if (inheritMv && hasRef) {
+            curMvX = mvScale != 0 ? scaleMv(refMvX, mvScale) : refMvX
+            curMvY = mvScale != 0 ? scaleMv(refMvY, mvScale) : refMvY
+          } else {
+            mvY += toSigned(readHuff(gb, &self.statics, false, &self.mbVlc))
+            mvX += toSigned(readHuff(gb, &self.statics, false, &self.mbVlc))
+            curMvX = mvX
+            curMvY = mvY
+          }
+        }
+      }
+      var mbSlot = &mut self.planes[pi].bands.asMutSlice()[bi].tiles.asMutSlice()[ti].mbs.asMutSlice()[mbIdx]
+      mbSlot.xpos = @cast<i32>(x)
+      mbSlot.ypos = @cast<i32>(y)
+      mbSlot.bufOffs = mbOff
+      mbSlot.mbType = mbType
+      mbSlot.cbp = cbp
+      mbSlot.qDelta = qDelta
+      mbSlot.mvX = curMvX
+      mbSlot.mvY = curMvY
+      mbIdx++
+      mbOff += mbSize
+      x += mbSize
+    }
+    offs += mbSize * pitch
+    y += mbSize
+  }
+  alignBitsLe(gb)
+  return .Ok()
+}
+
+fn switchBuffers(self: &mut Indeo5Decoder) {
+  if (self.prevFrameType == FRAMETYPE_INTRA || self.prevFrameType == FRAMETYPE_INTER) {
+    self.bufSwitch ^= 1
+    self.dstBuf = self.bufSwitch
+    self.refBuf = self.bufSwitch ^ 1
+  } else if (self.prevFrameType == FRAMETYPE_INTER_SCAL) {
+    if (!self.interScal) {
+      self.ref2Buf = 2
+      self.interScal = true
+    }
+    const t = self.dstBuf
+    self.dstBuf = self.ref2Buf
+    self.ref2Buf = t
+    self.refBuf = self.ref2Buf
+  }
+  if (self.frameType == FRAMETYPE_INTRA) {
+    self.bufSwitch = 0
+    self.interScal = false
+    self.dstBuf = 0
+    self.refBuf = 1
+  } else if (self.frameType == FRAMETYPE_INTER_NOREF) {
+    self.dstBuf = 2
+  }
+}
+
+fn openIndeo5(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  const a = o.alloc
+  const statics = try initStaticVlcs(a)
+  var p = o.params.share()
+  p.pixelFormat = .Yuv410p
+  const al = a.asAllocRef()
+  return AnyDecoder.new<Indeo5Decoder>(a, {
+    .alloc = a, .params = move p, .statics = move statics, .rvmaps = initRvMaps(),
+    .planes = {
+      { .width = 0, .height = 0, .numBands = 0, .bands = Vec<IviBandDesc>.new(al) },
+      { .width = 0, .height = 0, .numBands = 0, .bands = Vec<IviBandDesc>.new(al) },
+      { .width = 0, .height = 0, .numBands = 0, .bands = Vec<IviBandDesc>.new(al) },
+    },
+    .hasPlanes = false,
+    .picConf = {
+      .picWidth = 0, .picHeight = 0, .chromaWidth = 0, .chromaHeight = 0, .tileWidth = 0, .tileHeight = 0, .lumaBands = 0, .chromaBands = 0
+    },
+    .isScalable = false, .gopInvalid = true, .gopFlags = 0, .frameFlags = 0,
+    .frameType = 0, .prevFrameType = 0, .frameNum = 0, .picGlobQuant = 0,
+    .mbVlc = emptyHuffTab(),
+    .dstBuf = 0, .refBuf = 1, .ref2Buf = 2, .bufSwitch = 0, .interScal = false,
+  })
+}
+
+impl Decoder for Indeo5Decoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+
+  fn decode(self: &mut Self, env: &Env, pkt: &Packet, dataIn: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const raw = dataIn.bytes()
+    if (raw.len < 4) return .Err(.InvalidData)
+    var gb = try BitReader<LittleEndian>.new(dataIn)
+    try decodePicHdr(self, &mut gb)
+    if (self.frameType == FRAMETYPE_NULL || !self.hasPlanes) {
+      return .Ok(raw.len)
+    }
+    switchBuffers(self)
+    for (var pi: usize = 0; pi < 3; pi++) {
+      const nb = self.planes[pi].numBands
+      for (var bi: usize = 0; bi < nb; bi++) {
+        try decodeBandHdr(self, &mut gb, pi, bi)
+        if (self.planes[pi].bands.asSlice()[bi].isEmpty) return .Err(.InvalidData)
+        const rSel = self.planes[pi].bands.asSlice()[bi].rvmapSel
+        const nCorr = self.planes[pi].bands.asSlice()[bi].numCorr
+        const corrCopy = self.planes[pi].bands.asSlice()[bi].corr
+        applyRvMapCorr(&mut self.rvmaps[rSel], &corrCopy, nCorr, false)
+        const nTiles = self.planes[pi].bands.asSlice()[bi].numTiles
+        for (var ti: usize = 0; ti < nTiles; ti++) {
+          if (gb.readBit() != 0) {
+            processEmptyTile(&mut self.planes[pi].bands.asMutSlice()[bi], ti, self.dstBuf, self.refBuf)
+          } else {
+            const tsz = decTileDataSize(&mut gb)
+            if (tsz == 0) {
+              applyRvMapCorr(&mut self.rvmaps[rSel], &corrCopy, nCorr, true)
+              return .Err(.InvalidData)
+            }
+            try decodeMbInfo(self, &mut gb, pi, bi, ti)
+            const rmCopy = self.rvmaps[rSel]
+            try decodeTileBlocks(&mut gb, &self.statics, &rmCopy, &mut self.planes[pi].bands.asMutSlice()[bi], ti, self.dstBuf, self.refBuf, self.ref2Buf, false)
+          }
+        }
+        applyRvMapCorr(&mut self.rvmaps[rSel], &corrCopy, nCorr, true)
+        alignBitsLe(&mut gb)
+      }
+    }
+    const w = self.picConf.picWidth
+    const h = self.picConf.picHeight
+    self.params.width = @cast<u32>(w)
+    self.params.height = @cast<u32>(h)
+    self.params.pixelFormat = .Yuv410p
+    var vf = try VideoFrame.new(env.alloc, .Yuv410p, @cast<u32>(w), @cast<u32>(h))
+    if let .Some(bm) = vf.data.bytesMut() {
+      for (var pi: usize = 0; pi < 3; pi++) {
+        if (self.planes[pi].numBands == 4) {
+          const bs = self.planes[pi].bands.asSlice()
+          recompose53(
+            bs[0].bufs[self.dstBuf].asSlice(), bs[1].bufs[self.dstBuf].asSlice(),
+            bs[2].bufs[self.dstBuf].asSlice(), bs[3].bufs[self.dstBuf].asSlice(),
+            bs[0].pitch, self.planes[pi].width, self.planes[pi].height, bm, vf.planes[pi].first, @cast<usize>(vf.planes[pi].stride)
+          )
+        } else {
+          outputPlane(&self.planes[pi], self.dstBuf, bm, vf.planes[pi].first, @cast<usize>(vf.planes[pi].stride))
+        }
+      }
+    }
+    vf.pts = pkt.pts
+    vf.duration = pkt.duration
+    vf.isKey = self.frameType == FRAMETYPE_INTRA
+    vf.kind = vf.isKey ? .I : .P
+    try out.frame(.Video(vf))
+    return .Ok(raw.len)
+  }
+
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> {
+    _ = env
+    _ = out
+    return .Ok()
+  }
+
+  fn flush(self: &mut Self) {}
+}
+
+pub const INDEO5_DECODER: DecoderDesc = {
+  .name = "indeo5", .codec = .Indeo5, .license = 0, .flags = 0,
+  .options = {}, .filters = "", .open = openIndeo5,
+}

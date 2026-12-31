@@ -1,0 +1,279 @@
+/*
+ * ATRAC1 compatible decoder
+ * Copyright (c) 2009 Maxim Poliakovski
+ * Copyright (c) 2009 Benjamin Larsson
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/atrac1.c (FFmpeg 9.1), zero unsafe, zero globals.
+import atrac { AtracCommonTables, initAtracCommonTables, iqmf }
+import av_bits { BigEndian, BitReader }
+import av_core {
+  AnyDecoder, AudioFrame, CodecParams, Decoder, DecoderDesc, DecoderOpening, Env, Error,
+  FrameSink, Packet, Padded
+}
+import av_dsp { floatDsp, sineWindow }
+import av_tx { Transform }
+import std.mem.allocator { SyncAllocRef }
+import tables {
+  AT1_BFU_AMOUNT_TAB1, AT1_BFU_AMOUNT_TAB2, AT1_BFU_AMOUNT_TAB3, AT1_BFU_BANDS_T,
+  AT1_BFU_START_LONG, AT1_BFU_START_SHORT, AT1_SPECS_PER_BFU
+}
+
+const AT1_MAX_BFU: usize = 52
+const AT1_SU_SIZE: usize = 212
+const AT1_SU_SAMPLES: usize = 512
+const AT1_SU_MAX_BITS: i32 = 212 * 8
+const AT1_MAX_CHANNELS: usize = 8
+const AT1_QMF_BANDS: usize = 3
+
+const SAMPLES_PER_BAND: [3]usize = { 128, 128, 256 }
+const MDCT_LONG_NBITS: [3]u32 = { 7, 7, 8 }
+
+struct At1SuCtx {
+  log2BlockCount: [3]u32,
+  numBfus: usize,
+  specIdx: usize,
+  specBuf: [2][512]f32,
+  fstQmfDelay: [46]f32,
+  sndQmfDelay: [46]f32,
+  lastQmfDelay: [295]f32,
+}
+
+owned struct At1Decoder {
+  outParams: CodecParams,
+  common: AtracCommonTables,
+  sine32: [32]f32,
+  mdct: [3]Transform<f32>,
+  sus: [AT1_MAX_CHANNELS]At1SuCtx,
+  spec: [512]f32,
+  low: [256]f32,
+  mid: [256]f32,
+  high: [512]f32,
+}
+
+fn readSigned(gb: &mut BitReader<BigEndian>, n: u32) -> i32 {
+  const v = gb.read(n)
+  const shift = 32u32 - n
+  return (@cast<i32>(v << shift)) >> shift
+}
+
+fn parseBsm(gb: &mut BitReader<BigEndian>, cnt: &mut [3]u32) -> Result<void, Error> {
+  for (var i: usize = 0; i < 2; i++) {
+    const tmp = gb.read(2)
+    if ((tmp & 1) != 0) return .Err(.InvalidData)
+    cnt[i] = 2 - tmp
+  }
+  const hi = gb.read(2)
+  if (hi != 0 && hi != 3) return .Err(.InvalidData)
+  cnt[2] = 3 - hi
+  gb.skip(2)
+  return .Ok()
+}
+
+fn unpackDequant(common: &AtracCommonTables, gb: &mut BitReader<BigEndian>, su: &mut At1SuCtx, spec: &mut [512]f32) -> Result<void, Error> {
+  var idwls: [AT1_MAX_BFU]u32 = {}
+  var idsfs: [AT1_MAX_BFU]usize = {}
+  su.numBfus = AT1_BFU_AMOUNT_TAB1[@cast<usize>(gb.read(3))]
+  var bitsUsed: i32 = @cast<i32>(su.numBfus * 10 + 32) +
+    AT1_BFU_AMOUNT_TAB2[@cast<usize>(gb.read(2))] +
+    (AT1_BFU_AMOUNT_TAB3[@cast<usize>(gb.read(3))] << 1)
+  for (var i: usize = 0; i < su.numBfus; i++) idwls[i] = gb.read(4)
+  for (var i: usize = 0; i < su.numBfus; i++) idsfs[i] = @cast<usize>(gb.read(6))
+  for (var band: usize = 0; band < AT1_QMF_BANDS; band++) {
+    for (var bfu = AT1_BFU_BANDS_T[band]; bfu < AT1_BFU_BANDS_T[band + 1]; bfu++) {
+      const nSpecs = AT1_SPECS_PER_BFU[bfu]
+      const wl = idwls[bfu] != 0 ? idwls[bfu] + 1 : 0u32
+      const sf = common.sfTable[idsfs[bfu]]
+      bitsUsed += @cast<i32>(wl) * @cast<i32>(nSpecs)
+      if (bitsUsed > AT1_SU_MAX_BITS) return .Err(.InvalidData)
+      const pos = su.log2BlockCount[band] != 0 ? AT1_BFU_START_SHORT[bfu] : AT1_BFU_START_LONG[bfu]
+      if (wl != 0) {
+        const maxQ: f32 = 1.0 / @cast<f32>((1i32 << (wl - 1)) - 1)
+        for (var i: usize = 0; i < nSpecs; i++) {
+          spec[pos + i] = @cast<f32>(readSigned(gb, wl)) * sf * maxQ
+        }
+      } else {
+        for (var i: usize = 0; i < nSpecs; i++) spec[pos + i] = 0.0
+      }
+    }
+  }
+  return .Ok()
+}
+
+fn at1ImdctBlock(d: &mut At1Decoder, ch: usize) -> Result<void, Error> {
+  const curIdx = d.sus[ch].specIdx
+  const prevIdx = 1 - curIdx
+  var refPos: usize = 0
+  var pos: usize = 0
+  for (var band: usize = 0; band < AT1_QMF_BANDS; band++) {
+    const bandSamples = SAMPLES_PER_BAND[band]
+    const l2bc = d.sus[ch].log2BlockCount[band]
+    const numBlocks = 1usize << l2bc
+    var blockSize: usize = 32
+    var nbits: u32 = 5
+    if (numBlocks == 1) {
+      blockSize = bandSamples >> l2bc
+      nbits = MDCT_LONG_NBITS[band] - l2bc
+      if (nbits != 5 && nbits != 7 && nbits != 8) return .Err(.InvalidData)
+    }
+    const txIdx: usize = @cast<usize>(nbits - 5 - (nbits > 6 ? 1u32 : 0u32))
+    const txSize = 1usize << nbits
+    var startPos: usize = 0
+    var prevOff = refPos + bandSamples - 16
+    var prevFromCur = false
+    for (var j: usize = 0; j < numBlocks; j++) {
+      if (band != 0) {
+        for (var k: usize = 0; k < txSize / 2; k++) {
+          const tmp = d.spec[pos + k]
+          d.spec[pos + k] = d.spec[pos + txSize - 1 - k]
+          d.spec[pos + txSize - 1 - k] = tmp
+        }
+      }
+      var inTmp: [256]f32 = {}
+      var outTmp: [256]f32 = {}
+      for (var k: usize = 0; k < txSize; k++) inTmp[k] = d.spec[pos + k]
+      try d.mdct[txIdx].runOver(outTmp[..txSize], inTmp[..txSize], 1)
+      for (var k: usize = 0; k < txSize; k++) d.sus[ch].specBuf[curIdx][refPos + startPos + k] = outTmp[k]
+      var before: [16]f32 = {}
+      if (prevFromCur) {
+        for (var k: usize = 0; k < 16; k++) before[k] = d.sus[ch].specBuf[curIdx][prevOff + k]
+      } else {
+        for (var k: usize = 0; k < 16; k++) before[k] = d.sus[ch].specBuf[prevIdx][prevOff + k]
+      }
+      var dst32: [32]f32 = {}
+      floatDsp<f32>().overlap(dst32[..], before[..], d.sus[ch].specBuf[curIdx][refPos + startPos..][..16], d.sine32[..])
+      if (band == 0) {
+        for (var k: usize = 0; k < 32; k++) d.low[startPos + k] = dst32[k]
+      } else if (band == 1) {
+        for (var k: usize = 0; k < 32; k++) d.mid[startPos + k] = dst32[k]
+      } else {
+        for (var k: usize = 0; k < 32; k++) d.high[startPos + k] = dst32[k]
+      }
+      prevOff = refPos + startPos + 16
+      prevFromCur = true
+      startPos += blockSize
+      pos += blockSize
+    }
+    if (numBlocks == 1) {
+      if (band == 0) {
+        for (var k: usize = 0; k < 224; k++) d.low[32 + k] = d.sus[ch].specBuf[curIdx][refPos + 16 + k]
+      } else if (band == 1) {
+        for (var k: usize = 0; k < 224; k++) d.mid[32 + k] = d.sus[ch].specBuf[curIdx][refPos + 16 + k]
+      } else {
+        for (var k: usize = 0; k < 240; k++) d.high[32 + k] = d.sus[ch].specBuf[curIdx][refPos + 16 + k]
+      }
+    }
+    refPos += bandSamples
+  }
+  d.sus[ch].specIdx = prevIdx
+  return .Ok()
+}
+
+fn subbandSynth(d: &mut At1Decoder, ch: usize, out: &mut [f32]) {
+  var temp: [256]f32 = {}
+  var iqmfTemp: [558]f32 = {}
+  iqmf(&d.common.qmfWindow, d.low[..], d.mid[..], 128, temp[..], &mut d.sus[ch].fstQmfDelay, iqmfTemp[..])
+  for (var i: usize = 0; i < 39; i++) {
+    const v = d.sus[ch].lastQmfDelay[256 + i]
+    d.sus[ch].lastQmfDelay[i] = v
+  }
+  for (var i: usize = 0; i < 256; i++) {
+    d.sus[ch].lastQmfDelay[39 + i] = d.high[i]
+  }
+  iqmf(&d.common.qmfWindow, temp[..], d.sus[ch].lastQmfDelay[..], 256, out, &mut d.sus[ch].sndQmfDelay, iqmfTemp[..])
+}
+
+impl Decoder for At1Decoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.outParams }
+
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const channels = @cast<usize>(self.outParams.layout.channels)
+    if (data.len() < AT1_SU_SIZE * channels) return .Err(.InvalidData)
+    var frame = try AudioFrame.new(env.alloc, .Fltp, self.outParams.layout, self.outParams.sampleRate, @cast<u32>(AT1_SU_SAMPLES))
+    frame.pts = packet.pts
+    const raw = data.bytes()
+    var scratch: [AT1_SU_SIZE + 64]u8 = {}
+    for (var ch: usize = 0; ch < channels; ch++) {
+      for (var i: usize = 0; i < AT1_SU_SIZE; i++) scratch[i] = raw[AT1_SU_SIZE * ch + i]
+      const pd = match Padded.from(scratch[..], AT1_SU_SIZE) { .Some(v) => v, .None => { return .Err(.InvalidData) }, }
+      var gb = try BitReader<BigEndian>.new(pd)
+      var cnt = self.sus[ch].log2BlockCount
+      try parseBsm(&mut gb, &mut cnt)
+      self.sus[ch].log2BlockCount = cnt
+      try unpackDequant(&self.common, &mut gb, &mut self.sus[ch], &mut self.spec)
+      try at1ImdctBlock(self, ch)
+      if let .Some(pl) = frame.samplePlanesMut<f32>() {
+        subbandSynth(self, ch, pl.row(ch)[..AT1_SU_SAMPLES])
+      }
+    }
+    try out.frame(.Audio(frame))
+    const ba = @cast<usize>(self.outParams.blockAlign)
+    return .Ok(ba <= data.len() ? ba : AT1_SU_SIZE * channels)
+  }
+
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> {
+    _ = env
+    _ = out
+    return .Ok()
+  }
+
+  fn flush(self: &mut Self) {
+    for (var ch: usize = 0; ch < AT1_MAX_CHANNELS; ch++) {
+      self.sus[ch].specBuf = {}
+      self.sus[ch].fstQmfDelay = {}
+      self.sus[ch].sndQmfDelay = {}
+      self.sus[ch].lastQmfDelay = {}
+    }
+  }
+}
+
+fn openAt1(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  const ch = o.params.layout.channels
+  if (ch < 1 || @cast<usize>(ch) > AT1_MAX_CHANNELS) return .Err(.InvalidArgument)
+  if (o.params.blockAlign <= 0) return .Err(.PatchWelcome)
+  const scale: f64 = -1.0 / 32768.0
+  const m0 = try Transform<f32>.new(o.alloc, .Mdct, true, 32, scale, 0)
+  const m1 = try Transform<f32>.new(o.alloc, .Mdct, true, 128, scale, 0)
+  const m2 = try Transform<f32>.new(o.alloc, .Mdct, true, 256, scale, 0)
+  var s32: [32]f32 = {}
+  sineWindow(s32[..])
+  var outP = o.params.share()
+  outP.sampleFormat = .Fltp
+  return AnyDecoder.new<At1Decoder>(o.alloc, {
+    .outParams = outP,
+    .common = initAtracCommonTables(),
+    .sine32 = s32,
+    .mdct = { m0, m1, m2 },
+    .sus = {},
+    .spec = {},
+    .low = {},
+    .mid = {},
+    .high = {},
+  })
+}
+
+pub const ATRAC1_DECODER: DecoderDesc = {
+  .name = "atrac1",
+  .codec = .Atrac1,
+  .license = 0,
+  .flags = 0,
+  .options = {},
+  .filters = "",
+  .open = openAt1,
+}

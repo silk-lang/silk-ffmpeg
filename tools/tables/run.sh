@@ -165,3 +165,60 @@ silk fmt "$here/../../packages/codecs/snow/src/tables.silk"
 
 python3 -I "$here/lossless_audio.py" "$1" "$here/../../packages/codecs/lossless_audio_other/src/tables.silk"
 silk fmt "$here/../../packages/codecs/lossless_audio_other/src/tables.silk"
+
+python3 -I "$here/telephony.py" "$1"
+silk fmt "$here"/../../packages/codecs/telephony_speech/src/{telephony_tables,g729_ilbc_tables}.silk
+
+(cd "$here/../.." && python3 -I tools/tables/realaudio.py "$1")
+silk fmt "$here/../../packages/codecs/realaudio_qdm/src/tables.silk"
+
+python3 -I "$here/vc1.py" "$1" "$here/../../packages/codecs/vc1/src/tables.silk"
+silk fmt "$here/../../packages/codecs/vc1/src/tables.silk"
+
+python3 -I "$here/wma.py" "$1"
+silk fmt "$here/../../packages/codecs/wma/src/wmadata.silk"
+
+python3 -I "$here/vp56.py" "$1" "$here/../../packages/codecs/vp5_vp6/src/tables.silk"
+silk fmt "$here/../../packages/codecs/vp5_vp6/src/tables.silk"
+
+python3 -I "$here/atrac.py" "$1" "$here/../../packages/codecs/atrac/src/tables.silk"
+silk fmt "$here/../../packages/codecs/atrac/src/tables.silk"
+
+python3 -I "$here/older_audio.py" "$1/libavcodec"
+silk fmt "$here/../../packages/codecs/older_audio/src/older_audio_tables.silk"
+
+(cd "$here/../.." && python3 -I tools/tables/svq.py "$1")
+silk fmt "$here/../../packages/codecs/svq/src/tables.silk"
+
+python3 -I "$here/indeo.py" "$1"
+silk fmt "$here/../../packages/codecs/indeo/src/tables.silk"
+
+python3 -I "$here/rv60.py" "$1/libavcodec"
+silk fmt "$here/../../packages/codecs/rv60/src/tables.silk"
+
+(cd "$here/../.." && python3 -I tools/tables/speech.py "$1")
+silk fmt "$here/../../packages/codecs/speech_speex_evrc_qcelp/src/tables.silk"
+
+python3 -I "$here/qdm_ralf.py" "$1"
+silk fmt "$here"/../../packages/codecs/qdm_ralf/src/{ralf_tables,qdm2_tables}.silk
+
+python3 -I "$here/audio_special.py" "$1/libavutil"
+silk fmt "$here/../../packages/filters/audio_special/src/cga_font.silk"
+
+python3 -I "$here/gpl_signature.py" "$1" "$here/../../packages/gpl/filters/src/signature_tables.silk"
+silk fmt "$here/../../packages/gpl/filters/src/signature_tables.silk"
+
+python3 -I "$here/colour.py" "$1"
+silk fmt "$here/../../packages/filters/colour/src/palette_tables.silk"
+
+python3 -I "$here/smush.py" "$1/libavcodec"
+silk fmt "$here/../../packages/codecs/smush_codecs/src/tables.silk"
+
+python3 -I "$here/adpcm_t4.py" "$1/libavcodec"
+silk fmt "$here/../../packages/codecs/adpcm/src/t4_tables.silk"
+
+(cd "$here/../.." && python3 -I tools/tables/twinvq.py "$1")
+silk fmt "$here"/../../packages/codecs/twinvq_metasound/src/{tvq_tables,ms_tables}.silk
+
+python3 -I "$here/older_video.py" "$1"
+silk fmt "$here/../../packages/codecs/older_video/src/tscc2_tables.silk"

@@ -1,0 +1,792 @@
+/*
+ * ATRAC9 decoder
+ * Copyright (c) 2018 Rostislav Pehlivanov <atomnuker@gmail.com>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Port of libavcodec/atrac9dec.c (FFmpeg 9.1), zero unsafe, zero globals.
+import av_bits { BigEndian, BitReader, Column, Vlc }
+import av_core {
+  AnyDecoder, AudioFrame, ChannelLayout, CodecParams, Decoder, DecoderDesc, DecoderOpening,
+  Env, Error, FrameSink, noMemory, Packet, Padded
+}
+import av_dsp { floatDsp }
+import av_tx { Transform }
+import std.collections.vec { Vec }
+import std.math { log, PI, pow, sin, sqrt }
+import std.mem.allocator { SyncAllocRef }
+import tables {
+  AT9_BAND_EXT_CNT, AT9_BAND_EXT_GROUP, AT9_BAND_EXT_LENGTHS, AT9_BAND_EXT_SCALES_M0,
+  AT9_BAND_EXT_SCALES_M2, AT9_BAND_EXT_SCALES_M3, AT9_BAND_EXT_SCALES_M4, AT9_BAND_Q_UNIT_MAP,
+  AT9_COEFFS_TAB, AT9_HUFF_COEFFS, AT9_HUFF_SF_SIGNED, AT9_HUFF_SF_UNSIGNED, AT9_LFG_SEED0,
+  AT9_Q_UNIT_TO_CODEBOOKIDX, AT9_Q_UNIT_TO_COEFF_CNT, AT9_Q_UNIT_TO_COEFF_IDX, AT9_QUANT_STEP_COARSE,
+  AT9_QUANT_STEP_FINE, AT9_SAMPLERATES, AT9_SCALEFACTOR_C, AT9_SF_WEIGHTS, AT9_SFB_A_TAB,
+  AT9_SFB_B_TAB, AT9_SRI_FRAME_LOG2, AT9_SRI_MAX_BANDS, AT9_TAB_B_DIST
+}
+
+const AT9_SF_VLC_BITS: u32 = 8
+const AT9_COEFF_VLC_BITS: u32 = 9
+const TYPE_SCE: u32 = 0
+const TYPE_CPE: u32 = 1
+const TYPE_LFE: u32 = 2
+
+struct At9BlockCfg {
+  nbChannels: u32,
+  count: usize,
+  types: [5]u32,
+  planeMap: [5][2]usize,
+}
+
+const BLOCK_LAYOUTS: [6]At9BlockCfg = {
+  {
+    1, 1, { TYPE_SCE, 0, 0, 0, 0 }, { { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0 } }
+  },
+  {
+    2, 2, { TYPE_SCE, TYPE_SCE, 0, 0, 0 }, { { 0, 0 }, { 1, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0 } }
+  },
+  {
+    2, 1, { TYPE_CPE, 0, 0, 0, 0 }, { { 0, 1 }, { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0 } }
+  },
+  {
+    6, 4, { TYPE_CPE, TYPE_SCE, TYPE_LFE, TYPE_CPE, 0 }, { { 0, 1 }, { 2, 0 }, { 3, 0 }, { 4, 5 }, { 0, 0 } }
+  },
+  {
+    8, 5, { TYPE_CPE, TYPE_SCE, TYPE_LFE, TYPE_CPE, TYPE_CPE }, { { 0, 1 }, { 2, 0 }, { 3, 0 }, { 4, 5 }, { 6, 7 } }
+  },
+  {
+    4, 2, { TYPE_CPE, TYPE_CPE, 0, 0, 0 }, { { 0, 1 }, { 2, 3 }, { 0, 0 }, { 0, 0 }, { 0, 0 } }
+  },
+}
+
+struct At9Lfg {
+  state: [64]u32,
+  index: usize,
+}
+
+fn lfgGet(lfg: &mut At9Lfg) -> u32 {
+  const i = lfg.index
+  lfg.state[i & 63] = lfg.state[(i - 24) & 63] + lfg.state[(i - 55) & 63]
+  const v = lfg.state[i & 63]
+  lfg.index = i + 1
+  return v
+}
+
+fn lfgBmg(lfg: &mut At9Lfg) -> [2]f64 {
+  var x1: f64 = 0.0
+  var x2: f64 = 0.0
+  var w: f64 = 2.0
+  const scale: f64 = 2.0 / 4294967295.0
+  while (w >= 1.0) {
+    x1 = scale * @cast<f64>(lfgGet(lfg)) - 1.0
+    x2 = scale * @cast<f64>(lfgGet(lfg)) - 1.0
+    w = x1 * x1 + x2 * x2
+  }
+  const s = w > 0.0 ? sqrt((-2.0 * log(w)) / w) : 0.0
+  return { x1 * s, x2 * s }
+}
+
+struct At9ChannelData {
+  bandExt: usize,
+  qUnitCnt: usize,
+  bandExtData: [4]i32,
+  scalefactors: [31]i32,
+  scalefactorsPrev: [31]i32,
+  precCoarse: [30]i32,
+  precFine: [30]i32,
+  precMask: [30]i32,
+  codebookset: [30]usize,
+  qCoeffsCoarse: [256]i32,
+  qCoeffsFine: [256]i32,
+  coeffs: [256]f32,
+  prevWin: [128]f32,
+}
+
+struct At9BlockData {
+  channel: [2]At9ChannelData,
+  bandCount: usize,
+  qUnitCnt: usize,
+  qUnitCntPrev: usize,
+  stereoQUnit: usize,
+  hasBandExt: bool,
+  hasBandExtData: bool,
+  bandExtQUnit: usize,
+  gradMode: u32,
+  gradBoundary: usize,
+  gradient: [31]i32,
+  cpeBaseChan: usize,
+  isSigns: [30]i32,
+  reusable: bool,
+}
+
+owned struct At9Vlcs {
+  sfUnsigned: Vec<Vlc>, // indices 0..5 correspond to len 1..6
+  sfSigned: Vec<Vlc>, // indices 0..3 correspond to len 2..5
+  coeffs: Vec<Vlc>,
+  coeffMap: [2][8][4]usize,
+}
+
+owned struct At9Decoder {
+  outParams: CodecParams,
+  vlcs: At9Vlcs,
+  tx: Transform<f32>,
+  blocks: [5]At9BlockData,
+  lfg: At9Lfg,
+  frameLog2: u32,
+  avgFrameSize: usize,
+  frameCount: usize,
+  samplerateIdx: usize,
+  cfgIdx: usize,
+  allocCurve: [48][48]u8,
+  imdctWin: [256]f32,
+  temp: [256]f32,
+}
+
+fn signExt(v: i32, bits: u32) -> i32 {
+  const sh = 32u32 - bits
+  return (v << sh) >> sh
+}
+
+fn iabs(x: i32) -> i32 {
+  return x < 0 ? -x : x
+}
+
+fn buildPairVlc(a: SyncAllocRef, bits: u32, kind: u32, off: usize, n: usize, symOff: i32) -> Result<Vlc, Error> {
+  var codes = Vec<u8>.new(a.asAllocRef())
+  var lens = Vec<u8>.new(a.asAllocRef())
+  for (var i: usize = 0; i < n; i++) {
+    const c = kind == 0 ? AT9_SFB_A_TAB[off + i][0] : (kind == 1 ? AT9_SFB_B_TAB[off + i][0] : AT9_COEFFS_TAB[off + i][0])
+    const l = kind == 0 ? AT9_SFB_A_TAB[off + i][1] : (kind == 1 ? AT9_SFB_B_TAB[off + i][1] : AT9_COEFFS_TAB[off + i][1])
+    _ = try (codes.push(c) |> Result.mapErr(noMemory))
+    _ = try (lens.push(l) |> Result.mapErr(noMemory))
+  }
+  return Vlc.fromLengths(a, bits, Column.of(lens.asSlice()), Column.of(codes.asSlice()), symOff, 0)
+}
+
+fn initAt9Vlcs(a: SyncAllocRef) -> Result<At9Vlcs, Error> {
+  var sfU = Vec<Vlc>.new(a.asAllocRef())
+  var off: usize = 0
+  for (var i: usize = 1; i < 7; i++) {
+    const sz = AT9_HUFF_SF_UNSIGNED[i].size
+    const v = try buildPairVlc(a, AT9_SF_VLC_BITS, 0, off, sz, 0)
+    _ = try (sfU.push(v) |> Result.mapErr(noMemory))
+    off += sz
+  }
+  var sfS = Vec<Vlc>.new(a.asAllocRef())
+  off = 0
+  for (var i: usize = 2; i < 6; i++) {
+    const sz = AT9_HUFF_SF_SIGNED[i].size
+    const v = try buildPairVlc(a, AT9_SF_VLC_BITS, 1, off, sz, -16)
+    _ = try (sfS.push(v) |> Result.mapErr(noMemory))
+    off += sz
+  }
+  var coeffs = Vec<Vlc>.new(a.asAllocRef())
+  var cmap: [2][8][4]usize = {}
+  off = 0
+  for (var i: usize = 0; i < 2; i++) {
+    for (var j: usize = 2; j < 8; j++) {
+      for (var k = i; k < 4; k++) {
+        const sz = AT9_HUFF_COEFFS[i][j][k].size
+        cmap[i][j][k] = coeffs.len()
+        const v = try buildPairVlc(a, AT9_COEFF_VLC_BITS, 2, off, sz, 0)
+        _ = try (coeffs.push(v) |> Result.mapErr(noMemory))
+        off += sz
+      }
+    }
+  }
+  return .Ok({ .sfUnsigned = sfU, .sfSigned = sfS, .coeffs = coeffs, .coeffMap = cmap })
+}
+
+fn parseGradient(allocCurve: &[48][48]u8, b: &mut At9BlockData, gb: &mut BitReader<BigEndian>) -> Result<void, Error> {
+  b.gradMode = gb.read(2)
+  var r0: usize = 0
+  var r1: usize = 31
+  var v0: i32 = 0
+  var v1: i32 = 31
+  if (b.gradMode != 0) {
+    r0 = @cast<usize>(gb.read(5))
+    v0 = @cast<i32>(gb.read(5))
+  } else {
+    r0 = @cast<usize>(gb.read(6))
+    r1 = @cast<usize>(gb.read(6)) + 1
+    v0 = @cast<i32>(gb.read(5))
+    v1 = @cast<i32>(gb.read(5))
+  }
+  b.gradBoundary = @cast<usize>(gb.read(4))
+  if (r0 >= r1 || r1 > 31) return .Err(.InvalidData)
+  if (b.gradBoundary > b.qUnitCnt) return .Err(.InvalidData)
+  const values = v1 - v0
+  const sign: i32 = values < 0 ? -1 : 1
+  const base = v0 + sign
+  const scale = @cast<f32>(iabs(values) - 1) / 31.0
+  const ci = r1 - r0 - 1
+  for (var i: usize = 0; i <= b.qUnitCnt; i++) b.gradient[i] = i >= r0 ? v1 : v0
+  for (var i = r0; i < r1; i++) {
+    b.gradient[i] = base + sign * @cast<i32>(scale * @cast<f32>(allocCurve[ci][i - r0]))
+  }
+  return .Ok()
+}
+
+fn calcPrecision(b: &At9BlockData, c: &mut At9ChannelData) {
+  c.precMask = {}
+  for (var i: usize = 1; i < b.qUnitCnt; i++) {
+    const delta = iabs(c.scalefactors[i] - c.scalefactors[i - 1]) - 1
+    if (delta > 0) {
+      const neg: usize = c.scalefactors[i - 1] > c.scalefactors[i] ? 1 : 0
+      const add = delta < 5 ? delta : 5
+      c.precMask[i - neg] += add
+    }
+  }
+  if (b.gradMode != 0) {
+    for (var i: usize = 0; i < b.qUnitCnt; i++) {
+      var pc = c.scalefactors[i] + c.precMask[i] - b.gradient[i]
+      if (pc >= 0) {
+        if (b.gradMode == 1) pc >>= 1
+        else if (b.gradMode == 2) pc = (3 * pc) >> 3
+        else pc >>= 2
+      }
+      c.precCoarse[i] = pc
+    }
+  } else {
+    for (var i: usize = 0; i < b.qUnitCnt; i++) {
+      c.precCoarse[i] = c.scalefactors[i] - b.gradient[i]
+    }
+  }
+  for (var i: usize = 0; i < b.qUnitCnt; i++) {
+    if (c.precCoarse[i] < 1) c.precCoarse[i] = 1
+  }
+  for (var i: usize = 0; i < b.gradBoundary; i++) c.precCoarse[i]++
+  for (var i: usize = 0; i < b.qUnitCnt; i++) {
+    c.precFine[i] = 0
+    if (c.precCoarse[i] > 15) {
+      const cl = c.precCoarse[i] < 30 ? c.precCoarse[i] : 30
+      c.precFine[i] = cl - 15
+      c.precCoarse[i] = 15
+    }
+  }
+}
+
+fn parseBandExt(b: &mut At9BlockData, gb: &mut BitReader<BigEndian>, stereo: bool) -> Result<void, Error> {
+  var extBand: usize = 0
+  if (b.hasBandExt) {
+    if (b.qUnitCnt < 13 || b.qUnitCnt > 20) return .Err(.InvalidData)
+    extBand = AT9_BAND_EXT_GROUP[b.qUnitCnt - 13][2]
+    if (stereo) {
+      const be = @cast<usize>(gb.read(2))
+      b.channel[1].bandExt = extBand > 2 ? be : 4
+    } else {
+      gb.skip(1)
+    }
+  }
+  b.hasBandExtData = gb.read(1) != 0
+  if (!b.hasBandExtData) return .Ok()
+  if (!b.hasBandExt) {
+    gb.skip(2)
+    const sk = gb.read(5)
+    gb.skip(sk)
+    return .Ok()
+  }
+  const be0 = @cast<usize>(gb.read(2))
+  b.channel[0].bandExt = extBand > 2 ? be0 : 4
+  const nCh = stereo ? 2usize : 1usize
+  if (gb.read(5) == 0) {
+    for (var i: usize = 0; i < nCh; i++) {
+      const cnt = AT9_BAND_EXT_CNT[b.channel[i].bandExt][extBand]
+      for (var j: usize = 0; j < cnt; j++) {
+        const len = AT9_BAND_EXT_LENGTHS[b.channel[i].bandExt][extBand][j]
+        const mask = (1i32 << len) - 1
+        const v = b.channel[i].bandExtData[j]
+        b.channel[i].bandExtData[j] = v < 0 ? 0 : (v > mask ? mask : v)
+      }
+    }
+    return .Ok()
+  }
+  for (var i: usize = 0; i < nCh; i++) {
+    const cnt = AT9_BAND_EXT_CNT[b.channel[i].bandExt][extBand]
+    for (var j: usize = 0; j < cnt; j++) {
+      const len = AT9_BAND_EXT_LENGTHS[b.channel[i].bandExt][extBand][j]
+      const v = @cast<i32>(gb.read(len))
+      b.channel[i].bandExtData[j] = v
+    }
+  }
+  return .Ok()
+}
+
+fn readScalefactors(vlcs: &At9Vlcs, b: &mut At9BlockData, gb: &mut BitReader<BigEndian>, chIdx: usize, firstInPkt: bool) -> Result<void, Error> {
+  const modeMap: [2][4]u32 = { { 0, 1, 2, 3 }, { 0, 2, 3, 4 } }
+  const mode = modeMap[chIdx][@cast<usize>(gb.read(2))]
+  var sf: [31]i32 = {}
+  if (firstInPkt && (mode == 4 || (mode == 3 && chIdx == 0))) return .Err(.InvalidData)
+  const beQu = b.bandExtQUnit
+  if (mode == 0) {
+    const wi = @cast<usize>(gb.read(3))
+    const base = @cast<i32>(gb.read(5))
+    const len = gb.read(2) + 3
+    const tab = &vlcs.sfUnsigned.asSlice()[@cast<usize>(len - 1)]
+    sf[0] = @cast<i32>(gb.read(len))
+    const mask = (1i32 << len) - 1
+    for (var i: usize = 1; i < beQu; i++) {
+      const sv = (sf[i - 1] + gb.readVlc(tab.table(), AT9_SF_VLC_BITS, 1)) & mask
+      sf[i] = sv
+    }
+    for (var i: usize = 0; i < beQu; i++) sf[i] += base - AT9_SF_WEIGHTS[wi][i]
+  } else if (mode == 1) {
+    const len = gb.read(2) + 2
+    const base = len < 5 ? @cast<i32>(gb.read(5)) : 0
+    for (var i: usize = 0; i < beQu; i++) sf[i] = base + @cast<i32>(gb.read(len))
+  } else if (mode == 2 || mode == 4) {
+    const useRef0 = mode != 4 && chIdx != 0
+    const baseLen = useRef0 ? beQu : b.qUnitCntPrev
+    const len = gb.read(2) + 2
+    const ucnt = beQu < baseLen ? beQu : baseLen
+    const tab = &vlcs.sfSigned.asSlice()[@cast<usize>(len - 2)]
+    for (var i: usize = 0; i < ucnt; i++) {
+      const bv = useRef0 ? b.channel[0].scalefactors[i] : b.channel[chIdx].scalefactorsPrev[i]
+      sf[i] = bv + gb.readVlc(tab.table(), AT9_SF_VLC_BITS, 1)
+    }
+    for (var i = ucnt; i < beQu; i++) sf[i] = @cast<i32>(gb.read(5))
+  } else {
+    const useRef0 = chIdx != 0
+    const baseLen = useRef0 ? beQu : b.qUnitCntPrev
+    const base = @cast<i32>(gb.read(5)) - 16
+    const len = gb.read(2) + 1
+    const ucnt = beQu < baseLen ? beQu : baseLen
+    const tab = &vlcs.sfUnsigned.asSlice()[@cast<usize>(len - 1)]
+    const mask = (1i32 << len) - 1
+    sf[0] = @cast<i32>(gb.read(len))
+    for (var i: usize = 1; i < ucnt; i++) {
+      const sv = (sf[i - 1] + gb.readVlc(tab.table(), AT9_SF_VLC_BITS, 1)) & mask
+      sf[i] = sv
+    }
+    for (var i: usize = 0; i < ucnt; i++) {
+      const bv = useRef0 ? b.channel[0].scalefactors[i] : b.channel[chIdx].scalefactorsPrev[i]
+      sf[i] += base + bv
+    }
+    for (var i = ucnt; i < beQu; i++) sf[i] = @cast<i32>(gb.read(5))
+  }
+  for (var i: usize = 0; i < beQu; i++) {
+    if (sf[i] < 0 || sf[i] > 31) return .Err(.InvalidData)
+  }
+  b.channel[chIdx].scalefactors = sf
+  b.channel[chIdx].scalefactorsPrev = sf
+  return .Ok()
+}
+
+fn calcCodebookIdx(srIdx: usize, c: &mut At9ChannelData) {
+  c.codebookset = {}
+  if (c.qUnitCnt <= 1 || srIdx > 7) return
+  const lastSf = c.scalefactors[c.qUnitCnt]
+  c.scalefactors[c.qUnitCnt] = c.scalefactors[c.qUnitCnt - 1]
+  var avg: i32 = 0
+  if (c.qUnitCnt > 12) {
+    for (var i: usize = 0; i < 12; i++) avg += c.scalefactors[i]
+    avg = (avg + 6) / 12
+  }
+  for (var i: usize = 8; i < c.qUnitCnt; i++) {
+    const prev = c.scalefactors[i - 1]
+    const cur = c.scalefactors[i]
+    const next = c.scalefactors[i + 1]
+    const mn = prev < next ? prev : next
+    if (cur - mn >= 3 || 2 * cur - prev - next >= 3) c.codebookset[i] = 1
+  }
+  for (var i: usize = 12; i < c.qUnitCnt; i++) {
+    if (c.codebookset[i] != 0) continue
+    const cur = c.scalefactors[i]
+    const cnd: i32 = AT9_Q_UNIT_TO_COEFF_CNT[i] == 16 ? 1 : 0
+    const mn = c.scalefactors[i + 1] < c.scalefactors[i - 1] ? c.scalefactors[i + 1] : c.scalefactors[i - 1]
+    if (cur - mn >= 2 && cur >= avg - cnd) c.codebookset[i] = 1
+  }
+  c.scalefactors[c.qUnitCnt] = lastSf
+}
+
+fn readCoeffsCoarse(vlcs: &At9Vlcs, srIdx: usize, c: &mut At9ChannelData, gb: &mut BitReader<BigEndian>) {
+  const maxPrec: i32 = srIdx > 7 ? 1 : 7
+  c.qCoeffsCoarse = {}
+  for (var i: usize = 0; i < c.qUnitCnt; i++) {
+    var base = AT9_Q_UNIT_TO_COEFF_IDX[i]
+    const bands = AT9_Q_UNIT_TO_COEFF_CNT[i]
+    const prec = c.precCoarse[i] + 1
+    if (prec <= maxPrec) {
+      const cb = c.codebookset[i]
+      const cbi = AT9_Q_UNIT_TO_CODEBOOKIDX[i]
+      const pu = @cast<usize>(prec)
+      const tab = &vlcs.coeffs.asSlice()[vlcs.coeffMap[cb][pu][cbi]]
+      const hf = &AT9_HUFF_COEFFS[cb][pu][cbi]
+      const groups = bands >> hf.valueCntPow
+      for (var j: usize = 0; j < groups; j++) {
+        var val = @cast<u32>(gb.readVlc(tab.table(), AT9_COEFF_VLC_BITS, 2))
+        for (var k: usize = 0; k < hf.valueCnt; k++) {
+          c.qCoeffsCoarse[base + k] = signExt(@cast<i32>(val), hf.valueBits)
+          val >>= hf.valueBits
+        }
+        base += hf.valueCnt
+      }
+    } else {
+      const pu = @cast<u32>(prec)
+      for (var j: usize = 0; j < bands; j++) c.qCoeffsCoarse[base + j] = signExt(@cast<i32>(gb.read(pu)), pu)
+    }
+  }
+}
+
+fn readCoeffsFine(c: &mut At9ChannelData, gb: &mut BitReader<BigEndian>) {
+  c.qCoeffsFine = {}
+  for (var i: usize = 0; i < c.qUnitCnt; i++) {
+    if (c.precFine[i] <= 0) continue
+    const start = AT9_Q_UNIT_TO_COEFF_IDX[i]
+    const end = AT9_Q_UNIT_TO_COEFF_IDX[i + 1]
+    const len = @cast<u32>(c.precFine[i] + 1)
+    for (var j = start; j < end; j++) c.qCoeffsFine[j] = signExt(@cast<i32>(gb.read(len)), len)
+  }
+}
+
+fn dequantize(c: &mut At9ChannelData) {
+  c.coeffs = {}
+  for (var i: usize = 0; i < c.qUnitCnt; i++) {
+    const start = AT9_Q_UNIT_TO_COEFF_IDX[i]
+    const end = AT9_Q_UNIT_TO_COEFF_IDX[i + 1]
+    const cc = AT9_QUANT_STEP_COARSE[@cast<usize>(c.precCoarse[i])]
+    const fc = AT9_QUANT_STEP_FINE[@cast<usize>(c.precFine[i])]
+    for (var j = start; j < end; j++) {
+      c.coeffs[j] = @cast<f32>(c.qCoeffsCoarse[j]) * cc + @cast<f32>(c.qCoeffsFine[j]) * fc
+    }
+  }
+}
+
+fn applyScalefactors(b: &mut At9BlockData, stereo: bool) {
+  const nCh = stereo ? 2usize : 1usize
+  for (var i: usize = 0; i < nCh; i++) {
+    for (var j: usize = 0; j < b.qUnitCnt; j++) {
+      const start = AT9_Q_UNIT_TO_COEFF_IDX[j]
+      const end = AT9_Q_UNIT_TO_COEFF_IDX[j + 1]
+      const sc = AT9_SCALEFACTOR_C[@cast<usize>(b.channel[i].scalefactors[j])]
+      for (var k = start; k < end; k++) b.channel[i].coeffs[k] *= sc
+    }
+  }
+}
+
+fn fillWithNoise(lfg: &mut At9Lfg, c: &mut At9ChannelData, start: usize, count: usize) {
+  var maxval: f32 = 0.0
+  var i: usize = 0
+  while (i < count) {
+    const p = lfgBmg(lfg)
+    const f0 = @cast<f32>(p[0])
+    const f1 = @cast<f32>(p[1])
+    c.coeffs[start + i] = f0
+    if (i + 1 < count) c.coeffs[start + i + 1] = f1
+    const a0 = f0 < 0.0 ? -f0 : f0
+    const a1 = f1 < 0.0 ? -f1 : f1
+    if (a0 > maxval) maxval = a0
+    if (a1 > maxval) maxval = a1
+    i += 2
+  }
+  if (maxval > 0.0) {
+    for (var k: usize = 0; k < count; k++) c.coeffs[start + k] /= maxval
+  }
+}
+
+fn scaleBandExtCoeffs(c: &mut At9ChannelData, sf: &[6]f32, sUnit: usize, eUnit: usize) {
+  for (var i = sUnit; i < eUnit; i++) {
+    const start = AT9_Q_UNIT_TO_COEFF_IDX[i]
+    const end = AT9_Q_UNIT_TO_COEFF_IDX[i + 1]
+    const f = sf[i - sUnit]
+    for (var j = start; j < end; j++) c.coeffs[j] *= f
+  }
+}
+
+fn applyBandExt(lfg: &mut At9Lfg, b: &mut At9BlockData, stereo: bool) {
+  const gu0 = b.qUnitCnt
+  const gu1 = AT9_BAND_EXT_GROUP[gu0 - 13][0]
+  const gu2 = AT9_BAND_EXT_GROUP[gu0 - 13][1]
+  const gu3 = gu2 > 22 ? gu2 : 22usize
+  const gu: [4]usize = { gu0, gu1, gu2, gu3 }
+  const gb: [4]usize = {
+    AT9_Q_UNIT_TO_COEFF_IDX[gu0], AT9_Q_UNIT_TO_COEFF_IDX[gu1],
+    AT9_Q_UNIT_TO_COEFF_IDX[gu2], AT9_Q_UNIT_TO_COEFF_IDX[gu3],
+  }
+  const nCh = stereo ? 2usize : 1usize
+  for (var ch: usize = 0; ch < nCh; ch++) {
+    for (var i: usize = 0; i < 3; i++) {
+      const cnt = gb[i + 1] - gb[i]
+      for (var j: usize = 0; j < cnt; j++) {
+        b.channel[ch].coeffs[gb[i] + j] = b.channel[ch].coeffs[gb[i] - j - 1]
+      }
+    }
+    const mode = b.channel[ch].bandExt
+    if (mode == 0) {
+      var sf: [6]f32 = {}
+      const l = gu[3] - gu[0] - 1
+      const nStart = AT9_Q_UNIT_TO_COEFF_IDX[gu[3] - 1]
+      const nCnt = AT9_Q_UNIT_TO_COEFF_CNT[gu[3] - 1]
+      const grp = AT9_BAND_EXT_GROUP[gu0 - 13][2]
+      const d = b.channel[ch].bandExtData
+      if (grp == 3) {
+        sf[0] = AT9_BAND_EXT_SCALES_M0[0][0][@cast<usize>(d[0])]
+        sf[1] = AT9_BAND_EXT_SCALES_M0[0][1][@cast<usize>(d[0])]
+        sf[2] = AT9_BAND_EXT_SCALES_M0[0][2][@cast<usize>(d[1])]
+        sf[3] = AT9_BAND_EXT_SCALES_M0[0][3][@cast<usize>(d[2])]
+        sf[4] = AT9_BAND_EXT_SCALES_M0[0][4][@cast<usize>(d[3])]
+      } else if (grp == 4) {
+        sf[0] = AT9_BAND_EXT_SCALES_M0[1][0][@cast<usize>(d[0])]
+        sf[1] = AT9_BAND_EXT_SCALES_M0[1][1][@cast<usize>(d[0])]
+        sf[2] = AT9_BAND_EXT_SCALES_M0[1][2][@cast<usize>(d[1])]
+        sf[3] = AT9_BAND_EXT_SCALES_M0[1][3][@cast<usize>(d[2])]
+        sf[4] = AT9_BAND_EXT_SCALES_M0[1][4][@cast<usize>(d[3])]
+      } else if (grp == 5) {
+        sf[0] = AT9_BAND_EXT_SCALES_M0[2][0][@cast<usize>(d[0])]
+        sf[1] = AT9_BAND_EXT_SCALES_M0[2][1][@cast<usize>(d[1])]
+        sf[2] = AT9_BAND_EXT_SCALES_M0[2][2][@cast<usize>(d[1])]
+      }
+      sf[l] = AT9_SCALEFACTOR_C[@cast<usize>(b.channel[ch].scalefactors[gu[0]])]
+      fillWithNoise(lfg, &mut b.channel[ch], nStart, nCnt)
+      scaleBandExtCoeffs(&mut b.channel[ch], &sf, gu[0], gu[3])
+    } else if (mode == 1) {
+      var sf: [6]f32 = {}
+      for (var i = gu[0]; i < gu[3]; i++) sf[i - gu[0]] = AT9_SCALEFACTOR_C[@cast<usize>(b.channel[ch].scalefactors[i])]
+      fillWithNoise(lfg, &mut b.channel[ch], gb[0], gb[3] - gb[0])
+      scaleBandExtCoeffs(&mut b.channel[ch], &sf, gu[0], gu[3])
+    } else if (mode == 2) {
+      const g0 = AT9_BAND_EXT_SCALES_M2[@cast<usize>(b.channel[ch].bandExtData[0])]
+      const g1 = AT9_BAND_EXT_SCALES_M2[@cast<usize>(b.channel[ch].bandExtData[1])]
+      for (var j = gb[0]; j < gb[1]; j++) b.channel[ch].coeffs[j] *= g0
+      for (var j = gb[1]; j < gb[2]; j++) b.channel[ch].coeffs[j] *= g1
+    } else if (mode == 3) {
+      var sc = AT9_BAND_EXT_SCALES_M3[@cast<usize>(b.channel[ch].bandExtData[0])][0]
+      const rate = @cast<f32>(pow(2.0, @cast<f64>(AT9_BAND_EXT_SCALES_M3[@cast<usize>(b.channel[ch].bandExtData[1])][1])))
+      for (var i = gb[0]; i < gb[3]; i++) {
+        sc *= rate
+        b.channel[ch].coeffs[i] *= sc
+      }
+    } else if (mode == 4) {
+      const m = AT9_BAND_EXT_SCALES_M4[@cast<usize>(b.channel[ch].bandExtData[0])]
+      const gsf: [3]f32 = { 0.7079468 * m, 0.5011902 * m, 0.3548279 * m }
+      for (var i: usize = 0; i < 3; i++) {
+        for (var j = gb[i]; j < gb[i + 1]; j++) b.channel[ch].coeffs[j] *= gsf[i]
+      }
+    }
+  }
+}
+
+impl Decoder for At9Decoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.outParams }
+
+  fn decode(self: &mut Self, env: &Env, packet: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    if (self.avgFrameSize == 0) return .Err(.InvalidData)
+    const cfg = &BLOCK_LAYOUTS[self.cfgIdx]
+    const availFrames = data.len() / self.avgFrameSize
+    const frames = availFrames < self.frameCount ? availFrames : self.frameCount
+    if (frames == 0) return .Err(.InvalidData)
+    const wsize = 1usize << self.frameLog2
+    const half = wsize >> 1
+    var frame = try AudioFrame.new(env.alloc, .Fltp, self.outParams.layout, self.outParams.sampleRate, @cast<u32>(wsize * frames))
+    frame.pts = packet.pts
+    var gb = try BitReader<BigEndian>.new(data)
+    for (var fi: usize = 0; fi < frames; fi++) {
+      for (var bi: usize = 0; bi < cfg.count; bi++) {
+        const btype = cfg.types[bi]
+        const stereo = btype == TYPE_CPE
+        const firstInPkt = gb.read(1) == 0
+        const reuseParams = gb.read(1) != 0
+        var b = self.blocks[bi]
+        if (btype == TYPE_LFE) {
+          const prec: i32 = reuseParams ? 8 : 4
+          b.qUnitCnt = 2
+          b.channel[0].qUnitCnt = 2
+          b.channel[0].scalefactors = {}
+          b.channel[0].qCoeffsFine = {}
+          b.channel[0].qCoeffsCoarse = {}
+          for (var i: usize = 0; i < 2; i++) {
+            b.channel[0].scalefactors[i] = @cast<i32>(gb.read(5))
+            b.channel[0].precCoarse[i] = prec
+            b.channel[0].precFine[i] = 0
+          }
+          for (var i: usize = 0; i < 2; i++) {
+            const st = AT9_Q_UNIT_TO_COEFF_IDX[i]
+            const en = AT9_Q_UNIT_TO_COEFF_IDX[i + 1]
+            const bits = @cast<u32>(b.channel[0].precCoarse[i] + 1)
+            for (var j = st; j < en; j++) b.channel[0].qCoeffsCoarse[j] = @cast<i32>(gb.read(bits))
+          }
+          dequantize(&mut b.channel[0])
+          applyScalefactors(&mut b, false)
+        } else {
+          if (firstInPkt && reuseParams) return .Err(.InvalidData)
+          if (!reuseParams) {
+            const minBands: usize = self.samplerateIdx > 7 ? 1 : 3
+            b.reusable = false
+            b.bandCount = @cast<usize>(gb.read(4)) + minBands
+            if (b.bandCount > AT9_SRI_MAX_BANDS[self.samplerateIdx]) return .Err(.InvalidData)
+            b.qUnitCnt = AT9_BAND_Q_UNIT_MAP[b.bandCount]
+            b.bandExtQUnit = b.qUnitCnt
+            b.stereoQUnit = b.qUnitCnt
+            if (stereo) {
+              const sb = @cast<usize>(gb.read(4)) + minBands
+              if (sb > b.bandCount) return .Err(.InvalidData)
+              b.stereoQUnit = AT9_BAND_Q_UNIT_MAP[sb]
+            }
+            b.hasBandExt = gb.read(1) != 0
+            if (b.hasBandExt) {
+              const eb = @cast<usize>(gb.read(4)) + minBands
+              if (eb < b.bandCount) return .Err(.InvalidData)
+              b.bandExtQUnit = AT9_BAND_Q_UNIT_MAP[eb]
+            }
+            b.reusable = true
+          }
+          if (!b.reusable) return .Err(.InvalidData)
+          try parseGradient(&self.allocCurve, &mut b, &mut gb)
+          b.cpeBaseChan = 0
+          if (stereo) {
+            b.cpeBaseChan = @cast<usize>(gb.read(1))
+            if (gb.read(1) != 0) {
+              for (var i = b.stereoQUnit; i < b.qUnitCnt; i++) b.isSigns[i] = gb.read(1) != 0 ? -1 : 1
+            } else {
+              for (var i: usize = 0; i < 30; i++) b.isSigns[i] = 1
+            }
+          }
+          try parseBandExt(&mut b, &mut gb, stereo)
+          const nCh = stereo ? 2usize : 1usize
+          for (var ch: usize = 0; ch < nCh; ch++) {
+            b.channel[ch].qUnitCnt = ch == b.cpeBaseChan ? b.qUnitCnt : b.stereoQUnit
+            try readScalefactors(&self.vlcs, &mut b, &mut gb, ch, firstInPkt)
+            var chd = b.channel[ch]
+            calcPrecision(&b, &mut chd)
+            b.channel[ch] = chd
+            calcCodebookIdx(self.samplerateIdx, &mut b.channel[ch])
+            readCoeffsCoarse(&self.vlcs, self.samplerateIdx, &mut b.channel[ch], &mut gb)
+            readCoeffsFine(&mut b.channel[ch], &mut gb)
+            dequantize(&mut b.channel[ch])
+          }
+          b.qUnitCntPrev = b.hasBandExt ? b.bandExtQUnit : b.qUnitCnt
+          if (stereo && b.qUnitCnt > b.stereoQUnit) {
+            const srcCh = b.cpeBaseChan
+            const dstCh = 1 - srcCh
+            for (var i = b.stereoQUnit; i < b.qUnitCnt; i++) {
+              const sgn = @cast<f32>(b.isSigns[i])
+              const st = AT9_Q_UNIT_TO_COEFF_IDX[i]
+              const en = AT9_Q_UNIT_TO_COEFF_IDX[i + 1]
+              for (var j = st; j < en; j++) b.channel[dstCh].coeffs[j] = sgn * b.channel[srcCh].coeffs[j]
+            }
+          }
+          applyScalefactors(&mut b, stereo)
+          if (b.hasBandExt && b.hasBandExtData) applyBandExt(&mut self.lfg, &mut b, stereo)
+        }
+        // imdct + overlap
+        const nCh = stereo ? 2usize : 1usize
+        for (var ch: usize = 0; ch < nCh; ch++) {
+          const dstIdx = cfg.planeMap[bi][ch]
+          var inTmp: [256]f32 = {}
+          var outTmp: [256]f32 = {}
+          for (var k: usize = 0; k < wsize; k++) inTmp[k] = b.channel[ch].coeffs[k]
+          try self.tx.runOver(outTmp[..wsize], inTmp[..wsize], 1)
+          for (var k: usize = 0; k < wsize; k++) self.temp[k] = outTmp[k]
+          if let .Some(pl) = frame.samplePlanesMut<f32>() {
+            floatDsp<f32>().overlap(
+              pl.row(dstIdx)[fi * wsize..][..wsize],
+              b.channel[ch].prevWin[..half],
+              self.temp[..half],
+              self.imdctWin[..wsize]
+            )
+          }
+          for (var k: usize = 0; k < half; k++) b.channel[ch].prevWin[k] = self.temp[half + k]
+        }
+        self.blocks[bi] = b
+        gb.align()
+      }
+    }
+    try out.frame(.Audio(frame))
+    const ba = @cast<usize>(self.outParams.blockAlign)
+    return .Ok(frames < self.frameCount ? ((gb.position() + 7) >> 3) : ba)
+  }
+
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> {
+    _ = env
+    _ = out
+    return .Ok()
+  }
+
+  fn flush(self: &mut Self) {
+    for (var bi: usize = 0; bi < 5; bi++) {
+      self.blocks[bi].channel[0].prevWin = {}
+      self.blocks[bi].channel[1].prevWin = {}
+    }
+  }
+}
+
+fn openAt9(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  if (o.params.blockAlign <= 0) return .Err(.InvalidData)
+  const ex = o.params.extra().bytes()
+  if (ex.len != 12) return .Err(.InvalidData)
+  const ver = @cast<u32>(ex[0]) | (@cast<u32>(ex[1]) << 8) | (@cast<u32>(ex[2]) << 16) | (@cast<u32>(ex[3]) << 24)
+  if (ver > 2) return .Err(.InvalidData)
+  var pad: [76]u8 = {}
+  for (var i: usize = 0; i < 8; i++) pad[i] = ex[4 + i]
+  const pd = match Padded.from(pad[..], 8) { .Some(v) => v, .None => { return .Err(.InvalidData) }, }
+  var gb = try BitReader<BigEndian>.new(pd)
+  if (gb.read(8) != 0xFE) return .Err(.InvalidData)
+  const srIdx = @cast<usize>(gb.read(4))
+  const cfgIdx = @cast<usize>(gb.read(3))
+  if (cfgIdx > 5) return .Err(.InvalidData)
+  if (gb.read(1) != 0) return .Err(.InvalidData)
+  const avgFrameSize = @cast<usize>(gb.read(11)) + 1
+  const sfIdx = gb.read(2)
+  if ((sfIdx & 1) != 0) return .Err(.InvalidData)
+  const frameCount = 1usize << sfIdx
+  const frameLog2 = AT9_SRI_FRAME_LOG2[srIdx]
+  const wsize = 1usize << frameLog2
+  const tx = try Transform<f32>.new(o.alloc, .Mdct, true, wsize, 1.0 / 32768.0, 0)
+  const vlcs = try initAt9Vlcs(o.alloc)
+  var win: [256]f32 = {}
+  for (var i: usize = 0; i < wsize; i++) {
+    const lenf = @cast<f64>(wsize)
+    const sidx = (@cast<f64>(i) + 0.5) / lenf
+    const eidx = (lenf - @cast<f64>(i) - 0.5) / lenf
+    const sc = @cast<f32>(sin(sidx * PI - PI * 0.5) * 0.5 + 0.5)
+    const ec = @cast<f32>(sin(eidx * PI - PI * 0.5) * 0.5 + 0.5)
+    win[i] = sc / (sc * sc + ec * ec)
+  }
+  var curve: [48][48]u8 = {}
+  for (var i: usize = 1; i <= 48; i++) {
+    for (var j: usize = 0; j < i; j++) curve[i - 1][j] = AT9_TAB_B_DIST[(j * 48) / i]
+  }
+  var outP = o.params.share()
+  outP.sampleRate = AT9_SAMPLERATES[srIdx]
+  outP.layout = ChannelLayout.usual(BLOCK_LAYOUTS[cfgIdx].nbChannels)
+  outP.sampleFormat = .Fltp
+  return AnyDecoder.new<At9Decoder>(o.alloc, {
+    .outParams = outP,
+    .vlcs = vlcs,
+    .tx = tx,
+    .blocks = {},
+    .lfg = { .state = AT9_LFG_SEED0, .index = 0 },
+    .frameLog2 = frameLog2,
+    .avgFrameSize = avgFrameSize,
+    .frameCount = frameCount,
+    .samplerateIdx = srIdx,
+    .cfgIdx = cfgIdx,
+    .allocCurve = curve,
+    .imdctWin = win,
+    .temp = {},
+  })
+}
+
+pub const ATRAC9_DECODER: DecoderDesc = {
+  .name = "atrac9",
+  .codec = .Atrac9,
+  .license = 0,
+  .flags = 0,
+  .options = {},
+  .filters = "",
+  .open = openAt9,
+}

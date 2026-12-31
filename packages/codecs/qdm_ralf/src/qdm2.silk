@@ -1,0 +1,1243 @@
+/*
+ * QDM2 compatible decoder
+ * Copyright (c) 2003 Ewald Snel
+ * Copyright (c) 2005 Benjamin Larsson
+ * Copyright (c) 2005 Alex Beregszaszi
+ * Copyright (c) 2005 Roberto Togni
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Verbatim port of libavcodec/qdm2.c (FFmpeg 9.1). Zero unsafe, zero globals.
+import av_bits { BitReader, Column, LittleEndian, Vlc, VLC_LE }
+import av_core {
+  AnyDecoder, AudioFrame, ChannelLayout, CodecParams, Decoder, DecoderDesc,
+  DecoderOpening, Env, Error, FrameSink, noMemory, Packet, Padded, SampleFormat
+}
+import mpa_synth { fillMpaSynthWindow, mpaSynthFilterFloat }
+import av_tx { Transform }
+import qdm2_tables {
+  QDM2_CODING_METHOD, QDM2_COEFF_SB_AVG, QDM2_COEFF_SB_DEQ, QDM2_DEQUANT_1BIT,
+  QDM2_DEQUANT_TABLE, QDM2_FFT_CUTOFF, QDM2_FFT_LEV_EXP, QDM2_FFT_LEV_EXP_ALT,
+  QDM2_FFT_LEV_IDX, QDM2_FFT_STEREO_EXP, QDM2_FFT_STEREO_PHASE, QDM2_FFT_SUBPKTS,
+  QDM2_FFT_TONE_ENV, QDM2_FFT_TONE_LEVEL, QDM2_FFT_TONE_OFF, QDM2_FFT_TONE_OFF_SIZES,
+  QDM2_FFT_TONE_SAMPLE, QDM2_LAST_COEFF, QDM2_SB_NOISE_ATT, QDM2_STAGE3_VALS,
+  QDM2_TAB_DIFF, QDM2_TAB_LEVEL, QDM2_TAB_RUN, QDM2_TAB_TONE_HI1, QDM2_TAB_TONE_HI2,
+  QDM2_TAB_TONE_MID, QDM2_TAB_TYPE30, QDM2_TAB_TYPE34, QDM2_TYPE30_DEQ, QDM2_TYPE34_DELTA
+}
+import std.collections.vec { Vec }
+import std.math
+import std.mem.allocator { SyncAllocRef }
+
+const SOFTCLIP_THRESHOLD: i32 = 27600
+const HARDCLIP_THRESHOLD: i32 = 35716
+const QDM2_MAX_FRAME_SIZE: usize = 512
+const MPA_FRAME_SIZE: usize = 1152
+const TWO_PI: f64 = 6.28318530717958647692
+
+struct SubPacket {
+  pktType: i32,
+  size: usize,
+  off: usize,
+  valid: bool,
+}
+
+struct FftTone {
+  level: f32,
+  ch: usize,
+  cplxOff: usize,
+  tabIdx: usize,
+  phase: i32,
+  phaseShift: i32,
+  duration: usize,
+  timeIndex: usize,
+  cutoff: usize,
+}
+
+struct FftCoef {
+  subPacket: i32,
+  channel: usize,
+  offset: i32,
+  exp: i32,
+  phase: i32,
+}
+
+fn rb32(b: &[u8], off: usize) -> u32 {
+  return (@cast<u32>(b[off]) << 24) | (@cast<u32>(b[off + 1]) << 16) |
+    (@cast<u32>(b[off + 2]) << 8) | @cast<u32>(b[off + 3])
+}
+
+fn log2U32(v: u32) -> u32 {
+  var x = v
+  var r: u32 = 0
+  while (x > 1) {
+    x >>= 1
+    r++
+  }
+  return r
+}
+
+fn sbUsed(subSampling: u32) -> usize {
+  return subSampling >= 2 ? 30 : (8usize << subSampling)
+}
+
+fn buildVlcFlat(a: SyncAllocRef, bits: u32, syms: &[u8], lens: &[u8]) -> Result<Vlc, Error> {
+  return Vlc.fromLengths(a, bits, Column.of(lens), Column.of(syms), -1, VLC_LE)
+}
+
+owned struct Qdm2Vlcs {
+  tabLevel: Vlc,
+  tabDiff: Vlc,
+  tabRun: Vlc,
+  fftLevExpAlt: Vlc,
+  fftLevExp: Vlc,
+  fftStExp: Vlc,
+  fftStPhase: Vlc,
+  hi1: Vlc,
+  mid: Vlc,
+  hi2: Vlc,
+  type30: Vlc,
+  type34: Vlc,
+  toneOff: Vec<Vlc>,
+}
+
+fn mkPairVlc(a: SyncAllocRef, bits: u32, p: &[u8]) -> Result<Vlc, Error> {
+  const n = p.len / 2
+  var syms: [64]u8 = {}
+  var lens: [64]u8 = {}
+  for (var i: usize = 0; i < n; i++) {
+    syms[i] = p[i * 2]
+    lens[i] = p[i * 2 + 1]
+  }
+  return buildVlcFlat(a, bits, syms[..n], lens[..n])
+}
+
+fn initVlcs(a: SyncAllocRef) -> Result<Qdm2Vlcs, Error> {
+  var toneOff = Vec<Vlc>.new(a.asAllocRef())
+  var tIdx: usize = 0
+  for (var i: usize = 0; i < 5; i++) {
+    const cnt = @cast<usize>(QDM2_FFT_TONE_OFF_SIZES[i])
+    var syms: [64]u8 = {}
+    var lens: [64]u8 = {}
+    for (var j: usize = 0; j < cnt; j++) {
+      syms[j] = QDM2_FFT_TONE_OFF[tIdx + j][0]
+      lens[j] = QDM2_FFT_TONE_OFF[tIdx + j][1]
+    }
+    _ = try (toneOff.push(try buildVlcFlat(a, 8, syms[..cnt], lens[..cnt])) |> Result.mapErr(noMemory))
+    tIdx += cnt
+  }
+  return .Ok({
+    .tabLevel = try mkPairVlc(a, 8, QDM2_TAB_LEVEL[..]),
+    .tabDiff = try mkPairVlc(a, 8, QDM2_TAB_DIFF[..]),
+    .tabRun = try mkPairVlc(a, 5, QDM2_TAB_RUN[..]),
+    .fftLevExpAlt = try mkPairVlc(a, 8, QDM2_FFT_LEV_EXP_ALT[..]),
+    .fftLevExp = try mkPairVlc(a, 8, QDM2_FFT_LEV_EXP[..]),
+    .fftStExp = try mkPairVlc(a, 6, QDM2_FFT_STEREO_EXP[..]),
+    .fftStPhase = try mkPairVlc(a, 6, QDM2_FFT_STEREO_PHASE[..]),
+    .hi1 = try mkPairVlc(a, 8, QDM2_TAB_TONE_HI1[..]),
+    .mid = try mkPairVlc(a, 8, QDM2_TAB_TONE_MID[..]),
+    .hi2 = try mkPairVlc(a, 8, QDM2_TAB_TONE_HI2[..]),
+    .type30 = try mkPairVlc(a, 6, QDM2_TAB_TYPE30[..]),
+    .type34 = try mkPairVlc(a, 5, QDM2_TAB_TYPE34[..]),
+    .toneOff = move toneOff,
+  })
+}
+
+fn fillSoftclip(tab: &mut [u16]) {
+  const dfl = @cast<f64>(SOFTCLIP_THRESHOLD - 32767)
+  const delta = @cast<f32>(1.0 / -dfl)
+  for (var i: usize = 0; i < 8117; i++) {
+    const v = @cast<i32>(math.sin(@cast<f64>(@cast<f32>(i) * delta)) * dfl) & 0xFFFF
+    tab[i] = @cast<u16>(SOFTCLIP_THRESHOLD - v)
+  }
+}
+
+fn initNoiseTab(out: &mut [f32]) {
+  var seed: u64 = 0
+  const delta: f32 = 1.0f32 / 16384.0f32
+  for (var i: usize = 0; i < 4096; i++) {
+    seed = seed * 214013u64 + 2531011u64
+    const s32 = @cast<i32>(seed & 0xFFFFFFFF)
+    out[i] = (delta * @cast<f32>((s32 >> 16) & 0x7FFF) - 1.0f32) * 1.3f32
+  }
+}
+
+fn initNoiseSamples() -> [128]f32 {
+  var out: [128]f32 = {}
+  var seed: u32 = 0
+  const delta: f32 = 1.0f32 / 16384.0f32
+  for (var i: usize = 0; i < 128; i++) {
+    seed = seed * 214013u32 + 2531011u32
+    out[i] = delta * @cast<f32>((seed >> 16) & 0x7FFF) - 1.0f32
+  }
+  return out
+}
+
+fn initRandDeq256() -> [256][5]u8 {
+  var tab: [256][5]u8 = {}
+  for (var i: usize = 0; i < 256; i++) {
+    var seed: u32 = 81
+    var ldw = @cast<u32>(i)
+    for (var j: usize = 0; j < 5; j++) {
+      tab[i][j] = @cast<u8>(ldw / seed)
+      ldw %= seed
+      seed /= 3
+    }
+  }
+  return tab
+}
+
+fn initRandDeq128() -> [128][3]u8 {
+  var tab: [128][3]u8 = {}
+  for (var i: usize = 0; i < 128; i++) {
+    var seed: u32 = 25
+    var ldw = @cast<u32>(i)
+    for (var j: usize = 0; j < 3; j++) {
+      tab[i][j] = @cast<u8>(ldw / seed)
+      ldw %= seed
+      seed /= 5
+    }
+  }
+  return tab
+}
+
+fn qdm2GetVlc(gb: &mut BitReader<LittleEndian>, vlc: &Vlc, flag: bool, depth: u32) -> i32 {
+  var val = gb.readVlc(vlc.table(), depth == 1 ? 6 : 8, depth)
+  if (val < 0) {
+    const n = @cast<u32>(gb.read(3)) + 1
+    val = @cast<i32>(gb.read(n))
+  }
+  if (flag) {
+    if (val >= 60 || val < 0) return 0
+    var tmp = QDM2_STAGE3_VALS[@cast<usize>(val)]
+    if ((val & ~3) > 0) tmp += @cast<i32>(gb.read(@cast<u32>(val) >> 2))
+    val = tmp
+  }
+  return val
+}
+
+fn qdm2GetVlcBits(gb: &mut BitReader<LittleEndian>, vlc: &Vlc, vlcBits: u32, flag: bool, depth: u32) -> i32 {
+  var val = gb.readVlc(vlc.table(), vlcBits, depth)
+  if (val < 0) {
+    const n = @cast<u32>(gb.read(3)) + 1
+    val = @cast<i32>(gb.read(n))
+  }
+  if (flag) {
+    if (val >= 60 || val < 0) return 0
+    var tmp = QDM2_STAGE3_VALS[@cast<usize>(val)]
+    if ((val & ~3) > 0) tmp += @cast<i32>(gb.read(@cast<u32>(val) >> 2))
+    val = tmp
+  }
+  return val
+}
+
+fn qdm2GetSeVlc(gb: &mut BitReader<LittleEndian>, vlc: &Vlc, vlcBits: u32, depth: u32) -> i32 {
+  const v = qdm2GetVlcBits(gb, vlc, vlcBits, false, depth)
+  return (v & 1) != 0 ? ((v + 1) >> 1) : -(v >> 1)
+}
+
+fn packetChecksum(data: &[u8], len: usize, valueIn: i32) -> u32 {
+  var v = valueIn
+  for (var i: usize = 0; i < len; i++) v -= @cast<i32>(data[i])
+  return @cast<u32>(v) & 0xFFFF
+}
+
+fn decodeSubPktHdr(gb: &mut BitReader<LittleEndian>, baseOff: usize) -> SubPacket {
+  var t = @cast<i32>(gb.read(8))
+  if (t == 0) return { .pktType = 0, .size = 0, .off = baseOff, .valid = false }
+  var sz = @cast<usize>(gb.read(8))
+  if ((t & 0x80) != 0) {
+    sz = (sz << 8) | @cast<usize>(gb.read(8))
+    t &= 0x7F
+  }
+  if (t == 0x7F) t |= @cast<i32>(gb.read(8)) << 8
+  return {
+    .pktType = t, .size = sz, .off = baseOff + (@cast<usize>(gb.position()) / 8), .valid = true
+  }
+}
+
+const SWITCH_TAB: [23]i32 = { 0, 5, 1, 5, 5, 5, 5, 5, 2, 5, 5, 5, 5, 5, 5, 5, 3, 5, 5, 5, 5, 5, 4 }
+
+owned struct Qdm2Decoder {
+  alloc: SyncAllocRef,
+  params: CodecParams,
+  vlcs: Qdm2Vlcs,
+  softclip: Vec<u16>,
+  mpaWin: Vec<f32>,
+  noiseTable: Vec<f32>,
+  noiseSamples: [128]f32,
+  randDeq256: [256][5]u8,
+  randDeq128: [128][3]u8,
+  rdft: Transform<f32>,
+  channels: usize,
+  nbChannels: usize,
+  groupSize: usize,
+  groupOrder: u32,
+  fftSize: usize,
+  fftOrder: u32,
+  frameSize: usize,
+  subSampling: u32,
+  frequencyRange: usize,
+  cmTableSelect: usize,
+  coeffPerSbSelect: usize,
+  checksumSize: usize,
+  hasErrors: bool,
+  superblock23: bool,
+  doSynthFilter: bool,
+  subPacket: i32,
+  noiseIdx: usize,
+  fftLevelExp: [6]i32,
+  quantizedCoeffs: [2][10][8]i8,
+  toneLevelIdxBase: [2][30][8]i8,
+  toneLevelIdxHi1: [2][3][8][8]i8,
+  toneLevelIdxMid: [2][26][8]i8,
+  toneLevelIdxHi2: [2][26]i8,
+  toneLevelIdx: [2][30][64]i8,
+  toneLevel: Vec<f32>, // 2 * 30 * 64
+  codingMethod: [2][30][64]i8,
+  sbSamples: Vec<f32>, // 2 * 128 * 32
+  synthBuf: Vec<f32>, // 2 * 1024
+  synthBufOff: [2]u32,
+  samples: Vec<f32>, // 2 * 1152
+  outputBuf: Vec<f32>, // 2 * 1024
+  fftComplex: Vec<f32>, // 2 * 257 * 2
+  fftTemp: Vec<f32>, // 2 * 256 * 2
+  fftTones: Vec<FftTone>, // 1000
+  fftToneStart: usize,
+  fftToneEnd: usize,
+  fftCoefs: Vec<FftCoef>, // 1000
+  fftCoefsIdx: usize,
+  fftCoefsMin: [5]i32,
+  fftCoefsMax: [5]i32,
+  listB: [128]SubPacket,
+  numB: usize,
+  listD: [128]SubPacket,
+  numD: usize,
+  hasC: bool,
+}
+
+fn findInD(self: &Qdm2Decoder, pktType: i32) -> i32 {
+  for (var i: usize = 0; i < self.numD; i++) {
+    if (self.listD[i].valid && self.listD[i].pktType == pktType) return @cast<i32>(i)
+  }
+  return -1
+}
+
+fn sbDitherNoise(self: &mut Qdm2Decoder, sb: usize) -> f32 {
+  const v = self.noiseTable.asSlice()[self.noiseIdx] * QDM2_SB_NOISE_ATT[sb]
+  self.noiseIdx++
+  return v
+}
+
+fn buildSbFromNoise(self: &mut Qdm2Decoder, sb: usize) {
+  if (self.noiseIdx >= 3840) self.noiseIdx -= 3840
+  for (var ch: usize = 0; ch < self.nbChannels; ch++) {
+    for (var j: usize = 0; j < 64; j++) {
+      const tl = self.toneLevel.asSlice()[(ch * 30 + sb) * 64 + j]
+      const n0 = sbDitherNoise(self, sb) * tl
+      const n1 = sbDitherNoise(self, sb) * tl
+      self.sbSamples.asMutSlice()[(ch * 128 + j * 2) * 32 + sb] = n0
+      self.sbSamples.asMutSlice()[(ch * 128 + j * 2 + 1) * 32 + sb] = n1
+    }
+  }
+}
+
+fn averageQuantCoeffs(self: &mut Qdm2Decoder) {
+  const n = @cast<usize>(QDM2_COEFF_SB_AVG[self.coeffPerSbSelect][sbUsed(self.subSampling) - 1]) + 1
+  for (var ch: usize = 0; ch < self.nbChannels; ch++) {
+    for (var i: usize = 0; i < n; i++) {
+      var sum: i32 = 0
+      for (var j: usize = 0; j < 8; j++) sum += @cast<i32>(self.quantizedCoeffs[ch][i][j])
+      sum /= 8
+      if (sum > 0) sum--
+      for (var j: usize = 0; j < 8; j++) self.quantizedCoeffs[ch][i][j] = @cast<i8>(sum)
+    }
+  }
+}
+
+fn fillToneLevelArray(self: &mut Qdm2Decoder, flag: bool) {
+  for (var ch: usize = 0; ch < self.nbChannels; ch++) {
+    for (var sb: usize = 0; sb < 30; sb++) {
+      const tab = @cast<usize>(QDM2_COEFF_SB_DEQ[self.coeffPerSbSelect][sb])
+      for (var i: usize = 0; i < 8; i++) {
+        var tmp: i32 = 0
+        const dqBase = self.coeffPerSbSelect * 300
+        if (tab + 1 < @cast<usize>(QDM2_LAST_COEFF[self.coeffPerSbSelect])) {
+          tmp = @cast<i32>(self.quantizedCoeffs[ch][tab + 1][i]) * @cast<i32>(QDM2_DEQUANT_TABLE[dqBase + (tab + 1) * 30 + sb]) +
+            @cast<i32>(self.quantizedCoeffs[ch][tab][i]) * @cast<i32>(QDM2_DEQUANT_TABLE[dqBase + tab * 30 + sb])
+        } else {
+          tmp = @cast<i32>(self.quantizedCoeffs[ch][tab][i]) * @cast<i32>(QDM2_DEQUANT_TABLE[dqBase + tab * 30 + sb])
+        }
+        if (tmp < 0) tmp += 0xFF
+        self.toneLevelIdxBase[ch][sb][i] = @cast<i8>((tmp / 256) & 0xFF)
+      }
+    }
+  }
+  const sbu = sbUsed(self.subSampling)
+  if (self.superblock23 && !flag) {
+    for (var sb: usize = 0; sb < sbu; sb++) {
+      for (var ch: usize = 0; ch < self.nbChannels; ch++) {
+        for (var i: usize = 0; i < 64; i++) {
+          const idx = self.toneLevelIdxBase[ch][sb][i / 8]
+          self.toneLevelIdx[ch][sb][i] = idx
+          self.toneLevel.asMutSlice()[(ch * 30 + sb) * 64 + i] = idx < 0 ? 0.0f32 : QDM2_FFT_TONE_LEVEL[@cast<usize>(idx) & 0x3F]
+        }
+      }
+    }
+  } else {
+    const tOff: usize = self.superblock23 ? 0 : 64
+    for (var sb: usize = 0; sb < sbu; sb++) {
+      for (var ch: usize = 0; ch < self.nbChannels; ch++) {
+        for (var i: usize = 0; i < 64; i++) {
+          var tmp = @cast<i32>(self.toneLevelIdxBase[ch][sb][i / 8])
+          if (sb >= 4 && sb <= 23) {
+            tmp = tmp - @cast<i32>(self.toneLevelIdxHi1[ch][sb / 8][i / 8][i % 8]) -
+              @cast<i32>(self.toneLevelIdxMid[ch][sb - 4][i / 8]) -
+              @cast<i32>(self.toneLevelIdxHi2[ch][sb - 4])
+          } else if (sb > 4) {
+            tmp = tmp - @cast<i32>(self.toneLevelIdxHi1[ch][2][i / 8][i % 8]) -
+              @cast<i32>(self.toneLevelIdxHi2[ch][sb - 4])
+          }
+          self.toneLevelIdx[ch][sb][i] = @cast<i8>(tmp & 0xFF)
+          if (tmp < 0 || (!self.superblock23 && tmp == 0)) {
+            self.toneLevel.asMutSlice()[(ch * 30 + sb) * 64 + i] = 0.0f32
+          } else {
+            self.toneLevel.asMutSlice()[(ch * 30 + sb) * 64 + i] = QDM2_FFT_TONE_LEVEL[tOff + (@cast<usize>(tmp) & 0x3F)]
+          }
+        }
+      }
+    }
+  }
+}
+
+fn fillCodingMethod(self: &mut Qdm2Decoder) -> Result<void, Error> {
+  if (!self.superblock23) return .Err(.PatchWelcome)
+  for (var ch: usize = 0; ch < self.nbChannels; ch++) {
+    for (var sb: usize = 0; sb < 30; sb++) {
+      const v = QDM2_CODING_METHOD[self.cmTableSelect][sb]
+      for (var j: usize = 0; j < 64; j++) self.codingMethod[ch][sb][j] = v
+    }
+  }
+  return .Ok()
+}
+
+fn synthfiltBuildSb(self: &mut Qdm2Decoder, gb: &mut BitReader<LittleEndian>, length: usize, sbMin: usize, sbMax: usize) -> Result<void, Error> {
+  if (length == 0) {
+    for (var sb = sbMin; sb < sbMax; sb++) buildSbFromNoise(self, sb)
+    return .Ok()
+  }
+  var samples: [10]f32 = {}
+  var signBits: [16]i32 = {}
+  for (var sb = sbMin; sb < sbMax; sb++) {
+    var chs = self.nbChannels
+    var js: usize = 0
+    if (self.nbChannels > 1 && sb >= 12) {
+      if (sb >= 24) js = 1
+      else js = gb.left() >= 1 ? @cast<usize>(gb.readBit()) : 0
+    }
+    if (js != 0) {
+      if (gb.left() >= 16) {
+        for (var j: usize = 0; j < 16; j++) signBits[j] = @cast<i32>(gb.readBit())
+      }
+      for (var j: usize = 0; j < 64; j++) {
+        if (self.codingMethod[1][sb][j] > self.codingMethod[0][sb][j]) {
+          self.codingMethod[0][sb][j] = self.codingMethod[1][sb][j]
+        }
+      }
+      chs = 1
+    }
+    for (var ch: usize = 0; ch < chs; ch++) {
+      if (self.noiseIdx >= 3840) self.noiseIdx -= 3840
+      const zeroEnc = gb.left() >= 1 ? gb.readBit() != 0 : false
+      var t34Pred: f32 = 0.0f32
+      var t34Div: f32 = 0.0f32
+      var t34First = true
+      var j: usize = 0
+      while (j < 128) {
+        const cm = @cast<i32>(self.codingMethod[ch][sb][j / 2])
+        var run: usize = 1
+        if (cm == 8) {
+          if (gb.left() >= 10) {
+            if (zeroEnc) {
+              for (var k: usize = 0; k < 5 && j + 2 * k < 128; k++) {
+                samples[2 * k] = gb.readBit() != 0 ? QDM2_DEQUANT_1BIT[js * 3 + @cast<usize>(2 * gb.readBit())] : 0.0f32
+              }
+            } else {
+              const n = @cast<usize>(gb.read(8))
+              if (n >= 243) return .Err(.InvalidData)
+              for (var k: usize = 0; k < 5; k++) {
+                samples[2 * k] = QDM2_DEQUANT_1BIT[js * 3 + @cast<usize>(self.randDeq256[n][k])]
+              }
+            }
+            for (var k: usize = 0; k < 5; k++) samples[2 * k + 1] = sbDitherNoise(self, sb)
+          } else {
+            for (var k: usize = 0; k < 10; k++) samples[k] = sbDitherNoise(self, sb)
+          }
+          run = 10
+        } else if (cm == 10) {
+          if (gb.left() >= 1) {
+            var f: f32 = gb.readBit() != 0 ? -0.81f32 : 0.81f32
+            f -= self.noiseSamples[((sb + 1) * (j + 5 * ch + 1)) & 127] * 9.0f32 / 40.0f32
+            samples[0] = f
+          } else {
+            samples[0] = sbDitherNoise(self, sb)
+          }
+          run = 1
+        } else if (cm == 16) {
+          if (gb.left() >= 10) {
+            if (zeroEnc) {
+              for (var k: usize = 0; k < 5 && j + k < 128; k++) {
+                samples[k] = gb.readBit() == 0 ? 0.0f32 : QDM2_DEQUANT_1BIT[js * 3 + @cast<usize>(2 * gb.readBit())]
+              }
+            } else {
+              const n = @cast<usize>(gb.read(8))
+              if (n >= 243) return .Err(.InvalidData)
+              for (var k: usize = 0; k < 5; k++) {
+                samples[k] = QDM2_DEQUANT_1BIT[js * 3 + @cast<usize>(self.randDeq256[n][k])]
+              }
+            }
+          } else {
+            for (var k: usize = 0; k < 5; k++) samples[k] = sbDitherNoise(self, sb)
+          }
+          run = 5
+        } else if (cm == 24) {
+          if (gb.left() >= 7) {
+            const n = @cast<usize>(gb.read(7))
+            if (n >= 125) return .Err(.InvalidData)
+            for (var k: usize = 0; k < 3; k++) {
+              samples[k] = (@cast<f32>(self.randDeq128[n][k]) - 2.0f32) * 0.5f32
+            }
+          } else {
+            for (var k: usize = 0; k < 3; k++) samples[k] = sbDitherNoise(self, sb)
+          }
+          run = 3
+        } else if (cm == 30) {
+          if (gb.left() >= 4) {
+            const idx = qdm2GetVlcBits(gb, &self.vlcs.type30, 6, false, 1)
+            if (idx < 0 || idx >= 8) return .Err(.InvalidData)
+            samples[0] = QDM2_TYPE30_DEQ[@cast<usize>(idx)]
+          } else {
+            samples[0] = sbDitherNoise(self, sb)
+          }
+          run = 1
+        } else if (cm == 34) {
+          if (gb.left() >= 7) {
+            if (t34First) {
+              t34Div = @cast<f32>(1u32 << @cast<u32>(gb.read(2)))
+              samples[0] = (@cast<f32>(gb.read(5)) - 16.0f32) / 15.0f32
+              t34Pred = samples[0]
+              t34First = false
+            } else {
+              const idx = qdm2GetVlcBits(gb, &self.vlcs.type34, 5, false, 1)
+              if (idx < 0 || idx >= 10) return .Err(.InvalidData)
+              samples[0] = QDM2_TYPE34_DELTA[@cast<usize>(idx)] / t34Div + t34Pred
+              t34Pred = samples[0]
+            }
+          } else {
+            samples[0] = sbDitherNoise(self, sb)
+          }
+          run = 1
+        } else {
+          samples[0] = sbDitherNoise(self, sb)
+          run = 1
+        }
+        if (js != 0) {
+          for (var k: usize = 0; k < run && j + k < 128; k++) {
+            self.sbSamples.asMutSlice()[(j + k) * 32 + sb] = self.toneLevel.asSlice()[sb * 64 + (j + k) / 2] * samples[k]
+            if (self.nbChannels == 2) {
+              const sv = signBits[(j + k) / 8] != 0 ? -samples[k] : samples[k]
+              self.sbSamples.asMutSlice()[(128 + j + k) * 32 + sb] = self.toneLevel.asSlice()[(30 + sb) * 64 + (j + k) / 2] * sv
+            }
+          }
+        } else {
+          for (var k: usize = 0; k < run && j + k < 128; k++) {
+            self.sbSamples.asMutSlice()[(ch * 128 + j + k) * 32 + sb] = self.toneLevel.asSlice()[(ch * 30 + sb) * 64 + (j + k) / 2] * samples[k]
+          }
+        }
+        j += run
+      }
+    }
+  }
+  return .Ok()
+}
+
+fn initQuantElem0(self: &mut Qdm2Decoder, ch: usize, gb: &mut BitReader<LittleEndian>) -> Result<void, Error> {
+  if (gb.left() < 16) return .Err(.InvalidData)
+  var level = qdm2GetVlcBits(gb, &self.vlcs.tabLevel, 8, false, 2)
+  self.quantizedCoeffs[ch][0][0] = @cast<i8>(level)
+  var i: usize = 0
+  while (i < 7) {
+    if (gb.left() < 16) return .Err(.InvalidData)
+    const run = @cast<usize>(qdm2GetVlcBits(gb, &self.vlcs.tabRun, 5, false, 1) + 1)
+    if (i + run >= 8) return .Err(.InvalidData)
+    if (gb.left() < 16) return .Err(.InvalidData)
+    const diff = qdm2GetSeVlc(gb, &self.vlcs.tabDiff, 8, 2)
+    for (var k: usize = 1; k <= run; k++) {
+      self.quantizedCoeffs[ch][0][i + k] = @cast<i8>(level + (@cast<i32>(k) * diff) / @cast<i32>(run))
+    }
+    level += diff
+    i += run
+  }
+  return .Ok()
+}
+
+fn fillPadded(raw: &[u8], off: usize, sz: usize, scratch: &mut Vec<u8>) -> Result<void, Error> {
+  scratch.clear()
+  if (off < raw.len) {
+    _ = try (scratch.pushSlice(raw[off..]) |> Result.mapErr(noMemory))
+  }
+  _ = try (scratch.pushRepeated(0, 64) |> Result.mapErr(noMemory))
+  return .Ok()
+}
+
+fn processSubpacket9(self: &mut Qdm2Decoder, raw: &[u8], pkt: SubPacket) -> Result<void, Error> {
+  var sc = Vec<u8>.new(self.alloc.asAllocRef())
+  try fillPadded(raw, pkt.off, pkt.size, &mut sc)
+  const gbPad = match Padded.from(sc.asSlice(), pkt.size) { .Some(p) => p, .None => { return .Err(.InvalidData) }, }
+  var gb = try BitReader<LittleEndian>.new(gbPad)
+  const n = @cast<usize>(QDM2_COEFF_SB_AVG[self.coeffPerSbSelect][sbUsed(self.subSampling) - 1]) + 1
+  for (var i: usize = 1; i < n; i++) {
+    for (var ch: usize = 0; ch < self.nbChannels; ch++) {
+      var level = qdm2GetVlcBits(&mut gb, &self.vlcs.tabLevel, 8, false, 2)
+      self.quantizedCoeffs[ch][i][0] = @cast<i8>(level)
+      var j: usize = 0
+      while (j < 7) {
+        const run = @cast<usize>(qdm2GetVlcBits(&mut gb, &self.vlcs.tabRun, 5, false, 1) + 1)
+        const diff = qdm2GetSeVlc(&mut gb, &self.vlcs.tabDiff, 8, 2)
+        if (j + run >= 8) return .Err(.InvalidData)
+        for (var k: usize = 1; k <= run; k++) {
+          self.quantizedCoeffs[ch][i][j + k] = @cast<i8>(level + (@cast<i32>(k) * diff) / @cast<i32>(run))
+        }
+        level += diff
+        j += run
+      }
+    }
+  }
+  for (var ch: usize = 0; ch < self.nbChannels; ch++) {
+    for (var i: usize = 0; i < 8; i++) self.quantizedCoeffs[ch][0][i] = 0
+  }
+  return .Ok()
+}
+
+fn processSubpacket10(self: &mut Qdm2Decoder, raw: &[u8], hasNode: bool, pkt: SubPacket) -> Result<void, Error> {
+  if (hasNode) {
+    var sc = Vec<u8>.new(self.alloc.asAllocRef())
+    try fillPadded(raw, pkt.off, pkt.size, &mut sc)
+    const gbPad = match Padded.from(sc.asSlice(), pkt.size) { .Some(p) => p, .None => { return .Err(.InvalidData) }, }
+    var gb = try BitReader<LittleEndian>.new(gbPad)
+    for (var ch: usize = 0; ch < self.nbChannels; ch++) {
+      try initQuantElem0(self, ch, &mut gb)
+      if (gb.left() < 16) {
+        for (var k: usize = 0; k < 8; k++) self.quantizedCoeffs[ch][0][k] = 0
+        break
+      }
+    }
+    const n1 = @cast<usize>(self.subSampling) + 1
+    for (var sb: usize = 0; sb < n1; sb++) {
+      for (var ch: usize = 0; ch < self.nbChannels; ch++) {
+        for (var j: usize = 0; j < 8; j++) {
+          if (gb.left() < 1) break
+          if (gb.readBit() != 0) {
+            for (var k: usize = 0; k < 8; k++) {
+              if (gb.left() < 16) break
+              self.toneLevelIdxHi1[ch][sb][j][k] = @cast<i8>(qdm2GetVlcBits(&mut gb, &self.vlcs.hi1, 8, false, 2))
+            }
+          } else {
+            for (var k: usize = 0; k < 8; k++) self.toneLevelIdxHi1[ch][sb][j][k] = 0
+          }
+        }
+      }
+    }
+    const n2 = sbUsed(self.subSampling) - 4
+    for (var sb: usize = 0; sb < n2; sb++) {
+      for (var ch: usize = 0; ch < self.nbChannels; ch++) {
+        if (gb.left() < 16) break
+        self.toneLevelIdxHi2[ch][sb] = @cast<i8>(qdm2GetVlcBits(&mut gb, &self.vlcs.hi2, 8, false, 2))
+        if (sb > 19) self.toneLevelIdxHi2[ch][sb] = @cast<i8>(@cast<i32>(self.toneLevelIdxHi2[ch][sb]) - 16)
+        else {
+          for (var j: usize = 0; j < 8; j++) self.toneLevelIdxMid[ch][sb][j] = -16
+        }
+      }
+    }
+    const n3 = sbUsed(self.subSampling) - 5
+    for (var sb: usize = 0; sb < n3; sb++) {
+      for (var ch: usize = 0; ch < self.nbChannels; ch++) {
+        for (var j: usize = 0; j < 8; j++) {
+          if (gb.left() < 16) break
+          self.toneLevelIdxMid[ch][sb][j] = @cast<i8>(qdm2GetVlcBits(&mut gb, &self.vlcs.mid, 8, false, 2) - 32)
+        }
+      }
+    }
+    fillToneLevelArray(self, true)
+  } else {
+    fillToneLevelArray(self, false)
+  }
+  return .Ok()
+}
+
+fn processSubpacket11(self: &mut Qdm2Decoder, raw: &[u8], hasNode: bool, pkt: SubPacket) -> Result<void, Error> {
+  var sc = Vec<u8>.new(self.alloc.asAllocRef())
+  try fillPadded(raw, pkt.off, hasNode ? pkt.size : 0, &mut sc)
+  const gbPad = match Padded.from(sc.asSlice(), hasNode ? pkt.size : 0) { .Some(p) => p, .None => { return .Err(.InvalidData) }, }
+  var gb = try BitReader<LittleEndian>.new(gbPad)
+  const length = hasNode ? pkt.size * 8 : 0
+  if (length >= 32) {
+    const c = gb.read(13)
+    if (c > 3) try fillCodingMethod(self)
+  }
+  return synthfiltBuildSb(self, &mut gb, length, 0, 8)
+}
+
+fn processSubpacket12(self: &mut Qdm2Decoder, raw: &[u8], hasNode: bool, pkt: SubPacket) -> Result<void, Error> {
+  // Matches FFmpeg 9.1 qdm2.c:1098 (init_get_bits8 called with length=0 before updating length).
+  var sc = Vec<u8>.new(self.alloc.asAllocRef())
+  try fillPadded(raw, pkt.off, 0, &mut sc)
+  const gbPad = match Padded.from(sc.asSlice(), 0) { .Some(p) => p, .None => { return .Err(.InvalidData) }, }
+  var gb = try BitReader<LittleEndian>.new(gbPad)
+  const length = hasNode ? pkt.size * 8 : 0
+  return synthfiltBuildSb(self, &mut gb, length, 8, sbUsed(self.subSampling))
+}
+
+fn decodeSuperBlock(self: &mut Qdm2Decoder, raw: &[u8]) -> Result<void, Error> {
+  self.toneLevelIdxHi1 = {}
+  self.toneLevelIdxMid = {}
+  self.toneLevelIdxHi2 = {}
+  self.numB = 0
+  self.numD = 0
+  self.hasC = false
+  averageQuantCoeffs(self)
+  var sc = Vec<u8>.new(self.alloc.asAllocRef())
+  try fillPadded(raw, 0, self.checksumSize, &mut sc)
+  const gbPad = match Padded.from(sc.asSlice(), self.checksumSize) { .Some(p) => p, .None => { return .Err(.InvalidData) }, }
+  var gb = try BitReader<LittleEndian>.new(gbPad)
+  const hdr = decodeSubPktHdr(&mut gb, 0)
+  if (hdr.pktType < 2 || hdr.pktType >= 8) {
+    self.hasErrors = true
+    return .Err(.InvalidData)
+  }
+  self.superblock23 = hdr.pktType == 2 || hdr.pktType == 3
+  var pktBytes = @cast<i32>(self.checksumSize) - @cast<i32>(@cast<usize>(gb.position()) / 8)
+  var scH = Vec<u8>.new(self.alloc.asAllocRef())
+  try fillPadded(raw, hdr.off, hdr.size, &mut scH)
+  const gbHPad = match Padded.from(scH.asSlice(), hdr.size) { .Some(p) => p, .None => { return .Err(.InvalidData) }, }
+  var gbH = try BitReader<LittleEndian>.new(gbHPad)
+  if (hdr.pktType == 2 || hdr.pktType == 4 || hdr.pktType == 5) {
+    var csum = 257 * @cast<i32>(gbH.read(8))
+    csum += 2 * @cast<i32>(gbH.read(8))
+    if (packetChecksum(raw, self.checksumSize, csum) != 0) {
+      self.hasErrors = true
+      return .Err(.InvalidData)
+    }
+  }
+  for (var i: usize = 0; i < 6; i++) {
+    self.fftLevelExp[i]--
+    if (self.fftLevelExp[i] < 0) self.fftLevelExp[i] = 0
+  }
+  const hdrPos = @cast<u32>(gbH.position())
+  var scCur = Vec<u8>.new(self.alloc.asAllocRef())
+  var nextIndex: usize = 0
+  var iter: usize = 0
+  while (pktBytes > 0) {
+    if (iter >= 128) return .Err(.PatchWelcome)
+    try fillPadded(raw, hdr.off, hdr.size, &mut scCur)
+    const curGbPad = match Padded.from(scCur.asSlice(), hdr.size) { .Some(p) => p, .None => { return .Err(.InvalidData) }, }
+    var curGb = try BitReader<LittleEndian>.new(curGbPad)
+    if (iter > 0) {
+      if (nextIndex >= hdr.size) break
+      curGb.skip(@cast<u32>(nextIndex * 8))
+    } else {
+      curGb.skip(hdrPos)
+    }
+    var sp = decodeSubPktHdr(&mut curGb, hdr.off)
+    nextIndex = sp.size + (@cast<usize>(curGb.position()) / 8)
+    const spTotal = @cast<i32>((sp.size > 0xFF ? 1 : 0) + sp.size + 2)
+    if (sp.pktType == 0) break
+    if (spTotal > pktBytes) {
+      if (sp.pktType != 10 && sp.pktType != 11 && sp.pktType != 12) break
+      sp.size = @cast<usize>(@cast<i32>(sp.size) + pktBytes - spTotal)
+    }
+    pktBytes -= spTotal
+    if (sp.pktType == 8 || sp.pktType == 15) return .Err(.PatchWelcome)
+    if (sp.pktType >= 9 && sp.pktType <= 12) {
+      self.listD[self.numD] = sp
+      self.numD++
+    } else if (sp.pktType == 13) {
+      for (var j: usize = 0; j < 6; j++) self.fftLevelExp[j] = @cast<i32>(curGb.read(6))
+    } else if (sp.pktType == 14) {
+      for (var j: usize = 0; j < 6; j++) self.fftLevelExp[j] = qdm2GetVlcBits(&mut curGb, &self.vlcs.fftLevExp, 8, false, 2)
+    } else if (sp.pktType >= 16 && sp.pktType < 48 && QDM2_FFT_SUBPKTS[@cast<usize>(sp.pktType - 16)] == 0) {
+      self.listB[self.numB] = sp
+      self.numB++
+    }
+    iter++
+  }
+  if (self.numD > 0) {
+    const idx9 = findInD(self, 9)
+    if (idx9 >= 0) try processSubpacket9(self, raw, self.listD[@cast<usize>(idx9)])
+    const idx10 = findInD(self, 10)
+    const dummy: SubPacket = { .pktType = 0, .size = 0, .off = 0, .valid = false }
+    try processSubpacket10(self, raw, idx10 >= 0, idx10 >= 0 ? self.listD[@cast<usize>(idx10)] : dummy)
+    const idx11 = findInD(self, 11)
+    try processSubpacket11(self, raw, idx9 >= 0 && idx10 >= 0 && idx11 >= 0, idx11 >= 0 ? self.listD[@cast<usize>(idx11)] : dummy)
+    const idx12 = findInD(self, 12)
+    try processSubpacket12(self, raw, idx9 >= 0 && idx10 >= 0 && idx12 >= 0, idx12 >= 0 ? self.listD[@cast<usize>(idx12)] : dummy)
+    self.doSynthFilter = true
+  } else if (self.doSynthFilter) {
+    const dummy: SubPacket = { .pktType = 0, .size = 0, .off = 0, .valid = false }
+    try processSubpacket10(self, raw, false, dummy)
+    try processSubpacket11(self, raw, false, dummy)
+    try processSubpacket12(self, raw, false, dummy)
+  }
+  return .Ok()
+}
+
+fn fftInitCoef(self: &mut Qdm2Decoder, subPkt: i32, offset: i32, dur: usize, ch: usize, exp: i32, phase: i32) {
+  if (self.fftCoefsMin[dur] < 0) self.fftCoefsMin[dur] = @cast<i32>(self.fftCoefsIdx)
+  self.fftCoefs.asMutSlice()[self.fftCoefsIdx] = {
+    .subPacket = subPkt >= 16 ? (subPkt - 16) : subPkt,
+    .channel = ch, .offset = offset, .exp = exp, .phase = phase,
+  }
+  self.fftCoefsIdx++
+}
+
+fn fftDecodeTones(self: &mut Qdm2Decoder, dur: usize, gb: &mut BitReader<LittleEndian>, b: bool) -> Result<void, Error> {
+  var li4: i32 = 0
+  var li28: i32 = 0
+  const li8 = 4u32 - @cast<u32>(dur)
+  const li10 = @cast<i32>(1usize << (self.groupOrder - @cast<u32>(dur) - 1))
+  var offset: i32 = 1
+  while (gb.left() > 0) {
+    if (self.superblock23) {
+      var n = qdm2GetVlcBits(gb, &self.vlcs.toneOff.asSlice()[@cast<usize>(li8)], 8, true, 2)
+      while (n < 2) {
+        if (gb.left() < 0) return .Err(.InvalidData)
+        offset = 1
+        if (n == 0) {
+          li4 += li10
+          li28 += 1i32 << li8
+        } else {
+          li4 += 8 * li10
+          li28 += 8i32 << li8
+        }
+        n = qdm2GetVlcBits(gb, &self.vlcs.toneOff.asSlice()[@cast<usize>(li8)], 8, true, 2)
+      }
+      offset += n - 2
+    } else {
+      if (li10 <= 2) return .Err(.InvalidData)
+      offset += qdm2GetVlcBits(gb, &self.vlcs.toneOff.asSlice()[@cast<usize>(li8)], 8, true, 2)
+      while (offset >= li10 - 1) {
+        offset += 1 - (li10 - 1)
+        li4 += li10
+        li28 += 1i32 << li8
+      }
+    }
+    if (li4 >= @cast<i32>(self.groupSize)) return .Err(.InvalidData)
+    const li14 = offset >> li8
+    if (li14 < 0 || li14 >= 256) return .Err(.InvalidData)
+    var ch: usize = 0
+    var st: usize = 0
+    if (self.nbChannels > 1) {
+      ch = @cast<usize>(gb.readBit())
+      st = @cast<usize>(gb.readBit())
+    }
+    var exp = qdm2GetVlcBits(gb, b ? &self.vlcs.fftLevExp : &self.vlcs.fftLevExpAlt, 8, false, 2)
+    exp += self.fftLevelExp[@cast<usize>(QDM2_FFT_LEV_IDX[@cast<usize>(li14)])]
+    if (exp < 0) exp = 0
+    const phase = @cast<i32>(gb.read(3))
+    var stExp: i32 = 0
+    var stPhase: i32 = 0
+    if (st != 0) {
+      stExp = exp - qdm2GetVlcBits(gb, &self.vlcs.fftStExp, 6, false, 1)
+      stPhase = phase - qdm2GetVlcBits(gb, &self.vlcs.fftStPhase, 6, false, 1)
+      if (stPhase < 0) stPhase += 8
+    }
+    if (@cast<i32>(self.frequencyRange) > li14 + 1) {
+      const sp = 2 + li28
+      if (self.fftCoefsIdx + st >= 1000) return .Err(.InvalidData)
+      fftInitCoef(self, sp, offset, dur, ch, exp, phase)
+      if (st != 0) fftInitCoef(self, sp, offset, dur, 1 - ch, stExp, stPhase)
+    }
+    offset++
+  }
+  return .Ok()
+}
+
+fn decodeFftPackets(self: &mut Qdm2Decoder, raw: &[u8]) -> Result<void, Error> {
+  if (self.numB == 0) return .Err(.InvalidData)
+  self.fftCoefsIdx = 0
+  for (var i: usize = 0; i < 5; i++) self.fftCoefsMin[i] = -1
+  var maxT: i32 = 256
+  var sc = Vec<u8>.new(self.alloc.asAllocRef())
+  for (var i: usize = 0; i < self.numB; i++) {
+    var minT: i32 = 0
+    var foundIdx: i32 = -1
+    for (var j: usize = 0; j < self.numB; j++) {
+      const v = self.listB[j].pktType
+      if (v > minT && v < maxT) {
+        minT = v
+        foundIdx = @cast<i32>(j)
+      }
+    }
+    maxT = minT
+    if (foundIdx < 0) return .Err(.InvalidData)
+    const pkt = self.listB[@cast<usize>(foundIdx)]
+    if (i == 0 && (pkt.pktType < 16 || pkt.pktType >= 48 || QDM2_FFT_SUBPKTS[@cast<usize>(pkt.pktType - 16)] != 0)) {
+      return .Err(.InvalidData)
+    }
+    try fillPadded(raw, pkt.off, pkt.size, &mut sc)
+    const gbPad = match Padded.from(sc.asSlice(), pkt.size) { .Some(p) => p, .None => { return .Err(.InvalidData) }, }
+    var gb = try BitReader<LittleEndian>.new(gbPad)
+    const unk = pkt.pktType >= 32 && pkt.pktType < 48 && QDM2_FFT_SUBPKTS[@cast<usize>(pkt.pktType - 16)] == 0
+    const t = pkt.pktType
+    if ((t >= 17 && t < 24) || (t >= 33 && t < 40)) {
+      const dur = @cast<i32>(self.subSampling) + 5 - (t & 15)
+      if (dur >= 0 && dur < 4) _ = fftDecodeTones(self, @cast<usize>(dur), &mut gb, unk)
+    } else if (t == 31) {
+      for (var j: usize = 0; j < 4; j++) _ = fftDecodeTones(self, j, &mut gb, unk)
+    } else if (t == 46) {
+      for (var j: usize = 0; j < 6; j++) self.fftLevelExp[j] = @cast<i32>(gb.read(6))
+      for (var j: usize = 0; j < 4; j++) _ = fftDecodeTones(self, j, &mut gb, unk)
+    }
+  }
+  var last: i32 = -1
+  for (var i: usize = 0; i < 5; i++) {
+    if (self.fftCoefsMin[i] >= 0) {
+      if (last >= 0) self.fftCoefsMax[@cast<usize>(last)] = self.fftCoefsMin[i]
+      last = @cast<i32>(i)
+    }
+  }
+  if (last >= 0) self.fftCoefsMax[@cast<usize>(last)] = @cast<i32>(self.fftCoefsIdx)
+  return .Ok()
+}
+
+fn generateTone(self: &mut Qdm2Decoder, toneIn: FftTone) {
+  var tone = toneIn
+  tone.phase += tone.phaseShift
+  const iscale = TWO_PI / 512.0
+  const level = QDM2_FFT_TONE_ENV[tone.duration * 31 + tone.timeIndex] * tone.level
+  const cIm = level * @cast<f32>(math.sin(@cast<f64>(tone.phase) * iscale))
+  const cRe = level * @cast<f32>(math.cos(@cast<f64>(tone.phase) * iscale))
+  const base = tone.ch * 514 + tone.cplxOff * 2
+  if (tone.duration >= 3 || tone.cutoff >= 3) {
+    self.fftComplex.asMutSlice()[base] += cRe
+    self.fftComplex.asMutSlice()[base + 1] += cIm
+    self.fftComplex.asMutSlice()[base + 2] -= cRe
+    self.fftComplex.asMutSlice()[base + 3] -= cIm
+  } else {
+    const t0 = QDM2_FFT_TONE_SAMPLE[tone.tabIdx + 0]
+    const t1 = QDM2_FFT_TONE_SAMPLE[tone.tabIdx + 1]
+    const t2 = QDM2_FFT_TONE_SAMPLE[tone.tabIdx + 2]
+    const t3 = QDM2_FFT_TONE_SAMPLE[tone.tabIdx + 3]
+    const t4 = QDM2_FFT_TONE_SAMPLE[tone.tabIdx + 4]
+    const f: [6]f32 = { t3 - t0, -t4, 1.0f32 - t2 - t3, t1 + t4 - 1.0f32, t0 - t1, t2 }
+    for (var i: usize = 0; i < 2; i++) {
+      const ci = @cast<isize>(base) + @cast<isize>(QDM2_FFT_CUTOFF[tone.cutoff][i]) * 2
+      if (ci >= 0) {
+        const ui = @cast<usize>(ci)
+        self.fftComplex.asMutSlice()[ui] += cRe * f[i]
+        self.fftComplex.asMutSlice()[ui + 1] += cIm * (tone.cutoff <= i ? -f[i] : f[i])
+      }
+    }
+    for (var i: usize = 0; i < 4; i++) {
+      self.fftComplex.asMutSlice()[base + i * 2] += cRe * f[i + 2]
+      self.fftComplex.asMutSlice()[base + i * 2 + 1] += cIm * f[i + 2]
+    }
+  }
+  tone.timeIndex++
+  if (tone.timeIndex < ((1usize << (5 - @cast<u32>(tone.duration))) - 1)) {
+    self.fftTones.asMutSlice()[self.fftToneEnd] = tone
+    self.fftToneEnd = (self.fftToneEnd + 1) % 1000
+  }
+}
+
+fn fftToneSynth(self: &mut Qdm2Decoder, subPkt: i32) {
+  const iscale = 0.25 * 3.14159265358979323846
+  for (var ch: usize = 0; ch < self.channels; ch++) {
+    for (var i: usize = 0; i < self.fftSize * 2; i++) self.fftComplex.asMutSlice()[ch * 514 + i] = 0.0f32
+  }
+  const tOff: usize = self.superblock23 ? 0 : 64
+  if (self.fftCoefsMin[4] >= 0) {
+    for (var i = self.fftCoefsMin[4]; i < self.fftCoefsMax[4]; i++) {
+      const cf = self.fftCoefs.asSlice()[@cast<usize>(i)]
+      if (cf.subPacket != subPkt) break
+      const ch = self.channels == 1 ? 0 : cf.channel
+      const lvl = cf.exp < 0 ? 0.0f32 : QDM2_FFT_TONE_LEVEL[tOff + (@cast<usize>(cf.exp) & 63)]
+      const cr = lvl * @cast<f32>(math.cos(@cast<f64>(cf.phase) * iscale))
+      const ci = lvl * @cast<f32>(math.sin(@cast<f64>(cf.phase) * iscale))
+      const base = ch * 514 + @cast<usize>(cf.offset) * 2
+      self.fftComplex.asMutSlice()[base] += cr
+      self.fftComplex.asMutSlice()[base + 1] += ci
+      self.fftComplex.asMutSlice()[base + 2] -= cr
+      self.fftComplex.asMutSlice()[base + 3] -= ci
+    }
+  }
+  const oldEnd = self.fftToneEnd
+  while (oldEnd != self.fftToneStart) {
+    const tone = self.fftTones.asSlice()[self.fftToneStart]
+    generateTone(self, tone)
+    self.fftToneStart = (self.fftToneStart + 1) % 1000
+  }
+  for (var i: usize = 0; i < 4; i++) {
+    if (self.fftCoefsMin[i] >= 0) {
+      var j = self.fftCoefsMin[i]
+      while (j < self.fftCoefsMax[i]) {
+        const cf = self.fftCoefs.asSlice()[@cast<usize>(j)]
+        if (cf.subPacket != subPkt) break
+        const fourI = 4u32 - @cast<u32>(i)
+        const off = @cast<usize>(cf.offset >> fourI)
+        const ch = self.channels == 1 ? 0 : cf.channel
+        if (off < self.frequencyRange) {
+          const cutoff: usize = off < 2 ? off : (off >= 60 ? 3 : 2)
+          const lvl = cf.exp < 0 ? 0.0f32 : QDM2_FFT_TONE_LEVEL[tOff + (@cast<usize>(cf.exp) & 63)]
+          const tIdx = (i * 16 + @cast<usize>(cf.offset - @cast<i32>(off << fourI))) * 5
+          const tone: FftTone = {
+            .level = lvl, .ch = ch, .cplxOff = off, .tabIdx = tIdx,
+            .phase = 64 * cf.phase - @cast<i32>(off << 8) - 128,
+            .phaseShift = (2 * cf.offset + 1) << (7 - fourI),
+            .duration = i, .timeIndex = 0, .cutoff = cutoff,
+          }
+          generateTone(self, tone)
+        }
+        j++
+      }
+      self.fftCoefsMin[i] = j
+    }
+  }
+}
+
+fn calcFft(self: &mut Qdm2Decoder, ch: usize) -> Result<void, Error> {
+  const gain: f32 = (self.channels == 1 && self.nbChannels == 2) ? 0.5f32 : 1.0f32
+  const cBase = ch * 514
+  self.fftComplex.asMutSlice()[cBase] *= 2.0f32
+  self.fftComplex.asMutSlice()[cBase + 1] = 0.0f32
+  self.fftComplex.asMutSlice()[cBase + self.fftSize * 2] = 0.0f32
+  self.fftComplex.asMutSlice()[cBase + self.fftSize * 2 + 1] = 0.0f32
+  const cLen = (self.fftSize + 1) * 2
+  const rLen = self.fftSize * 2
+  var inTmp: [514]f32 = {}
+  for (var i: usize = 0; i < cLen; i++) inTmp[i] = self.fftComplex.asSlice()[cBase + i]
+  try self.rdft.runOver(self.fftTemp.asMutSlice()[ch * 512..ch * 512 + rLen], inTmp[..cLen], 1)
+  const lim = (self.fftSize + 7) & ~7usize
+  for (var i: usize = 0; i < lim; i++) {
+    const outIdx = i * 2 * self.channels + ch
+    self.outputBuf.asMutSlice()[outIdx] += self.fftTemp.asSlice()[ch * 512 + i * 2] * gain
+    self.outputBuf.asMutSlice()[outIdx + self.channels] += self.fftTemp.asSlice()[ch * 512 + i * 2 + 1] * gain
+  }
+  return .Ok()
+}
+
+fn synthesisFilter(self: &mut Qdm2Decoder, index: usize) {
+  const sbu = sbUsed(self.subSampling)
+  for (var ch: usize = 0; ch < self.channels; ch++) {
+    for (var i: usize = 0; i < 8; i++) {
+      for (var k = sbu; k < 32; k++) self.sbSamples.asMutSlice()[(ch * 128 + 8 * index + i) * 32 + k] = 0.0f32
+    }
+  }
+  for (var ch: usize = 0; ch < self.nbChannels; ch++) {
+    for (var i: usize = 0; i < 8; i++) {
+      var outTmp: [32]f32 = {}
+      const sbOff = (ch * 128 + 8 * index + i) * 32
+      mpaSynthFilterFloat(
+        self.synthBuf.asMutSlice()[ch * 1024..(ch + 1) * 1024],
+        &mut self.synthBufOff[ch],
+        self.mpaWin.asSlice(),
+        outTmp[..],
+        self.sbSamples.asSlice()[sbOff..sbOff + 32]
+      )
+      for (var k: usize = 0; k < 32; k++) {
+        self.samples.asMutSlice()[(i * 32 + k) * self.nbChannels + ch] = outTmp[k]
+      }
+    }
+  }
+  const ss = 4usize >> self.subSampling
+  for (var ch: usize = 0; ch < self.channels; ch++) {
+    for (var i: usize = 0; i < self.frameSize; i++) {
+      self.outputBuf.asMutSlice()[self.channels * i + ch] += 8388608.0f32 * self.samples.asSlice()[self.nbChannels * ss * i + ch]
+    }
+  }
+}
+
+fn openQdm2(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  const a = o.alloc
+  const ext = match &o.params.extradata { .Some(b) => b.bytes(), .None => "", }
+  if (ext.len < 48) return .Err(.InvalidData)
+  var pos: usize = 0
+  while (pos + 8 < ext.len) {
+    if (ext[pos] == 'f' && ext[pos + 1] == 'r' && ext[pos + 2] == 'm' && ext[pos + 3] == 'a' &&
+      ext[pos + 4] == 'Q' && ext[pos + 5] == 'D' && ext[pos + 6] == 'M' && ext[pos + 7] == '2') {
+      break
+    }
+    pos++
+  }
+  if (ext.len - pos < 44) return .Err(.InvalidData)
+  pos += 8
+  const sz = @cast<usize>(rb32(ext, pos))
+  pos += 4
+  if (sz > ext.len - pos) return .Err(.InvalidData)
+  if (rb32(ext, pos) != 0x51444341u32) return .Err(.InvalidData)
+  pos += 8
+  const ch = @cast<usize>(rb32(ext, pos))
+  pos += 4
+  if (ch == 0 || ch > 2) return .Err(.InvalidData)
+  const sr = rb32(ext, pos)
+  const br = @cast<i64>(rb32(ext, pos + 4))
+  const groupSize = @cast<usize>(rb32(ext, pos + 8))
+  const fftSize = @cast<usize>(rb32(ext, pos + 12))
+  const checksumSize = @cast<usize>(rb32(ext, pos + 16))
+  if (checksumSize >= (1usize << 28) || checksumSize <= 1) return .Err(.InvalidData)
+  const fftOrder = log2U32(@cast<u32>(fftSize)) + 1
+  if (fftOrder < 7 || fftOrder > 9) return .Err(.PatchWelcome)
+  const groupOrder = log2U32(@cast<u32>(groupSize)) + 1
+  const frameSize = groupSize / 16
+  if (frameSize > QDM2_MAX_FRAME_SIZE) return .Err(.InvalidData)
+  const subSampling = fftOrder - 7
+  const freqRange = 255usize / (1usize << (2 - subSampling))
+  if (((frameSize * 4) >> subSampling) > MPA_FRAME_SIZE) return .Err(.PatchWelcome)
+  const sw = subSampling * 2 + @cast<u32>(ch) - 1
+  var tmp: i64 = @cast<i64>(subSampling)
+  if (sw == 0) tmp = 40
+  else if (sw == 1) tmp = 48
+  else if (sw == 2) tmp = 56
+  else if (sw == 3) tmp = 72
+  else if (sw == 4) tmp = 80
+  else if (sw == 5) tmp = 100
+  var cmSel: usize = 0
+  if (tmp * 1000 < br) cmSel = 1
+  if (tmp * 1440 < br) cmSel = 2
+  if (tmp * 1760 < br) cmSel = 3
+  if (tmp * 2240 < br) cmSel = 4
+  const cSbSel: usize = br <= 8000 ? 0 : (br < 16000 ? 1 : 2)
+  if (fftSize != (1usize << (fftOrder - 1))) return .Err(.InvalidData)
+  const rdft = try Transform<f32>.new(a, .Rdft, true, 2 * fftSize, 0.5, 0)
+  const al = a.asAllocRef()
+  var scTab = Vec<u16>.new(al)
+  _ = try (scTab.pushRepeated(0, 8117) |> Result.mapErr(noMemory))
+  fillSoftclip(scTab.asMutSlice())
+  var mw = Vec<f32>.new(al)
+  _ = try (mw.pushRepeated(0.0f32, 512) |> Result.mapErr(noMemory))
+  fillMpaSynthWindow(mw.asMutSlice())
+  var nt = Vec<f32>.new(al)
+  _ = try (nt.pushRepeated(0.0f32, 4116) |> Result.mapErr(noMemory))
+  initNoiseTab(nt.asMutSlice())
+  var tl = Vec<f32>.new(al)
+  _ = try (tl.pushRepeated(0.0f32, 2 * 30 * 64) |> Result.mapErr(noMemory))
+  var sb = Vec<f32>.new(al)
+  _ = try (sb.pushRepeated(0.0f32, 2 * 128 * 32) |> Result.mapErr(noMemory))
+  var sy = Vec<f32>.new(al)
+  _ = try (sy.pushRepeated(0.0f32, 2 * 1024) |> Result.mapErr(noMemory))
+  var smp = Vec<f32>.new(al)
+  _ = try (smp.pushRepeated(0.0f32, 2 * 1152) |> Result.mapErr(noMemory))
+  var ob = Vec<f32>.new(al)
+  _ = try (ob.pushRepeated(0.0f32, 2 * 1024) |> Result.mapErr(noMemory))
+  var fc = Vec<f32>.new(al)
+  _ = try (fc.pushRepeated(0.0f32, 2 * 257 * 2) |> Result.mapErr(noMemory))
+  var ft = Vec<f32>.new(al)
+  _ = try (ft.pushRepeated(0.0f32, 2 * 256 * 2) |> Result.mapErr(noMemory))
+  var tones = Vec<FftTone>.new(al)
+  _ = try (tones.pushRepeated({
+    .level = 0.0f32, .ch = 0, .cplxOff = 0, .tabIdx = 0, .phase = 0, .phaseShift = 0, .duration = 0, .timeIndex = 0, .cutoff = 0
+  }, 1000) |> Result.mapErr(noMemory))
+  var coefs = Vec<FftCoef>.new(al)
+  _ = try (coefs.pushRepeated({ .subPacket = 0, .channel = 0, .offset = 0, .exp = 0, .phase = 0 }, 1000) |> Result.mapErr(noMemory))
+  var p = o.params.share()
+  p.sampleFormat = .S16
+  p.sampleRate = sr
+  p.bitRate = br
+  p.layout = ChannelLayout.usual(@cast<u32>(ch))
+  return AnyDecoder.new<Qdm2Decoder>(a, {
+    .alloc = a, .params = move p, .vlcs = try initVlcs(a), .softclip = move scTab,
+    .mpaWin = move mw,
+    .noiseTable = move nt, .noiseSamples = initNoiseSamples(),
+    .randDeq256 = initRandDeq256(), .randDeq128 = initRandDeq128(), .rdft = move rdft,
+    .channels = ch, .nbChannels = ch, .groupSize = groupSize, .groupOrder = groupOrder,
+    .fftSize = fftSize, .fftOrder = fftOrder, .frameSize = frameSize,
+    .subSampling = subSampling, .frequencyRange = freqRange, .cmTableSelect = cmSel,
+    .coeffPerSbSelect = cSbSel, .checksumSize = checksumSize,
+    .hasErrors = false, .superblock23 = false, .doSynthFilter = false, .subPacket = 0,
+    .noiseIdx = 0, .fftLevelExp = {}, .quantizedCoeffs = {}, .toneLevelIdxBase = {},
+    .toneLevelIdxHi1 = {}, .toneLevelIdxMid = {}, .toneLevelIdxHi2 = {},
+    .toneLevelIdx = {}, .toneLevel = move tl, .codingMethod = {}, .sbSamples = move sb,
+    .synthBuf = move sy, .synthBufOff = { 0, 0 }, .samples = move smp, .outputBuf = move ob,
+    .fftComplex = move fc, .fftTemp = move ft, .fftTones = move tones, .fftToneStart = 0,
+    .fftToneEnd = 0, .fftCoefs = move coefs, .fftCoefsIdx = 0,
+    .fftCoefsMin = { -1, -1, -1, -1, -1 }, .fftCoefsMax = {},
+    .listB = {}, .numB = 0, .listD = {}, .numD = 0, .hasC = false,
+  })
+}
+
+impl Decoder for Qdm2Decoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+
+  fn decode(self: &mut Self, env: &Env, pkt: &Packet, dataIn: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const raw = dataIn.bytes()
+    if (raw.len < self.checksumSize) return .Err(.InvalidData)
+    self.subPacket = 0
+    var af = try AudioFrame.new(env.alloc, .S16, self.params.layout, self.params.sampleRate, @cast<u32>(16 * self.frameSize))
+    if let .Some(bm) = af.data.bytesMut() {
+      const fs = self.frameSize * self.channels
+      if (fs > 1024) return .Err(.InvalidData)
+      var outOff: usize = 0
+      for (var iter: usize = 0; iter < 16; iter++) {
+        for (var i: usize = 0; i < fs; i++) {
+          const v = self.outputBuf.asSlice()[fs + i]
+          self.outputBuf.asMutSlice()[i] = v
+          self.outputBuf.asMutSlice()[fs + i] = 0.0f32
+        }
+        if (self.subPacket == 0) {
+          self.hasErrors = false
+          try decodeSuperBlock(self, raw)
+        }
+        if (!self.hasErrors) {
+          if (self.subPacket == 2) try decodeFftPackets(self, raw)
+          fftToneSynth(self, self.subPacket)
+        }
+        for (var ch: usize = 0; ch < self.channels; ch++) {
+          try calcFft(self, ch)
+          if (!self.hasErrors && self.hasC) return .Err(.PatchWelcome)
+        }
+        if (!self.hasErrors && self.doSynthFilter) synthesisFilter(self, @cast<usize>(self.subPacket))
+        self.subPacket = (self.subPacket + 1) % 16
+        for (var i: usize = 0; i < fs; i++) {
+          var v = @cast<i32>(self.outputBuf.asSlice()[i])
+          if (v > SOFTCLIP_THRESHOLD) v = v > HARDCLIP_THRESHOLD ? 32767 : @cast<i32>(self.softclip.asSlice()[@cast<usize>(v - SOFTCLIP_THRESHOLD)])
+          else if (v < -SOFTCLIP_THRESHOLD) v = v < -HARDCLIP_THRESHOLD ? -32767 : -@cast<i32>(self.softclip.asSlice()[@cast<usize>(-v - SOFTCLIP_THRESHOLD)])
+          const u = @cast<u32>(v) & 0xFFFF
+          bm[outOff] = @cast<u8>(u & 0xFF)
+          bm[outOff + 1] = @cast<u8>((u >> 8) & 0xFF)
+          outOff += 2
+        }
+      }
+    }
+    af.pts = pkt.pts
+    af.duration = pkt.duration
+    try out.frame(.Audio(af))
+    return .Ok(self.checksumSize)
+  }
+
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> {
+    _ = env
+    _ = out
+    return .Ok()
+  }
+
+  fn flush(self: &mut Self) {}
+}
+
+pub const QDM2_DECODER: DecoderDesc = {
+  .name = "qdm2", .codec = .Qdm2, .license = 0, .flags = 0,
+  .options = {}, .filters = "", .open = openQdm2,
+}
