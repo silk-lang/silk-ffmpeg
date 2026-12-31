@@ -26,12 +26,13 @@
 //! frames, the errors and the messages are those of one decoder that gets one packet after the other.
 import av_core {
   AheadDesc, AnyDecoder, AnyWork, CodecParams, Decoder, DecoderDesc, DecoderOpening, DecodeSettings, Dictionary, Env, Error, Executor, Fifo, Frame,
-  FrameSink, isSome, Log, noMemory, Packet, Padded, Progress, Rational, Turns, Work
+  FrameSink, isSome, Log, noMemory, Packet, Padded, Progress, Rational, Work
 }
 import std.collections.vec { Vec }
 import std.mem.allocator { SyncAllocRef }
 import std.mem.ops { replace }
 import std.sync.arc { Arc }
+import std.sync.atomic { AtomicU32, Ordering }
 import std.sync.locks { Mutex }
 
 /// A line of a decoder: what `Log.say` or `Log.tell` got.
@@ -90,19 +91,38 @@ owned struct Body {
   /// The packets, behind `warmUp` ones that only make the decoder ready.
   packets: Vec<Packet>,
   warmUp: usize,
+  /// The results are those of a decoder that only got the `warmUp` packets, and what it knew behind them.
+  isGuess: bool,
+  state: Vec<u32>,
+  /// `AheadDesc.isLikely`, and whether it was not enough.
+  isLikely: bool,
+  hasMissed: bool,
   results: Fifo<Decoded>,
   /// There was no memory.
   failure: Option<Error>,
-  before: Option<Arc<Chunk>>,
 }
 // SAFETY: only a decoder whose descriptor has `ahead` gets here, and such a decoder owns everything that it uses.
 unsafe impl Send for Body {}
-owned struct Chunk { body: Body, ended: Progress }
+/// What a chunk knows of its neighbours.
+owned struct Link { before: Option<Arc<Chunk>>, next: Option<Arc<Chunk>> }
+owned struct Chunk {
+  body: Body,
+  link: Link,
+  /// Of two: the job that tries the chunk alone, and the end of the chunk before it. Whoever comes second ends this one, so nobody waits.
+  arrivals: AtomicU32,
+  /// Of two again: the end of this chunk, and whoever puts the next one behind it. The second one tells the next one.
+  meetings: AtomicU32,
+  ended: Progress,
+}
 // SAFETY: see `bodyOf`.
 unsafe impl Sync for Chunk {}
-/// Only for the job of the chunk before `ended`, and only for those who have waited for that afterwards: the next chunk may take `decoder`, and `Ahead` the
-/// rest. `Ahead` takes a decoder that is left when the next chunk has ended too.
+/// Only for the job of the chunk until it arrives, then for the second one to arrive until `ended`, and afterwards for those who have waited for that:
+/// the next chunk may take `decoder`, and `Ahead` the rest. `Ahead` takes a decoder that is left when the next chunk has ended too.
 fn bodyOf(c: &Arc<Chunk>) -> *Body { return unsafe { @cast<*Body>(@cast<*const Body>(&c.get().body)) } }
+
+/// `next` is for the one who adds a chunk until the first of `meetings`, and `before` for the one who tells `c` that it has ended. Then they are for
+/// those who come second.
+fn linkOf(c: &Arc<Chunk>) -> *Link { return unsafe { @cast<*Link>(@cast<*const Link>(&c.get().link)) } }
 
 /// `decode_simple_internal` for one packet, without what the driver does with the frames.
 fn decodeAll(a: SyncAllocRef, jobs: &dyn Executor, any: &mut AnyDecoder, packet: &Packet) -> Result<Decoded, Error> {
@@ -153,7 +173,9 @@ impl Body {
   /// Tries the chunk with a decoder of its own. False when the frames could be others than those of a decoder that got all packets.
   fn tryAlone(self: &mut Self, a: SyncAllocRef, jobs: &dyn Executor, d: &mut AnyDecoder) -> Result<bool, Error> {
     const known = d.params().share()
+    if (self.isLikely) d.expect(self.warmUp)
     for (var i: usize = 0; i < self.packets.len(); i++) {
+      if (self.isLikely && i == self.warmUp && !try d.state(&mut self.state)) return .Ok(false)
       const r = try decodeAll(a, jobs, d, &self.packets.asSlice()[i])
       if (!isPlain(&r) || !isSameSound(&known, &r.params)) return .Ok(false)
       if (i >= self.warmUp) try self.results.push(r)
@@ -161,21 +183,18 @@ impl Body {
     return .Ok(true)
   }
 
-  fn decode(self: &mut Self, a: SyncAllocRef, jobs: &dyn Executor) -> Result<void, Error> {
-    var own = replace(&mut self.decoder, .None)
-    if let .Some(d) = &mut own {
-      if (try self.tryAlone(a, jobs, d)) {
-        self.decoder = own
-        return .Ok()
-      }
-      self.results.clear()
+  /// Ends the chunk when `last`, the decoder of the one before it, has got everything up to here.
+  fn finish(self: &mut Self, a: SyncAllocRef, jobs: &dyn Executor, last: &mut Option<AnyDecoder>) -> Result<void, Error> {
+    if (self.isGuess) {
+      if (!self.isLikely) return .Ok()
+      var known = Vec<u32>.new(a.asAllocRef())
+      const isKnown = match &*last { .Some(d) => try d.state(&mut known), .None => false, }
+      if (isKnown && isSame(self.state.asSlice(), known.asSlice())) return .Ok()
+      self.hasMissed = true
     }
-    if let .Some(d) = own { _ = self.spare.push(d) }
-    if let .Some(b) = &self.before {
-      b.get().ended.await(1, jobs.waiter())
-      // SAFETY: that chunk has ended, and this is the next one.
-      self.decoder = unsafe { replace(&mut (*bodyOf(b)).decoder, .None) }
-    }
+    self.results.clear()
+    if let .Some(d) = replace(&mut self.decoder, .None) { _ = self.spare.push(d) }
+    self.decoder = replace(last, .None)
     if let .Some(d) = &mut self.decoder {
       for (var i = self.warmUp; i < self.packets.len(); i++) try self.results.push(try decodeAll(a, jobs, d, &self.packets.asSlice()[i]))
       return .Ok()
@@ -184,23 +203,86 @@ impl Body {
   }
 }
 
+fn isSame(a: &[u32], b: &[u32]) -> bool {
+  if (a.len != b.len) return false
+  for (var i: usize = 0; i < a.len; i++) if (a[i] != b[i]) return false
+  return true
+}
+
+fn chunkOf(body: Body, arrivals: u32, meetings: u32) -> Chunk {
+  return {
+    .body = body, .link = { .before = .None, .next = .None }, .arrivals = AtomicU32.new(arrivals), .meetings = AtomicU32.new(meetings),
+    .ended = Progress.new()
+  }
+}
+
+/// Puts `c` behind `last`. True when that has ended.
+fn follow(last: &Arc<Chunk>, c: &Arc<Chunk>) -> bool {
+  // SAFETY: this is the only one that adds chunks, and it has not met the end of `last`.
+  unsafe { (*linkOf(last)).next = .Some(c.clone()) }
+  if (last.get().meetings.fetchAdd(1, Ordering.AcqRel) == 0) return false
+  // The job of `c` is the only one that is left to arrive.
+  if let .Some(n) = tellNext(last) {
+    if (n.get().arrivals.load(Ordering.Relaxed) == 0) _ = n.get().arrivals.fetchAdd(1, Ordering.AcqRel)
+  }
+  return true
+}
+
 /// The decoder that a chunk has left, once it and the next one have ended.
 fn decoderOf(c: &Arc<Chunk>) -> Option<AnyDecoder> {
   // SAFETY: as in `bodyOf`.
   return unsafe { replace(&mut (*bodyOf(c)).decoder, .None) }
 }
 
+/// Ends a chunk for which both have arrived, and the ones behind it that only wait for that.
+fn endAll(a: SyncAllocRef, jobs: &dyn Executor, first: Arc<Chunk>) {
+  var c = first
+  while (true) {
+    // SAFETY: both have arrived.
+    const before = unsafe { replace(&mut (*linkOf(&c)).before, .None) }
+    if let .Some(last) = before {
+      // SAFETY: `last` has ended, this is the one behind it, and both have arrived.
+      unsafe {
+        const b = &mut *bodyOf(&c)
+        if let .Err(e) = b.finish(a, jobs, &mut (*bodyOf(&last)).decoder) { b.failure = .Some(e) }
+        b.packets.clear()
+      }
+    }
+    c.get().ended.count()
+    // Nobody is behind it yet.
+    if (c.get().meetings.fetchAdd(1, Ordering.AcqRel) == 0) return
+    const next = tellNext(&c)
+    if let .Some(n) = next {
+      if (n.get().arrivals.fetchAdd(1, Ordering.AcqRel) == 0) return
+      c = n
+    } else return
+  }
+}
+
+/// The chunk behind `c`, which has ended.
+fn tellNext(c: &Arc<Chunk>) -> Option<Arc<Chunk>> {
+  // SAFETY: both have met.
+  const next = unsafe { replace(&mut (*linkOf(c)).next, .None) }
+  // SAFETY: only this one tells it, and nobody looks before the arrival that follows.
+  if let .Some(n) = &next { unsafe { (*linkOf(n)).before = .Some(c.clone()) } }
+  return next
+}
+
 owned struct Running { chunk: Arc<Chunk>, alloc: SyncAllocRef }
 impl Work for Running {
   fn run(self: &mut Self, jobs: &dyn Executor) {
-    {
-      // SAFETY: this is the job, and it has not ended.
+    const c = self.chunk.get()
+    // When the chunk before has ended, there is less to do without packets in front of these.
+    if (c.arrivals.load(Ordering.Acquire) == 0) {
+      // SAFETY: this is the job, and it has not arrived.
       const b = unsafe { &mut *bodyOf(&self.chunk) }
-      if let .Err(e) = b.decode(self.alloc, jobs) { b.failure = .Some(e) }
-      b.before = .None
-      b.packets.clear()
+      var own = replace(&mut b.decoder, .None)
+      if let .Some(d) = &mut own {
+        if let .Ok(is) = b.tryAlone(self.alloc, jobs, d) { b.isGuess = is }
+      }
+      b.decoder = own
     }
-    self.chunk.get().ended.count()
+    if (c.arrivals.fetchAdd(1, Ordering.AcqRel) != 0) endAll(self.alloc, jobs, self.chunk.clone())
   }
 }
 
@@ -225,13 +307,15 @@ pub owned struct Ahead {
   _spare: Vec<AnyDecoder>,
   /// For the chunks if each one needs the one before it.
   _isChain: bool,
-  _turns: Turns,
+  /// How many chunks in a row were decoded twice.
+  _misses: u32,
   /// How many packets have no results yet that somebody took.
   _count: usize,
 }
 
 /// Packets that stay for the decoders of later chunks.
-const HISTORY: usize = 32
+const HISTORY: usize = 48
+const MOST_MISSES: u32 = 2
 
 impl Ahead {
   /// `d` has decoded everything so far.
@@ -240,15 +324,15 @@ impl Ahead {
     const isChain = !origin.mayBeAlone || !isSome(&desc.before)
     const known = decoder.params().share()
     const body: Body = {
-      .decoder = .Some(decoder), .spare = Vec<AnyDecoder>.new(a.asAllocRef()), .packets = Vec<Packet>.new(a.asAllocRef()), .warmUp = 0, .results = Fifo<Decoded>.new(a),
-      .failure = .None, .before = .None
+      .decoder = .Some(decoder), .spare = Vec<AnyDecoder>.new(a.asAllocRef()), .packets = Vec<Packet>.new(a.asAllocRef()), .warmUp = 0, .isGuess = false,
+      .state = Vec<u32>.new(a.asAllocRef()), .isLikely = false, .hasMissed = false, .results = Fifo<Decoded>.new(a), .failure = .None
     }
-    const first: Chunk = { .body = body, .ended = Progress.new() }
+    const first = chunkOf(body, 0, 1)
     first.ended.count()
     return .Ok({
       ._alloc = a, ._origin = origin, ._desc = desc, ._known = known, ._chunks = Fifo<Arc<Chunk>>.new(a),
       ._last = try (Arc.new(a, first) |> Result.mapErr(noMemory)), ._results = Fifo<Decoded>.new(a), ._packets = Vec<Packet>.new(a.asAllocRef()), ._old = 0,
-      ._spare = Vec<AnyDecoder>.new(a.asAllocRef()), ._isChain = isChain, ._turns = try Turns.new(a), ._count = 0,
+      ._spare = Vec<AnyDecoder>.new(a.asAllocRef()), ._isChain = isChain, ._misses = 0, ._count = 0,
     })
   }
 
@@ -285,26 +369,28 @@ impl Ahead {
     if (all == self._old) return .Ok()
     var decoder: Option<AnyDecoder> = .None
     var warmUp: usize = 0
-    if (self._origin.mayBeAlone) if let .Some(before) = self._desc.before {
+    if (self._origin.mayBeAlone && !self._isChain) if let .Some(before) = self._desc.before {
       if let .Some(n) = before(self._packets.asSlice(), self._old) {
         warmUp = n
         decoder = .Some(try self.fresh())
       }
     }
+    const isAlone = isSome(&decoder)
     var packets = Vec<Packet>.new(self._alloc.asAllocRef())
     for (var i = self._old - warmUp; i < all; i++) _ = try (packets.push(self._packets.asSlice()[i].share()) |> Result.mapErr(noMemory))
     const n = self._chunks.len()
     const before = match self._chunks.at(n == 0 ? 0 : n - 1) { .Some(c) => c.clone(), .None => self._last.clone(), }
     const body: Body = {
-      .decoder = decoder, .spare = Vec<AnyDecoder>.new(self._alloc.asAllocRef()), .packets = packets, .warmUp = warmUp, .results = Fifo<Decoded>.new(self._alloc),
-      .failure = .None, .before = .Some(before)
+      .decoder = decoder, .spare = Vec<AnyDecoder>.new(self._alloc.asAllocRef()), .packets = packets, .warmUp = warmUp, .isLikely = self._desc.isLikely,
+      .isGuess = false, .state = Vec<u32>.new(self._alloc.asAllocRef()), .hasMissed = false, .results = Fifo<Decoded>.new(self._alloc), .failure = .None
     }
-    const c = try (Arc.new(self._alloc, Chunk { .body = body, .ended = Progress.new() }) |> Result.mapErr(noMemory))
+    const c = try (Arc.new(self._alloc, chunkOf(body, isAlone ? 0 : 1, 0)) |> Result.mapErr(noMemory))
     const r: Running = { .chunk = c.clone(), .alloc = self._alloc }
     const w = try AnyWork.new(self._alloc, r)
-    try self._chunks.push(c)
-    const given = self._isChain ? try self._turns.start(env.jobs, w) : env.jobs.start(w)
-    if let .Some(back) = given {
+    try self._chunks.push(c.clone())
+    const isReady = follow(&before, &c)
+    // Without a decoder it is up to the chunk before this one, whose job goes on with it.
+    if (isAlone || isReady) if let .Some(back) = env.jobs.start(w) {
       var mine = back
       mine.run(env.jobs)
     }
@@ -331,8 +417,11 @@ impl Ahead {
         const b = bodyOf(&c)
         if let .Some(e) = (*b).failure { return .Err(e) }
         while let .Some(d) = (*b).spare.pop() { _ = self._spare.push(d) }
+        self._misses = (*b).hasMissed ? self._misses + 1 : 0
         self._results = replace(&mut (*b).results, Fifo<Decoded>.new(self._alloc))
       }
+      // Old packets matter for longer in this stream.
+      if (self._misses == MOST_MISSES) self._isChain = true
       self._last = c
     }
     self._count--
