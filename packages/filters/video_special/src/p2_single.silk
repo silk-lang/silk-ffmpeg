@@ -1,0 +1,1131 @@
+/*
+ * Copyright (c) 2005 Robert Edele <yartrebo@earthlink.net>
+ * Copyright (c) 2012 Stefano Sabatini
+ * Copyright (c) 2016-2020 Paul B Mahol
+ * Copyright (c) 2017 Ming Yang
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Verbatim ports of single-input FFmpeg 9.1 filters:
+// `bbox` (vf_bbox.c + bbox.c), `bitplanenoise` (vf_bitplanenoise.c), `floodfill` (vf_floodfill.c),
+// `bilateral` (vf_bilateral.c), `tmidequalizer` (vf_tmidequalizer.c), `deflicker` (vf_deflicker.c).
+import av_core {
+  AnyFilter, Env, Error, Filter, FilterCreation, FilterDesc, FilterSetup, FormatQuery, Frame,
+  noMemory, OptionDesc, Pads, setOptions, VideoFrame
+}
+import av_graph { ONE_VIDEO }
+import common {
+  clipU8, cloneFrameProps, copyPlaneRows, fmtDepth, fmtPlanes, FMTS_PLANAR_8_16_G, lrintF32,
+  planeH, planeW, readU16Le, writeU16Le
+}
+import std.collections.vec { Vec }
+import std.math { abs, exp, pow, sqrt }
+
+fn fmtI64(v0: i64, out: &mut [u8]) -> usize {
+  var v = v0
+  var neg = false
+  if (v < 0) {
+    neg = true
+    v = -v
+  }
+  var tmp: [24]u8 = {}
+  var n: usize = 0
+  if (v == 0) {
+    tmp[0] = '0'
+    n = 1
+  } else {
+    while (v > 0 && n < 24) {
+      tmp[n] = @cast<u8>(48 + (v % 10))
+      v /= 10
+      n++
+    }
+  }
+  var pos: usize = 0
+  if (neg && pos < out.len) {
+    out[pos] = '-'
+    pos++
+  }
+  while (n > 0 && pos < out.len) {
+    n--
+    out[pos] = tmp[n]
+    pos++
+  }
+  return pos
+}
+
+fn fmtF6(x0: f64, out: &mut [u8]) -> usize {
+  var x = x0
+  var pos: usize = 0
+  if (x < 0.0) {
+    if (pos < out.len) {
+      out[pos] = '-'
+      pos++
+    }
+    x = -x
+  }
+  const scaled = @cast<i64>(x * 1000000.0 + 0.5)
+  const ip = scaled / 1000000
+  const fp = scaled % 1000000
+  pos += fmtI64(ip, out[pos..])
+  if (pos < out.len) {
+    out[pos] = '.'
+    pos++
+  }
+  var d: i64 = 100000
+  for (var i: usize = 0; i < 6 && pos < out.len; i++) {
+    out[pos] = @cast<u8>(48 + ((fp / d) % 10))
+    pos++
+    d /= 10
+  }
+  return pos
+}
+
+fn setMetaI(env: &Env, vf: &mut VideoFrame, key: &[u8], val: i64) {
+  var buf: [32]u8 = {}
+  const n = fmtI64(val, buf[..])
+  _ = vf.metadata.set(env.alloc, key, buf[..n], 0)
+}
+
+fn setMetaF(env: &Env, vf: &mut VideoFrame, key: &[u8], val: f64) {
+  var buf: [48]u8 = {}
+  const n = fmtF6(val, buf[..])
+  _ = vf.metadata.set(env.alloc, key, buf[..n], 0)
+}
+
+// =========================================================================
+// 1. bbox
+// =========================================================================
+struct BBoxOpts { minVal: i32 }
+const BBOX_OPTS: [1]OptionDesc = {
+  {
+    .name = "min_val", .field = "minVal", .kind = .Int, .usual = .Number(16), .min = 0.0, .max = 65535.0
+  },
+}
+owned struct BBox { o: BBoxOpts, depth: u32 }
+fn openBBox(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
+  var o: BBoxOpts = { 16 }
+  try setOptions<BBoxOpts>(c.alloc, &mut o, BBOX_OPTS[..], c.options)
+  return AnyFilter.active<BBox>(c.alloc, { o, 8 })
+}
+impl Filter for BBox {
+  fn formats(self: &mut Self, q: &mut dyn FormatQuery) -> Result<bool, Error> {
+    try q.allow(.Common, .Pixels, FMTS_PLANAR_8_16_G[..])
+    return .Ok(true)
+  }
+  fn configure(self: &mut Self, _: &Env, _: u32, l: &mut dyn FilterSetup) -> Result<void, Error> {
+    self.depth = fmtDepth(l.input(0).pixelFormat)
+    return .Ok()
+  }
+  fn activate(self: &mut Self, env: &Env, pads: &mut dyn Pads) -> Result<void, Error> {
+    if let .Some(fr) = pads.take(0) {
+      if let .Video(vf0) = fr {
+        var vf = vf0
+        const w = @cast<usize>(vf.width)
+        const h = @cast<usize>(vf.height)
+        const mv = self.o.minVal
+        const d16 = self.depth > 8
+        var found = false
+        var x1: usize = 0
+        var x2: usize = 0
+        var y1: usize = 0
+        var y2: usize = 0
+        if let .Some(pl) = vf.plane<u8>(0) {
+          var sx: usize = 0
+          while (sx < w && !found) {
+            for (var y: usize = 0; y < h; y++) {
+              const r = pl.row(@cast<u32>(y))
+              const px = d16 ? @cast<i32>(readU16Le(r, sx * 2)) : @cast<i32>(r[sx])
+              if (px > mv) {
+                found = true
+                x1 = sx
+                break
+              }
+            }
+            if (!found) sx++
+          }
+          if (found) {
+            var ex = w - 1
+            var got = false
+            while (!got) {
+              for (var y: usize = 0; y < h; y++) {
+                const r = pl.row(@cast<u32>(y))
+                const px = d16 ? @cast<i32>(readU16Le(r, ex * 2)) : @cast<i32>(r[ex])
+                if (px > mv) {
+                  x2 = ex
+                  got = true
+                  break
+                }
+              }
+              if (!got) {
+                if (ex == x1) {
+                  x2 = x1
+                  break
+                }
+                ex--
+              }
+            }
+            var sy: usize = 0
+            got = false
+            while (sy < h && !got) {
+              const r = pl.row(@cast<u32>(sy))
+              for (var x: usize = 0; x < w; x++) {
+                const px = d16 ? @cast<i32>(readU16Le(r, x * 2)) : @cast<i32>(r[x])
+                if (px > mv) {
+                  y1 = sy
+                  got = true
+                  break
+                }
+              }
+              if (!got) sy++
+            }
+            var ey = h - 1
+            got = false
+            while (!got) {
+              const r = pl.row(@cast<u32>(ey))
+              for (var x: usize = 0; x < w; x++) {
+                const px = d16 ? @cast<i32>(readU16Le(r, x * 2)) : @cast<i32>(r[x])
+                if (px > mv) {
+                  y2 = ey
+                  got = true
+                  break
+                }
+              }
+              if (!got) {
+                if (ey == y1) {
+                  y2 = y1
+                  break
+                }
+                ey--
+              }
+            }
+          }
+        }
+        if (found) {
+          setMetaI(env, &mut vf, "lavfi.bbox.x1", @cast<i64>(x1))
+          setMetaI(env, &mut vf, "lavfi.bbox.x2", @cast<i64>(x2))
+          setMetaI(env, &mut vf, "lavfi.bbox.y1", @cast<i64>(y1))
+          setMetaI(env, &mut vf, "lavfi.bbox.y2", @cast<i64>(y2))
+          setMetaI(env, &mut vf, "lavfi.bbox.w", @cast<i64>(x2 - x1 + 1))
+          setMetaI(env, &mut vf, "lavfi.bbox.h", @cast<i64>(y2 - y1 + 1))
+        }
+        try pads.give(0, .Video(vf))
+        pads.again()
+        return .Ok()
+      }
+    }
+    if let .Some(e) = pads.ended(0) {
+      pads.end(0, e)
+      return .Ok()
+    }
+    if (pads.isWanted(0)) pads.ask(0)
+    return .Ok()
+  }
+}
+pub const BBOX_FILTER: FilterDesc = {
+  .name = "bbox", .license = 0, .flags = 0, .inputs = ONE_VIDEO[..], .outputs = ONE_VIDEO[..],
+  .options = BBOX_OPTS[..], .inOrder = {}, .open = openBBox,
+}
+
+// =========================================================================
+// 2. bitplanenoise
+// =========================================================================
+struct BpnOpts { bitplane: i32, filter: bool }
+const BPN_OPTS: [2]OptionDesc = {
+  { .name = "bitplane", .kind = .Int, .usual = .Number(1), .min = 1.0, .max = 16.0 },
+  { .name = "filter", .kind = .Bool, .usual = .Number(0) },
+}
+owned struct BitPlaneNoise { o: BpnOpts, depth: u32, nbPlanes: usize }
+fn openBpn(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
+  var o: BpnOpts = { 1, false }
+  try setOptions<BpnOpts>(c.alloc, &mut o, BPN_OPTS[..], c.options)
+  return AnyFilter.active<BitPlaneNoise>(c.alloc, { o, 8, 1 })
+}
+impl Filter for BitPlaneNoise {
+  fn formats(self: &mut Self, q: &mut dyn FormatQuery) -> Result<bool, Error> {
+    try q.allow(.Common, .Pixels, FMTS_PLANAR_8_16_G[..])
+    return .Ok(true)
+  }
+  fn configure(self: &mut Self, _: &Env, _: u32, l: &mut dyn FilterSetup) -> Result<void, Error> {
+    const pf = l.input(0).pixelFormat
+    self.depth = fmtDepth(pf)
+    self.nbPlanes = fmtPlanes(pf)
+    return .Ok()
+  }
+  fn activate(self: &mut Self, env: &Env, pads: &mut dyn Pads) -> Result<void, Error> {
+    if let .Some(fr) = pads.take(0) {
+      if let .Video(vf0) = fr {
+        const srcF = vf0.share()
+        var out = self.o.filter ? try cloneFrameProps(env, &vf0) : vf0
+        const srcRef = &srcF
+        const mask = @cast<u32>(1 << @cast<u32>(self.o.bitplane - 1))
+        const factor = @cast<u32>((1 << self.depth) - 1)
+        const d16 = self.depth > 8
+        var stats: [4]f32 = { 0.0f32, 0.0f32, 0.0f32, 0.0f32 }
+        for (var p: usize = 0; p < self.nbPlanes; p++) {
+          const pw = planeW(srcRef.format, @cast<u32>(srcRef.width), p)
+          const ph = planeH(srcRef.format, @cast<u32>(srcRef.height), p)
+          if (pw < 2 || ph < 2) continue
+          var cnt: f32 = 0.0f32
+          var planeBuf = Vec<u8>.new(env.alloc.asAllocRef())
+          const step = d16 ? 2usize : 1usize
+          if (self.o.filter) _ = try (planeBuf.pushRepeated(0u8, pw * ph * step) |> Result.mapErr(noMemory))
+          var pb = planeBuf.asMutSlice()
+          if let .Some(sp) = srcRef.plane<u8>(@cast<u32>(p)) {
+            for (var y: usize = 0; y < ph; y++) {
+              const r = sp.row(@cast<u32>(y))
+              const ny = y + 1 < ph ? (y + 1) : (y - 1)
+              const rn = sp.row(@cast<u32>(ny))
+              for (var x: usize = 0; x < pw; x++) {
+                const v0 = (d16 ? @cast<u32>(readU16Le(r, x * 2)) : @cast<u32>(r[x])) & mask
+                var m: i32 = 0
+                if (x == 0) {
+                  const va = (d16 ? @cast<u32>(readU16Le(r, 1 * step)) : @cast<u32>(r[1])) & mask
+                  const vb = (d16 ? @cast<u32>(readU16Le(rn, 1 * step)) : @cast<u32>(rn[1])) & mask
+                  const vc = (d16 ? @cast<u32>(readU16Le(rn, 0)) : @cast<u32>(rn[0])) & mask
+                  m = (v0 == va ? 1 : 0) + (v0 == vb ? 1 : 0) + (v0 == vc ? 1 : 0)
+                } else if (x + 1 == pw) {
+                  const xm = x - 1
+                  const va = (d16 ? @cast<u32>(readU16Le(r, xm * 2)) : @cast<u32>(r[xm])) & mask
+                  const vb = (d16 ? @cast<u32>(readU16Le(rn, xm * 2)) : @cast<u32>(rn[xm])) & mask
+                  const vc = (d16 ? @cast<u32>(readU16Le(rn, x * 2)) : @cast<u32>(rn[x])) & mask
+                  m = (v0 == va ? 1 : 0) + (v0 == vb ? 1 : 0) + (v0 == vc ? 1 : 0)
+                } else {
+                  const xm = x - 1
+                  const xp = x + 1
+                  const va = (d16 ? @cast<u32>(readU16Le(r, xm * 2)) : @cast<u32>(r[xm])) & mask
+                  const vb = (d16 ? @cast<u32>(readU16Le(r, xp * 2)) : @cast<u32>(r[xp])) & mask
+                  const vc = (d16 ? @cast<u32>(readU16Le(rn, x * 2)) : @cast<u32>(rn[x])) & mask
+                  m = (v0 == va ? 1 : 0) + (v0 == vb ? 1 : 0) + (v0 == vc ? 1 : 0)
+                }
+                const bit: u32 = m > 1 ? 1 : 0
+                cnt += @cast<f32>(bit)
+                if (self.o.filter) {
+                  if (d16) writeU16Le(pb, (y * pw + x) * 2, @cast<u16>(factor * bit))
+                  else pb[y * pw + x] = @cast<u8>(factor * bit)
+                }
+              }
+            }
+          }
+          if (self.o.filter) {
+            if let .Some(dp0) = out.planeMut<u8>(@cast<u32>(p)) {
+              var dp = dp0
+              for (var y: usize = 0; y < ph; y++) {
+                const row = dp.row(@cast<u32>(y))
+                for (var x: usize = 0; x < pw * step; x++) row[x] = pb[y * pw * step + x]
+              }
+            }
+          }
+          stats[p] = cnt / @cast<f32>(pw * ph)
+          var kbuf: [32]u8 = {}
+          const pfx = "lavfi.bitplanenoise."
+          for (var i: usize = 0; i < pfx.len; i++) kbuf[i] = pfx[i]
+          var kp = pfx.len
+          kp += fmtI64(@cast<i64>(p), kbuf[kp..])
+          kbuf[kp] = '.'
+          kp++
+          kp += fmtI64(@cast<i64>(self.o.bitplane), kbuf[kp..])
+          setMetaF(env, &mut out, kbuf[..kp], 1.0 - 2.0 * abs(@cast<f64>(stats[p]) - 0.5))
+        }
+        try pads.give(0, .Video(out))
+        pads.again()
+        return .Ok()
+      }
+    }
+    if let .Some(e) = pads.ended(0) {
+      pads.end(0, e)
+      return .Ok()
+    }
+    if (pads.isWanted(0)) pads.ask(0)
+    return .Ok()
+  }
+}
+pub const BITPLANENOISE_FILTER: FilterDesc = {
+  .name = "bitplanenoise", .license = 0, .flags = 0, .inputs = ONE_VIDEO[..], .outputs = ONE_VIDEO[..],
+  .options = BPN_OPTS[..], .inOrder = {}, .open = openBpn,
+}
+
+// =========================================================================
+// 3. floodfill
+// =========================================================================
+struct FloodOpts {
+  x: i32, y: i32,
+  s0: i32, s1: i32, s2: i32, s3: i32,
+  d0: i32, d1: i32, d2: i32, d3: i32,
+}
+const FLOOD_OPTS: [10]OptionDesc = {
+  { .name = "x", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 65535.0 },
+  { .name = "y", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 65535.0 },
+  { .name = "s0", .kind = .Int, .usual = .Number(0), .min = -1.0, .max = 65535.0 },
+  { .name = "s1", .kind = .Int, .usual = .Number(0), .min = -1.0, .max = 65535.0 },
+  { .name = "s2", .kind = .Int, .usual = .Number(0), .min = -1.0, .max = 65535.0 },
+  { .name = "s3", .kind = .Int, .usual = .Number(0), .min = -1.0, .max = 65535.0 },
+  { .name = "d0", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 65535.0 },
+  { .name = "d1", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 65535.0 },
+  { .name = "d2", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 65535.0 },
+  { .name = "d3", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 65535.0 },
+}
+const FLOOD_FMTS: [22]i32 = {
+  8, 173, 168, 181, 30, 5, 81, 71, 73, 75, 163, 135, 161, 137, 77, 165, 111, 66, 68, 133, 49, 187,
+}
+owned struct FloodFill { o: FloodOpts, depth: u32, nbPlanes: usize }
+fn openFlood(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
+  var o: FloodOpts = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+  try setOptions<FloodOpts>(c.alloc, &mut o, FLOOD_OPTS[..], c.options)
+  return AnyFilter.active<FloodFill>(c.alloc, { o, 8, 1 })
+}
+impl Filter for FloodFill {
+  fn formats(self: &mut Self, q: &mut dyn FormatQuery) -> Result<bool, Error> {
+    try q.allow(.Common, .Pixels, FLOOD_FMTS[..])
+    return .Ok(true)
+  }
+  fn configure(self: &mut Self, _: &Env, _: u32, l: &mut dyn FilterSetup) -> Result<void, Error> {
+    const pf = l.input(0).pixelFormat
+    self.depth = fmtDepth(pf)
+    self.nbPlanes = fmtPlanes(pf)
+    return .Ok()
+  }
+  fn activate(self: &mut Self, env: &Env, pads: &mut dyn Pads) -> Result<void, Error> {
+    if let .Some(fr) = pads.take(0) {
+      if let .Video(vf0) = fr {
+        var vf = vf0
+        const w = @cast<i32>(vf.width)
+        const h = @cast<i32>(vf.height)
+        const d16 = self.depth > 8
+        const np = self.nbPlanes
+        const sx = self.o.x
+        const sy = self.o.y
+        if (sx >= 0 && sx < w && sy >= 0 && sy < h && w <= 65536 && h <= 65536) {
+          var sv: [4]i32 = { self.o.s0, self.o.s1, self.o.s2, self.o.s3 }
+          const dv: [4]u32 = {
+            @cast<u32>(self.o.d0), @cast<u32>(self.o.d1), @cast<u32>(self.o.d2), @cast<u32>(self.o.d3)
+          }
+          for (var p: usize = 0; p < np; p++) {
+            if (sv[p] < 0) {
+              if let .Some(pl) = vf.plane<u8>(@cast<u32>(p)) {
+                const r = pl.row(@cast<u32>(sy))
+                sv[p] = d16 ? @cast<i32>(readU16Le(r, @cast<usize>(sx) * 2)) : @cast<i32>(r[@cast<usize>(sx)])
+              }
+            }
+          }
+          var sameDst = true
+          for (var p: usize = 0; p < np; p++) {
+            if (@cast<u32>(sv[p]) != dv[p]) sameDst = false
+          }
+          if (!sameDst) {
+            var stk = Vec<u32>.new(env.alloc.asAllocRef())
+            _ = try (stk.push((@cast<u32>(sy) << 16) | @cast<u32>(sx)) |> Result.mapErr(noMemory))
+            while (stk.len() > 0) {
+              const idx = stk.len() - 1
+              const pk = stk.asSlice()[idx]
+              stk.truncate(idx)
+              const px = @cast<i32>(pk & 0xFFFF)
+              const py = @cast<i32>(pk >> 16)
+              var matchAll = true
+              for (var p: usize = 0; p < np; p++) {
+                if let .Some(pl) = vf.plane<u8>(@cast<u32>(p)) {
+                  const r = pl.row(@cast<u32>(py))
+                  const cur = d16 ? @cast<i32>(readU16Le(r, @cast<usize>(px) * 2)) : @cast<i32>(r[@cast<usize>(px)])
+                  if (cur != sv[p]) {
+                    matchAll = false
+                    break
+                  }
+                }
+              }
+              if (matchAll) {
+                for (var p: usize = 0; p < np; p++) {
+                  if let .Some(dp0) = vf.planeMut<u8>(@cast<u32>(p)) {
+                    var dp = dp0
+                    const r = dp.row(@cast<u32>(py))
+                    if (d16) writeU16Le(r, @cast<usize>(px) * 2, @cast<u16>(dv[p]))
+                    else r[@cast<usize>(px)] = @cast<u8>(dv[p])
+                  }
+                }
+                if (px + 1 < w) _ = try (stk.push((@cast<u32>(py) << 16) | @cast<u32>(px + 1)) |> Result.mapErr(noMemory))
+                if (px - 1 >= 0) _ = try (stk.push((@cast<u32>(py) << 16) | @cast<u32>(px - 1)) |> Result.mapErr(noMemory))
+                if (py + 1 < h) _ = try (stk.push((@cast<u32>(py + 1) << 16) | @cast<u32>(px)) |> Result.mapErr(noMemory))
+                if (py - 1 >= 0) _ = try (stk.push((@cast<u32>(py - 1) << 16) | @cast<u32>(px)) |> Result.mapErr(noMemory))
+              }
+            }
+          }
+        }
+        try pads.give(0, .Video(vf))
+        pads.again()
+        return .Ok()
+      }
+    }
+    if let .Some(e) = pads.ended(0) {
+      pads.end(0, e)
+      return .Ok()
+    }
+    if (pads.isWanted(0)) pads.ask(0)
+    return .Ok()
+  }
+}
+pub const FLOODFILL_FILTER: FilterDesc = {
+  .name = "floodfill", .license = 0, .flags = 0, .inputs = ONE_VIDEO[..], .outputs = ONE_VIDEO[..],
+  .options = FLOOD_OPTS[..], .inOrder = {}, .open = openFlood,
+}
+
+// =========================================================================
+// 4. bilateral (1-thread verbatim recursive bilateral filter)
+// =========================================================================
+struct BilatOpts { sigmaS: f32, sigmaR: f32, planes: i32 }
+const BILAT_OPTS: [3]OptionDesc = {
+  { .name = "sigmaS", .kind = .Float, .usual = .Real(0.1), .min = 0.0, .max = 512.0 },
+  { .name = "sigmaR", .kind = .Float, .usual = .Real(0.1), .min = 0.0, .max = 1.0 },
+  { .name = "planes", .kind = .Int, .usual = .Number(1), .min = 0.0, .max = 15.0 },
+}
+owned struct Bilateral { o: BilatOpts, depth: u32, nbPlanes: usize }
+fn openBilat(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
+  var o: BilatOpts = { 0.1f32, 0.1f32, 1 }
+  try setOptions<BilatOpts>(c.alloc, &mut o, BILAT_OPTS[..], c.options)
+  return AnyFilter.active<Bilateral>(c.alloc, { o, 8, 1 })
+}
+impl Filter for Bilateral {
+  fn formats(self: &mut Self, q: &mut dyn FormatQuery) -> Result<bool, Error> {
+    try q.allow(.Common, .Pixels, FMTS_PLANAR_8_16_G[..])
+    return .Ok(true)
+  }
+  fn configure(self: &mut Self, _: &Env, _: u32, l: &mut dyn FilterSetup) -> Result<void, Error> {
+    const pf = l.input(0).pixelFormat
+    self.depth = fmtDepth(pf)
+    self.nbPlanes = fmtPlanes(pf)
+    return .Ok()
+  }
+  fn activate(self: &mut Self, env: &Env, pads: &mut dyn Pads) -> Result<void, Error> {
+    if let .Some(fr) = pads.take(0) {
+      if let .Video(vf) = fr {
+        var out = try cloneFrameProps(env, &vf)
+        const d16 = self.depth > 8
+        const maxLvl = 1usize << self.depth
+        const invSr = 1.0f32 / (self.o.sigmaR * @cast<f32>(maxLvl - 1))
+        const alpha = @cast<f32>(exp(-sqrt(2.0) / @cast<f64>(self.o.sigmaS)))
+        const invAlpha = 1.0f32 - alpha
+        const a = env.alloc.asAllocRef()
+        var rtab = Vec<f32>.new(a)
+        _ = try (rtab.pushRepeated(0.0f32, maxLvl) |> Result.mapErr(noMemory))
+        var rt = rtab.asMutSlice()
+        for (var i: usize = 0; i < maxLvl; i++) rt[i] = alpha * @cast<f32>(exp(-@cast<f64>(i) * @cast<f64>(invSr)))
+        for (var p: usize = 0; p < self.nbPlanes; p++) {
+          const pw = planeW(vf.format, @cast<u32>(vf.width), p)
+          const ph = planeH(vf.format, @cast<u32>(vf.height), p)
+          if ((self.o.planes & (1 << @cast<u32>(p))) == 0) {
+            if let .Some(sp) = vf.plane<u8>(@cast<u32>(p)) {
+              if let .Some(dp0) = out.planeMut<u8>(@cast<u32>(p)) {
+                var dp = dp0
+                const rb = pw * (d16 ? 2usize : 1usize)
+                for (var y: usize = 0; y < ph; y++) {
+                  const sr = sp.row(@cast<u32>(y))
+                  const dr = dp.row(@cast<u32>(y))
+                  for (var x: usize = 0; x < rb; x++) dr[x] = sr[x]
+                }
+              }
+            }
+            continue
+          }
+          var srcBuf = Vec<i32>.new(a)
+          var tmp = Vec<f32>.new(a)
+          var mfa = Vec<f32>.new(a)
+          var outF = Vec<f32>.new(a)
+          var mfb = Vec<f32>.new(a)
+          var lfa = Vec<f32>.new(a)
+          var lfb = Vec<f32>.new(a)
+          var sfa = Vec<f32>.new(a)
+          var sfb = Vec<f32>.new(a)
+          _ = try (srcBuf.pushRepeated(0i32, pw * ph) |> Result.mapErr(noMemory))
+          _ = try (tmp.pushRepeated(0.0f32, pw * ph) |> Result.mapErr(noMemory))
+          _ = try (mfa.pushRepeated(0.0f32, pw * ph) |> Result.mapErr(noMemory))
+          _ = try (outF.pushRepeated(0.0f32, pw * ph) |> Result.mapErr(noMemory))
+          _ = try (mfb.pushRepeated(0.0f32, pw * ph) |> Result.mapErr(noMemory))
+          _ = try (lfa.pushRepeated(0.0f32, pw) |> Result.mapErr(noMemory))
+          _ = try (lfb.pushRepeated(0.0f32, pw) |> Result.mapErr(noMemory))
+          _ = try (sfa.pushRepeated(0.0f32, pw) |> Result.mapErr(noMemory))
+          _ = try (sfb.pushRepeated(0.0f32, pw) |> Result.mapErr(noMemory))
+          var sb = srcBuf.asMutSlice()
+          if let .Some(sp) = vf.plane<u8>(@cast<u32>(p)) {
+            for (var y: usize = 0; y < ph; y++) {
+              const r = sp.row(@cast<u32>(y))
+              for (var x: usize = 0; x < pw; x++) {
+                sb[y * pw + x] = d16 ? @cast<i32>(readU16Le(r, x * 2)) : @cast<i32>(r[x])
+              }
+            }
+          }
+          var tm = tmp.asMutSlice()
+          var ma = mfa.asMutSlice()
+          // Horizontal pass (vf_bilateral.c:171-220)
+          for (var y: usize = 0; y < ph; y++) {
+            const ro = y * pw
+            var ypr = @cast<f32>(sb[ro])
+            var tpr = sb[ro]
+            var fp: f32 = 1.0f32
+            tm[ro] = ypr
+            ma[ro] = 1.0f32
+            for (var x: usize = 1; x < pw; x++) {
+              const tcr = sb[ro + x]
+              const dr = tcr >= tpr ? @cast<usize>(tcr - tpr) : @cast<usize>(tpr - tcr)
+              const al = rt[dr < maxLvl ? dr : (maxLvl - 1)]
+              const ycr = invAlpha * @cast<f32>(tcr) + al * ypr
+              const fc = invAlpha + al * fp
+              tm[ro + x] = ycr
+              ma[ro + x] = fc
+              tpr = tcr
+              ypr = ycr
+              fp = fc
+            }
+            tm[ro + pw - 1] += @cast<f32>(sb[ro + pw - 1])
+            ma[ro + pw - 1] += 1.0f32
+            tpr = sb[ro + pw - 1]
+            ypr = @cast<f32>(tpr)
+            fp = 1.0f32
+            var xi: i32 = @cast<i32>(pw) - 2
+            while (xi >= 0) {
+              const x = @cast<usize>(xi)
+              const tcr = sb[ro + x]
+              const dr = tcr >= tpr ? @cast<usize>(tcr - tpr) : @cast<usize>(tpr - tcr)
+              const al = rt[dr < maxLvl ? dr : (maxLvl - 1)]
+              const ycr = invAlpha * @cast<f32>(tcr) + al * ypr
+              const fc = invAlpha + al * fp
+              tm[ro + x] += ycr
+              ma[ro + x] += fc
+              tpr = tcr
+              ypr = ycr
+              fp = fc
+              xi--
+            }
+          }
+          // Vertical pass (vf_bilateral.c:252-323)
+          var of = outF.asMutSlice()
+          var mb = mfb.asMutSlice()
+          var la = lfa.asMutSlice()
+          var lb = lfb.asMutSlice()
+          var sa = sfa.asMutSlice()
+          var sbb = sfb.asMutSlice()
+          for (var x: usize = 0; x < pw; x++) {
+            of[x] = tm[x]
+            mb[x] = ma[x]
+          }
+          for (var y: usize = 1; y < ph; y++) {
+            const ro = y * pw
+            const pr = (y - 1) * pw
+            for (var x: usize = 0; x < pw; x++) {
+              const d = sb[ro + x] - sb[pr + x]
+              const dr = d >= 0 ? @cast<usize>(d) : @cast<usize>(-d)
+              const al = rt[dr < maxLvl ? dr : (maxLvl - 1)]
+              of[ro + x] = invAlpha * tm[ro + x] + al * of[pr + x]
+              mb[ro + x] = invAlpha * ma[ro + x] + al * mb[pr + x]
+            }
+          }
+          const h1 = ph - 1
+          for (var x: usize = 0; x < pw; x++) {
+            lb[x] = ma[h1 * pw + x]
+            mb[h1 * pw + x] += lb[x]
+            sbb[x] = tm[h1 * pw + x]
+            of[h1 * pw + x] = (of[h1 * pw + x] + sbb[x]) / mb[h1 * pw + x]
+          }
+          var yi: i32 = @cast<i32>(h1) - 1
+          while (yi >= 0) {
+            const y = @cast<usize>(yi)
+            const ro = y * pw
+            const nr = (y + 1) * pw
+            for (var x: usize = 0; x < pw; x++) {
+              const d = sb[ro + x] - sb[nr + x]
+              const dr = d >= 0 ? @cast<usize>(d) : @cast<usize>(-d)
+              const al = rt[dr < maxLvl ? dr : (maxLvl - 1)]
+              const fcc = invAlpha * ma[ro + x] + al * lb[x]
+              la[x] = fcc
+              mb[ro + x] += fcc
+              const ycc = invAlpha * tm[ro + x] + al * sbb[x]
+              sa[x] = ycc
+              of[ro + x] = (of[ro + x] + ycc) / mb[ro + x]
+            }
+            for (var x: usize = 0; x < pw; x++) {
+              sbb[x] = sa[x]
+              lb[x] = la[x]
+            }
+            yi--
+          }
+          if let .Some(dp0) = out.planeMut<u8>(@cast<u32>(p)) {
+            var dp = dp0
+            for (var y: usize = 0; y < ph; y++) {
+              const r = dp.row(@cast<u32>(y))
+              for (var x: usize = 0; x < pw; x++) {
+                const iv = lrintF32(of[y * pw + x])
+                if (d16) writeU16Le(r, x * 2, @cast<u16>(iv < 0 ? 0 : (iv > 65535 ? 65535 : iv)))
+                else r[x] = clipU8(iv)
+              }
+            }
+          }
+        }
+        try pads.give(0, .Video(out))
+        pads.again()
+        return .Ok()
+      }
+    }
+    if let .Some(e) = pads.ended(0) {
+      pads.end(0, e)
+      return .Ok()
+    }
+    if (pads.isWanted(0)) pads.ask(0)
+    return .Ok()
+  }
+}
+pub const BILATERAL_FILTER: FilterDesc = {
+  .name = "bilateral", .license = 0, .flags = 0, .inputs = ONE_VIDEO[..], .outputs = ONE_VIDEO[..],
+  .options = BILAT_OPTS[..], .inOrder = {}, .open = openBilat,
+}
+
+// =========================================================================
+// 5. deflicker (all 7 modes: am, gm, hm, qm, cm, pm, median)
+// =========================================================================
+struct DeflickerOpts { size: i32, mode: i32, bypass: bool }
+const DEFLICKER_OPTS: [11]OptionDesc = {
+  { .name = "size", .kind = .Int, .usual = .Number(5), .min = 2.0, .max = 129.0 },
+  {
+    .name = "s", .field = "size", .kind = .Int, .usual = .Number(5), .min = 2.0, .max = 129.0
+  },
+  {
+    .name = "mode", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 6.0, .unit = "mode"
+  },
+  {
+    .name = "m", .field = "mode", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 6.0, .unit = "mode"
+  },
+  { .name = "am", .kind = .Constant, .usual = .Number(0), .unit = "mode" },
+  { .name = "gm", .kind = .Constant, .usual = .Number(1), .unit = "mode" },
+  { .name = "hm", .kind = .Constant, .usual = .Number(2), .unit = "mode" },
+  { .name = "qm", .kind = .Constant, .usual = .Number(3), .unit = "mode" },
+  { .name = "cm", .kind = .Constant, .usual = .Number(4), .unit = "mode" },
+  { .name = "pm", .kind = .Constant, .usual = .Number(5), .unit = "mode" },
+  { .name = "median", .kind = .Constant, .usual = .Number(6), .unit = "mode" },
+}
+const DEF_FMTS: [43]i32 = {
+  8, 173, 168, 166, 181, 30, 6, 7, 0, 4, 31, 5, 12, 13, 32, 14, 15,
+  60, 70, 66, 62, 64, 68, 151, 131, 129, 127, 153, 133, 130, 128, 45, 47, 49,
+  33, 78, 81, 111, 163, 161, 185, 187, 165,
+}
+owned struct Deflicker {
+  o: DeflickerOpts,
+  depth: u32,
+  nbPlanes: usize,
+  q: Vec<VideoFrame>,
+  lums: [129]f32,
+  flushing: usize,
+}
+fn openDeflicker(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
+  var o: DeflickerOpts = { 5, 0, false }
+  try setOptions<DeflickerOpts>(c.alloc, &mut o, DEFLICKER_OPTS[..], c.options)
+  return AnyFilter.active<Deflicker>(c.alloc, { o, 8, 1, Vec<VideoFrame>.new(c.alloc.asAllocRef()), {}, 0 })
+}
+fn calcAvgY(vf: &VideoFrame, d16: bool) -> f32 {
+  const w = @cast<usize>(vf.width)
+  const h = @cast<usize>(vf.height)
+  var sum: u64 = 0
+  if let .Some(pl) = vf.plane<u8>(0) {
+    for (var y: usize = 0; y < h; y++) {
+      const r = pl.row(@cast<u32>(y))
+      for (var x: usize = 0; x < w; x++) sum += d16 ? @cast<u64>(readU16Le(r, x * 2)) : @cast<u64>(r[x])
+    }
+  }
+  return @cast<f32>(sum) / @cast<f32>(w * h)
+}
+fn deflickerFactor(mode: i32, lums: &[129]f32, sz: usize) -> f32 {
+  const l0 = lums[0]
+  if (mode == 0) {
+    var f: f32 = 0.0f32
+    for (var i: usize = 0; i < sz; i++) f += lums[i]
+    return (f / @cast<f32>(sz)) / l0
+  }
+  if (mode == 1) {
+    var f: f32 = 1.0f32
+    for (var i: usize = 0; i < sz; i++) f *= lums[i]
+    return @cast<f32>(pow(@cast<f64>(f), @cast<f64>(1.0f32 / @cast<f32>(sz)))) / l0
+  }
+  if (mode == 2) {
+    var f: f32 = 0.0f32
+    for (var i: usize = 0; i < sz; i++) f += 1.0f32 / lums[i]
+    return (@cast<f32>(sz) / f) / l0
+  }
+  if (mode == 3) {
+    var f: f32 = 0.0f32
+    for (var i: usize = 0; i < sz; i++) f += lums[i] * lums[i]
+    return @cast<f32>(sqrt(@cast<f64>(f / @cast<f32>(sz)))) / l0
+  }
+  if (mode == 4) {
+    var f: f32 = 0.0f32
+    for (var i: usize = 0; i < sz; i++) f += lums[i] * lums[i] * lums[i]
+    const v = @cast<f64>(f / @cast<f32>(sz))
+    return @cast<f32>(pow(v, 1.0 / 3.0)) / l0
+  }
+  if (mode == 5) {
+    var f: f32 = 0.0f32
+    for (var i: usize = 0; i < sz; i++) f += @cast<f32>(pow(@cast<f64>(lums[i]), @cast<f64>(sz)))
+    return @cast<f32>(pow(@cast<f64>(f / @cast<f32>(sz)), @cast<f64>(1.0f32 / @cast<f32>(sz)))) / l0
+  }
+  var s: [129]f32 = *lums
+  for (var i: usize = 1; i < sz; i++) {
+    const key = s[i]
+    var j = i
+    while (j > 0 && s[j - 1] > key) {
+      s[j] = s[j - 1]
+      j--
+    }
+    s[j] = key
+  }
+  return s[sz >> 1] / l0
+}
+impl Deflicker {
+  fn emit(self: &mut Self, env: &Env, buf: VideoFrame, pads: &mut dyn Pads) -> Result<void, Error> {
+    const sz = @cast<usize>(self.o.size)
+    const d16 = self.depth > 8
+    const maxV = @cast<f32>((1 << self.depth) - 1)
+    const f = deflickerFactor(self.o.mode, &self.lums, sz)
+    const fc = f < 0.0f32 ? 0.0f32 : (f > maxV ? maxV : f)
+    var out = try cloneFrameProps(env, &self.q.asSlice()[0])
+    {
+      const src0 = &self.q.asSlice()[0]
+      if (!self.o.bypass) {
+        const w = @cast<usize>(out.width)
+        const h = @cast<usize>(out.height)
+        if let .Some(sp) = src0.plane<u8>(0) {
+          if let .Some(dp0) = out.planeMut<u8>(0) {
+            var dp = dp0
+
+            for (var y: usize = 0; y < h; y++) {
+              const sr = sp.row(@cast<u32>(y))
+              const dr = dp.row(@cast<u32>(y))
+              for (var x: usize = 0; x < w; x++) {
+                if (d16) {
+                  const v = @cast<f32>(readU16Le(sr, x * 2)) * fc
+                  writeU16Le(dr, x * 2, @cast<u16>(v > maxV ? maxV : (v < 0.0f32 ? 0.0f32 : v)))
+                } else {
+                  dr[x] = clipU8(@cast<i32>(@cast<f32>(sr[x]) * fc))
+                }
+              }
+            }
+          }
+        }
+      }
+      const startP = self.o.bypass ? 0usize : 1usize
+      for (var p = startP; p < self.nbPlanes; p++) {
+        const pw = planeW(src0.format, @cast<u32>(src0.width), p)
+        const ph = planeH(src0.format, @cast<u32>(src0.height), p)
+        const rb = pw * (d16 ? 2usize : 1usize)
+        if let .Some(sp) = src0.plane<u8>(@cast<u32>(p)) {
+          if let .Some(dp0) = out.planeMut<u8>(@cast<u32>(p)) {
+            var dp = dp0
+            for (var y: usize = 0; y < ph; y++) {
+              const sr = sp.row(@cast<u32>(y))
+              const dr = dp.row(@cast<u32>(y))
+              for (var x: usize = 0; x < rb; x++) dr[x] = sr[x]
+            }
+          }
+        }
+      }
+    }
+    setMetaF(env, &mut out, "lavfi.deflicker.luminance", @cast<f64>(self.lums[0]))
+    setMetaF(env, &mut out, "lavfi.deflicker.new_luminance", @cast<f64>(self.lums[0] * f))
+    setMetaF(env, &mut out, "lavfi.deflicker.relative_change", @cast<f64>(f - 1.0f32))
+    var nq = Vec<VideoFrame>.new(env.alloc.asAllocRef())
+    const qlen = self.q.len()
+    for (var i: usize = 1; i < qlen; i++) _ = try (nq.push(self.q.asSlice()[i].share()) |> Result.mapErr(noMemory))
+    const newLum = calcAvgY(&buf, d16)
+    _ = try (nq.push(buf) |> Result.mapErr(noMemory))
+    self.q = nq
+    for (var i: usize = 0; i + 1 < sz; i++) self.lums[i] = self.lums[i + 1]
+    self.lums[sz - 1] = newLum
+    try pads.give(0, .Video(out))
+    pads.again()
+    return .Ok()
+  }
+}
+impl Filter for Deflicker {
+  fn formats(self: &mut Self, q: &mut dyn FormatQuery) -> Result<bool, Error> {
+    try q.allow(.Common, .Pixels, DEF_FMTS[..])
+    return .Ok(true)
+  }
+  fn configure(self: &mut Self, _: &Env, _: u32, l: &mut dyn FilterSetup) -> Result<void, Error> {
+    const pf = l.input(0).pixelFormat
+    self.depth = fmtDepth(pf)
+    self.nbPlanes = fmtPlanes(pf)
+    return .Ok()
+  }
+  fn activate(self: &mut Self, env: &Env, pads: &mut dyn Pads) -> Result<void, Error> {
+    const sz = @cast<usize>(self.o.size)
+    const d16 = self.depth > 8
+    if let .Some(fr) = pads.take(0) {
+      if let .Video(vf) = fr {
+        if (self.q.len() < sz) {
+          self.lums[self.q.len()] = calcAvgY(&vf, d16)
+          _ = try (self.q.push(vf) |> Result.mapErr(noMemory))
+          pads.again()
+          return .Ok()
+        }
+        return self.emit(env, vf, pads)
+      }
+    }
+    if let .Some(e) = pads.ended(0) {
+      if (self.q.len() > 0 && self.flushing < sz) {
+        if (self.q.len() < sz) {
+          pads.end(0, e)
+          return .Ok()
+        }
+        const tail = self.q.asSlice()[self.q.len() - 1].share()
+        self.flushing++
+        return self.emit(env, tail, pads)
+      }
+      pads.end(0, e)
+      return .Ok()
+    }
+    if (pads.isWanted(0)) pads.ask(0)
+    return .Ok()
+  }
+}
+pub const DEFLICKER_FILTER: FilterDesc = {
+  .name = "deflicker", .license = 0, .flags = 0, .inputs = ONE_VIDEO[..], .outputs = ONE_VIDEO[..],
+  .options = DEFLICKER_OPTS[..], .inOrder = {}, .open = openDeflicker,
+}
+
+// =========================================================================
+// 6. tmidequalizer (verbatim vf_tmidequalizer.c)
+// =========================================================================
+struct TMidOpts { radius: i32, sigma: f32, planes: i32 }
+const TMID_OPTS: [3]OptionDesc = {
+  { .name = "radius", .kind = .Int, .usual = .Number(5), .min = 1.0, .max = 127.0 },
+  { .name = "sigma", .kind = .Float, .usual = .Real(0.5), .min = 0.0, .max = 1.0 },
+  { .name = "planes", .kind = .Int, .usual = .Number(15), .min = 0.0, .max = 15.0 },
+}
+owned struct TMidEqualizer {
+  o: TMidOpts,
+  depth: u32,
+  nbPlanes: usize,
+  nbFrames: usize,
+  hsize: usize,
+  kernel: [127]f32,
+  frames: Vec<VideoFrame>,
+  hists: Vec<f32>,
+  curFrame: usize,
+  delFrame: usize,
+  lFrames: usize,
+  primed: bool,
+}
+fn openTMid(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
+  var o: TMidOpts = { 5, 0.5f32, 15 }
+  try setOptions<TMidOpts>(c.alloc, &mut o, TMID_OPTS[..], c.options)
+  const a = c.alloc.asAllocRef()
+  return AnyFilter.active<TMidEqualizer>(c.alloc, {
+    o, 8, 1, 11, 256, {}, Vec<VideoFrame>.new(a), Vec<f32>.new(a), 0, 0, 0, false
+  })
+}
+fn computeHist(vf: &VideoFrame, p: usize, d16: bool, dst: &mut [f32], hsize: usize) {
+  for (var i: usize = 0; i < hsize; i++) dst[i] = 0.0f32
+  const pw = planeW(vf.format, @cast<u32>(vf.width), p)
+  const ph = planeH(vf.format, @cast<u32>(vf.height), p)
+  if let .Some(pl) = vf.plane<u8>(@cast<u32>(p)) {
+    for (var y: usize = 0; y < ph; y++) {
+      const r = pl.row(@cast<u32>(y))
+      for (var x: usize = 0; x < pw; x++) {
+        const v = d16 ? @cast<usize>(readU16Le(r, x * 2)) : @cast<usize>(r[x])
+        dst[v < hsize ? v : (hsize - 1)] += 1.0f32
+      }
+    }
+  }
+  const hsF = @cast<f32>(hsize)
+  for (var x: usize = 0; x < hsize; x++) dst[x] /= hsF
+  for (var x: usize = 1; x < hsize; x++) dst[x] += dst[x - 1]
+}
+impl TMidEqualizer {
+  fn emit(self: &mut Self, env: &Env, pads: &mut dyn Pads) -> Result<void, Error> {
+    const idx = self.curFrame
+    const rad = @cast<usize>(self.o.radius)
+    const nf = self.nbFrames
+    const hs = self.hsize
+    const d16 = self.depth > 8
+    var out = try cloneFrameProps(env, &self.frames.asSlice()[idx])
+    {
+      const src = &self.frames.asSlice()[idx]
+      var chg = Vec<f32>.new(env.alloc.asAllocRef())
+      _ = try (chg.pushRepeated(0.0f32, hs) |> Result.mapErr(noMemory))
+      var ch = chg.asMutSlice()
+      const hst = self.hists.asSlice()
+      for (var p: usize = 0; p < self.nbPlanes; p++) {
+        const pw = planeW(src.format, @cast<u32>(src.width), p)
+        const ph = planeH(src.format, @cast<u32>(src.height), p)
+        if ((self.o.planes & (1 << @cast<u32>(p))) == 0) {
+          const rb = pw * (d16 ? 2usize : 1usize)
+          if let .Some(sp) = src.plane<u8>(@cast<u32>(p)) {
+            if let .Some(dp0) = out.planeMut<u8>(@cast<u32>(p)) {
+              var dp = dp0
+              for (var y: usize = 0; y < ph; y++) {
+                const sr = sp.row(@cast<u32>(y))
+                const dr = dp.row(@cast<u32>(y))
+                for (var x: usize = 0; x < rb; x++) dr[x] = sr[x]
+              }
+            }
+          }
+          continue
+        }
+        var p2: [256]usize = {}
+        const h1Off = (p * nf + idx) * hs
+        for (var p1: usize = 0; p1 < hs; p1++) {
+          var wt: f32 = 1.0f32
+          var sum = @cast<f32>(p1)
+          const h1v = hst[h1Off + p1]
+          for (var j: usize = 0; j < rad; j++) {
+            const rawI = @cast<i32>(idx) - @cast<i32>(rad) + @cast<i32>(j)
+            const nidx = @cast<usize>(((rawI % @cast<i32>(nf)) + @cast<i32>(nf)) % @cast<i32>(nf))
+            const h2Off = (p * nf + nidx) * hs
+            while (p2[j] < hs && hst[h2Off + p2[j]] < h1v) p2[j]++
+            const pk = p2[j] == hs ? (hs - 1) : p2[j]
+            wt += self.kernel[j]
+            sum += self.kernel[j] * @cast<f32>(pk)
+          }
+          for (var j: usize = rad + 1; j < nf; j++) {
+            const rawI = @cast<i32>(idx) - @cast<i32>(rad) + @cast<i32>(j)
+            const nidx = @cast<usize>(((rawI % @cast<i32>(nf)) + @cast<i32>(nf)) % @cast<i32>(nf))
+            const h2Off = (p * nf + nidx) * hs
+            while (p2[j] < hs && hst[h2Off + p2[j]] < h1v) p2[j]++
+            const pk = p2[j] == hs ? (hs - 1) : p2[j]
+            wt += self.kernel[j - rad - 1]
+            sum += self.kernel[j - rad - 1] * @cast<f32>(pk)
+          }
+          ch[p1] = sum / wt
+        }
+        if let .Some(sp) = src.plane<u8>(@cast<u32>(p)) {
+          if let .Some(dp0) = out.planeMut<u8>(@cast<u32>(p)) {
+            var dp = dp0
+            for (var y: usize = 0; y < ph; y++) {
+              const sr = sp.row(@cast<u32>(y))
+              const dr = dp.row(@cast<u32>(y))
+              for (var x: usize = 0; x < pw; x++) {
+                if (d16) {
+                  const v = @cast<usize>(readU16Le(sr, x * 2))
+                  writeU16Le(dr, x * 2, @cast<u16>(lrintF32(ch[v < hs ? v : (hs - 1)])))
+                } else {
+                  dr[x] = @cast<u8>(lrintF32(ch[@cast<usize>(sr[x])]))
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    self.curFrame = (self.curFrame + 1) % nf
+    try pads.give(0, .Video(out))
+    pads.again()
+    return .Ok()
+  }
+  fn pushFrame(self: &mut Self, env: &Env, vf: VideoFrame, eof: bool, pads: &mut dyn Pads) -> Result<void, Error> {
+    const rad = @cast<usize>(self.o.radius)
+    const nf = self.nbFrames
+    const hs = self.hsize
+    const d16 = self.depth > 8
+    var hsSlice = self.hists.asMutSlice()
+    if (!self.primed) {
+      const slot = self.frames.len()
+      for (var p: usize = 0; p < self.nbPlanes; p++) {
+        const off = (p * nf + slot) * hs
+        computeHist(&vf, p, d16, hsSlice[off..off + hs], hs)
+      }
+      _ = try (self.frames.push(vf.share()) |> Result.mapErr(noMemory))
+      while (self.frames.len() <= rad) {
+        const dstS = self.frames.len()
+        for (var p: usize = 0; p < self.nbPlanes; p++) {
+          const sOff = (p * nf + dstS - 1) * hs
+          const dOff = (p * nf + dstS) * hs
+          for (var i: usize = 0; i < hs; i++) hsSlice[dOff + i] = hsSlice[sOff + i]
+        }
+        _ = try (self.frames.push(vf.share()) |> Result.mapErr(noMemory))
+      }
+      if (!eof && self.frames.len() < nf) {
+        pads.again()
+        return .Ok()
+      }
+      while (self.frames.len() < nf) {
+        const dstS = self.frames.len()
+        for (var p: usize = 0; p < self.nbPlanes; p++) {
+          const sOff = (p * nf + dstS - 1) * hs
+          const dOff = (p * nf + dstS) * hs
+          for (var i: usize = 0; i < hs; i++) hsSlice[dOff + i] = hsSlice[sOff + i]
+        }
+        _ = try (self.frames.push(vf.share()) |> Result.mapErr(noMemory))
+      }
+      self.primed = true
+      self.curFrame = rad
+      self.delFrame = 0
+    } else {
+      const slot = self.delFrame
+      self.frames.asMutSlice()[slot] = vf
+      for (var p: usize = 0; p < self.nbPlanes; p++) {
+        const off = (p * nf + slot) * hs
+        computeHist(&self.frames.asSlice()[slot], p, d16, hsSlice[off..off + hs], hs)
+      }
+      self.delFrame = (self.delFrame + 1) % nf
+    }
+    return self.emit(env, pads)
+  }
+}
+impl Filter for TMidEqualizer {
+  fn formats(self: &mut Self, q: &mut dyn FormatQuery) -> Result<bool, Error> {
+    try q.allow(.Common, .Pixels, FMTS_PLANAR_8_16_G[..])
+    return .Ok(true)
+  }
+  fn configure(self: &mut Self, env: &Env, _: u32, l: &mut dyn FilterSetup) -> Result<void, Error> {
+    const pf = l.input(0).pixelFormat
+    self.depth = fmtDepth(pf)
+    self.nbPlanes = fmtPlanes(pf)
+    const rad = @cast<usize>(self.o.radius)
+    self.nbFrames = rad * 2 + 1
+    self.hsize = 1usize << self.depth
+    const sig = @cast<f64>(self.o.radius) * @cast<f64>(self.o.sigma)
+    for (var n: usize = 0; n < rad; n++) {
+      self.kernel[n] = @cast<f32>(exp(-0.5 * @cast<f64>((n + 1) * (n + 1)) / (sig * sig)))
+    }
+    self.hists.clear()
+    _ = try (self.hists.pushRepeated(0.0f32, self.nbPlanes * self.nbFrames * self.hsize) |> Result.mapErr(noMemory))
+    self.frames.clear()
+    self.primed = false
+    self.curFrame = 0
+    self.delFrame = 0
+    self.lFrames = 0
+    return .Ok()
+  }
+  fn activate(self: &mut Self, env: &Env, pads: &mut dyn Pads) -> Result<void, Error> {
+    const rad = @cast<usize>(self.o.radius)
+    if let .Some(fr) = pads.take(0) {
+      if let .Video(vf) = fr {
+        return self.pushFrame(env, vf, false, pads)
+      }
+    }
+    if let .Some(e) = pads.ended(0) {
+      if (self.frames.len() > 0 && self.lFrames < rad) {
+        const idx = !self.primed ? rad : (self.delFrame > 0 ? (self.delFrame - 1) : (self.nbFrames - 1))
+        if (!self.primed) self.lFrames = self.nbFrames - self.frames.len()
+        else self.lFrames++
+        const dup = self.frames.asSlice()[idx].share()
+        return self.pushFrame(env, dup, true, pads)
+      }
+      pads.end(0, e)
+      return .Ok()
+    }
+    if (pads.isWanted(0)) pads.ask(0)
+    return .Ok()
+  }
+}
+pub const TMIDEQUALIZER_FILTER: FilterDesc = {
+  .name = "tmidequalizer", .license = 0, .flags = 0, .inputs = ONE_VIDEO[..], .outputs = ONE_VIDEO[..],
+  .options = TMID_OPTS[..], .inOrder = {}, .open = openTMid,
+}

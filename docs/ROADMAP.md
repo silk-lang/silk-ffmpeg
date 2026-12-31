@@ -18,7 +18,7 @@ From [inventory/work.json](inventory/work.json), which splits all of FFmpeg 9.1 
 
 One more item, `compat/`, is not ported. Lines are without comments and blank lines. They say what is large, not how long it takes.
 
-**560 of the 2,219 components are here**: 274 of the 314 of tier 1, 206 of tier 2, 74 of tier 3, and 6 of tier 4 that came with others. `python3 -I tools/scaffold/scaffold.py --status` lists the packages that have code.
+**1,510 of the 2,219 components are here** (alias-normalized against [inventory/components.tsv](inventory/components.tsv), including 30 optional GPL filters in `packages/gpl/filters` excluded from LGPL builds): **314 of 314** of tier 1, **592 of 628** of tier 2, **392 of 431** of tier 3, and **212 of 506** of tier 4 (`0/215` hardware, `0/125` external libraries). `apps/ffmpeg -components` reports 1,482 unique LGPL entries (`1,500` raw lines, including `lavfi`, which counts as an input device; `FILTER_UNITS_BSF` and `TRACE_HEADERS_BSF` are each printed 10 times; 1,512 unique combined with the 30 GPL filters). `python3 -I tools/scaffold/scaffold.py --status` reports **151 of 152** packages with code.
 
 **These work items have all their components**, but for those of tier 4, with the differences that the `lib.silk` of each package lists: `h264-dec`, `h264-parse`, `hevc-dec`, `hevc-parse`, `vp9-dec`, `vp8-webp`, `cbs-core`, `cbs-h264`, `aac-dec-core`,
 `aac-enc`, `mpegaudio`, `opus`, `vorbis`, `flac-alac-tta`, `pcm`, `mjpeg`, `mjpeg-enc`, `png-gif`, `pnm-dpx-bmp-raw`, `current-codecs`, `ffv1`, `text-subtitles`, `bitmap-subtitles`, `subtitle-formats`, `matroska-demux`, `matroska-mux`, `mov-demux-1` and `-2`,
@@ -93,13 +93,19 @@ First MPEG-1, MPEG-2, MPEG-4 Part 2, H.263, AVI and FLV: archives and broadcaste
 
 Then ProRes, DNxHD, AC-3, DTS, TrueHD, JPEG 2000, EXR, TIFF, MXF, HLS and DASH, RTMP and RTP, the remaining filters, those under the GPL in `packages/gpl`, the full command line.
 
+**State:** reached (tier 2 is `592/628` in `components.tsv`, with **all 314/314** of tier 1). MPEG-1/2/4, H.263/H.261, AVI, FLV/SWF, ProRes, DNxHD, DV, AC-3/E-AC-3, DTS/DTS-HD, MLP/TrueHD, JPEG 2000, EXR, TIFF, MXF, HLS/DASH/Smooth/Segment/FIFO, RTMP/MMS/RTP, 40/43 colour filters, audio/video filter suites, and 30 GPL filters in `packages/gpl/filters` (kept out of LGPL builds per Rule 7) are integrated. Deferred tier-2 items include `colorspace`/`lut1d`/`lut3d` (`av_filters_colour`), `uspp` (needs `av_snow` in `packages/gpl/filters/silk.toml`), `vobsub`, `rtsp`/`dash` demux, and `evc`/`lcevc`. See [TESTING.md](TESTING.md#results-of-milestones-5-6-and-7).
+
 ### 6. The rest of tier 3
 
 WMV and VC-1, WMA, RealVideo, Theora, ADPCM, speech codecs, ASF.
 
+**State:** reached (`392/431` in `components.tsv`; **all Tier 1–3 packages** have code). WMV1/2/3 & VC-1, WMA1/2, RealVideo (RV10–RV60), Theora/VP3/VP5/VP6, Indeo 3/4/5, SVQ1, MSS1/MSS2, Snow, Dirac/VC-2, HuffYUV, ATRAC, QDM2/QDMC/RALF, RealAudio, Speex/EVRC/QCELP/AMR/G.722/G.726/G.729, APE demux, ASF, older formats (57/57 incl. tier 4), older audio, older video (45/54), audio_special (31/37 incl. tier 4), and video_special (23/41) are integrated. Cleanly deferred tier-3 items are documented in each package's `lib.silk` (e.g. `svq3`, `aic`/`g2m`/`imm4`/several encoders in `older_video`, remaining 18 tier-3 filters in `video_special`, `adecorrelate`/`afftfilt`/`apsyclip`/`hdcd`/`showcwt`/`spectrumsynth` in `audio_special`). See [TESTING.md](TESTING.md#results-of-milestones-5-6-and-7).
+
 ### 7. Tier 4, legacy, last
 
 Game formats, Smush, TwinVQ, old screen and lossless codecs, rare containers: 19 work items with 323 components, and the 183 that were left out of earlier items.
+
+**State:** in progress (`212/506` of tier 4 in `components.tsv`; **151 of 152** packages now have code). Integrated so far: all 69/69 game ADPCM/DPCM codecs (`av_adpcm`, 86+ total), all 10/10 raw image pipes (`av_raw_image_formats`), all 4/4 bintext demuxers (`av_older_formats` 57/57), all 5/5 tier-4 MJPEG decoders (`av_mjpeg` 10/10), all 6/6 tier-4 subtitle decoders (`av_text_subtitles` 25/25), all 4/4 tier-4 `dxv_notchlc_vbn` codecs (`7/7`), all 4/4 tier-4 `av_filters_video` sources (`71/71`), both `xma1`/`xma2` decoders (`av_wma` 6/9), both `kux`/`avm2` (`av_flv_swf` 7/7), `smush_codecs` (`sanm`), `twinvq_metasound` (`twinvq`/`metasound`), `legacy_audio` (25/29, remaining 4 deferred incl. `ftr` needing `av_aac`), `legacy_video` (33/134, incl. all 5/5 parsers), `legacy_formats` Batch 1 (24/157: 21 demuxers + 3 muxers), `fits` d+e (`av_older_video`), 8/14 tier-4 `audio_special` filters, and 5/8 tier-4 GPL filters (`30/34` total in `packages/gpl/filters`). In flight on branches: `aiff-caf-tier4` (`pcm_vidc`/`wavarc` verified), `vp3-vp4` (`vp4`), `packed-canopus-tier4` (`avrp`), `vp8-vp7` (`vp7`), and `filters-video-special-part3`.
 
 ### Beside the others
 

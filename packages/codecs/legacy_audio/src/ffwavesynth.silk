@@ -1,0 +1,409 @@
+/*
+ * Copyright (c) 2011 Nicolas George
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Verbatim port of libavcodec/ffwavesynth.c (FFmpeg 9.1): `wavesynth` decoder.
+// Zero unsafe, zero globals.
+import simple_pcm { newAudioOut }
+import av_core {
+  AnyDecoder, AudioFrame, CodecId, CodecParams, Decoder, DecoderDesc, DecoderOpening, Env,
+  Error, FrameSink, noMemory, Packet, Padded
+}
+import std.collections.vec { Vec }
+import std.math
+
+const SIN_BITS: usize = 14
+const SIN_LEN: usize = 1 << SIN_BITS
+const WS_MAX_CHANNELS: u32 = 32
+const PINK_UNIT: usize = 128
+const WS_SINE: u32 = 0x454E4953u32 // MKTAG('S','I','N','E')
+const WS_NOISE: u32 = 0x53494F4Eu32 // MKTAG('N','O','I','S')
+const LCG_A: u32 = 1284865837u32
+const LCG_C: u32 = 4150755663u32
+const INF_TS: i64 = 0x7FFFFFFFFFFFFFFFi64
+const PI: f64 = 3.14159265358979323846
+
+fn rdLe32(b: &[u8], o: usize) -> u32 {
+  return @cast<u32>(b[o]) | (@cast<u32>(b[o + 1]) << 8) | (@cast<u32>(b[o + 2]) << 16) | (@cast<u32>(b[o + 3]) << 24)
+}
+fn rdLe64(b: &[u8], o: usize) -> u64 {
+  return @cast<u64>(rdLe32(b, o)) | (@cast<u64>(rdLe32(b, o + 4)) << 32)
+}
+fn wrLe16(b: &mut [u8], o: usize, v: u32) {
+  b[o] = @cast<u8>(v & 255)
+  b[o + 1] = @cast<u8>((v >> 8) & 255)
+}
+
+fn lcgNext(s: &mut u32) -> u32 {
+  *s = *s * LCG_A + LCG_C
+  return *s
+}
+fn lcgSeek(s: &mut u32, dtIn: u32) {
+  var a = LCG_A
+  var c = LCG_C
+  var t = *s
+  var dt = dtIn
+  while (dt != 0) {
+    if ((dt & 1) != 0) t = a * t + c
+    c *= a + 1
+    a *= a
+    dt >>= 1
+  }
+  *s = t
+}
+
+fn frac64(aIn: u64, b: u64) -> u64 {
+  var a = aIn
+  var r: u64 = 0
+  if (b < (1u64 << 32)) {
+    a <<= 32
+    return ((a / b) << 32) | (((a % b) << 32) / b)
+  }
+  if (b < (1u64 << 48)) {
+    for (var i: i32 = 0; i < 4; i++) {
+      a <<= 16
+      r = (r << 16) | (a / b)
+      a %= b
+    }
+    return r
+  }
+  var i: i32 = 63
+  while (i >= 0) {
+    if (a >= (1u64 << 63) || (a << 1) >= b) {
+      r |= 1u64 << @cast<u32>(i)
+      a = (a << 1) - b
+    } else {
+      a <<= 1
+    }
+    i--
+  }
+  return r
+}
+
+struct WsInterval {
+  tsStart: i64,
+  tsEnd: i64,
+  phi0: u64,
+  dphi0: u64,
+  ddphi: i64,
+  amp0: u64,
+  damp: i64,
+  phi: u64,
+  dphi: u64,
+  amp: u64,
+  channels: u32,
+  kind: u32,
+  next: i32,
+}
+
+fn phiAt(iv: &WsInterval, ts: i64) -> u64 {
+  const dt = @cast<u64>(ts) - @cast<u64>(iv.tsStart)
+  const dt2 = (dt & 1) != 0 ? (dt * ((dt - 1) >> 1)) : ((dt >> 1) * (dt - 1))
+  return iv.phi0 + dt * iv.dphi0 + dt2 * @cast<u64>(iv.ddphi)
+}
+
+owned struct WavesynthDec {
+  params: CodecParams,
+  curTs: i64,
+  nextTs: i64,
+  sinTab: Vec<i32>,
+  inter: Vec<WsInterval>,
+  ditherState: u32,
+  pinkState: u32,
+  pinkPool: [128]i32,
+  pinkNeed: u32,
+  pinkPos: usize,
+  curInter: i32,
+  nextInter: usize,
+}
+
+fn pinkFill(self: &mut WavesynthDec) {
+  self.pinkPos = 0
+  if (self.pinkNeed == 0) return
+  var vt: [7]i32 = {}
+  var v: i32 = 0
+  for (var i: usize = 0; i < PINK_UNIT; i++) {
+    for (var j: usize = 0; j < 7; j++) {
+      if (((i >> @cast<u32>(j)) & 1) != 0) break
+      v -= vt[j]
+      vt[j] = @cast<i32>(lcgNext(&mut self.pinkState)) >> 3
+      v += vt[j]
+    }
+    self.pinkPool[i] = v + (@cast<i32>(lcgNext(&mut self.pinkState)) >> 3)
+  }
+  _ = lcgNext(&mut self.pinkState)
+}
+
+fn wsSeek(self: &mut WavesynthDec, ts: i64) {
+  var lastIsCur = true
+  var lastIdx: usize = 0
+  var i: usize = 0
+  const n = self.inter.len()
+  while (i < n) {
+    const ivStart = self.inter.asSlice()[i].tsStart
+    const ivEnd = self.inter.asSlice()[i].tsEnd
+    if (ts < ivStart) break
+    if (ts >= ivEnd) {
+      i++
+      continue
+    }
+    if (lastIsCur) self.curInter = @cast<i32>(i)
+    else self.inter.asMutSlice()[lastIdx].next = @cast<i32>(i)
+    lastIsCur = false
+    lastIdx = i
+    const dt = @cast<u64>(ts) - @cast<u64>(ivStart)
+    const ph = phiAt(&self.inter.asSlice()[i], ts)
+    const dp = self.inter.asSlice()[i].dphi0 + dt * @cast<u64>(self.inter.asSlice()[i].ddphi)
+    const am = self.inter.asSlice()[i].amp0 + dt * @cast<u64>(self.inter.asSlice()[i].damp)
+    self.inter.asMutSlice()[i].phi = ph
+    self.inter.asMutSlice()[i].dphi = dp
+    self.inter.asMutSlice()[i].amp = am
+    i++
+  }
+  self.nextInter = i
+  self.nextTs = i < n ? self.inter.asSlice()[i].tsStart : INF_TS
+  if (lastIsCur) self.curInter = -1
+  else self.inter.asMutSlice()[lastIdx].next = -1
+  lcgSeek(&mut self.ditherState, @cast<u32>(@cast<u64>(ts) - @cast<u64>(self.curTs)))
+  if (self.pinkNeed != 0) {
+    const pinkCur = (@cast<u64>(self.curTs) + @cast<u64>(PINK_UNIT - 1)) & ~@cast<u64>(PINK_UNIT - 1)
+    const pinkNxt = @cast<u64>(ts) & ~@cast<u64>(PINK_UNIT - 1)
+    const pos = @cast<usize>(@cast<u64>(ts) & @cast<u64>(PINK_UNIT - 1))
+    lcgSeek(&mut self.pinkState, @cast<u32>((pinkNxt - pinkCur) * 2))
+    if (pos != 0) {
+      pinkFill(self)
+      self.pinkPos = pos
+    } else {
+      self.pinkPos = PINK_UNIT
+    }
+  }
+  self.curTs = ts
+}
+
+fn enterIntervals(self: &mut WavesynthDec, ts: i64) {
+  var lastIsCur = true
+  var lastIdx: usize = 0
+  var cur = self.curInter
+  while (cur >= 0) {
+    lastIsCur = false
+    lastIdx = @cast<usize>(cur)
+    cur = self.inter.asSlice()[lastIdx].next
+  }
+  const n = self.inter.len()
+  var i = self.nextInter
+  while (i < n) {
+    const ivStart = self.inter.asSlice()[i].tsStart
+    const ivEnd = self.inter.asSlice()[i].tsEnd
+    if (ts < ivStart) break
+    if (ts >= ivEnd) {
+      i++
+      continue
+    }
+    if (lastIsCur) self.curInter = @cast<i32>(i)
+    else self.inter.asMutSlice()[lastIdx].next = @cast<i32>(i)
+    lastIsCur = false
+    lastIdx = i
+    const p0 = self.inter.asSlice()[i].phi0
+    const d0 = self.inter.asSlice()[i].dphi0
+    const a0 = self.inter.asSlice()[i].amp0
+    self.inter.asMutSlice()[i].phi = p0
+    self.inter.asMutSlice()[i].dphi = d0
+    self.inter.asMutSlice()[i].amp = a0
+    i++
+  }
+  self.nextInter = i
+  self.nextTs = i < n ? self.inter.asSlice()[i].tsStart : INF_TS
+  if (lastIsCur) self.curInter = -1
+  else self.inter.asMutSlice()[lastIdx].next = -1
+}
+
+fn openWavesynth(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> {
+  const nch = o.params.layout.channels
+  if (nch == 0 || nch > WS_MAX_CHANNELS) return .Err(.InvalidArgument)
+  const ext = match &o.params.extradata { .Some(v) => v.bytes(), .None => "", }
+  if (ext.len < 4) return .Err(.InvalidArgument)
+  const nb = @cast<i32>(rdLe32(ext, 0))
+  if (nb < 0 || (ext.len - 4) / 24 < @cast<usize>(nb)) return .Err(.InvalidArgument)
+  const al = o.alloc.asAllocRef()
+  var inter = Vec<WsInterval>.new(al)
+  var pos: usize = 4
+  var curTs: i64 = -0x7FFFFFFFFFFFFFFFi64 - 1
+  var pinkNeed: u32 = 0
+  for (var i: i32 = 0; i < nb; i++) {
+    if (ext.len - pos < 24) return .Err(.InvalidArgument)
+    const tsS = @cast<i64>(rdLe64(ext, pos))
+    const tsE = @cast<i64>(rdLe64(ext, pos + 8))
+    const kind = rdLe32(ext, pos + 16)
+    const chMask = rdLe32(ext, pos + 20)
+    pos += 24
+    if (tsS < curTs || tsE <= tsS || (@cast<u64>(tsE) - @cast<u64>(tsS)) > 0x7FFFFFFFFFFFFFFFu64) {
+      return .Err(.InvalidArgument)
+    }
+    curTs = tsS
+    const dt = tsE - tsS
+    var phi0: u64 = 0
+    var dphi0: u64 = 0
+    var ddphi: i64 = 0
+    var a1: i32 = 0
+    var a2: i32 = 0
+    if (kind == WS_SINE) {
+      if (ext.len - pos < 20 || o.params.sampleRate == 0) return .Err(.InvalidArgument)
+      const f1 = @cast<u64>(rdLe32(ext, pos))
+      const f2 = @cast<u64>(rdLe32(ext, pos + 4))
+      a1 = @cast<i32>(rdLe32(ext, pos + 8))
+      a2 = @cast<i32>(rdLe32(ext, pos + 12))
+      var ph = rdLe32(ext, pos + 16)
+      pos += 20
+      const sr16 = @cast<u64>(o.params.sampleRate) << 16
+      dphi0 = frac64(f1, sr16)
+      const dphi2 = frac64(f2, sr16)
+      ddphi = @cast<i64>(dphi2 - dphi0) / dt
+      if ((ph & 0x80000000u32) != 0) {
+        ph &= 0x7FFFFFFFu32
+        if (@cast<i32>(ph) >= i) return .Err(.InvalidArgument)
+        phi0 = phiAt(&inter.asSlice()[@cast<usize>(ph)], tsS)
+      } else {
+        phi0 = @cast<u64>(ph) << 33
+      }
+    } else if (kind == WS_NOISE) {
+      if (ext.len - pos < 8) return .Err(.InvalidArgument)
+      a1 = @cast<i32>(rdLe32(ext, pos))
+      a2 = @cast<i32>(rdLe32(ext, pos + 4))
+      pos += 8
+      pinkNeed++
+    } else {
+      return .Err(.InvalidArgument)
+    }
+    const amp0 = @cast<u64>(a1) << 32
+    const amp2 = @cast<u64>(a2) << 32
+    const damp = @cast<i64>(amp2 - amp0) / dt
+    _ = try (inter.push({
+      .tsStart = tsS, .tsEnd = tsE, .phi0 = phi0, .dphi0 = dphi0, .ddphi = ddphi,
+      .amp0 = amp0, .damp = damp, .phi = 0, .dphi = 0, .amp = 0,
+      .channels = chMask, .kind = kind, .next = -1,
+    }) |> Result.mapErr(noMemory))
+  }
+  if (pos != ext.len) return .Err(.InvalidArgument)
+  var sinTab = Vec<i32>.new(al)
+  for (var i: usize = 0; i < SIN_LEN; i++) {
+    const sv = math.floor(32767.0 * math.sin(2.0 * PI * @cast<f64>(i) / @cast<f64>(SIN_LEN)))
+    _ = try (sinTab.push(@cast<i32>(sv)) |> Result.mapErr(noMemory))
+  }
+  var p = o.params.share()
+  p.sampleFormat = .S16
+  var ws: WavesynthDec = {
+    .params = move p, .curTs = 0, .nextTs = INF_TS,
+    .sinTab = move sinTab, .inter = move inter,
+    .ditherState = 0x48544944u32, // MKTAG('D','I','T','H')
+    .pinkState = 0x4B4E4950u32, // MKTAG('P','I','N','K')
+    .pinkPool = {}, .pinkNeed = pinkNeed, .pinkPos = PINK_UNIT,
+    .curInter = -1, .nextInter = 0,
+  }
+  wsSeek(&mut ws, 0)
+  return AnyDecoder.new<WavesynthDec>(o.alloc, move ws)
+}
+
+impl Decoder for WavesynthDec {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn decode(self: &mut Self, env: &Env, pkt: &Packet, dataIn: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const b = dataIn.bytes()
+    if (b.len != 12) return .Err(.InvalidData)
+    var ts = @cast<i64>(rdLe64(b, 0))
+    if (ts != self.curTs) wsSeek(self, ts)
+    const dur = @cast<i32>(rdLe32(b, 8))
+    if (dur <= 0) return .Err(.InvalidArgument)
+    const nch = self.params.layout.channels
+    var af = try newAudioOut(env, &self.params, @cast<u32>(dur), pkt)
+    if let .Some(db) = af.data.bytesMut() {
+      var wp: usize = 0
+      for (var s: i32 = 0; s < dur; s++) {
+        var chans: [32]u32 = {}
+        if (ts >= self.nextTs) enterIntervals(self, ts)
+        if (self.pinkPos == PINK_UNIT) pinkFill(self)
+        const pink = self.pinkPool[self.pinkPos] >> 16
+        self.pinkPos++
+        var allCh: u32 = 0
+        var lastIsCur = true
+        var lastIdx: usize = 0
+        var idx = self.curInter
+        while (idx >= 0) {
+          const ui = @cast<usize>(idx)
+          const nextIdx = self.inter.asSlice()[ui].next
+          const tsEnd = self.inter.asSlice()[ui].tsEnd
+          if (ts >= tsEnd) {
+            if (lastIsCur) self.curInter = nextIdx
+            else self.inter.asMutSlice()[lastIdx].next = nextIdx
+            idx = nextIdx
+            continue
+          }
+          lastIsCur = false
+          lastIdx = ui
+          const amp = @cast<i32>(self.inter.asSlice()[ui].amp >> 32)
+          const newAmp = self.inter.asSlice()[ui].amp + @cast<u64>(self.inter.asSlice()[ui].damp)
+          self.inter.asMutSlice()[ui].amp = newAmp
+          var val: u32 = 0
+          const kind = self.inter.asSlice()[ui].kind
+          if (kind == WS_SINE) {
+            const ph = self.inter.asSlice()[ui].phi
+            const dp = self.inter.asSlice()[ui].dphi
+            const ddp = self.inter.asSlice()[ui].ddphi
+            val = @cast<u32>(amp) * @cast<u32>(self.sinTab.asSlice()[@cast<usize>(ph >> @cast<u32>(64 - SIN_BITS))])
+            self.inter.asMutSlice()[ui].phi = ph + dp
+            self.inter.asMutSlice()[ui].dphi = dp + @cast<u64>(ddp)
+          } else if (kind == WS_NOISE) {
+            val = @cast<u32>(amp) * @cast<u32>(pink)
+          }
+          const cm = self.inter.asSlice()[ui].channels
+          allCh |= cm
+          var c = cm
+          var ci: usize = 0
+          while (c != 0 && ci < @cast<usize>(nch)) {
+            if ((c & 1) != 0) chans[ci] += val
+            c >>= 1
+            ci++
+          }
+          idx = nextIdx
+        }
+        const dither = @cast<u32>(@cast<i32>(lcgNext(&mut self.ditherState)) >> 16)
+        var c = allCh
+        var ci: usize = 0
+        while (c != 0 && ci < @cast<usize>(nch)) {
+          if ((c & 1) != 0) chans[ci] += dither
+          c >>= 1
+          ci++
+        }
+        for (var ch: usize = 0; ch < @cast<usize>(nch); ch++) {
+          wrLe16(db, wp, @cast<u32>(@cast<i32>(chans[ch]) >> 16))
+          wp += 2
+        }
+        ts = @cast<i64>(@cast<u64>(ts) + 1)
+      }
+    }
+    self.curTs = ts
+    af.pts = pkt.pts
+    try out.frame(.Audio(af))
+    return .Ok(b.len)
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> { return .Ok() }
+  fn flush(self: &mut Self) {}
+}
+
+pub const FFWAVESYNTH_DECODER: DecoderDesc = {
+  .name = "wavesynth", .codec = .Wavesynth, .license = 0, .flags = 0, .open = openWavesynth,
+}

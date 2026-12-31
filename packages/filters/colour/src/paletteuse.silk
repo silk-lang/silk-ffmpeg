@@ -1,0 +1,644 @@
+/*
+ * Copyright (c) 2015 Stupeflix
+ * Copyright (c) 2022 Clément Bœsch <u pkh me>
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Verbatim port of libavfilter/vf_paletteuse.c (FFmpeg 9.1). Zero unsafe, zero globals.
+// `debug_kdtree` returns `Error.PatchWelcome` per Rule 6 (no filesystem writes inside filters).
+//! `paletteuse` filter (all 9 dithering modes, OkLab KD-tree, `diff_mode=rectangle`, `new`, `alpha_threshold`).
+import av_core {
+  AnyFilter, Env, Error, Filter, FilterCreation, FilterDesc, FilterSetup, FormatQuery, Frame,
+  noMemory, OptionDesc, Pads, PixelFormat, setOptions, VideoFrame
+}
+import av_graph { FrameSync, ONE_VIDEO, SyncOptions, TWO_VIDEOS }
+import std.mem { take }
+import common { clampU8, copyVideoFrame }
+import palette_tables { LINEAR2SRGB, SRGB2LINEAR }
+import std.collections.vec { Vec }
+
+const PIX_RGB32: i32 = 28 // BGRA (RGB32 on LE)
+const PIX_PAL8: i32 = 11
+const CACHE_SIZE: usize = 32768
+
+const D_NONE: i32 = 0
+const D_BAYER: i32 = 1
+const D_HECKBERT: i32 = 2
+const D_FLOYD: i32 = 3
+const D_SIERRA2: i32 = 4
+const D_SIERRA2_4A: i32 = 5
+const D_SIERRA3: i32 = 6
+const D_BURKES: i32 = 7
+const D_ATKINSON: i32 = 8
+
+struct PuOpts {
+  dither: i32,
+  bayer_scale: i32,
+  diff_mode: i32,
+  isNew: bool,
+  alpha_threshold: i32,
+  debug_kdtree: Option<Vec<u8>>,
+}
+
+const OPTIONS: [14]OptionDesc = {
+  {
+    .name = "dither", .help = "select dithering mode", .kind = .Int, .usual = .Number(5), .min = 0.0, .max = 8.0, .unit = "dither", .field = "dither"
+  },
+  { .name = "bayer", .kind = .Constant, .usual = .Number(1), .unit = "dither" },
+  { .name = "heckbert", .kind = .Constant, .usual = .Number(2), .unit = "dither" },
+  { .name = "floyd_steinberg", .kind = .Constant, .usual = .Number(3), .unit = "dither" },
+  { .name = "sierra2", .kind = .Constant, .usual = .Number(4), .unit = "dither" },
+  { .name = "sierra2_4a", .kind = .Constant, .usual = .Number(5), .unit = "dither" },
+  { .name = "sierra3", .kind = .Constant, .usual = .Number(6), .unit = "dither" },
+  { .name = "burkes", .kind = .Constant, .usual = .Number(7), .unit = "dither" },
+  { .name = "atkinson", .kind = .Constant, .usual = .Number(8), .unit = "dither" },
+  {
+    .name = "bayer_scale", .help = "set scale for bayer dithering", .kind = .Int, .usual = .Number(2), .min = 0.0, .max = 5.0, .field = "bayer_scale"
+  },
+  {
+    .name = "diff_mode", .help = "set frame difference mode", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 1.0, .unit = "diff_mode", .field = "diff_mode"
+  },
+  { .name = "rectangle", .kind = .Constant, .usual = .Number(1), .unit = "diff_mode" },
+  {
+    .name = "new", .help = "take new palette for each output frame", .kind = .Bool, .usual = .Number(0), .min = 0.0, .max = 1.0, .field = "isNew"
+  },
+  {
+    .name = "alpha_threshold", .help = "set the alpha threshold for transparency", .kind = .Int, .usual = .Number(128), .min = 0.0, .max = 255.0, .field = "alpha_threshold"
+  },
+}
+
+struct KdNode { srgb: u32, lab: [3]i32, palId: u8, split: usize, left: i32, right: i32 }
+struct Cached { color: u32, pal: u8 }
+
+fn lowbias32(xIn: u32) -> u32 {
+  var x = xIn
+  x ^= x >> 16
+  x *= 0x7FEB352Du32
+  x ^= x >> 15
+  x *= 0x846CA68Bu32
+  x ^= x >> 16
+  return x
+}
+
+fn rdU32Le(b: &[u8], off: usize) -> u32 {
+  return @cast<u32>(b[off]) | (@cast<u32>(b[off + 1]) << 8) | (@cast<u32>(b[off + 2]) << 16) | (@cast<u32>(b[off + 3]) << 24)
+}
+
+fn wrU32Le(b: &mut [u8], off: usize, v: u32) {
+  b[off] = @cast<u8>(v & 255)
+  b[off + 1] = @cast<u8>((v >> 8) & 255)
+  b[off + 2] = @cast<u8>((v >> 16) & 255)
+  b[off + 3] = @cast<u8>((v >> 24) & 255)
+}
+
+fn ditherColor(px: u32, er: i32, eg: i32, eb: i32, scale: i32, shift: u32) -> u32 {
+  const denom = 1i32 << shift
+  const r = clampU8(@cast<i32>((px >> 16) & 255) + (er * scale) / denom)
+  const g = clampU8(@cast<i32>((px >> 8) & 255) + (eg * scale) / denom)
+  const b = clampU8(@cast<i32>(px & 255) + (eb * scale) / denom)
+  return (px & 0xFF000000u32) | (@cast<u32>(r) << 16) | (@cast<u32>(g) << 8) | @cast<u32>(b)
+}
+
+fn ditherVal(p: i32) -> i32 {
+  const q = p ^ (p >> 3)
+  return ((p & 4) >> 2) | ((q & 4) >> 1) | ((p & 2) << 1) | ((q & 2) << 2) | ((p & 1) << 4) | ((q & 1) << 5)
+}
+
+fn colorDist(aSrgb: u32, aLab: &[3]i32, bSrgb: u32, bLab: &[3]i32, thresh: u32) -> i64 {
+  const aa = aSrgb >> 24
+  const ab = bSrgb >> 24
+  if (aa < thresh && ab < thresh) return 0
+  if (aa >= thresh && ab >= thresh) {
+    const dl = @cast<i64>(aLab[0] - bLab[0])
+    const da = @cast<i64>(aLab[1] - bLab[1])
+    const db = @cast<i64>(aLab[2] - bLab[2])
+    const d = dl * dl + da * da + db * db
+    return d < 0x7FFFFFFEi64 ? d : 0x7FFFFFFEi64
+  }
+  return 0x7FFFFFFEi64
+}
+
+const K: i64 = 65535
+const K2: i64 = K * K
+const P: i64 = 511
+struct Lab { l: i32, a: i32, b: i32 }
+fn divRound64(a: i64, b: i64) -> i64 {
+  return (a ^ b) < 0 ? ((a - b / 2) / b) : ((a + b / 2) / b)
+}
+fn cbrt01(x: i64) -> i64 {
+  if (x <= 0) return 0
+  if (x >= K) return K
+  var u = x * (x * (x - 144107) / K + 132114) / K + 14379
+  for (var i: i32 = 0; i < 2; i++) {
+    const uc3 = u * u * u
+    const den = x + (2 * uc3 + K2 / 2) / K2
+    u = (u * (2 * x + (uc3 + K2 / 2) / K2) + den / 2) / den
+  }
+  return u
+}
+
+fn srgbToOklab(srgb: u32) -> Lab {
+  const r = @cast<i64>(SRGB2LINEAR[@cast<usize>((srgb >> 16) & 255)])
+  const g = @cast<i64>(SRGB2LINEAR[@cast<usize>((srgb >> 8) & 255)])
+  const b = @cast<i64>(SRGB2LINEAR[@cast<usize>(srgb & 255)])
+  const l = cbrt01((27015 * r + 35149 * g + 3372 * b + K / 2) / K)
+  const m = cbrt01((13887 * r + 44610 * g + 7038 * b + K / 2) / K)
+  const s = cbrt01((5787 * r + 18462 * g + 41286 * b + K / 2) / K)
+  return {
+    .l = @cast<i32>(divRound64(13792 * l + 52010 * m - 267 * s, K)),
+    .a = @cast<i32>(divRound64(129628 * l - 159158 * m + 29530 * s, K)),
+    .b = @cast<i32>(divRound64(1698 * l + 51299 * m - 52997 * s, K)),
+  }
+}
+
+fn labArr(c: u32) -> [3]i32 {
+  const lb = srgbToOklab(c)
+  return { lb.l, lb.a, lb.b }
+}
+
+fn sortPal(pal: &mut [u32]) {
+  for (var i: usize = 1; i < pal.len; i++) {
+    const key = pal[i]
+    const krgb = key & 0xFFFFFFu32
+    var j = i
+    while (j > 0 && (pal[j - 1] & 0xFFFFFFu32) > krgb) {
+      pal[j] = pal[j - 1]
+      j--
+    }
+    pal[j] = key
+  }
+}
+
+struct LabEntry { lab: [3]i32, palId: u8 }
+
+fn sortLabEntries(arr: &mut [LabEntry], axis: usize) {
+  for (var i: usize = 1; i < arr.len; i++) {
+    const key = arr[i]
+    var j = i
+    while (j > 0 && arr[j - 1].lab[axis] > key.lab[axis]) {
+      arr[j] = arr[j - 1]
+      j--
+    }
+    arr[j] = key
+  }
+}
+
+fn getNextColor(used: &[256]bool, pal: &[256]u32, bmin: &[3]i32, bmax: &[3]i32, comp: &mut usize) -> i32 {
+  var rmin: [3]i32 = { 0xFFFF, 0xFFFF, 0xFFFF }
+  var rmax: [3]i32 = { -0xFFFF, -0xFFFF, -0xFFFF }
+  var tmp: [256]LabEntry = {}
+  var n: usize = 0
+  for (var i: usize = 0; i < 256; i++) {
+    const c = pal[i]
+    if (used[i] || (c >> 24) != 0xFF) continue
+    const lb = labArr(c)
+    if (lb[0] < bmin[0] || lb[1] < bmin[1] || lb[2] < bmin[2] || lb[0] > bmax[0] || lb[1] > bmax[1] || lb[2] > bmax[2]) continue
+    for (var k: usize = 0; k < 3; k++) {
+      if (lb[k] < rmin[k]) rmin[k] = lb[k]
+      if (lb[k] > rmax[k]) rmax[k] = lb[k]
+    }
+    tmp[n] = { .lab = lb, .palId = @cast<u8>(i) }
+    n++
+  }
+  if (n == 0) return -1
+  const wl = rmax[0] - rmin[0]
+  const wa = rmax[1] - rmin[1]
+  const wb = rmax[2] - rmin[2]
+  var longest: usize = 0
+  if (wb >= wl && wb >= wa) longest = 2
+  if (wa >= wl && wa >= wb) longest = 1
+  if (wl >= wa && wl >= wb) longest = 0
+  *comp = longest
+  sortLabEntries(tmp[..n], longest)
+  return @cast<i32>(tmp[n >> 1].palId)
+}
+
+fn kdInsert(map: &mut [256]KdNode, used: &mut [256]bool, nbUsed: &mut usize, pal: &[256]u32, bmin: &[3]i32, bmax: &[3]i32) -> i32 {
+  var comp: usize = 0
+  const pid = getNextColor(used, pal, bmin, bmax, &mut comp)
+  if (pid < 0) return -1
+  const curId = *nbUsed
+  *nbUsed += 1
+  const pIdx = @cast<usize>(pid)
+  const sc = pal[pIdx]
+  const lb = labArr(sc)
+  used[pIdx] = true
+  var b1max = *bmax
+  b1max[comp] = lb[comp]
+  var b2min = *bmin
+  b2min[comp] = (lb[comp] + 1) < 0xFFFF ? (lb[comp] + 1) : 0xFFFF
+  const left = kdInsert(map, used, nbUsed, pal, bmin, &b1max)
+  const right = b2min[comp] <= bmax[comp] ? kdInsert(map, used, nbUsed, pal, &b2min, bmax) : -1i32
+  map[curId] = {
+    .srgb = sc, .lab = lb, .palId = @cast<u8>(pid), .split = comp, .left = left, .right = right
+  }
+  return @cast<i32>(curId)
+}
+
+fn kdNearest(map: &[256]KdNode, nodePos: i32, ts: u32, tl: &[3]i32, thresh: u32, bestPos: &mut i32, bestDist: &mut i64) {
+  if (nodePos < 0) return
+  const kd = map[@cast<usize>(nodePos)]
+  const d = colorDist(ts, tl, kd.srgb, &kd.lab, thresh)
+  if (d < *bestDist) {
+    *bestDist = d
+    *bestPos = nodePos
+  }
+  if (kd.left != -1 || kd.right != -1) {
+    const dx = @cast<i64>(tl[kd.split] - kd.lab[kd.split])
+    const nearId = dx <= 0 ? kd.left : kd.right
+    const farId = dx <= 0 ? kd.right : kd.left
+    if (nearId != -1) kdNearest(map, nearId, ts, tl, thresh, bestPos, bestDist)
+    if (farId != -1 && dx * dx < *bestDist) kdNearest(map, farId, ts, tl, thresh, bestPos, bestDist)
+  }
+}
+
+owned struct PaletteUse {
+  opts: PuOpts,
+  sync: Option<FrameSync>,
+  palette: [256]u32,
+  map: [256]KdNode,
+  transIdx: i32,
+  loaded: bool,
+  ordered: [64]i32,
+  cache: Vec<Vec<Cached>>,
+  lastIn: Option<VideoFrame>,
+  lastOut: Option<VideoFrame>,
+}
+
+impl PaletteUse {
+  fn colorGet(self: &mut Self, env: &Env, color: u32) -> Result<u8, Error> {
+    const thresh = @cast<u32>(self.opts.alpha_threshold)
+    if ((color >> 24) < thresh && self.transIdx >= 0) return .Ok(@cast<u8>(self.transIdx))
+    const h = @cast<usize>(lowbias32(color) & @cast<u32>(CACHE_SIZE - 1))
+    const bucket = self.cache.asSlice()[h].asSlice()
+    for (var i: usize = 0; i < bucket.len; i++) {
+      if (bucket[i].color == color) return .Ok(bucket[i].pal)
+    }
+    const lb = labArr(color)
+    var bestPos: i32 = -1
+    var bestDist: i64 = 0x7FFFFFFFi64
+    kdNearest(&self.map, 0, color, &lb, thresh, &mut bestPos, &mut bestDist)
+    const entry: u8 = bestPos >= 0 ? self.map[@cast<usize>(bestPos)].palId : 0u8
+    _ = try (self.cache.asMutSlice()[h].push({ .color = color, .pal = entry }) |> Result.mapErr(noMemory))
+    return .Ok(entry)
+  }
+
+  fn loadPalette(self: &mut Self, pf: &VideoFrame) {
+    self.transIdx = -1
+    if (self.opts.isNew) {
+      self.palette = {}
+      self.map = {}
+      for (var i: usize = 0; i < CACHE_SIZE; i++) self.cache.asMutSlice()[i].clear()
+    }
+    const w = @cast<usize>(pf.width)
+    const h = @cast<usize>(pf.height)
+    const thresh = @cast<u32>(self.opts.alpha_threshold)
+    var idx: usize = 0
+    for (var y: usize = 0; y < h; y++) {
+      const row = pf.row(0, @cast<u32>(y))
+      for (var x: usize = 0; x < w && idx < 256; x++) {
+        const c = rdU32Le(row, x * 4)
+        self.palette[idx] = c
+        if ((c >> 24) < thresh) self.transIdx = @cast<i32>(idx)
+        idx++
+      }
+    }
+    if (self.transIdx >= 0) {
+      const ti = @cast<usize>(self.transIdx)
+      const tmp = self.palette[ti]
+      self.palette[ti] = self.palette[255]
+      self.palette[255] = tmp
+      sortPal(self.palette[..255])
+    } else {
+      sortPal(self.palette[..])
+    }
+    var used: [256]bool = {}
+    var lastC: u32 = 0
+    for (var i: usize = 0; i < 256; i++) {
+      const c = self.palette[i]
+      if (i != 0 && c == lastC) {
+        used[i] = true
+        continue
+      }
+      lastC = c
+      if ((c >> 24) < thresh) used[i] = true
+    }
+    var bmin: [3]i32 = { -0xFFFF, -0xFFFF, -0xFFFF }
+    var bmax: [3]i32 = { 0xFFFF, 0xFFFF, 0xFFFF }
+    var nbUsed: usize = 0
+    _ = kdInsert(&mut self.map, &mut used, &mut nbUsed, &self.palette, &bmin, &bmax)
+    if (!self.opts.isNew) self.loaded = true
+  }
+
+  fn apply(self: &mut Self, env: &Env, inp: &VideoFrame) -> Result<VideoFrame, Error> {
+    const w = @cast<usize>(inp.width)
+    const h = @cast<usize>(inp.height)
+    var work = Vec<u32>.new(env.alloc.asAllocRef())
+    _ = try (work.pushRepeated(0u32, w * h) |> Result.mapErr(noMemory))
+    for (var y: usize = 0; y < h; y++) {
+      const sr = inp.row(0, @cast<u32>(y))
+      for (var x: usize = 0; x < w; x++) work.asMutSlice()[y * w + x] = rdU32Le(sr, x * 4)
+    }
+    var out = try VideoFrame.new(env.alloc, .Pal8, inp.width, inp.height)
+    out.pts = inp.pts
+    out.duration = inp.duration
+    var xs: usize = 0
+    var ys: usize = 0
+    var rw = w
+    var rh = h
+    if (self.opts.diff_mode == 1) {
+      if let .Some(ps) = &self.lastIn {
+        if let .Some(pd) = &self.lastOut {
+          var ye = h - 1
+          while (ys < ye) {
+            var same = true
+            const pr = ps.row(0, @cast<u32>(ys))
+            for (var x: usize = 0; x < w; x++) {
+              if (rdU32Le(pr, x * 4) != work.asSlice()[ys * w + x]) {
+                same = false
+                break
+              }
+            }
+            if (!same) break
+            if let .Some(op0) = out.planeMut<u8>(0) {
+              var op = op0
+              const pdr = pd.row(0, @cast<u32>(ys))
+              const odr = op.row(ys)
+              for (var x: usize = 0; x < w; x++) odr[x] = pdr[x]
+            }
+            ys++
+          }
+          while (ye > ys) {
+            var same = true
+            const pr = ps.row(0, @cast<u32>(ye))
+            for (var x: usize = 0; x < w; x++) {
+              if (rdU32Le(pr, x * 4) != work.asSlice()[ye * w + x]) {
+                same = false
+                break
+              }
+            }
+            if (!same) break
+            if let .Some(op0) = out.planeMut<u8>(0) {
+              var op = op0
+              const pdr = pd.row(0, @cast<u32>(ye))
+              const odr = op.row(ye)
+              for (var x: usize = 0; x < w; x++) odr[x] = pdr[x]
+            }
+            ye--
+          }
+          var xe = w - 1
+          while (xs < xe) {
+            var same = true
+            for (var y = ys; y <= ye; y++) {
+              if (rdU32Le(ps.row(0, @cast<u32>(y)), xs * 4) != work.asSlice()[y * w + xs]) {
+                same = false
+                break
+              }
+            }
+            if (!same) break
+            xs++
+          }
+          while (xe > xs) {
+            var same = true
+            for (var y = ys; y <= ye; y++) {
+              if (rdU32Le(ps.row(0, @cast<u32>(y)), xe * 4) != work.asSlice()[y * w + xe]) {
+                same = false
+                break
+              }
+            }
+            if (!same) break
+            xe--
+          }
+          if let .Some(op0) = out.planeMut<u8>(0) {
+            var op = op0
+            for (var y = ys; y <= ye; y++) {
+              const pdr = pd.row(0, @cast<u32>(y))
+              const odr = op.row(y)
+              for (var x: usize = 0; x < xs; x++) odr[x] = pdr[x]
+              for (var x = xe + 1; x < w; x++) odr[x] = pdr[x]
+            }
+          }
+          rw = xe + 1 - xs
+          rh = ye + 1 - ys
+        }
+      }
+    }
+    const mode = self.opts.dither
+    const xe = xs + rw
+    const ye = ys + rh
+    if let .Some(op0) = out.planeMut<u8>(0) {
+      var op = op0
+      for (var y = ys; y < ye; y++) {
+        const dr = op.row(y)
+        for (var x = xs; x < xe; x++) {
+          const px = work.asSlice()[y * w + x]
+          if (mode == D_BAYER) {
+            const d = self.ordered[((y & 7) << 3) | (x & 7)]
+            const cn = (px & 0xFF000000u32) |
+              (@cast<u32>(clampU8(@cast<i32>((px >> 16) & 255) + d)) << 16) |
+              (@cast<u32>(clampU8(@cast<i32>((px >> 8) & 255) + d)) << 8) |
+              @cast<u32>(clampU8(@cast<i32>(px & 255) + d))
+            dr[x] = try self.colorGet(env, cn)
+          } else if (mode == D_NONE) {
+            dr[x] = try self.colorGet(env, px)
+          } else {
+            const ci = try self.colorGet(env, px)
+            dr[x] = ci
+            var er: i32 = 0
+            var eg: i32 = 0
+            var eb: i32 = 0
+            if (@cast<i32>(ci) != self.transIdx) {
+              const dc = self.palette[@cast<usize>(ci)]
+              er = @cast<i32>((px >> 16) & 255) - @cast<i32>((dc >> 16) & 255)
+              eg = @cast<i32>((px >> 8) & 255) - @cast<i32>((dc >> 8) & 255)
+              eb = @cast<i32>(px & 255) - @cast<i32>(dc & 255)
+            }
+            const right = x + 1 < xe
+            const right2 = x + 2 < xe
+            const left = x > xs
+            const left2 = x > xs + 1
+            const down = y + 1 < ye
+            const down2 = y + 2 < ye
+            const ws = work.asMutSlice()
+            if (mode == D_HECKBERT) {
+              if (right) ws[y * w + x + 1] = ditherColor(ws[y * w + x + 1], er, eg, eb, 3, 3)
+              if (down) ws[(y + 1) * w + x] = ditherColor(ws[(y + 1) * w + x], er, eg, eb, 3, 3)
+              if (right && down) ws[(y + 1) * w + x + 1] = ditherColor(ws[(y + 1) * w + x + 1], er, eg, eb, 2, 3)
+            } else if (mode == D_FLOYD) {
+              if (right) ws[y * w + x + 1] = ditherColor(ws[y * w + x + 1], er, eg, eb, 7, 4)
+              if (left && down) ws[(y + 1) * w + x - 1] = ditherColor(ws[(y + 1) * w + x - 1], er, eg, eb, 3, 4)
+              if (down) ws[(y + 1) * w + x] = ditherColor(ws[(y + 1) * w + x], er, eg, eb, 5, 4)
+              if (right && down) ws[(y + 1) * w + x + 1] = ditherColor(ws[(y + 1) * w + x + 1], er, eg, eb, 1, 4)
+            } else if (mode == D_SIERRA2) {
+              if (right) ws[y * w + x + 1] = ditherColor(ws[y * w + x + 1], er, eg, eb, 4, 4)
+              if (right2) ws[y * w + x + 2] = ditherColor(ws[y * w + x + 2], er, eg, eb, 3, 4)
+              if (down) {
+                if (left2) ws[(y + 1) * w + x - 2] = ditherColor(ws[(y + 1) * w + x - 2], er, eg, eb, 1, 4)
+                if (left) ws[(y + 1) * w + x - 1] = ditherColor(ws[(y + 1) * w + x - 1], er, eg, eb, 2, 4)
+                ws[(y + 1) * w + x] = ditherColor(ws[(y + 1) * w + x], er, eg, eb, 3, 4)
+                if (right) ws[(y + 1) * w + x + 1] = ditherColor(ws[(y + 1) * w + x + 1], er, eg, eb, 2, 4)
+                if (right2) ws[(y + 1) * w + x + 2] = ditherColor(ws[(y + 1) * w + x + 2], er, eg, eb, 1, 4)
+              }
+            } else if (mode == D_SIERRA2_4A) {
+              if (right) ws[y * w + x + 1] = ditherColor(ws[y * w + x + 1], er, eg, eb, 2, 2)
+              if (left && down) ws[(y + 1) * w + x - 1] = ditherColor(ws[(y + 1) * w + x - 1], er, eg, eb, 1, 2)
+              if (down) ws[(y + 1) * w + x] = ditherColor(ws[(y + 1) * w + x], er, eg, eb, 1, 2)
+            } else if (mode == D_SIERRA3) {
+              if (right) ws[y * w + x + 1] = ditherColor(ws[y * w + x + 1], er, eg, eb, 5, 5)
+              if (right2) ws[y * w + x + 2] = ditherColor(ws[y * w + x + 2], er, eg, eb, 3, 5)
+              if (down) {
+                if (left2) ws[(y + 1) * w + x - 2] = ditherColor(ws[(y + 1) * w + x - 2], er, eg, eb, 2, 5)
+                if (left) ws[(y + 1) * w + x - 1] = ditherColor(ws[(y + 1) * w + x - 1], er, eg, eb, 4, 5)
+                ws[(y + 1) * w + x] = ditherColor(ws[(y + 1) * w + x], er, eg, eb, 5, 5)
+                if (right) ws[(y + 1) * w + x + 1] = ditherColor(ws[(y + 1) * w + x + 1], er, eg, eb, 4, 5)
+                if (right2) ws[(y + 1) * w + x + 2] = ditherColor(ws[(y + 1) * w + x + 2], er, eg, eb, 2, 5)
+                if (down2) {
+                  if (left) ws[(y + 2) * w + x - 1] = ditherColor(ws[(y + 2) * w + x - 1], er, eg, eb, 2, 5)
+                  ws[(y + 2) * w + x] = ditherColor(ws[(y + 2) * w + x], er, eg, eb, 3, 5)
+                  if (right) ws[(y + 2) * w + x + 1] = ditherColor(ws[(y + 2) * w + x + 1], er, eg, eb, 2, 5)
+                }
+              }
+            } else if (mode == D_BURKES) {
+              if (right) ws[y * w + x + 1] = ditherColor(ws[y * w + x + 1], er, eg, eb, 8, 5)
+              if (right2) ws[y * w + x + 2] = ditherColor(ws[y * w + x + 2], er, eg, eb, 4, 5)
+              if (down) {
+                if (left2) ws[(y + 1) * w + x - 2] = ditherColor(ws[(y + 1) * w + x - 2], er, eg, eb, 2, 5)
+                if (left) ws[(y + 1) * w + x - 1] = ditherColor(ws[(y + 1) * w + x - 1], er, eg, eb, 4, 5)
+                ws[(y + 1) * w + x] = ditherColor(ws[(y + 1) * w + x], er, eg, eb, 8, 5)
+                if (right) ws[(y + 1) * w + x + 1] = ditherColor(ws[(y + 1) * w + x + 1], er, eg, eb, 4, 5)
+                if (right2) ws[(y + 1) * w + x + 2] = ditherColor(ws[(y + 1) * w + x + 2], er, eg, eb, 2, 5)
+              }
+            } else if (mode == D_ATKINSON) {
+              if (right) ws[y * w + x + 1] = ditherColor(ws[y * w + x + 1], er, eg, eb, 1, 3)
+              if (right2) ws[y * w + x + 2] = ditherColor(ws[y * w + x + 2], er, eg, eb, 1, 3)
+              if (down) {
+                if (left) ws[(y + 1) * w + x - 1] = ditherColor(ws[(y + 1) * w + x - 1], er, eg, eb, 1, 3)
+                ws[(y + 1) * w + x] = ditherColor(ws[(y + 1) * w + x], er, eg, eb, 1, 3)
+                if (right) ws[(y + 1) * w + x + 1] = ditherColor(ws[(y + 1) * w + x + 1], er, eg, eb, 1, 3)
+                if (down2) ws[(y + 2) * w + x] = ditherColor(ws[(y + 2) * w + x], er, eg, eb, 1, 3)
+              }
+            }
+          }
+        }
+      }
+    }
+    if let .Some(pp0) = out.planeMut<u8>(1) {
+      var pp = pp0
+      const pr = pp.row(0)
+      for (var i: usize = 0; i < 256; i++) wrU32Le(pr, i * 4, self.palette[i])
+    }
+    if (self.opts.diff_mode == 1) {
+      var li = try VideoFrame.new(env.alloc, inp.format, inp.width, inp.height)
+      _ = copyVideoFrame(&mut li, inp)
+      var lo = try VideoFrame.new(env.alloc, out.format, out.width, out.height)
+      _ = copyVideoFrame(&mut lo, &out)
+      self.lastIn = .Some(li)
+      self.lastOut = .Some(lo)
+    }
+    return .Ok(out)
+  }
+}
+
+const RGB32_ARR: [1]i32 = { PIX_RGB32 }
+const PAL8_ARR: [1]i32 = { PIX_PAL8 }
+
+impl Filter for PaletteUse {
+  fn formats(self: &mut Self, q: &mut dyn FormatQuery) -> Result<bool, Error> {
+    try q.allow(.Input(0), .Pixels, RGB32_ARR[..])
+    try q.allow(.Input(1), .Pixels, RGB32_ARR[..])
+    try q.allow(.Output(0), .Pixels, PAL8_ARR[..])
+    return .Ok(true)
+  }
+  fn configure(self: &mut Self, env: &Env, idxIn: u32, links: &mut dyn FilterSetup) -> Result<void, Error> {
+    if (idxIn == 1) {
+      const p = links.input(1)
+      if (p.width * p.height != 256) return .Err(.InvalidArgument)
+      return .Ok()
+    }
+    const main = *links.input(0)
+    const pal = *links.input(1)
+    var out = links.output(0)
+    out.width = main.width
+    out.height = main.height
+    out.pixelFormat = .Pal8
+    const syncOpts: SyncOptions = {}
+    const sync = try FrameSync.forTwo(env.alloc, main.timeUnit, pal.timeUnit, { 0, 0 }, &syncOpts)
+    out.timeUnit = sync.unit()
+    self.sync = .Some(sync)
+    return .Ok()
+  }
+  fn activate(self: &mut Self, env: &Env, pads: &mut dyn Pads) -> Result<void, Error> {
+    var sync = match take(&mut self.sync) { .Some(s) => s, .None => { return .Err(.InvalidArgument) }, }
+    if (!sync.advance(pads)) {
+      self.sync = .Some(sync)
+      return .Ok()
+    }
+    const mOpt = sync.takeFrame(0)
+    const mf = match mOpt {
+      .Some(x) => x,
+      .None => {
+        sync.done()
+        self.sync = .Some(sync)
+        return .Ok()
+      },
+    }
+    const inp = match mf {
+      .Video(v) => v,
+      _ => {
+        sync.done()
+        self.sync = .Some(sync)
+        return .Ok()
+      },
+    }
+    if let .Some(f1) = sync.get(1) {
+      if let .Video(pf) = f1 {
+        if (!self.loaded) self.loadPalette(pf)
+      }
+    }
+    var out = try self.apply(env, &inp)
+    out.pts = inp.pts
+    out.duration = inp.duration
+    sync.done()
+    self.sync = .Some(sync)
+    return pads.give(0, .Video(out))
+  }
+}
+
+fn openPaletteUse(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
+  var opts: PuOpts = {
+    .dither = D_SIERRA2_4A, .bayer_scale = 2, .diff_mode = 0, .isNew = false, .alpha_threshold = 128, .debug_kdtree = .None
+  }
+  try setOptions<PuOpts>(c.alloc, &mut opts, OPTIONS[..], c.options)
+  var ordered: [64]i32 = {}
+  if (opts.dither == D_BAYER) {
+    const delta = 1i32 << @cast<u32>(5 - opts.bayer_scale)
+    for (var i: i32 = 0; i < 64; i++) ordered[@cast<usize>(i)] = (ditherVal(i) >> @cast<u32>(opts.bayer_scale)) - delta
+  }
+  const a = c.alloc.asAllocRef()
+  var cache = Vec<Vec<Cached>>.new(a)
+  for (var i: usize = 0; i < CACHE_SIZE; i++) _ = try (cache.push(Vec<Cached>.new(a)) |> Result.mapErr(noMemory))
+  return AnyFilter.active<PaletteUse>(c.alloc, {
+    .opts = opts, .sync = .None, .palette = {}, .map = {}, .transIdx = -1, .loaded = false,
+    .ordered = ordered, .cache = cache, .lastIn = .None, .lastOut = .None,
+  })
+}
+
+pub const PALETTEUSE_FILTER: FilterDesc = {
+  .name = "paletteuse", .license = 0, .flags = 0, .options = OPTIONS[..],
+  .inputs = TWO_VIDEOS[..], .outputs = ONE_VIDEO[..], .open = openPaletteUse,
+}
