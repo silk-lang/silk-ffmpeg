@@ -21,16 +21,16 @@
 
 // Port of `ff_swscale` of libswscale/swscale.c, of libswscale/slice.c and of libswscale/vscale.c (FFmpeg 9.1): scales a picture with
 // weights, line by line.
-import av_core { clip, copyBytes, Error, Executor, PixelFormat }
+import av_core { clip, copyBytes, Error, Executor, forEachOf, noMemory, PixelFormat, PlaneMut }
 import dither { DITHER_8X8_128 }
 import formats {
   depthOf, hasAlpha, is16Bits, isAnyRgb, isBigEndian, isFloat, isGray, isInHighBits, isMoreThan8Bits, isPacked, isPlanar, isPlanarRgb, isSemiPlanarYuv
 }
-import horizontal { changeRange, RangeChange, scaleFast, scaleLine }
+import horizontal { changeRange, RangeChange, scaleFast, scaleLine, shiftLine }
 import image { Image, ImageMut }
 import input { Reader }
 import output { Lines, Painter, RowLines }
-import rise { isInside, isSame, rise }
+import rise { isInside, rise }
 import std.collections.vec { Vec }
 import std.mem.allocator { SyncAllocRef }
 import view { Big, filled, numbers, numbersMut, order, order32 }
@@ -63,6 +63,9 @@ pub owned struct Plan {
   pub byChroma: i32,
   pub acrossLuma: Weights,
   pub acrossChroma: Weights,
+  /// Whether `acrossLuma` and `acrossChroma` only copy.
+  pub isSameLuma: bool,
+  pub isSameChroma: bool,
   pub downLuma: Weights,
   pub downChroma: Weights,
   pub needsAlpha: bool,
@@ -98,41 +101,121 @@ owned struct Scratch {
 
 /// One conversion with weights.
 pub owned struct LineScaler {
-  pub plan: Plan, pub reader: Reader, pub painter: Painter, pub range: RangeChange, _narrow: Ring<i16>, _wide: Ring<i32>, _scratch: Scratch, _isRise: bool
+  pub plan: Plan, pub reader: Reader, pub painter: Painter, pub range: RangeChange, _narrow: Ring<i16>, _wide: Ring<i32>, _scratch: Scratch, _isRise: bool,
+  /// What each part of a picture needs when threads share it, for as many as there have been.
+  _parts: Vec<Part>, _canShare: bool,
 }
+
+/// The lines and scratch memory of one part.
+owned struct Part { ring: Ring<i16>, scratch: Scratch, painter: Painter }
+
+/// Parts have at least so many rows, and an even number of them for each row of chroma.
+const PART_ROWS: usize = 32
 
 const FLAT_DITHER: [8]u8 = { 64, 64, 64, 64, 64, 64, 64, 64 }
 
 impl LineScaler {
   pub fn new(a: SyncAllocRef, plan: Plan, reader: Reader, painter: Painter, range: RangeChange) -> Result<Self, Error> {
     const isWide = plan.bits > 14
-    const w = plan.sourceWidth + 16
-    const is8 = plan.sourceBits == 8
+    const isShared = canShare(&plan)
     const isRise = canRise(&plan, &reader)
     const narrow = isWide ? noRing<i16>(a) : try newRing<i16>(a, &plan, 1i16 << 14)
     const wide = isWide ? try newRing<i32>(a, &plan, 1 << 18) : noRing<i32>(a)
-    const isLight = plan.from == PixelFormat.Rgba64le && plan.to == PixelFormat.Rgba64le
-    const scratch: Scratch = {
-      try filled(a, is8 ? w : 0, 0u8), try filled(a, is8 ? w : 0, 0u8), try filled(a, is8 ? 0 : w, 0u16), try filled(a, is8 ? 0 : w, 0u16),
-      try filled(a, is8 ? 0 : 4 * w, 0u16), try filled(a, isLight ? 8 * plan.sourceWidth : 0, 0u8),
-      try filled(a, isLight ? plan.sourceHeight : 0, 0u32), try filled(a, isLight ? plan.sourceHeight : 0, 0u32)
-    }
+    const scratch = try newScratch(a, &plan)
     return .Ok({
-      plan, reader, painter, range, ._narrow = narrow, ._wide = wide, ._scratch = scratch, ._isRise = isRise
+      plan, reader, painter, range, ._narrow = narrow, ._wide = wide, ._scratch = scratch, ._isRise = isRise, ._parts = Vec<Part>.new(a.asAllocRef()), ._canShare = isShared
     })
   }
 
   /// Scales a whole picture.
-  pub fn run(self: &mut Self, jobs: &dyn Executor, from: &Image, out: &mut ImageMut, gamma: Option<&Curves>) {
+  pub fn run(self: &mut Self, a: SyncAllocRef, jobs: &dyn Executor, from: &Image, out: &mut ImageMut, gamma: Option<&Curves>) -> Result<void, Error> {
     if (self._isRise && !self.range.isOn) {
       const r = &self.reader
       rise(jobs, from, &[3]usize { r.planeOf(0), r.planeOf(1), r.planeOf(2) }, out, &self.plan.downChroma, depthOf(self.plan.to))
-      return
+      return .Ok()
     }
+    const most = self.plan.height / PART_ROWS
+    const workers: usize = jobs.workers()
+    const count = workers < most ? workers : most
+    if (count > 1 && self._canShare && !(match gamma { .Some(_) => true, .None => false })) return self._share(a, jobs, count, from, out)
+    const rows: Rows = { 0, self.plan.height }
     if (self.plan.bits > 14) {
-      scaleAll<i32>(&self.plan, &self.reader, &mut self.painter, &mut self._wide, &mut self._scratch, &self.range, from, out, gamma)
-    } else scaleAll<i16>(&self.plan, &self.reader, &mut self.painter, &mut self._narrow, &mut self._scratch, &self.range, from, out, gamma)
+      scaleAll<i32>(&self.plan, &self.reader, &mut self.painter, &mut self._wide, &mut self._scratch, &self.range, from, out, gamma, rows)
+    } else scaleAll<i16>(&self.plan, &self.reader, &mut self.painter, &mut self._narrow, &mut self._scratch, &self.range, from, out, gamma, rows)
+    return .Ok()
   }
+
+  fn _share(self: &mut Self, a: SyncAllocRef, jobs: &dyn Executor, count: usize, from: &Image, out: &mut ImageMut) -> Result<void, Error> {
+    const p = &self.plan
+    while (self._parts.len() < count) {
+      const part: Part = {
+        try newRing<i16>(a, p, 1i16 << 14), try newScratch(a, p), try Painter.new(a, p.to, p.width, false, p.needsAlpha, 0, false)
+      }
+      _ = try (self._parts.push(part) |> Result.mapErr(noMemory))
+    }
+    const all: Shares = {
+      .plan = p, .reader = &self.reader, .range = &self.range, .from = from,
+      .out = out, .parts = self._parts.asMutSlice().ptr, .count = count,
+    }
+    forEachOf(jobs, @cast<u32>(count), &all, sharePart)
+    return .Ok()
+  }
+}
+
+/// Rows of the output.
+struct Rows { from: usize, to: usize }
+
+struct Shares<'a> {
+  plan: &'a Plan, reader: &'a Reader, range: &'a RangeChange, from: &'a Image<'a>, out: *ImageMut<'a>,
+  parts: *Part, count: usize
+}
+// SAFETY: each index has a part and rows of its own.
+unsafe impl Sync for Shares {}
+
+fn sharePart(s: &Shares, i: u32, worker: u32) {
+  const p = s.plan
+  const unit = PART_ROWS / 2
+  const units = (p.height + unit - 1) / unit
+  const from = units * i / s.count * unit
+  const to = units * (@cast<usize>(i) + 1) / s.count * unit
+  // SAFETY: no other index writes the rows from `from` to `to`, nor those of chroma that belong to them.
+  unsafe {
+    const part = &mut *(s.parts + i)
+    const o = &mut *s.out
+    const all: *PlaneMut<u8> = o.planes[..].ptr
+    const p0 = (*all).shared().asPlaneMut()
+    const p1 = (*(all + 1)).shared().asPlaneMut()
+    const p2 = (*(all + 2)).shared().asPlaneMut()
+    const p3 = (*(all + 3)).shared().asPlaneMut()
+    var out: ImageMut = { { p0, p1, p2, p3 }, o.format, o.width, o.height }
+    scaleAll<i16>(p, s.reader, &mut part.painter, &mut part.ring, &mut part.scratch, s.range, s.from, &mut out, .None, { from, to < p.height ? to : p.height })
+  }
+}
+
+/// Whether the rows do not depend on what was made before them: C makes lines of chroma of packed formats and of planes from their own rows only, and rows of
+/// planes with 8 bits have no errors that go on in the next one.
+fn canShare(p: &Plan) -> bool {
+  return p.bits <= 14 && isPlanar(p.to) && depthOf(p.to) == 8 && !isAnyRgb(p.to) && !isSemiPlanarYuv(p.to) && !(hasAlpha(p.to) && !p.needsAlpha) &&
+    (isPacked(p.from) || isPlanar(p.from) && !isPlanarRgb(p.from)) && p.vertical <= 2 &&
+    isWithin(&p.downLuma, p.sourceHeight) && isWithin(&p.downChroma, p.sourceChromaHeight)
+}
+
+/// Whether all weights are for one of `count` rows.
+fn isWithin(w: &Weights, count: usize) -> bool {
+  const places = w.places.asSlice()
+  for (var i: usize = 0; i < places.len; i++) if (places[i] < 0 || @cast<usize>(places[i]) + w.size > count) return false
+  return true
+}
+
+fn newScratch(a: SyncAllocRef, p: &Plan) -> Result<Scratch, Error> {
+  const w = p.sourceWidth + 16
+  const is8 = p.sourceBits == 8
+  const isLight = p.from == PixelFormat.Rgba64le && p.to == PixelFormat.Rgba64le
+  return .Ok({
+    try filled(a, is8 ? w : 0, 0u8), try filled(a, is8 ? w : 0, 0u8), try filled(a, is8 ? 0 : w, 0u16), try filled(a, is8 ? 0 : w, 0u16),
+    try filled(a, is8 ? 0 : 4 * w, 0u16), try filled(a, isLight ? 8 * p.sourceWidth : 0, 0u8),
+    try filled(a, isLight ? p.sourceHeight : 0, 0u32), try filled(a, isLight ? p.sourceHeight : 0, 0u32)
+  })
 }
 
 /// Whether `rise` gives the same: only the rows of chroma change, and the depth, from 8 bits to one below 15.
@@ -140,7 +223,7 @@ fn canRise(p: &Plan, r: &Reader) -> bool {
   const depth = depthOf(p.to)
   return p.sourceBits == 8 && r.isPlain8(0) && r.isPlain8(1) && r.isPlain8(2) && p.needsChroma && !p.needsAlpha && p.drop == 0 && !p.isFast &&
     isPlanar(p.to) && !isAnyRgb(p.to) && !isGray(p.to) && !hasAlpha(p.to) && !isSemiPlanarYuv(p.to) && !isBigEndian(p.to) && !isInHighBits(p.to) &&
-    depth > 8 && depth <= 14 && p.bits <= 14 && isSame(&p.acrossLuma) && isSame(&p.acrossChroma) && p.downLuma.size == 1 && isStraight(&p.downLuma) &&
+    depth > 8 && depth <= 14 && p.bits <= 14 && p.isSameLuma && p.isSameChroma && p.downLuma.size == 1 && isStraight(&p.downLuma) &&
     isInside(&p.downChroma, p.sourceChromaHeight)
 }
 
@@ -227,7 +310,8 @@ fn hscale<S, T>(p: &Plan, out: &mut [T], row: &[S], isChroma: bool, shift: u32) 
     }
   }
   const most: i32 = Type.same<T, i16>() ? (1 << 15) - 1 : (1 << 19) - 1
-  scaleLine<S, T>(out, row, isChroma ? &p.acrossChroma : &p.acrossLuma, shift, most)
+  if (isChroma ? p.isSameChroma : p.isSameLuma) shiftLine<S, T>(out, row, shift, most)
+  else scaleLine<S, T>(out, row, isChroma ? &p.acrossChroma : &p.acrossLuma, shift, most)
 }
 
 /// The rows that the line `y` of luma is made of. Planes of RGB are like chroma for the lines that `drop` leaves out.
@@ -329,7 +413,7 @@ fn linesOf<'a, T>(all: &'a Vec<T>, length: usize, count: usize, w: &'a Weights, 
 
 fn scaleAll<T>(
   p: &Plan, r: &Reader, painter: &mut Painter, ring: &mut Ring<T>, s: &mut Scratch, range: &RangeChange, from: &Image, out: &mut ImageMut,
-  gamma: Option<&Curves>,
+  gamma: Option<&Curves>, part: Rows,
 ) {
   const isWide = Type.same<T, i32>()
   const shift = shiftFor(p, isWide)
@@ -352,7 +436,7 @@ fn scaleAll<T>(
   const isPainted = painter.isPacked()
   const isPaired = isSemiPlanarYuv(p.to)
   const hasPlanes = !isPainted && !isGray(p.to)
-  for (var y: usize = 0; y < p.height; y++) {
+  for (var y = part.from; y < part.to; y++) {
     const c = y >> p.vertical
     const l0 = p.downLuma.places.asSlice()[y]
     if (hasGamma) ahead.move(l0, @cast<i32>(p.downLuma.size), roomForLuma, s.curves.asMutSlice())
