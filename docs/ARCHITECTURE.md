@@ -181,6 +181,7 @@ for the turn of their packet. `Session.read` reads the packets, and only from a 
 
 Work that needs what the work before it left goes through `Turns` in `av_core`, which keeps one thread busy with it: chunks of AAC and Opus, and the batches of frames that
 `aresample` converts beside its graph when the rate changes. Those are always three batches behind what comes in, so the order of the frames says nothing about the threads.
+A filter may only keep frames back like this when `Env.mayWait` says so, which a graph allows with `allowWaiting`. Whoever drops such a graph before its sources end calls `settle` first.
 
 ### What is frozen
 
