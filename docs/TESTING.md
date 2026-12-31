@@ -115,6 +115,32 @@ The mean of all is 4.5 % in favour of LLVM. It is worth it for decoding video; s
 
 What is left, by profiles: waiting for the picture that a block comes from (VP9), entropy coding, which has no vectors in C either, and the scaler, where the assembly has twice or four times the width.
 
+## Results of milestones 5, 6, and 7
+
+### Milestone 7 wave 4 (`integrate/milestone-7-wave4`)
+
+Silk `13266-8c185387645f`, x86-64 Linux, node 22, HeadlessChrome 158, `-j 1`, plain-C FFmpeg 9.1 reference. Merges `port/legacy-formats` (24/157 tier-4, 151st/152 package), `port/older-formats-tier4` (4/4 -> 57/57), `port/legacy-audio-part2` (+3 -> 25/29), `port/filters-colour-part3` (+5 -> 40/43), `port/legacy-video-part2` (+10 -> 33/134), and `port/filters-video-special-part2` (+10 -> 23/41), on top of completed milestones 5 and 6 and earlier milestone 7 waves.
+
+| Check | Result |
+| --- | --- |
+| `bash -n tools/tables/run.sh`, `sh -n tools/oracle/run.sh`, `scaffold.py --check`, `notice.py --check` | all exit 0 |
+| `tools/tables/{legacy_audio_p2,legacy_video_p2}.py` + `silk fmt` | both zero-diff reproducible |
+| Rule 7 (`av_gpl_filters` isolation) | only `packages/all_gpl/silk.toml` depends on `av_gpl_filters`; LGPL `apps/ffmpeg -components` excludes all 13 GPL filters added in M6/M7 |
+| Builds (`apps/{ffmpeg -O3 -fbounds-checks,ffprobe,seek,player,npm,web}`) | `ffmpeg` `1,800` modules, `ffprobe` `1,788`, `seek` `1,756`, `player.wasm` `145`, `mp4.wasm` `310`, `webm.wasm` `401`, `av.wasm` `1,786` (all exit 0) |
+| `silk test -j 1` / `packages/net/http` `silk test -j 1` | `av_all_gpl` 40/40, `av_native` 40/40, `conformance` 92/92 / `av_net_http` 43/43 |
+| `node apps/web/test.mjs apps/web/out/av.wasm` | 38 samples decoded, copied, written, played and sought; 5,184 KiB |
+| `node apps/npm/browser_test.mjs /usr/bin/google-chrome` | 3/3 MP4/M4A pass (`seek`, `WebCodecs`, `stopped`, `own`) |
+| Cross-component checks (native `-O3 -fbounds-checks` + `av.wasm`) | 10/10 exact: `avr` e2e (`64B`), `dfpwm` e2e (`8,192B`), `xbin` (`205B`), `idf` (`202B`), `geq` (`2,304B`), `palettegen+paletteuse` (`3,584B`), `haldclut` (`2,304B`), `deflicker` (`5,760B`), `bitplanenoise` (`2,304B`), `midequalizer` (`2,304B`) |
+| FATE `cases-av1.json`: native (`-O3 -fbounds-checks`) / wasm | **18 of 18** / **18 of 18** |
+| Targeted wasm oracles (`apps/web/out/av.wasm`, `-O3 -fbounds-checks`) | `^fifo` **1 of 1**; `aiff\|caf\|w64\|(^\|[-_])au([-_]\|$)\|voc\|sln` **10 of 10** |
+| FATE `cases.json` (unfiltered, incl. `AVDEVICE`): native (`-O3 -fbounds-checks`, 7 disjoint slices) | **2,005 of 2,005** (`^[a-e]` 277, `^[f-g]` 253, `^h` 424, `^[i-l]` 90, `^[m-r]` 235, `^s` 394, `^[t-z]` 332; 0 failures, incl. `fifo-muxer-h264`) |
+
+**Component counts:** `python3 -I tools/scaffold/scaffold.py --status` reports **151 of 152** packages with code. `apps/ffmpeg -components` reports **1,477** LGPL components (`BSF` 69, `DECODER` 376, `DEMUXER` 240, `ENCODER` 159, `FILTER` 373, `INDEV` 1, `MUXER` 162, `PARSER` 65, `PROTOCOL` 32), plus **30** optional GPL filters in `packages/gpl/filters` (**1,507** combined; **1,474 of 2,219** matched in `docs/inventory/components.tsv`: 314/314 tier 1, 589/628 tier 2, 384/431 tier 3, 187/506 tier 4).
+
+**Sizes** (`raw` / `gzip` bytes): `apps/player/out/player.wasm` `219,258` / `95,603` (0 B raw growth vs `015c904`); `apps/npm/mp4.wasm` `1,638,804` / `618,923` (0 B raw growth vs `015c904`); `apps/npm/webm.wasm` `1,401,385` / `494,230` (0 B raw growth vs `015c904`); `apps/web/out/av.wasm` `28,120,839` / `9,200,889`; `apps/ffmpeg` (`-O3 -fbounds-checks`) `54,119,352` / `17,768,947`.
+
+**Honest note:** the full unfiltered wasm FATE oracle was last run on `261c542` (`2,000 of 2,000` runnable); later waves ran `cases-av1.json`, `^fifo`, and `aiff|caf|w64|au|voc|sln` on `av.wasm` plus full unfiltered native FATE.
+
 ## Results of milestone 3
 
 ### Completion (`integrate/milestone-3`, `261c542`)
