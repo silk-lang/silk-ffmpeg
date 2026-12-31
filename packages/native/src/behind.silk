@@ -1,0 +1,183 @@
+//! Writes to a file from a thread of its own, so that a program can go on while the system copies what it has written.
+import av_core { copyBytes, Error, Fifo, noMemory }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { replace }
+import std.sync { Arc, Condvar, Mutex }
+import std.thread { JoinHandle, spawnWith }
+import std.time { Instant }
+
+extern fn write(descriptor: i32, from: *const void, size: usize) -> isize
+extern fn pwrite(descriptor: i32, from: *const void, size: usize, at: i64) -> isize
+
+/// `EIO`: C does not say more about a failed write either.
+const IO_ERROR: Error = .Io(5)
+
+/// Puts all of it where the file is.
+pub fn writeAll(descriptor: i32, bytes: &[u8]) -> Result<void, Error> {
+  var rest = bytes
+  while (rest.len != 0) {
+    // SAFETY: a slice gives its real length, here and below.
+    const n = unsafe { write(descriptor, rest.ptr, rest.len) }
+    if (n <= 0) return .Err(IO_ERROR)
+    rest = rest[@cast<usize>(n)..]
+  }
+  return .Ok()
+}
+/// Replaces what is at `at`. The next `writeAll` does not go there.
+pub fn writeAllAt(descriptor: i32, bytes: &[u8], at: u64) -> Result<void, Error> {
+  var rest = bytes
+  var to = at
+  while (rest.len != 0) {
+    if (to > 0x7FFFFFFFFFFFFFFF) return .Err(IO_ERROR)
+    const n = unsafe { pwrite(descriptor, rest.ptr, rest.len, @cast<i64>(to)) }
+    if (n <= 0) return .Err(IO_ERROR)
+    rest = rest[@cast<usize>(n)..]
+    to += @cast<u64>(n)
+  }
+  return .Ok()
+}
+
+/// How much the thread gets at once, and how many of these there are.
+const PIECE: usize = 256 << 10
+const PIECES: usize = 4
+/// A slow program does not hold its bytes back for longer than this.
+const PATIENCE: u64 = 20000000
+
+/// Bytes for the end of the file, or for the place `at`.
+owned struct Piece { bytes: Vec<u8>, at: Option<u64> }
+owned struct State {
+  waiting: Fifo<Piece>, spare: Vec<Vec<u8>>, isBusy: bool, isEnding: bool, hasFailed: bool
+}
+owned struct Desk { state: Mutex<State>, hasWork: Condvar, isDone: Condvar, descriptor: i32 }
+
+/// The thread and what it has not got yet. The descriptor must stay open until this is gone.
+pub owned struct Behind {
+  _alloc: SyncAllocRef, _desk: Arc<Desk>, _handle: Option<JoinHandle<bool>>, _piece: Vec<u8>, _given: Instant
+}
+
+fn serve(shared: Arc<Desk>) -> bool {
+  const d = shared.get()
+  var done: Option<Vec<u8>> = .None
+  while (true) {
+    var piece: Option<Piece> = .None
+    var isSkipped = false
+    {
+      var s = d.state.lock()
+      if let .Some(b) = replace(&mut done, .None) {
+        // There is room for all pieces since `start`.
+        _ = s.getMut().spare.push(b)
+        s.getMut().isBusy = false
+        d.isDone.notifyAll()
+      }
+      while (s.get().waiting.isEmpty()) {
+        if (s.get().isEnding) return true
+        d.hasWork.wait(&mut s)
+      }
+      piece = s.getMut().waiting.pop()
+      s.getMut().isBusy = true
+      isSkipped = s.get().hasFailed
+    }
+    if let .Some(p) = piece {
+      // Nothing goes behind a gap.
+      const r: Result<void, Error> = isSkipped ? .Ok() : match p.at {
+        .Some(at) => writeAllAt(d.descriptor, p.bytes.asSlice(), at),
+        .None => writeAll(d.descriptor, p.bytes.asSlice()),
+      }
+      if let .Err(_) = r {
+        var s = d.state.lock()
+        s.getMut().hasFailed = true
+      }
+      done = .Some(p.bytes)
+    }
+  }
+  return true
+}
+
+impl Behind {
+  pub fn start(a: SyncAllocRef, descriptor: i32) -> Result<Self, Error> {
+    var state: State = {
+      .waiting = Fifo<Piece>.new(a), .spare = Vec<Vec<u8>>.new(a.asAllocRef()), .isBusy = false, .isEnding = false, .hasFailed = false,
+    }
+    for (var i: usize = 0; i < PIECES; i++) {
+      const room = try (Vec<u8>.withCapacity(a.asAllocRef(), PIECE) |> Result.mapErr(noMemory))
+      _ = try (state.spare.push(room) |> Result.mapErr(noMemory))
+    }
+    const own = state.spare.pop() |> Option.unwrapOr(Vec<u8>.new(a.asAllocRef()))
+    const desk = try (Arc.new(a, Desk { Mutex.new(state), Condvar.new(), Condvar.new(), descriptor }) |> Result.mapErr(noMemory))
+    // `EAGAIN`.
+    const h = match spawnWith(a, desk.clone(), serve) { .Ok(x) => x, .Err(_) => { return .Err(.Io(11)) }, }
+    return .Ok({ a, desk, .Some(h), own, Instant.now() })
+  }
+
+  /// Hands over the piece at hand, and waits for an empty one when all are on their way.
+  fn give(self: &mut Self, at: Option<u64>) -> Result<void, Error> {
+    const d = self._desk.get()
+    var s = d.state.lock()
+    while (s.get().spare.isEmpty()) d.isDone.wait(&mut s)
+    var next = s.getMut().spare.pop() |> Option.unwrapOr(Vec<u8>.new(self._alloc.asAllocRef()))
+    next.clear()
+    const full = replace(&mut self._piece, next)
+    const r = s.getMut().waiting.push({ full, at })
+    d.hasWork.notifyOne()
+    self._given = Instant.now()
+    if (s.get().hasFailed) return .Err(IO_ERROR)
+    return r
+  }
+
+  /// Adds bytes at the end of the file. An error can be one of earlier bytes.
+  pub fn write(self: &mut Self, bytes: &[u8]) -> Result<void, Error> {
+    var rest = bytes
+    while (rest.len != 0) {
+      const left = PIECE - self._piece.len()
+      const n: usize = rest.len < left ? rest.len : left
+      _ = try (self._piece.pushSlice(rest[..n]) |> Result.mapErr(noMemory))
+      rest = rest[n..]
+      if (self._piece.len() == PIECE) try self.give(.None)
+    }
+    if (self._piece.len() != 0 && Instant.now().ns - self._given.ns > PATIENCE) return self.give(.None)
+    return .Ok()
+  }
+
+  /// Replaces bytes of the file, which ends at `end` with what was given to `write`.
+  pub fn rewrite(self: &mut Self, at: u64, bytes: &[u8], end: u64) -> Result<void, Error> {
+    const from = end - self._piece.len()
+    if (at >= from && at <= end && bytes.len <= end - at) {
+      copyBytes(self._piece.asMutSlice()[@cast<usize>(at - from)..], bytes)
+      return .Ok()
+    }
+    if (self._piece.len() != 0) try self.give(.None)
+    var rest = bytes
+    var to = at
+    while (rest.len != 0) {
+      const n: usize = rest.len < PIECE ? rest.len : PIECE
+      _ = try (self._piece.pushSlice(rest[..n]) |> Result.mapErr(noMemory))
+      try self.give(.Some(to))
+      rest = rest[n..]
+      to += n
+    }
+    return .Ok()
+  }
+
+  /// Waits until the file has everything.
+  pub fn flush(self: &mut Self) -> Result<void, Error> {
+    if (self._piece.len() != 0) try self.give(.None)
+    const d = self._desk.get()
+    var s = d.state.lock()
+    while (s.get().isBusy || !s.get().waiting.isEmpty()) d.isDone.wait(&mut s)
+    return s.get().hasFailed ? .Err(IO_ERROR) : .Ok()
+  }
+}
+
+impl Drop for Behind {
+  fn drop(self: &mut Self) {
+    // A run that failed keeps what it has written, too.
+    _ = self.flush()
+    {
+      var s = self._desk.get().state.lock()
+      s.getMut().isEnding = true
+    }
+    self._desk.get().hasWork.notifyAll()
+    if let .Some(h) = replace(&mut self._handle, .None) { _ = h.join() }
+  }
+}
