@@ -75,7 +75,7 @@ const compareBytes = (a, b) => {
 }
 
 export class Module {
-  #x; #files = []; #players = []; #log = []; #error = null; #async; #paths = {}; #find
+  #x; #files = []; #players = []; #log = []; #error = null; #async; #paths = {}; #find; #create; #made = []
 
   /** `module` is a WebAssembly.Module. Set `async` when a source answers with promises. */
   static async load(module, { async = false } = {}) {
@@ -94,6 +94,11 @@ export class Module {
       hostNow: () => Date.now(), hostSeed: () => crypto.getRandomValues(new BigInt64Array(1))[0],
       hostOpen: suspending((p, n, forWriting) => {
         const path = named(p, n)
+        if (forWriting && path !== '-') {
+          let made
+          try { made = m.#create?.(path) } catch { return -2 }
+          if (made) { m.#made.push(made); m.#paths[path] = made; return m.#files.push(made) - 1 }
+        }
         if (forWriting) {
           const file = new Written(), first = path === '-' && Object.hasOwn(m.#paths, path) && m.#paths[path]
           if (first instanceof Written) first.others.push(file)
@@ -104,7 +109,7 @@ export class Module {
         const add = (f) => (f ? m.#files.push(f) - 1 : -2)
         return async ? Promise.resolve().then(look).then(add, (e) => { m.#error = e; return -5 }) : guard(() => add(look()))
       }),
-      hostClose: (id) => { m.#files[id] = null; return 0 },
+      hostClose: (id) => guard(() => { const file = m.#files[id]; m.#files[id] = null; if (m.#made.includes(file)) file.close(); return 0 }),
       hostList: (p, n, to, room) => {
         const folder = named(p, n).replace(/([^/])$/, '$1/')
         const names = new Set(Object.keys(m.#paths).filter((k) => k !== '-' && k.startsWith(folder)).map((k) => k.slice(folder.length).split('/')[0]))
@@ -135,16 +140,19 @@ export class Module {
   /**
    * The command line: `args` as for ffmpeg, `files` a source for each input path. "-" is the output that `text` has. Formats that open other
    * files, such as sequences of pictures and playlists, find them in `files` too. `find` gets the names that are not there and answers with a
-   * source or nothing, or with a promise when `async` is set.
+   * source or nothing, or with a promise when `async` is set. An output is a file in memory and in `files` of the answer. With `create`, each but
+   * "-" goes where `create(path)` says instead: to an object with `write(bytes)`, `rewrite(at, bytes)`, `read(at, n)`, `size` and `close()`, which
+   * may come twice, or into memory when it answers with nothing. When it throws, the output does not open. Copy the bytes that have to stay.
    */
-  async run(args, files = {}, find) {
+  async run(args, files = {}, find, create) {
     const bytes = new TextEncoder().encode(args.map((a) => a + '\0').join(''))
-    this.#files = []; this.#paths = { ...files }; this.#find = find
+    this.#files = []; this.#paths = { ...files }; this.#find = find; this.#create = create; this.#made = []
     const p = this.#x.av_alloc(bytes.length)
     if (!p && bytes.length) throw new MediaError(244, 'Out of memory')
     new Uint8Array(this.#x.memory.buffer, p, bytes.length).set(bytes)
     try {
       const code = await this.#call('av_command', p, bytes.length)
+      for (const file of this.#made) file.close()
       if (this.#error) throw this.#error
       const written = Object.fromEntries(Object.entries(this.#paths).filter(([, f]) => f instanceof Written).map(([k, f]) => [k, f.all]))
       return { code, log: this.#log, files: written, text: written['-'] ? new TextDecoder().decode(written['-']) : '' }
@@ -154,7 +162,7 @@ export class Module {
   /** Decoded frames of the best pictures and the best sound, in the order of the file. `files` and `find` are for other files, as for `run`. */
   async open(source, files = {}, find) {
     const file = this.#players.push(source) - 1
-    const use = () => { this.#files = this.#players; this.#paths = files; this.#find = find }
+    const use = () => { this.#files = this.#players; this.#paths = files; this.#find = find; this.#create = undefined }
     use()
     const session = await this.#call('av_player_open', file)
     if (!session) throw this.#fail(this.#x.av_failure())
