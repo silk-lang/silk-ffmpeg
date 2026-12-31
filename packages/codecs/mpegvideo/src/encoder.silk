@@ -24,8 +24,8 @@
 //! Shared MPEG-video encoder driver: B-frame reordering, slice threads, rate control, motion estimation, DCT/quantize/trellis, and reconstruction.
 import av_bits { BigEndian, BitWriter, BitWriterState }
 import av_core {
-  Buffer, CodecParams, copyBytes, Dictionary, Env, Error, fetchSoon, FIRST_PASS, forEachOf, FrameSide, gcd, noMemory, Packet, PACKET_KEY, PacketSink,
-  PictureType, SECOND_PASS, SideData, SideWriter, VideoFrame
+  Buffer, CodecId, CodecParams, copyBytes, Dictionary, Env, Error, fetchSoon, FIRST_PASS, forEachOf, FrameSide, gcd, noMemory, Packet, PACKET_KEY, PacketSink,
+  PictureType, reduce, SECOND_PASS, SideData, SideWriter, VideoFrame
 }
 import av_dsp {
   compareDsp, CompareFn, diffPixelPair, Factors, hpelDsp, HpelFn, INVERSE_AAN_SCALES, pixBlockDsp8, quantizeLevels, sadPair, videoDsp8, ZIGZAG
@@ -33,16 +33,18 @@ import av_dsp {
 import data_tables { NON_LINEAR_QUANT, VERTICAL_SCAN }
 import enc_context {
   CAND_BACKWARD, CAND_BACKWARD_I, CAND_BIDIR, CAND_BIDIR_I, CAND_DIRECT, CAND_DIRECT0, CAND_FORWARD, CAND_FORWARD_I, CAND_INTER, CAND_INTER_I, CAND_INTRA,
-  CAND_SKIPPED, clipI32, CMP_CHROMA, cmpFn, CMP_NSSE, CMP_VSSE, convertMatrix, DIR_BACKWARD, DIR_FORWARD, EncConfig, EncHooks, EncPic, InputView,
+  FLAT_DC_SCALES, CAND_SKIPPED, clipI32, CMP_CHROMA, cmpFn, CMP_NSSE, CMP_VSSE, convertMatrix, DIR_BACKWARD, DIR_DIRECT, DIR_FORWARD, EncConfig, EncHooks, EncPic, InputView, isMsmpeg4,
   MAX_B_FRAMES, MAX_MB_BYTES, MB_DECISION_BITS, MB_DECISION_RD, MB_DECISION_SIMPLE, MPV_FLAG_CBP_RD, MPV_FLAG_QP_RD, MPV_FLAG_SKIP_RD,
-  MPV_FLAG_STRICT_GOP, MV_FIELD, MV_WHOLE, PicMeta, PicView, pickFdct, pickIdct, QMAT_SHIFT, QUANT_BIAS_SHIFT, SharedTables, SliceCtx,
+  MPV_FLAG_STRICT_GOP, MV_8X8, MV_FIELD, MV_WHOLE, PicMeta, PicView, pickFdct, pickIdct, QMAT_SHIFT, QUANT_BIAS_SHIFT, SharedTables, SliceCtx,
   uniAcIndex
 }
 import enc_dsp {
   blockPermute, denoiseDct, drawEdges, EDGE_BOTTOM, EDGE_TOP, EDGE_WIDTH, initScanTable, pixNorm1, pixSum, ScanTable,
   unquantizeH263Inter, unquantizeH263Intra, unquantizeMpeg1Inter, unquantizeMpeg1Intra, unquantizeMpeg2Inter, unquantizeMpeg2Intra
 }
-import motion_est { estimateBFrameMotion, estimatePFrameMotion, fixLongMvs, getBestFcode, preEstimatePFrameMotion }
+import motion_est {
+  estimateBFrameMotion, estimatePFrameMotion, fixLongMvs, getBestFcode, MOST_MINIMA, preEstimatePFrameMotion
+}
 import rate_control { LAMBDA_SCALE, LAMBDA_SHIFT, QP2LAMBDA, RateControl, RcConfig, RcFrameInfo }
 import std.collections.vec { Vec }
 import std.mem.allocator { SyncAllocRef }
@@ -66,13 +68,13 @@ fn pictIdx(t: PictureType) -> usize {
 
 fn bitOf(t: PictureType) -> u32 { return 1u32 << @cast<u32>(pictIdx(t)) }
 
-/// `clip_coeffs`.
-fn clipCoeffs(cfg: &EncConfig, block: &mut [64]i16, scan: &[64]u8, last: i32) {
+/// `clip_coeffs`. The first coefficient of an intra block stays.
+fn clipCoeffs(cfg: &EncConfig, block: &mut [64]i16, scan: &[64]u8, last: i32, isIntra: bool) {
   if (last < 0) return
   const lo = cfg.minQcoeff
   const hi = cfg.maxQcoeff
   const n = @cast<usize>(last)
-  for (var i: usize = 0; i <= n; i++) {
+  for (var i: usize = isIntra ? 1 : 0; i <= n; i++) {
     const j = @cast<usize>(scan[i])
     const v: i32 = block[j]
     if (v < lo) block[j] = @cast<i16>(lo)
@@ -418,6 +420,15 @@ fn unquantInterCfg(cfg: &EncConfig, t: &SharedTables, block: &mut [64]i16, last:
     unquantizeMpeg2Inter(block, last, &t.interMatrix, &t.intraScan.permuted, qscale, cfg.qScaleType)
   } else if (cfg.format == .Mpeg1) {
     unquantizeMpeg1Inter(block, last, &t.interMatrix, &t.intraScan.permuted, qscale)
+  } else if ((cfg.lumaElim | cfg.chromaElim) != 0 && isMsmpeg4(cfg)) {
+    // The scans of intra and inter differ, so there can be something left behind the last coefficient.
+    const factor = qscale << 1
+    const more = (qscale - 1) | 1
+    const end = t.interScan.rasterEnd[@cast<usize>(last)]
+    for (var i: i32 = 0; i <= end; i++) {
+      const v: i32 = block[@cast<usize>(i)]
+      if (v != 0) block[@cast<usize>(i)] = @cast<i16>(v < 0 ? v * factor - more : v * factor + more)
+    }
   } else {
     unquantizeH263Inter(block, qscale)
   }
@@ -608,6 +619,13 @@ fn encodeMb(s: &mut SliceCtx, pb: &mut BitWriter<BigEndian>, motionX: i32, motio
     if ((s.cfg.mpvFlags & MPV_FLAG_QP_RD) == 0) {
       const qt = i8Slice(t.curQscale, t.curMbLen)
       s.dquant = @cast<i32>(qt[xy]) - lastQp
+      if (s.cfg.format == .H263) {
+        s.dquant = clipI32(s.dquant, -2, 2)
+        if (s.cfg.codec == .Mpeg4 && !s.mbIntra &&
+          (s.mvType == MV_8X8 || s.pictType == .B && ((s.dquant & 1) != 0 || (s.mvDir & DIR_DIRECT) != 0))) {
+          s.dquant = 0
+        }
+      }
     }
     s.setQscale(lastQp + s.dquant)
   } else if ((s.cfg.mpvFlags & MPV_FLAG_QP_RD) != 0) {
@@ -771,13 +789,14 @@ fn encodeMb(s: &mut SliceCtx, pb: &mut BitWriter<BigEndian>, motionX: i32, motio
   }
   const useTrellis = s.cfg.trellis != 0
   const by = quantizingOf(s)
-  const scanForClip: &[64]u8 = s.mbIntra ? &t.intraScan.permuted : &t.interScan.permuted
+  // C uses this order for all macroblocks.
+  const scanForClip: &[64]u8 = &t.intraScan.permuted
   for (var i: usize = 0; i < mbBlockCount; i++) {
     if (!skipDct[i]) {
       var overflow = false
       const last = useTrellis ? dctQuantizeTrellis(s, bi, i, s.qscale, &mut overflow) : dctQuantizeC(s, bi, i, &by, &mut overflow)
       s.blockLastIndex[i] = last
-      if (overflow) clipCoeffs(&s.cfg, &mut s.blocks[bi][i], scanForClip, last)
+      if (overflow) clipCoeffs(&s.cfg, &mut s.blocks[bi][i], scanForClip, last, s.mbIntra)
     } else {
       s.blockLastIndex[i] = -1
     }
@@ -806,6 +825,7 @@ struct MbBackup {
   blockLastIndex: [12]i32,
   interlacedDct: bool,
   mbSkipRun: i32,
+  escapeLevelBits: u32,
   lastDc: [3]i32,
   mvBits: i32,
   iTexBits: i32,
@@ -819,16 +839,19 @@ struct MbBackup {
   pbState: BitWriterState,
 }
 
+/// Whether the encoder of a macroblock writes `dcVal`.
+fn keepsDc(cfg: &EncConfig) -> bool { return cfg.isH263Aic || cfg.codec == .Mpeg4 || isMsmpeg4(cfg) }
+
 fn saveBefore(s: &SliceCtx, pbState: BitWriterState) -> MbBackup {
   var _dcv: [6]i16 = {}
-  if (s.cfg.isH263Aic || s.cfg.codec == .Mpeg4) {
+  if (keepsDc(&s.cfg)) {
     const _t = s.tab()
     const _d: &[i16] = unsafe { { .ptr = _t.dcVal, .len = _t.dcValLen } }
     for (var _i: usize = 0; _i < 6; _i++) _dcv[_i] = _d[s.blockIndex[_i]]
   }
   return {
     .mv = s.mv, .lastMv = s.lastMv, .mvType = s.mvType, .mvDir = s.mvDir, .mbIntra = s.mbIntra, .mbSkipped = false, .qscale = s.qscale,
-    .blockLastIndex = s.blockLastIndex, .interlacedDct = s.interlacedDct, .mbSkipRun = s.mbSkipRun, .lastDc = s.lastDc, .mvBits = s.mvBits,
+    .blockLastIndex = s.blockLastIndex, .interlacedDct = s.interlacedDct, .mbSkipRun = s.mbSkipRun, .escapeLevelBits = s.escapeLevelBits, .lastDc = s.lastDc, .mvBits = s.mvBits,
     .iTexBits = s.iTexBits, .pTexBits = s.pTexBits, .iCount = s.iCount, .miscBits = s.miscBits, .lastBits = 0, .dquant = s.dquant,
     .activeBlock = s.activeBlock, .dcVal = _dcv, .pbState = pbState,
   }
@@ -837,6 +860,7 @@ fn saveBefore(s: &SliceCtx, pbState: BitWriterState) -> MbBackup {
 fn restoreBefore(s: &mut SliceCtx, b: &MbBackup) {
   s.lastMv = b.lastMv
   s.mbSkipRun = b.mbSkipRun
+  s.escapeLevelBits = b.escapeLevelBits
   s.lastDc = b.lastDc
   s.mvBits = b.mvBits
   s.iTexBits = b.iTexBits
@@ -847,7 +871,7 @@ fn restoreBefore(s: &mut SliceCtx, b: &MbBackup) {
   s.mbSkipped = false
   s.qscale = b.qscale
   s.dquant = b.dquant
-  if (s.cfg.isH263Aic || s.cfg.codec == .Mpeg4) {
+  if (keepsDc(&s.cfg)) {
     const _t = s.tab()
     const _d: &mut [i16] = unsafe { { .ptr = _t.dcVal, .len = _t.dcValLen } }
     for (var _i: usize = 0; _i < 6; _i++) _d[s.blockIndex[_i]] = b.dcVal[_i]
@@ -856,14 +880,14 @@ fn restoreBefore(s: &mut SliceCtx, b: &MbBackup) {
 
 fn saveAfter(s: &SliceCtx, pbState: BitWriterState) -> MbBackup {
   var _dcv: [6]i16 = {}
-  if (s.cfg.isH263Aic || s.cfg.codec == .Mpeg4) {
+  if (keepsDc(&s.cfg)) {
     const _t = s.tab()
     const _d: &[i16] = unsafe { { .ptr = _t.dcVal, .len = _t.dcValLen } }
     for (var _i: usize = 0; _i < 6; _i++) _dcv[_i] = _d[s.blockIndex[_i]]
   }
   return {
     .mv = s.mv, .lastMv = s.lastMv, .mvType = s.mvType, .mvDir = s.mvDir, .mbIntra = s.mbIntra, .mbSkipped = s.mbSkipped, .qscale = s.qscale,
-    .blockLastIndex = s.blockLastIndex, .interlacedDct = s.interlacedDct, .mbSkipRun = s.mbSkipRun, .lastDc = s.lastDc, .mvBits = s.mvBits,
+    .blockLastIndex = s.blockLastIndex, .interlacedDct = s.interlacedDct, .mbSkipRun = s.mbSkipRun, .escapeLevelBits = s.escapeLevelBits, .lastDc = s.lastDc, .mvBits = s.mvBits,
     .iTexBits = s.iTexBits, .pTexBits = s.pTexBits, .iCount = s.iCount, .miscBits = s.miscBits, .lastBits = s.lastBits, .dquant = s.dquant,
     .activeBlock = s.activeBlock, .dcVal = _dcv, .pbState = pbState,
   }
@@ -873,6 +897,7 @@ fn restoreAfter(s: &mut SliceCtx, b: &MbBackup) {
   s.mv = b.mv
   s.lastMv = b.lastMv
   s.mbSkipRun = b.mbSkipRun
+  s.escapeLevelBits = b.escapeLevelBits
   s.lastDc = b.lastDc
   s.mvBits = b.mvBits
   s.iTexBits = b.iTexBits
@@ -885,7 +910,7 @@ fn restoreAfter(s: &mut SliceCtx, b: &MbBackup) {
   s.mvDir = b.mvDir
   s.activeBlock = b.activeBlock
   s.blockLastIndex = b.blockLastIndex
-  if (s.cfg.isH263Aic || s.cfg.codec == .Mpeg4) {
+  if (keepsDc(&s.cfg)) {
     const _t = s.tab()
     const _d: &mut [i16] = unsafe { { .ptr = _t.dcVal, .len = _t.dcValLen } }
     for (var _i: usize = 0; _i < 6; _i++) _d[s.blockIndex[_i]] = b.dcVal[_i]
@@ -939,19 +964,16 @@ fn copyMb(dst: &mut [u8], dAt: usize, dStride: isize, src: &[u8], sAt: usize, sS
   }
 }
 
-const DIR_DIRECT_E: u32 = 4
+/// `ff_mpeg4_set_direct_mv` with one vector for the macroblock.
 fn setMpeg4DirectMv(s: &mut SliceCtx, mx: i32, my: i32) {
   const t = s.tab()
-  const nmv = mvSlice(t.nextMv, t.curMvLen)
-  const pp = s.ppTime == 0 ? 1i64 : s.ppTime
-  const pb = s.pbTime
-  const xy = s.blockIndex[0]
-  const px: i32 = nmv[xy][0]
-  const py: i32 = nmv[xy][1]
-  const fmx = @cast<i32>(@cast<i64>(px) * pb / pp) + mx
-  const fmy = @cast<i32>(@cast<i64>(py) * pb / pp) + my
-  const bmx = mx != 0 ? fmx - px : @cast<i32>(@cast<i64>(px) * (pb - pp) / pp)
-  const bmy = my != 0 ? fmy - py : @cast<i32>(@cast<i64>(py) * (pb - pp) / pp)
+  const beside = mvSlice(t.nextMv, t.curMvLen)[s.blockIndex[0]]
+  const px: i32 = beside[0]
+  const py: i32 = beside[1]
+  const fmx = px * s.pbTime / s.ppTime + mx
+  const fmy = py * s.pbTime / s.ppTime + my
+  const bmx = mx != 0 ? fmx - px : px * (s.pbTime - s.ppTime) / s.ppTime
+  const bmy = my != 0 ? fmy - py : py * (s.pbTime - s.ppTime) / s.ppTime
   for (var i: usize = 0; i < 4; i++) {
     s.mv[0][i] = { fmx, fmy }
     s.mv[1][i] = { bmx, bmy }
@@ -1027,6 +1049,36 @@ fn mbVarSlice(s: &mut SliceCtx) {
   }
 }
 
+/// The size of the buffer when only its highest rate is given, in bits. 0 is none: such codecs need both.
+fn usualBuffer(codec: CodecId, rate: i64) -> i32 {
+  const units: i64 = match codec {
+    .Mpeg1video | .Mpeg2video => (rate > 15000000 ? rate : 15000000) * 112 / 15000000,
+    .Mpeg4 | .Msmpeg4v1 | .Msmpeg4v2 | .Msmpeg4v3 => rate >= 15000000 ? 320 + (rate - 15000000) * (760 - 320) / (38400000 - 15000000) :
+      rate >= 2000000 ? 80 + (rate - 2000000) * (320 - 80) / (15000000 - 2000000) :
+      rate >= 384000 ? 40 + (rate - 384000) * (80 - 40) / (2000000 - 384000) : 40,
+    _ => 0,
+  }
+  return @cast<i32>(units * 16384)
+}
+
+/// The next `lambda` to try for a picture that was too large.
+fn coarser(lambda: i32, step: i32, qscale: i32) -> i32 {
+  const more = lambda * (qscale + 1) / qscale
+  return lambda + step > more ? lambda + step : more
+}
+
+/// `FFUDIV`, rounded down.
+fn floorQuotient(a: i64, b: i64) -> i64 {
+  const q = a / b
+  return a % b < 0 ? q - 1 : q
+}
+
+fn ptsOf(p: &Option<EncPic>) -> i64 { return match p { .Some(q) => q.pts |> Option.unwrapOr(0), .None => 0, } }
+fn timeOf(cfg: &EncConfig, p: &Option<EncPic>) -> i64 { return ptsOf(p) * @cast<i64>(cfg.timeUnit.num) }
+
+/// `msmpeg4_version >= MSMP4_V3`: these begin without rounding.
+fn isRoundedLater(codec: CodecId) -> bool { return codec == .Msmpeg4v3 || codec == .Wmv1 || codec == .Wmv2 }
+
 fn comparesColour(cfg: &EncConfig) -> bool { return ((cfg.mePreCmp | cfg.meCmp | cfg.meSubCmp | cfg.mbCmp) & CMP_CHROMA) != 0 }
 
 fn preEstMotionSlice(s: &mut SliceCtx) {
@@ -1075,6 +1127,16 @@ fn estMotionSlice(s: &mut SliceCtx) {
   }
 }
 
+/// `write_slice_end`.
+fn writeSliceEnd(s: &mut SliceCtx, pb: &mut BitWriter<BigEndian>) {
+  if (s.cfg.codec == .Mpeg4) {
+    const length = 8u32 - (@cast<u32>(pb.count()) & 7u32)
+    pb.put(length, (1u64 << (length - 1)) - 1)
+  }
+  pb.flush()
+  if ((s.cfg.passes & FIRST_PASS) != 0) s.miscBits += s.newBits(pb)
+}
+
 fn encodeSlice(s: &mut SliceCtx, initialPb: &mut BitWriter<BigEndian>) {
   const t = unsafe { &*s.tables }
   var pb = initialPb
@@ -1089,12 +1151,12 @@ fn encodeSlice(s: &mut SliceCtx, initialPb: &mut BitWriter<BigEndian>) {
   s.encodingError = {}
   for (var i: usize = 0; i < 3; i++) s.lastDc[i] = 128i32 << s.cfg.intraDcPrecision
   s.mbSkipRun = 0
+  s.escapeLevelBits = 0
   s.lastMv = {}
   s.lastMvDir = 0
   s.resyncMbX = 0
   s.resyncMbY = 0
   s.firstSliceLine = true
-  if let .Some(cq) = t.hooks.cleanQscales { cq(t.hooks.state, s) }
   const mt = u16Slice(t.mbType, t.mbStride * @cast<usize>(t.mbHeight))
   const cmt = u16Slice(t.curMbType, t.curMbLen)
   const qt = i8Slice(t.curQscale, t.curMbLen)
@@ -1120,27 +1182,18 @@ fn encodeSlice(s: &mut SliceCtx, initialPb: &mut BitWriter<BigEndian>) {
       const mbType = mt[xy]
       if (s.cfg.rtpMode) {
         var isGobStart = s.cfg.rtpPayloadSize != 0 && @cast<i32>(pb.bytesUp() - s.ptrLastGob) >= s.cfg.rtpPayloadSize && mbY + mbX > 0
-        if (s.startMbY == mbY && mbX == 0 && (mbY > 0 || pb.count() == 0)) isGobStart = true
+        if (s.startMbY == mbY && mbX == 0 && mbY > 0) isGobStart = true
         if (s.cfg.codec == .H263 || s.cfg.codec == .H263p) {
           if (!s.cfg.h263SliceStructured && (s.mbX != 0 || (s.mbY % s.cfg.gobIndex) != 0)) isGobStart = false
         }
         if (s.cfg.codec == .Mpeg2video && mbX == 0 && mbY != 0) isGobStart = true
         if (s.cfg.codec == .Mpeg1video && mbY >= 175 || s.mbSkipRun != 0) isGobStart = false
         if (isGobStart) {
-          if ((s.startMbY != mbY || mbX != 0) && pb.count() > 0) {
-            pb.flush()
-            if ((s.cfg.passes & FIRST_PASS) != 0) {
-              const bits = @cast<i32>(pb.count())
-              s.miscBits += bits - s.lastBits
-              s.lastBits = bits
-            }
-          }
+          if (s.startMbY != mbY || mbX != 0) writeSliceEnd(s, pb)
           s.ptrLastGob = pb.bytes()
-          if (s.cfg.codec == .H263 || s.cfg.codec == .H263p) {
-            if let .Some(gh) = t.hooks.encodeGobHeader {
-              const curMbY = s.mbY
-              gh(t.hooks.state, s, pb, curMbY)
-            }
+          if let .Some(gh) = t.hooks.encodeGobHeader {
+            const curMbY = s.mbY
+            gh(t.hooks.state, s, pb, curMbY)
           } else {
             const sh = t.hooks.writeSliceHeader
             sh(t.hooks.state, &s.cfg, pb, mbY, s.qscale)
@@ -1153,14 +1206,7 @@ fn encodeSlice(s: &mut SliceCtx, initialPb: &mut BitWriter<BigEndian>) {
           s.resyncMbX = s.mbX
           s.resyncMbY = s.mbY
           s.firstSliceLine = true
-          if ((s.cfg.passes & FIRST_PASS) != 0) {
-            const bits = @cast<i32>(pb.count())
-            s.miscBits += bits - s.lastBits
-            s.lastBits = bits
-          }
-          s.firstSliceLine = true
-          s.resyncMbX = mbX
-          s.resyncMbY = mbY
+          if ((s.cfg.passes & FIRST_PASS) != 0) s.miscBits += s.newBits(pb)
         }
       }
       if (s.resyncMbX == mbX && s.resyncMbY + 1 == mbY) s.firstSliceLine = false
@@ -1243,32 +1289,6 @@ fn encodeSlice(s: &mut SliceCtx, initialPb: &mut BitWriter<BigEndian>) {
           }
           encodeMbHq(s, &backup, &mut best, &mut tmpBufs, &mut dmin, &mut nextBlock, 0, 0)
         }
-        if ((mbType & CAND_DIRECT) != 0) {
-          const dm = mvSlice(t.bDirectMv, t.mvTableSize)
-          s.mvDir = DIR_FORWARD | DIR_BACKWARD | DIR_DIRECT_E
-          s.mbIntra = false
-          setMpeg4DirectMv(s, dm[mxy][0], dm[mxy][1])
-          encodeMbHq(s, &backup, &mut best, &mut tmpBufs, &mut dmin, &mut nextBlock, dm[mxy][0], dm[mxy][1])
-        }
-        if ((mbType & CAND_DIRECT0) != 0) {
-          s.mvDir = DIR_FORWARD | DIR_BACKWARD | DIR_DIRECT_E
-          s.mbIntra = false
-          setMpeg4DirectMv(s, 0, 0)
-          encodeMbHq(s, &backup, &mut best, &mut tmpBufs, &mut dmin, &mut nextBlock, 0, 0)
-        }
-        if ((mbType & CAND_DIRECT) != 0) {
-          const dm = mvSlice(t.bDirectMv, t.mvTableSize)
-          s.mvDir = DIR_FORWARD | DIR_BACKWARD | DIR_DIRECT_E
-          s.mbIntra = false
-          setMpeg4DirectMv(s, dm[mxy][0], dm[mxy][1])
-          encodeMbHq(s, &backup, &mut best, &mut tmpBufs, &mut dmin, &mut nextBlock, dm[mxy][0], dm[mxy][1])
-        }
-        if ((mbType & CAND_DIRECT0) != 0) {
-          s.mvDir = DIR_FORWARD | DIR_BACKWARD | DIR_DIRECT_E
-          s.mbIntra = false
-          setMpeg4DirectMv(s, 0, 0)
-          encodeMbHq(s, &backup, &mut best, &mut tmpBufs, &mut dmin, &mut nextBlock, 0, 0)
-        }
         if ((mbType & CAND_BIDIR_I) != 0) {
           s.mvDir = DIR_FORWARD | DIR_BACKWARD
           s.mvType = MV_FIELD
@@ -1310,9 +1330,25 @@ fn encodeSlice(s: &mut SliceCtx, initialPb: &mut BitWriter<BigEndian>) {
             encodeMbHq(s, &backup, &mut best, &mut tmpBufs, &mut dmin, &mut nextBlock, s.mv[mvdir][0][0], s.mv[mvdir][0][1])
           }
         }
+        if ((mbType & CAND_DIRECT) != 0) {
+          const v = mvSlice(t.bDirectMv, t.mvTableSize)[mxy]
+          s.mvDir = DIR_FORWARD | DIR_BACKWARD | DIR_DIRECT
+          s.mbIntra = false
+          backup.dquant = 0
+          setMpeg4DirectMv(s, v[0], v[1])
+          encodeMbHq(s, &backup, &mut best, &mut tmpBufs, &mut dmin, &mut nextBlock, v[0], v[1])
+        }
+        if ((mbType & CAND_DIRECT0) != 0) {
+          s.mvDir = DIR_FORWARD | DIR_BACKWARD | DIR_DIRECT
+          s.mbIntra = false
+          backup.dquant = 0
+          setMpeg4DirectMv(s, 0, 0)
+          encodeMbHq(s, &backup, &mut best, &mut tmpBufs, &mut dmin, &mut nextBlock, 0, 0)
+        }
         if (!best.mbIntra && (s.cfg.mpvFlags & MPV_FLAG_SKIP_RD) != 0) {
+          // C asks the last one tried, not the best.
           var coded: i32 = 0
-          for (var i: usize = 0; i < 6; i++) coded |= best.blockLastIndex[i]
+          for (var i: usize = 0; i < 6; i++) coded |= s.blockLastIndex[i]
           if (coded != 0) {
             s.mv = best.mv
             const mvdir: usize = (best.mvDir & DIR_BACKWARD) != 0 ? 1 : 0
@@ -1374,14 +1410,14 @@ fn encodeSlice(s: &mut SliceCtx, initialPb: &mut BitWriter<BigEndian>) {
           },
           CAND_DIRECT => {
             const dm = mvSlice(t.bDirectMv, t.mvTableSize)
-            s.mvDir = DIR_FORWARD | DIR_BACKWARD | DIR_DIRECT_E
+            s.mvDir = DIR_FORWARD | DIR_BACKWARD | DIR_DIRECT
             s.mbIntra = false
             mx = dm[mxy][0]
             my = dm[mxy][1]
             setMpeg4DirectMv(s, mx, my)
           },
           CAND_DIRECT0 => {
-            s.mvDir = DIR_FORWARD | DIR_BACKWARD | DIR_DIRECT_E
+            s.mvDir = DIR_FORWARD | DIR_BACKWARD | DIR_DIRECT
             s.mbIntra = false
             mx = 0
             my = 0
@@ -1467,16 +1503,7 @@ fn encodeSlice(s: &mut SliceCtx, initialPb: &mut BitWriter<BigEndian>) {
       }
     }
   }
-  if (s.cfg.codec == .Mpeg4) {
-    const sl = 8u32 - (@cast<u32>(pb.count()) & 7u32)
-    pb.put(sl, (1u64 << (sl - 1)) - 1)
-  }
-  pb.flush()
-  if ((s.cfg.passes & FIRST_PASS) != 0) {
-    const bits = @cast<i32>(pb.count())
-    s.miscBits += bits - s.lastBits
-    s.lastBits = bits
-  }
+  writeSliceEnd(s, pb)
 }
 
 struct LaneJob { slices: *SliceCtx, count: usize, mode: u32 }
@@ -1496,6 +1523,7 @@ fn runLaneJob(j: &LaneJob, idx: u32, worker: u32) {
     s.ptrLastGob = 0
     const ob = u8Slice(@cast<*u8>(s.outBuf.asMutSlice().ptr), s.outBuf.len())
     var pb = BitWriter<BigEndian>.new(ob)
+    if (idx == 0) if let .Some(start) = s.start { pb = BitWriter<BigEndian>.resume(start, ob) }
     encodeSlice(s, &mut pb)
     s.outLen = pb.bytes()
   }
@@ -1559,8 +1587,14 @@ pub owned struct MpvEncoder {
   vbvDelayPos: usize,
   mbVarSum: i64,
   mcMbVarSum: i64,
-  lastTimeBase: i64,
-  headerBuf: Vec<u8>,
+  /// `time`, `last_non_b_time`, `pp_time` and `pb_time`.
+  time: i64,
+  lastNonBTime: i64,
+  ppTime: i32,
+  pbTime: i32,
+  /// `time_base` and `last_time_base`.
+  second: i64,
+  lastSecond: i64,
   isFlushed: bool,
   statsOut: Vec<u8>,
 }
@@ -1600,10 +1634,7 @@ impl MpvEncoder {
       isIntraOnly = true
       gopSize = 12
     }
-    if (cfg.maxRate != 0 && cfg.bufSize == 0) {
-      const m = cfg.maxRate > 15000000 ? cfg.maxRate : 15000000
-      cfg.bufSize = @cast<i32>(m * 112 / 15000000 * 16384)
-    }
+    if (cfg.maxRate != 0 && cfg.bufSize == 0) cfg.bufSize = usualBuffer(cfg.codec, cfg.maxRate)
     if ((cfg.maxRate == 0) != (cfg.bufSize == 0)) return .Err(.InvalidArgument)
     if (cfg.minRate != 0 && cfg.minRate > cfg.bitRate) return .Err(.InvalidArgument)
     if (cfg.maxRate != 0 && cfg.maxRate < cfg.bitRate) return .Err(.InvalidArgument)
@@ -1617,6 +1648,13 @@ impl MpvEncoder {
     if (cfg.isLowDelay && cfg.codec != .Mpeg2video && cfg.format == .Mpeg1 && cfg.compliance >= 0) return .Err(.InvalidArgument)
     if ((cfg.mpvFlags & MPV_FLAG_CBP_RD) != 0 && cfg.trellis == 0) return .Err(.InvalidArgument)
     if ((cfg.mpvFlags & MPV_FLAG_QP_RD) != 0 && cfg.mbDecision != MB_DECISION_RD) return .Err(.InvalidArgument)
+    const isH263 = cfg.codec == .H263 || cfg.codec == .H263p
+    if ((isH263 || cfg.codec == .Mpeg4) && (cfg.aspect.num > 255 || cfg.aspect.den > 255)) {
+      cfg.aspect = reduce(cfg.aspect.num, cfg.aspect.den, 255).value
+    }
+    if (isH263 && (cfg.width > 2048 || cfg.height > 1152)) return .Err(.InvalidArgument)
+    if (cfg.codec == .Flv1 && (cfg.width > 65535 || cfg.height > 65535)) return .Err(.InvalidArgument)
+    if ((isH263 || cfg.codec == .Rv20) && ((cfg.width | cfg.height) & 3) != 0) return .Err(.InvalidArgument)
     if (cfg.scThreshold < 1000000000 && cfg.isClosedGop) return .Err(.PatchWelcome)
     const g = gcd(cfg.timeUnit.den, cfg.timeUnit.num)
     if (g > 1) {
@@ -1624,6 +1662,8 @@ impl MpvEncoder {
       cfg.timeUnit.num /= g
     }
     if (cfg.lMin > cfg.lMax) cfg.lMin = cfg.lMax
+    if (cfg.format == .H261) cfg.meSubCmp = cfg.meCmp
+    if (cfg.diaSize < -@cast<i32>(MOST_MINIMA) || cfg.preDiaSize < -@cast<i32>(MOST_MINIMA)) return .Err(.InvalidArgument)
     if (cfg.codec == .Mpeg2video) cfg.rtpMode = true
     const progSeqInit = !(cfg.isInterlacedDct || cfg.isInterlacedMe || cfg.alternateScan)
     const mbWidth = (cfg.width + 15) >> 4
@@ -1659,7 +1699,7 @@ impl MpvEncoder {
     _ = try (dcValPool.pushRepeated(1024, dcYSize + dcCSize * 2) |> Result.mapErr(noMemory))
     var acValPool = Vec<[16]i16>.new(a.asAllocRef())
     _ = try (acValPool.pushRepeated({}, dcYSize + dcCSize * 2) |> Result.mapErr(noMemory))
-    const idsp = pickIdct(cfg.idctAlgo)
+    const idsp = hooks.transform |> Option.unwrapOr(pickIdct(cfg.idctAlgo))
     const fp = pickFdct(cfg.dctAlgo)
     const fdct = fp.fdct
     const isFastFdct = fp.isFast
@@ -1710,7 +1750,10 @@ impl MpvEncoder {
     if (sliceCount < 1) sliceCount = 1
     if (sliceCount > mbHeight) sliceCount = mbHeight
     if (sliceCount > 16) sliceCount = 16
-    if (sliceCount > 1) cfg.rtpMode = true
+    if (sliceCount > 1) {
+      cfg.rtpMode = true
+      if (cfg.codec == .H263p) cfg.h263SliceStructured = true
+    }
     var slices = Vec<SliceCtx>.new(a.asAllocRef())
     for (var i: i32 = 0; i < sliceCount; i++) {
       var sc = try SliceCtx.new(a, cfg, strideY, strideC, mbWidth)
@@ -1731,9 +1774,6 @@ impl MpvEncoder {
         slices.asMutSlice()[@cast<usize>(i)].endMbY = (174 * (i + 1) + nb / 2) / nb
       }
     }
-    const hdrInit = 16384 + @cast<usize>(mbWidth * mbHeight) * 768 + MAX_MB_BYTES
-    var headerBuf = Vec<u8>.new(a.asAllocRef())
-    _ = try (headerBuf.pushRepeated(0, hdrInit > 65536 ? hdrInit : 65536) |> Result.mapErr(noMemory))
     const mvBase = @cast<*[2]i16>(mvPool.asMutSlice().ptr)
     const fsBase = hasIlme ? @cast<*u8>(fieldSelPool.asMutSlice().ptr) : nullptr
     var shared: SharedTables = {
@@ -1759,7 +1799,7 @@ impl MpvEncoder {
       .ildctCmp = { ildctFn0, ildctFn1 },
       .nSseCmp = { nsse0, nsse1 },
       .skipCmp = cmpFn(&cmp, cfg.skipCmp, 1, false),
-      .curPic = PicView.none(), .newPic = {}, .lastPic = PicView.none(), .nextPic = PicView.none(),
+      .curPic = PicView.none(), .newPic = {}, .waiting = {}, .waitingCount = 0, .lastPic = PicView.none(), .nextPic = PicView.none(),
       .curMv = nullptr, .nextMv = nullptr, .curMbType = nullptr, .curQscale = nullptr, .curMbSkip = nullptr, .nextMbSkip = nullptr, .curMbLen = 0, .curMvLen = 0, .dcVal = @cast<*i16>(dcValPool.asMutSlice().ptr), .dcValLen = dcYSize + dcCSize * 2,
       .acVal = @cast<*[16]i16>(acValPool.asMutSlice().ptr), .acValLen = dcYSize + dcCSize * 2,
       .dcCbOff = dcYSize + mbStride + 1, .dcCrOff = dcYSize + dcCSize + mbStride + 1, .hooks = hooks,
@@ -1800,7 +1840,7 @@ impl MpvEncoder {
       .inputPicNum = 0, .codedPicNum = 0, .gopPicNum = 0, .userPts = .None, .dtsDelta = 0, .reorderedPts = 0, .totalBits = 0,
       .frameBits = 0, .headerBits = 0, .stuffingBits = 0, .nextLambda = 0, .lastLambdaFor = {},
       .lastPictType = .None, .lastNonBPictType = .None, .vbvIgnoreQmax = false, .vbvDelayPos = 0, .mbVarSum = 0, .mcMbVarSum = 0,
-      .lastTimeBase = 0, .headerBuf = move headerBuf, .isFlushed = false, .statsOut = Vec<u8>.new(a.asAllocRef()),
+      .time = 0, .lastNonBTime = 0, .ppTime = 0, .pbTime = 0, .second = 0, .lastSecond = 0, .isFlushed = false, .statsOut = Vec<u8>.new(a.asAllocRef()),
     })
   }
 
@@ -1829,6 +1869,12 @@ impl MpvEncoder {
       self.shared.curMvLen = 0
     }
     self.shared.newPic = InputView.of(&self.newPic)
+    self.shared.waitingCount = 0
+    for (var i: usize = 1; i <= @cast<usize>(self.maxBFrames); i++) {
+      if let .Some(p) = &self.reorderedPics[i] { if (p.pictType != .B) break } else break
+      self.shared.waiting[i - 1] = InputView.of(&self.reorderedPics[i])
+      self.shared.waitingCount = i
+    }
     self.shared.lastPic = match &self.lastPic { .Some(p) => PicView.of(p), .None => PicView.none(), }
     if let .Some(p) = &self.nextPic {
       self.shared.nextPic = PicView.of(p)
@@ -1954,6 +2000,10 @@ impl MpvEncoder {
     }
     var bFrames: usize = @cast<usize>(self.maxBFrames)
     while (bFrames > 0 && !isSome(&self.inputPics[bFrames])) bFrames--
+    if (self.cfg.codec == .Mpeg4) {
+      // Times of MPEG-4 have 16 bits.
+      while (bFrames > 0 && timeOf(&self.cfg, &self.inputPics[bFrames]) - self.lastNonBTime > 65535) bFrames--
+    }
     var i = bFrames
     while (i > 0) {
       i--
@@ -2079,6 +2129,12 @@ impl MpvEncoder {
           }
         }
       }
+      if let .Some(clean) = self.hooks.cleanQscales {
+        self.syncShared()
+        const first = &mut self.slices.asMutSlice()[0]
+        first.pictType = pictType
+        clean(self.hooks.state, first)
+      }
       self.slices.asMutSlice()[0].lambda = @cast<u32>(self.lambdaTable.asSlice()[0])
     } else {
       self.slices.asMutSlice()[0].lambda = @cast<u32>(qVal)
@@ -2087,7 +2143,7 @@ impl MpvEncoder {
     return .Ok()
   }
 
-  fn encodePicture(self: &mut Self, env: &Env) -> Result<Buffer, Error> {
+  fn encodePicture(self: &mut Self, env: &Env, isRetry: bool) -> Result<Buffer, Error> {
     const pictType = match &self.curPic { .Some(p) => p.pictType, .None => PictureType.I, }
     const picNum = match &self.curPic { .Some(p) => p.displayNum, .None => 0, }
     if ((self.cfg.passes & SECOND_PASS) != 0) {
@@ -2099,10 +2155,6 @@ impl MpvEncoder {
       const srcType = pictType == .B ? pictIdx(.B) : pictIdx(self.lastNonBPictType)
       self.slices.asMutSlice()[0].lambda = @cast<u32>(self.lastLambdaFor[srcType])
       self.updateQscale()
-    } else {
-      const qual = match &self.curPic { .Some(p) => p.quality, .None => QP2LAMBDA * 5, }
-      self.slices.asMutSlice()[0].lambda = @cast<u32>(qual)
-      self.updateQscale()
     }
     const count = self.slices.len()
     const baseLam = self.slices.asSlice()[0].lambda
@@ -2110,11 +2162,9 @@ impl MpvEncoder {
     const baseQ = self.slices.asSlice()[0].qscale
     const baseFc = self.slices.asSlice()[0].fCode
     const baseBc = self.slices.asSlice()[0].bCode
-    const curPts: i64 = match &self.curPic { .Some(p) => p.pts |> Option.unwrapOr(0), .None => 0, }
-    const lastPts: i64 = match &self.lastPic { .Some(p) => p.pts |> Option.unwrapOr(0), .None => 0, }
-    const nextPts: i64 = match &self.nextPic { .Some(p) => p.pts |> Option.unwrapOr(0), .None => 0, }
-    const ppTime = nextPts > lastPts ? nextPts - lastPts : 1
-    const pbTime = curPts > lastPts ? curPts - lastPts : 0
+    const curPts = ptsOf(&self.curPic)
+    const lastPts = ptsOf(&self.lastPic)
+    const nextPts = ptsOf(&self.nextPic)
     for (var i: usize = 0; i < count; i++) {
       const sc = &mut self.slices.asMutSlice()[i]
       sc.pictType = pictType
@@ -2124,8 +2174,10 @@ impl MpvEncoder {
       sc.setQscale(baseQ)
       sc.fCode = baseFc
       sc.bCode = baseBc
-      sc.ppTime = ppTime
-      sc.pbTime = pbTime
+      sc.ppTime = self.ppTime != 0 ? self.ppTime : 1
+      sc.pbTime = self.pbTime
+      sc.ptsSpan = nextPts > lastPts ? nextPts - lastPts : 1
+      sc.ptsPart = curPts - lastPts
       sc.meSceneChangeScore = 0
       sc.meMbVarSumTemp = 0
       sc.meMcMbVarSumTemp = 0
@@ -2138,7 +2190,7 @@ impl MpvEncoder {
       for (var i: usize = 0; i < dcs.len; i++) dcs[i] = 1024
     }
     if (pictType == .I) {
-      for (var i: usize = 0; i < count; i++) self.slices.asMutSlice()[i].noRounding = false
+      for (var i: usize = 0; i < count; i++) self.slices.asMutSlice()[i].noRounding = isRoundedLater(self.cfg.codec)
     } else if (pictType != .B && self.cfg.flipflopRounding) {
       for (var i: usize = 0; i < count; i++) {
         const nr = !self.slices.asSlice()[i].noRounding
@@ -2189,13 +2241,15 @@ impl MpvEncoder {
     var finalType = pictType
     if (sumSc > self.cfg.scThreshold && finalType == .P) {
       finalType = .I
-      for (var i: usize = 0; i < count; i++) self.slices.asMutSlice()[i].noRounding = false
+      if (isRoundedLater(self.cfg.codec)) for (var i: usize = 0; i < count; i++) self.slices.asMutSlice()[i].noRounding = true
       const mbs = self.mbType.asMutSlice()
       for (var i: usize = 0; i < mbs.len; i++) mbs[i] = CAND_INTRA
     }
     var fCode = self.slices.asSlice()[0].fCode
     var bCode = self.slices.asSlice()[0].bCode
-    if (finalType == .P) {
+    // C takes vectors of any length with H.263's longer ones.
+    if (self.cfg.umvplus) {
+    } else if (finalType == .P) {
       fCode = getBestFcode(&self.slices.asSlice()[0], self.shared.pMvTable, CAND_INTER)
       if (self.cfg.isInterlacedMe) {
         const a = getBestFcode(&self.slices.asSlice()[0], self.shared.pFieldMv[0][0], CAND_INTER_I)
@@ -2252,21 +2306,44 @@ impl MpvEncoder {
     for (var i: usize = 0; i < count; i++) {
       const sc = &mut self.slices.asMutSlice()[i]
       sc.pictType = finalType
+      if (self.cfg.codec == .Rv20) {
+        // `ff_rv20_encode_picture_header`
+        const flat: &'static [32]u8 = &FLAT_DC_SCALES[0]
+        sc.cfg.isH263Aic = finalType == .I
+        sc.cfg.yDcScales = finalType == .I ? self.cfg.yDcScales : flat
+        sc.cfg.cDcScales = finalType == .I ? self.cfg.cDcScales : flat
+      }
       sc.fCode = fCode
       sc.bCode = bCode
       sc.lambda = finLam
       sc.lambda2 = finLam2
       sc.setQscale(finQ)
     }
-    var hdrPb = BitWriter<BigEndian>.new(self.headerBuf.asMutSlice())
+    var hdrPb = BitWriter<BigEndian>.new(u8Slice(@cast<*u8>(self.slices.asMutSlice()[0].outBuf.asMutSlice().ptr), self.slices.asSlice()[0].outBuf.len()))
+    const own = ptsOf(&self.curPic)
+    var lastSecond: i64 = 0
+    if (self.cfg.codec == .Mpeg4) {
+      // `ff_set_mpeg4_time`, and what the header of a group does.
+      const unit: i64 = self.cfg.timeUnit.den
+      const second = floorQuotient(self.time, unit)
+      if (finalType != .B) {
+        if (!isRetry) self.lastSecond = self.second
+        self.second = second
+      }
+      if (finalType == .I) {
+        const waiting = isSome(&self.reorderedPics[1]) ? ptsOf(&self.reorderedPics[1]) : own
+        self.lastSecond = floorQuotient((waiting < own ? waiting : own) * @cast<i64>(self.cfg.timeUnit.num), unit)
+      }
+      lastSecond = self.lastSecond
+      if (second < lastSecond || second - lastSecond > 24 * 3600) return .Err(.InvalidArgument)
+    }
     const meta: PicMeta = match &self.curPic {
       .Some(p) => PicMeta {
-        .isKey = p.isKey, .isTopFirst = p.isTopFirst, .codedNum = p.codedNum, .qscale = finQ, .noRounding = self.slices.asSlice()[0].noRounding, .pts = p.pts |> Option.unwrapOr(0), .time = @cast<i64>(p.displayNum) * @cast<i64>(self.cfg.timeUnit.num) / @cast<i64>(self.cfg.timeUnit.den == 0 ? 1 : self.cfg.timeUnit.den), .lastTimeBase = self.lastTimeBase,
+        .isKey = p.isKey, .isTopFirst = p.isTopFirst, .codedNum = p.codedNum, .qscale = finQ, .noRounding = self.slices.asSlice()[0].noRounding,
+        .lastNonBType = self.lastNonBPictType, .pts = own, .time = self.time, .lastSecond = lastSecond,
         .side = @cast<*const SideData<FrameSide>>(p.side.asSlice().ptr), .sideLen = p.side.len()
       },
-      .None => PicMeta {
-        .isKey = true, .isTopFirst = false, .codedNum = 0, .qscale = finQ, .noRounding = false, .side = nullptr, .sideLen = 0
-      },
+      .None => { return .Err(.InvalidArgument) },
     }
     const wph = self.hooks.writePictureHeader
     wph(
@@ -2274,27 +2351,22 @@ impl MpvEncoder {
       &mut self.gopPicNum, &mut self.vbvDelayPos, self.slices.asSlice()[0].progressiveSeq
     )
     const wsh = self.hooks.writeSliceHeader
-    if (count == 1) {
-      if (self.cfg.format == .Mpeg1 || self.cfg.rtpMode) wsh(self.hooks.state, &self.cfg, &mut hdrPb, 0, finQ)
-      self.headerBits = @cast<i32>(hdrPb.count())
-      encodeSlice(&mut self.slices.asMutSlice()[0], &mut hdrPb)
-      const totalBytes = hdrPb.bytes()
-      if (self.cfg.noiseReduction != 0) self.updateNoiseReduction()
-      self.frameBits = @cast<i32>(totalBytes * 8)
-      return Buffer.from(self.alloc, self.headerBuf.asSlice()[..totalBytes])
-    }
+    if (self.cfg.format == .Mpeg1) wsh(self.hooks.state, &self.cfg, &mut hdrPb, 0, finQ)
     self.headerBits = @cast<i32>(hdrPb.count())
-    hdrPb.flush()
-    const hdrBytes = hdrPb.bytes()
+    self.slices.asMutSlice()[0].start = .Some(hdrPb.state())
     const j: LaneJob = {
       .slices = @cast<*SliceCtx>(self.slices.asMutSlice().ptr), .count = count, .mode = 3
     }
     if (self.cfg.sliceThreads > 1 && count > 1) forEachOf<LaneJob>(env.jobs, @cast<u32>(count), &j, runLaneJob)
     else for (var i: u32 = 0; i < @cast<u32>(count); i++) runLaneJob(&j, i, 0)
-    var totalBytes = hdrBytes
+    if (count == 1) {
+      const only = &self.slices.asSlice()[0]
+      self.frameBits = @cast<i32>(only.outLen * 8)
+      return Buffer.from(self.alloc, only.outBuf.asSlice()[..only.outLen])
+    }
+    var totalBytes: usize = 0
     for (var i: usize = 0; i < count; i++) totalBytes += self.slices.asSlice()[i].outLen
     var out = Vec<u8>.new(self.alloc.asAllocRef())
-    try pushSlice(&mut out, self.headerBuf.asSlice()[..hdrBytes])
     for (var i: usize = 0; i < count; i++) {
       const sc = &self.slices.asSlice()[i]
       try pushSlice(&mut out, sc.outBuf.asSlice()[..sc.outLen])
@@ -2318,7 +2390,6 @@ impl MpvEncoder {
       s0.encodingError[1] += e1
       s0.encodingError[2] += e2
     }
-    if (self.cfg.noiseReduction != 0) self.updateNoiseReduction()
     self.frameBits = @cast<i32>(totalBytes * 8)
     return Buffer.from(self.alloc, out.asSlice())
   }
@@ -2343,7 +2414,14 @@ impl MpvEncoder {
       if let .Some(cp) = &self.curPic { self.nextPic = .Some(describedLike(self.alloc, cp)) }
     }
     const isReference = pictType != .B
-    var pktData = match self.encodePicture(env) {
+    // `frame_start`, and `set_frame_distances`.
+    if (self.cfg.noiseReduction != 0) self.updateNoiseReduction()
+    self.time = timeOf(&self.cfg, &self.curPic)
+    if (isReference) {
+      self.ppTime = @cast<i32>((self.time - self.lastNonBTime) & 0xFFFF)
+      self.lastNonBTime = self.time
+    } else self.pbTime = @cast<i32>((@cast<i64>(self.ppTime) - (self.lastNonBTime - self.time)) & 0xFFFF)
+    var pktData = match self.encodePicture(env, false) {
       .Ok(data) => data,
       .Err(e) => {
         // The next picture needs pixels to look at.
@@ -2351,42 +2429,40 @@ impl MpvEncoder {
         return .Err(e)
       },
     }
-    if (pictType != .B) {
-      if let .Some(cp) = &mut self.curPic {
-        if (!self.isIntraOnly) {
-          const hs = self.cfg.chromaX
-          const vs = self.cfg.chromaY
-          const hEdge = @cast<usize>(self.mbWidth * 16)
-          const vEdge = @cast<usize>(self.mbHeight * 16)
-          drawEdges(cp.data[0].asMutSlice(), cp.origin[0], cp.stride[0], hEdge, vEdge, EDGE_WIDTH, EDGE_WIDTH, EDGE_TOP | EDGE_BOTTOM)
-          drawEdges(cp.data[1].asMutSlice(), cp.origin[1], cp.stride[1], hEdge >> hs, vEdge >> vs, EDGE_WIDTH >> hs, EDGE_WIDTH >> vs, EDGE_TOP | EDGE_BOTTOM)
-          drawEdges(cp.data[2].asMutSlice(), cp.origin[2], cp.stride[1], hEdge >> hs, vEdge >> vs, EDGE_WIDTH >> hs, EDGE_WIDTH >> vs, EDGE_TOP | EDGE_BOTTOM)
-        }
-      }
-    }
+    self.endPicture()
     if (self.cfg.bufSize != 0) {
-      var retries: i32 = 0
-      while (retries < 16) {
-        const use = self.rc.mostUse
-        const maxA = self.rc.bufferIndex * @cast<f64>(use)
-        const maxB = self.rc.bufferIndex - 500.0
-        const maxSize = maxA > maxB ? maxA : maxB
+      while (true) {
+        const share = self.rc.bufferIndex * @cast<f64>(self.rc.mostUse)
+        const rest = self.rc.bufferIndex - 500.0
+        const most = @cast<i32>(share > rest ? share : rest)
         const s0 = &self.slices.asSlice()[0]
-        if (@cast<f64>(self.frameBits) <= maxSize || @cast<i32>(s0.lambda) >= self.cfg.lMax) break
+        const lambda = @cast<i32>(s0.lambda)
+        const qscale = s0.qscale
+        if (self.frameBits <= most || lambda >= self.cfg.lMax) break
         const hq = self.cfg.mbDecision == MB_DECISION_RD || self.cfg.trellis != 0
-        const minStep: i32 = hq ? 1 : (1i32 << (LAMBDA_SHIFT + 7)) / 139
-        const a = @cast<i32>(s0.lambda) + minStep
-        const b = @cast<i32>(s0.lambda) * (s0.qscale + 1) / s0.qscale
-        self.nextLambda = a > b ? a : b
+        const step: i32 = hq ? 1 : (1i32 << (LAMBDA_SHIFT + 7)) / 139
+        self.nextLambda = coarser(lambda, step, qscale)
+        if (self.rc.cfg.isAdaptiveQuant) {
+          const table = self.lambdaTable.asMutSlice()
+          for (var i: usize = 0; i < table.len; i++) table[i] = coarser(table[i], step, qscale)
+        }
+        // The picture does this again.
+        const isP = match &self.curPic { .Some(p) => p.pictType == .P, .None => false, }
+        if (isP && self.cfg.flipflopRounding) {
+          for (var i: usize = 0; i < self.slices.len(); i++) {
+            const before = !self.slices.asSlice()[i].noRounding
+            self.slices.asMutSlice()[i].noRounding = before
+          }
+        }
         self.vbvIgnoreQmax = true
-        pktData = match self.encodePicture(env) {
+        pktData = match self.encodePicture(env, true) {
           .Ok(data) => data,
           .Err(e) => {
             if (isReference) self.nextPic = takePic(&mut self.curPic)
             return .Err(e)
           },
         }
-        retries++
+        self.endPicture()
       }
     }
     var finalType: PictureType = .I
@@ -2405,9 +2481,6 @@ impl MpvEncoder {
       dispNum = p.displayNum
       codedNum = p.codedNum
     }
-    self.lastPictType = finalType
-    self.lastLambdaFor[pictIdx(finalType)] = qual
-    if (finalType != .B) self.lastNonBPictType = finalType
     if ((self.cfg.passes & FIRST_PASS) != 0) {
       const s0 = &self.slices.asSlice()[0]
       const info: RcFrameInfo = {
@@ -2418,12 +2491,13 @@ impl MpvEncoder {
         .totalBits = self.totalBits, .lastPictType = self.lastPictType,
       }
       self.rc.writePass1Stats(&info)
-      self.statsOut.clear()
       try pushSlice(&mut self.statsOut, self.rc.statsOut.asBytes())
     }
     const stuffBytes = self.rc.vbvUpdate(self.frameBits)
-    self.stuffingBits = stuffBytes * 8
-    if (stuffBytes > 0) {
+    // Others have nothing to fill the buffer with, and C goes on without.
+    const canStuff = self.cfg.codec == .Mpeg1video || self.cfg.codec == .Mpeg2video || self.cfg.codec == .Mpeg4
+    self.stuffingBits = canStuff ? stuffBytes * 8 : 0
+    if (stuffBytes > 0 && canStuff) {
       var padded = Vec<u8>.new(self.alloc.asAllocRef())
       try pushSlice(&mut padded, pktData.bytes())
       if (self.cfg.codec == .Mpeg1video || self.cfg.codec == .Mpeg2video) {
@@ -2486,6 +2560,24 @@ impl MpvEncoder {
     return .Ok()
   }
 
+  /// `frame_end`.
+  fn endPicture(self: &mut Self) {
+    if let .Some(cp) = &mut self.curPic {
+      if (cp.pictType != .B && !self.isIntraOnly) {
+        const hs = self.cfg.chromaX
+        const vs = self.cfg.chromaY
+        const hEdge = @cast<usize>(self.mbWidth * 16)
+        const vEdge = @cast<usize>(self.mbHeight * 16)
+        drawEdges(cp.data[0].asMutSlice(), cp.origin[0], cp.stride[0], hEdge, vEdge, EDGE_WIDTH, EDGE_WIDTH, EDGE_TOP | EDGE_BOTTOM)
+        drawEdges(cp.data[1].asMutSlice(), cp.origin[1], cp.stride[1], hEdge >> hs, vEdge >> vs, EDGE_WIDTH >> hs, EDGE_WIDTH >> vs, EDGE_TOP | EDGE_BOTTOM)
+        drawEdges(cp.data[2].asMutSlice(), cp.origin[2], cp.stride[1], hEdge >> hs, vEdge >> vs, EDGE_WIDTH >> hs, EDGE_WIDTH >> vs, EDGE_TOP | EDGE_BOTTOM)
+      }
+      self.lastPictType = cp.pictType
+      self.lastLambdaFor[pictIdx(cp.pictType)] = cp.quality
+      if (cp.pictType != .B) self.lastNonBPictType = cp.pictType
+    }
+  }
+
   fn updateNoiseReduction(self: &mut Self) {
     const count = self.slices.len()
     const ss = self.slices.asMutSlice()
@@ -2519,10 +2611,12 @@ impl MpvEncoder {
   }
 
   pub fn encodeFrame(self: &mut Self, env: &Env, frame: &VideoFrame, out: &mut dyn PacketSink) -> Result<void, Error> {
+    self.statsOut.clear()
     return self.emitOne(env, .Some(frame), out)
   }
 
   pub fn drainFrames(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> {
+    self.statsOut.clear()
     if (self.isFlushed) return .Ok()
     self.isFlushed = true
     var guard: usize = 0

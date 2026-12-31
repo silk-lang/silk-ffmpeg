@@ -27,33 +27,38 @@
 //! `msmpeg4v2`, `msmpeg4`, `wmv1`, `wmv2` video encoders.
 import av_bits { BigEndian, BitWriter }
 import av_core {
+  OptionDesc,
   AnyEncoder, Buffer, CodecId, CodecParams, Encoder, EncoderDesc, EncoderOpening, Env, Error, Frame,
-  noMemory, PacketSink, PictureType, PixelFormat, Rational, VideoFrame
+  FIRST_PASS, noMemory, PacketSink, PictureType, PixelFormat, Rational, Statistics, VideoFrame
 }
-import av_h263_h261 { H263_CBPY_TAB, H263_MV_TAB, h263InitMvPenalty }
+import av_dsp { IdctDsp, idctDsp8 }
+import av_h263_h261 { H263_CBPY_TAB, H263_MV_TAB, H263EncTables, h263PredMotion }
 import av_mpegvideo {
-  clipI32, midPred, CMP_DCTMAX, CMP_SAD, EncConfig, EncFormat, EncHooks, MAX_DMV, MAX_FCODE,
-  MAX_MV, MB_DECISION_SIMPLE, ME_EPZS, MpvEncoder, PicMeta, SliceCtx, uniAcIndex
+  clipI32, CMP_DCTMAX, EncConfig, EncHooks, FLAT_DC_SCALES, MpvEncoder, PicMeta, readShared, SHARED, SliceCtx, withShared
 }
 import common {
-  code012, DC_MAX, dcScaleFor, getRlIndex, initMsTables, MAX_LEVEL, MAX_RUN,
+  code012, DC_MAX, getRlIndex, initMsTables, MAX_LEVEL, MAX_RUN,
   MBAC_BITRATE, II_BITRATE, MSMP4_V2, MSMP4_V3, MSMP4_WMV1, MSMP4_WMV2,
   MsRlTable, MsTables, SKIP_TYPE_NONE, versionOfCodec, wmv2GetCbpTableIndex
 }
 import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
 import std.sync.arc { Arc }
 import tables {
   MSMP4_DC_TABLE_0_0, MSMP4_DC_TABLE_0_1, MSMP4_DC_TABLE_1_0, MSMP4_DC_TABLE_1_1,
   MSMP4_MB_I_TABLE, TABLE_INTER_INTRA, TABLE_MB_NON_INTRA, V2_INTRA_CBPC, V2_MB_TYPE,
-  WMV1_SCANTABLE_0, WMV1_SCANTABLE_1
+  MPEG4_C_DC_SCALE, MPEG4_Y_DC_SCALE, WMV1_C_DC_SCALE, WMV1_SCANTABLE_0, WMV1_SCANTABLE_1, WMV1_Y_DC_SCALE
 }
+import wmv2dsp { wmv2IdctAdd, wmv2IdctPut }
 
 const YUV420P_ONLY: [1]PixelFormat = { .Yuv420p }
+
+const MS_OPTIONS: [64]OptionDesc = withShared({})
 
 const fn makeEnc(name: &'static [u8], codec: CodecId, openFn: *fn(&mut EncoderOpening) -> Result<AnyEncoder, Error>) -> EncoderDesc {
   return {
     .name = name, .license = 0, .codec = codec, .flags = 0,
-    .pixelFormats = YUV420P_ONLY[..], .options = {}, .open = openFn,
+    .pixelFormats = YUV420P_ONLY[..], .options = MS_OPTIONS[..SHARED], .open = openFn,
   }
 }
 
@@ -67,63 +72,112 @@ fn openV3(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> { return openEnc(
 fn openWmv1(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> { return openEnc(o, .Wmv1) }
 fn openWmv2(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> { return openEnc(o, .Wmv2) }
 
+const LEVELS: usize = MAX_LEVEL + 1
+const RUNS: usize = MAX_RUN + 1
+const RL_TABLES: usize = 6
+
 owned struct MsEncState {
   version: i32,
   tables: MsTables,
-  mvPenalty: [MAX_FCODE + 1][MAX_DMV * 2 + 1]u8,
-  fcodeTab: [MAX_MV * 2 + 1]u8,
-  intraAcLen: [8192]u8,
-  interAcLen: [8192]u8,
-  intraAcLastLen: [8192]u8,
-  interAcLastLen: [8192]u8,
+  /// `rl_length`: how long the codes of each table are, by level, run and whether it is the last.
+  lengths: Vec<u8>,
+  /// `ac_stats`: how often each code was wanted since the last header: inter and intra, luma and chroma.
+  counts: Vec<i32>,
   rlIdx: usize,
   rlChromaIdx: usize,
   dcIdx: usize,
   mvIdx: usize,
-  useSkipMb: bool,
-  perMbRl: bool,
   interIntraPred: bool,
   flipflopRounding: bool,
   bitRate: i64,
-  sliceHeight: i32,
-  esc3LevelLen: u32,
   esc3RunLen: u32,
   cbpTableIdx: usize,
-  jTypeBit: bool,
-  abtFlag: bool,
-  mspelBit: bool,
-  perMbRlBit: bool,
-  mspel: bool,
-  perMbAbt: bool,
-  abtType: i32,
-  jType: bool,
   codedBlock: Vec<u8>,
-  dcVal: Vec<i16>,
-  mbW: usize,
-  mbH: usize,
   b8Stride: usize,
-  mbStride: usize,
 }
 
-fn fillAcLen(rl: &MsRlTable, out: &mut [8192]u8, outLast: &mut [8192]u8) {
-  for (var i: usize = 0; i < 8192; i++) {
-    out[i] = 16
-    outLast[i] = 16
+fn codeAt(table: usize, level: usize, run: usize, last: usize) -> usize { return ((table * LEVELS + level) * RUNS + run) * 2 + last }
+
+/// `get_size_of_code`.
+fn sizeOfCode(rl: &MsRlTable, last: i32, run: i32, level: i32) -> u32 {
+  const bits = rl.vlcBits.asSlice()
+  const at = @cast<usize>(last)
+  const usual = getRlIndex(rl, last, run, level)
+  if (usual != rl.n) return @cast<u32>(bits[usual]) + 1
+  const escape = @cast<u32>(bits[usual])
+  const lower = level - @cast<i32>(rl.maxLevel[at][@cast<usize>(run)])
+  if (lower >= 1) {
+    const first = getRlIndex(rl, last, run, lower)
+    if (first != rl.n) return escape + 2 + @cast<u32>(bits[first])
   }
-  for (var last: i32 = 0; last < 2; last++) {
-    for (var run: i32 = 0; run <= 63; run++) {
-      for (var level: i32 = -63; level <= 63; level++) {
-        if (level == 0) continue
-        const al = level < 0 ? -level : level
-        const code = getRlIndex(rl, last, run, al)
-        var bits: u8 = 16
-        if (code < rl.n) bits = rl.vlcBits.asSlice()[code] + 1
-        else bits = 2 + 1 + 6 + 8
-        const idx = uniAcIndex(@cast<usize>(run), @cast<usize>(level + 64))
-        if (last == 0) out[idx] = bits
-        else outLast[idx] = bits
+  const nearer = run - @cast<i32>(rl.maxRun[at][@cast<usize>(level)]) - 1
+  if (nearer >= 0) {
+    const second = getRlIndex(rl, last, nearer, level)
+    if (second != rl.n) return escape + 3 + @cast<u32>(bits[second])
+  }
+  return escape + 1 + 1 + 1 + 6 + 8
+}
+
+fn lengthsOf(a: SyncAllocRef, tables: &MsTables) -> Result<Vec<u8>, Error> {
+  var out = Vec<u8>.new(a.asAllocRef())
+  _ = try (out.pushRepeated(0, RL_TABLES * LEVELS * RUNS * 2) |> Result.mapErr(noMemory))
+  const all = out.asMutSlice()
+  for (var i: usize = 0; i < RL_TABLES; i++) {
+    const rl = &tables.rl.asSlice()[i]
+    for (var level: usize = 1; level < LEVELS; level++) {
+      for (var run: usize = 0; run < RUNS; run++) {
+        for (var last: usize = 0; last < 2; last++) {
+          all[codeAt(i, level, run, last)] = @cast<u8>(sizeOfCode(rl, @cast<i32>(last), @cast<i32>(run), @cast<i32>(level)))
+        }
       }
     }
+  }
+  return .Ok(move out)
+}
+
+/// `find_best_tables`: the tables that would have been best for the picture before.
+fn findBestTables(ms: &mut MsEncState, pictType: PictureType, lastType: PictureType) {
+  const lengths = ms.lengths.asSlice()
+  const counts = ms.counts.asMutSlice()
+  var best: usize = 0
+  var bestSize: i32 = 0x7FFFFFFF
+  var chromaBest: usize = 0
+  var bestChromaSize: i32 = 0x7FFFFFFF
+  for (var i: usize = 0; i < 3; i++) {
+    var size: i32 = i > 0 ? 1 : 0
+    var chromaSize = size
+    for (var level: usize = 0; level < LEVELS; level++) {
+      for (var run: usize = 0; run < RUNS; run++) {
+        const before = size + chromaSize
+        for (var last: usize = 0; last < 2; last++) {
+          const inter = counts[codeAt(0, level, run, last)] + counts[codeAt(1, level, run, last)]
+          const luma = counts[codeAt(2, level, run, last)]
+          const chroma = counts[codeAt(3, level, run, last)]
+          const near = @cast<i32>(lengths[codeAt(i, level, run, last)])
+          const far = @cast<i32>(lengths[codeAt(i + 3, level, run, last)])
+          size += luma * near
+          if (pictType == .I) chromaSize += chroma * far
+          else size += (chroma + inter) * far
+        }
+        // As in C: a run that nobody used ends the level.
+        if (before == size + chromaSize) break
+      }
+    }
+    if (size < bestSize) {
+      bestSize = size
+      best = i
+    }
+    if (chromaSize < bestChromaSize) {
+      bestChromaSize = chromaSize
+      chromaBest = i
+    }
+  }
+  for (var i: usize = 0; i < counts.len; i++) counts[i] = 0
+  ms.rlIdx = best
+  ms.rlChromaIdx = pictType == .P ? best : chromaBest
+  if (pictType != lastType) {
+    ms.rlIdx = 2
+    ms.rlChromaIdx = pictType == .I ? 1 : 2
   }
 }
 
@@ -166,33 +220,27 @@ fn encPicHdr(
   const mp = unsafe { @cast<*MsEncState>(state) }
   const ms: &mut MsEncState = unsafe { &mut *mp }
   const q0 = clipI32(pic.qscale, 1, 31)
-  ms.esc3LevelLen = 0
   ms.esc3RunLen = 0
-  ms.rlIdx = 2
-  ms.rlChromaIdx = 2
   ms.dcIdx = 1
   ms.mvIdx = 1
-  ms.useSkipMb = true
-  ms.perMbRl = false
   ms.interIntraPred = false
+  if (ms.version != MSMP4_WMV2) findBestTables(ms, pictType, pic.lastNonBType)
+  if (ms.version == MSMP4_V2) {
+    ms.rlIdx = 2
+    ms.rlChromaIdx = 2
+  }
 
   if (pictType == .I) {
     const cb = ms.codedBlock.asMutSlice()
     for (var i: usize = 0; i < cb.len; i++) cb[i] = 0
-    const dcv = ms.dcVal.asMutSlice()
-    for (var i: usize = 0; i < dcv.len; i++) dcv[i] = 1024
   }
   if (ms.version == MSMP4_WMV2) {
     pb.put(1, pictType == .I ? 0 : 1)
     if (pictType == .I) pb.put(7, 0)
     pb.put(5, @cast<u64>(q0))
-    ms.mspel = false
-    ms.perMbAbt = false
-    ms.abtType = 0
-    ms.jType = false
     if (pictType == .I) {
-      if (ms.jTypeBit) pb.put(1, 0)
-      if (ms.perMbRlBit) pb.put(1, 0)
+      pb.put(1, 0) // j_type
+      pb.put(1, 0) // per_mb_rl_table
       code012(pb, @cast<i32>(ms.rlChromaIdx))
       code012(pb, @cast<i32>(ms.rlIdx))
       pb.put(1, @cast<u64>(ms.dcIdx))
@@ -200,13 +248,12 @@ fn encPicHdr(
       pb.put(2, @cast<u64>(SKIP_TYPE_NONE))
       code012(pb, 0)
       ms.cbpTableIdx = wmv2GetCbpTableIndex(q0, 0)
-      if (ms.mspelBit) pb.put(1, 0)
-      if (ms.abtFlag) {
-        pb.put(1, 1) // per_mb_abt ^ 1
-        code012(pb, 0) // abt_type = 0
-      }
-      if (ms.perMbRlBit) pb.put(1, 0)
+      pb.put(1, 0) // mspel
+      pb.put(1, 1) // per_mb_abt ^ 1
+      code012(pb, 0) // abt_type
+      pb.put(1, 0) // per_mb_rl_table
       code012(pb, @cast<i32>(ms.rlIdx))
+      ms.rlChromaIdx = ms.rlIdx
       pb.put(1, @cast<u64>(ms.dcIdx))
       pb.put(1, @cast<u64>(ms.mvIdx))
     }
@@ -220,8 +267,6 @@ fn encPicHdr(
     ms.interIntraPred = cfg.width * cfg.height < 320 * 240 && ms.bitRate <= II_BITRATE && pictType == .P
   }
   if (pictType == .I) {
-    const mbH = (cfg.height + 15) / 16
-    ms.sliceHeight = mbH
     pb.put(5, @cast<u64>(0x16 + 1))
     if (ms.version == MSMP4_WMV1) {
       writeExtHeader(ms, cfg, pb)
@@ -233,7 +278,7 @@ fn encPicHdr(
       pb.put(1, @cast<u64>(ms.dcIdx))
     }
   } else {
-    pb.put(1, ms.useSkipMb ? 1 : 0)
+    pb.put(1, 1) // use_skip_mb_code
     if (ms.version == MSMP4_WMV1 && ms.bitRate > MBAC_BITRATE) pb.put(1, 0)
     if (ms.version > MSMP4_V2) {
       code012(pb, @cast<i32>(ms.rlIdx))
@@ -261,20 +306,23 @@ fn msCodedBlockPred(ms: &MsEncState, s: &SliceCtx, n: usize) -> [2]usize {
   return [2]usize { b == c ? a : c, xy }
 }
 
-fn msDcBlockIdx(ms: &MsEncState, s: &SliceCtx, n: usize) -> usize {
-  const mbX = @cast<usize>(s.mbX)
-  const mbY = @cast<usize>(s.mbY)
-  if (n < 4) return (2 * mbY + (n >> 1) + 1) * ms.b8Stride + (2 * mbX + (n & 1) + 1)
-  const yBase = (ms.mbH * 2 + 2) * ms.b8Stride
-  const uvSz = (ms.mbH + 2) * ms.mbStride
-  return yBase + (n - 4) * uvSz + (mbY + 1) * ms.mbStride + (mbX + 1)
+/// `get_dc`: the mean of 8x8 samples as a level.
+fn meanLevel(plane: &[u8], at: usize, stride: isize, scale: i32) -> i32 {
+  var sum: i32 = 0
+  for (var y: isize = 0; y < 8; y++) {
+    const row = @cast<usize>(@cast<isize>(at) + y * stride)
+    for (var x: usize = 0; x < 8; x++) sum += plane[row + x]
+  }
+  return (sum + scale * 4) / (scale * 8)
 }
 
-fn msPredDc(ms: &MsEncState, s: &SliceCtx, n: usize) -> [2]i32 {
-  const xy = msDcBlockIdx(ms, s, n)
-  const w = n < 4 ? ms.b8Stride : ms.mbStride
-  const scale = dcScaleFor(ms.version, s.qscale, n >= 4)
-  const dcs = ms.dcVal.asSlice()
+/// `ff_msmpeg4_pred_dc`.
+fn msPredDc(ms: &MsEncState, s: &SliceCtx, n: usize) -> i32 {
+  const t = s.tab()
+  const dcs: &[i16] = unsafe { { .ptr = t.dcVal, .len = t.dcValLen } }
+  const xy = s.blockIndex[n]
+  const w = s.blockWrap[n]
+  const scale = n < 4 ? s.yDcScale : s.cDcScale
   var a = @cast<i32>(dcs[xy - 1])
   var b = @cast<i32>(dcs[xy - 1 - w])
   var c = @cast<i32>(dcs[xy - w])
@@ -285,10 +333,21 @@ fn msPredDc(ms: &MsEncState, s: &SliceCtx, n: usize) -> [2]i32 {
   a = (a + (scale >> 1)) / scale
   b = (b + (scale >> 1)) / scale
   c = (c + (scale >> 1)) / scale
+  if (ms.interIntraPred && n != 3) {
+    if (n == 1) return a
+    if (n == 2) return c
+    if (s.mbX == 0) return (1024 + (scale >> 1)) / scale
+    // What was made of the block to the left. `h263_aic_dir` is 0.
+    const plane = n < 4 ? 0usize : n - 3
+    const size: usize = n < 4 ? 16 : 8
+    const stride = t.curPic.stride[n < 4 ? 0 : 1]
+    const at = @cast<usize>(@cast<isize>(t.curPic.origin[plane]) + @cast<isize>(@cast<usize>(s.mbY) * size) * stride) + @cast<usize>(s.mbX) * size - 8
+    return meanLevel(t.curPic.plane(plane), at, stride, scale)
+  }
   const d1 = a - b < 0 ? b - a : a - b
   const d2 = b - c < 0 ? c - b : b - c
-  if (ms.version > MSMP4_V3) return [2]i32 { d1 < d2 ? c : a, @cast<i32>(xy) }
-  return [2]i32 { d1 <= d2 ? c : a, @cast<i32>(xy) }
+  if (ms.version > MSMP4_V3) return d1 < d2 ? c : a
+  return d1 <= d2 ? c : a
 }
 
 fn msEncMotion(ms: &MsEncState, pb: &mut BitWriter<BigEndian>, mxIn: i32, myIn: i32) {
@@ -304,6 +363,7 @@ fn msEncMotion(ms: &MsEncState, pb: &mut BitWriter<BigEndian>, mxIn: i32, myIn: 
   pb.put(code & 0xFF, @cast<u64>(code >> 8))
 }
 
+/// `msmpeg4v2_encode_motion`. `f_code` is always 1.
 fn msEncMotionV2(pb: &mut BitWriter<BigEndian>, valIn: i32) {
   if (valIn == 0) {
     pb.put(1, 1)
@@ -312,20 +372,19 @@ fn msEncMotionV2(pb: &mut BitWriter<BigEndian>, valIn: i32) {
   var val = valIn
   if (val <= -64) val += 64
   else if (val >= 64) val -= 64
-  var sign: u64 = 0
-  if (val < 0) {
-    val = -val
-    sign = 1
-  }
+  const sign: u64 = val < 0 ? 1 : 0
+  if (val < 0) val = -val
   const code = @cast<usize>(val)
   pb.put(@cast<u32>(H263_MV_TAB[code][1]) + 1, (@cast<u64>(H263_MV_TAB[code][0]) << 1) | sign)
 }
 
 fn msEncDc(ms: &mut MsEncState, s: &mut SliceCtx, pb: &mut BitWriter<BigEndian>, levelIn: i32, n: usize) {
-  const pr = msPredDc(ms, s, n)
-  const scale = dcScaleFor(ms.version, s.qscale, n >= 4)
-  ms.dcVal.asMutSlice()[@cast<usize>(pr[1])] = @cast<i16>(levelIn * scale)
-  var level = levelIn - pr[0]
+  var level = levelIn - msPredDc(ms, s, n)
+  {
+    const t = s.tab()
+    const dcs: &mut [i16] = unsafe { { .ptr = t.dcVal, .len = t.dcValLen } }
+    dcs[s.blockIndex[n]] = @cast<i16>(levelIn * (n < 4 ? s.yDcScale : s.cDcScale))
+  }
   if (ms.version <= MSMP4_V2) {
     const idx = clipI32(level + 256, 0, 511)
     const pair = n < 4 ? ms.tables.v2DcLumTab[@cast<usize>(idx)] : ms.tables.v2DcChromaTab[@cast<usize>(idx)]
@@ -348,32 +407,20 @@ fn msEncBlock(ms: &mut MsEncState, s: &mut SliceCtx, pb: &mut BitWriter<BigEndia
   var i: usize = 0
   var rlIdx: usize = 0
   var runDiff: i32 = 0
-  var scan: &[64]u8 = &WMV1_SCANTABLE_0
-  const zig: [64]u8 = {
-    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
-    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
-    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
-    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
-  }
-  if (s.mbIntra) {
-    const rawDc = @cast<i32>(s.blocks[bi][n][0])
-    const mpvScale = n < 4 ? s.yDcScale : s.cDcScale
-    const realScale = dcScaleFor(ms.version, s.qscale, n >= 4)
-    const encDc = realScale == mpvScale ? clipI32(rawDc, 0, 255) : clipI32((rawDc * mpvScale + (realScale >> 1)) / realScale, 0, 255)
-    if (realScale != mpvScale) {
-      s.blocks[bi][n][0] = @cast<i16>((encDc * realScale + (mpvScale >> 1)) / mpvScale)
-    }
-    msEncDc(ms, s, pb, encDc, n)
+  const isIntra = s.mbIntra
+  if (isIntra) {
+    const dc = @cast<i32>(s.blocks[bi][n][0])
+    msEncDc(ms, s, pb, dc, n)
     i = 1
     rlIdx = n < 4 ? ms.rlIdx : (3 + ms.rlChromaIdx)
     runDiff = ms.version >= MSMP4_WMV1 ? 1 : 0
-    scan = ms.version >= MSMP4_WMV1 ? &WMV1_SCANTABLE_1 : &zig
   } else {
-    i = 0
     rlIdx = 3 + ms.rlIdx
     runDiff = ms.version > MSMP4_V2 ? 1 : 0
-    scan = ms.version >= MSMP4_WMV1 ? &WMV1_SCANTABLE_0 : &zig
   }
+  const tab = unsafe { &*s.tables }
+  const scan: &[64]u8 = isIntra ? &tab.intraScan.permuted : &tab.interScan.permuted
+  const kind: usize = (isIntra ? 2 : 0) + (n > 3 ? 1 : 0)
   var lastIdx = s.blockLastIndex[n]
   if (ms.version >= MSMP4_WMV1 && lastIdx > 0) {
     lastIdx = -1
@@ -399,6 +446,11 @@ fn msEncBlock(ms: &mut MsEncState, s: &mut SliceCtx, pb: &mut BitWriter<BigEndia
       const last: i32 = @cast<i32>(i) == lastIdx ? 1 : 0
       const sign: u64 = slevel < 0 ? 1 : 0
       const level = slevel < 0 ? -slevel : slevel
+      {
+        const counts = ms.counts.asMutSlice()
+        if (level <= @cast<i32>(MAX_LEVEL) && run <= @cast<i32>(MAX_RUN)) counts[codeAt(kind, @cast<usize>(level), @cast<usize>(run), @cast<usize>(last))]++
+        counts[codeAt(kind, 40, 63, 0)]++ // like the third escape
+      }
       var code = getRlIndex(rl, last, run, level)
       pb.put(@cast<u32>(vlcBits[code]), @cast<u64>(vlcCodes[code]))
       if (code == rl.n) {
@@ -435,15 +487,15 @@ fn msEncBlock(ms: &mut MsEncState, s: &mut SliceCtx, pb: &mut BitWriter<BigEndia
             pb.put(1, 0)
             pb.put(1, @cast<u64>(last))
             if (ms.version >= MSMP4_WMV1) {
-              if (ms.esc3LevelLen == 0) {
-                ms.esc3LevelLen = 8
+              if (s.escapeLevelBits == 0) {
+                s.escapeLevelBits = 8
                 ms.esc3RunLen = 6
                 if (s.qscale < 8) pb.put(6, 3)
                 else pb.put(8, 3)
               }
               pb.put(ms.esc3RunLen, @cast<u64>(run))
               pb.put(1, sign)
-              pb.put(ms.esc3LevelLen, @cast<u64>(level))
+              pb.put(s.escapeLevelBits, @cast<u64>(level))
             } else {
               pb.put(6, @cast<u64>(run))
               pb.putSigned(8, @cast<i64>(slevel))
@@ -462,84 +514,42 @@ fn msEncBlock(ms: &mut MsEncState, s: &mut SliceCtx, pb: &mut BitWriter<BigEndia
 fn encMb(state: *void, s: &mut SliceCtx, pb: &mut BitWriter<BigEndian>, motionX: i32, motionY: i32) {
   const mp = unsafe { @cast<*MsEncState>(state) }
   const ms: &mut MsEncState = unsafe { &mut *mp }
-  const bi: usize = 0
+  const bi = s.activeBlock
+  const counts = (s.cfg.passes & FIRST_PASS) != 0
   if (!s.mbIntra) {
     var cbp: usize = 0
     for (var i: usize = 0; i < 6; i++) {
       if (s.blockLastIndex[i] >= 0) cbp |= 1usize << (5 - i)
     }
-    if (ms.version != MSMP4_WMV2 && ms.useSkipMb && (cbp | @cast<usize>(motionX) | @cast<usize>(motionY)) == 0) {
-      pb.put(1, 1)
-      return
-    }
-    if (ms.version != MSMP4_WMV2 && ms.useSkipMb) pb.put(1, 0)
-    if (ms.version == MSMP4_WMV2) {
-      const p = TABLE_MB_NON_INTRA[ms.cbpTableIdx][cbp + 64]
-      pb.put(p[1], @cast<u64>(p[0]))
-      const t = s.tab()
-      const b0 = s.blockIndex[0]
-      const bw = t.b8Stride
-      const mvs: &[[2]i16] = unsafe { { .ptr = t.curMv, .len = t.curMvLen } }
-      var px: i32 = 0
-      var py: i32 = 0
-      if (s.mbY == 0) {
-        px = s.mbX > 0 ? unsafe { @cast<i32>(mvs[b0 - 1][0]) } : 0
-        py = s.mbX > 0 ? unsafe { @cast<i32>(mvs[b0 - 1][1]) } : 0
-      } else {
-        px = unsafe {
-          midPred(@cast<i32>(mvs[b0 - 1][0]), @cast<i32>(mvs[b0 - bw][0]), @cast<i32>(mvs[b0 + 2 - bw][0]))
+    if (ms.version != MSMP4_WMV2) {
+      if (cbp == 0 && motionX == 0 && motionY == 0) {
+        pb.put(1, 1)
+        if (counts) {
+          s.lastBits++
+          s.miscBits++
         }
-        py = unsafe {
-          midPred(@cast<i32>(mvs[b0 - 1][1]), @cast<i32>(mvs[b0 - bw][1]), @cast<i32>(mvs[b0 + 2 - bw][1]))
-        }
+        return
       }
-      msEncMotion(ms, pb, motionX - px, motionY - py)
-    } else if (ms.version <= MSMP4_V2) {
+      pb.put(1, 0)
+    }
+    if (ms.version <= MSMP4_V2) {
       pb.put(@cast<u32>(V2_MB_TYPE[cbp & 3][1]), @cast<u64>(V2_MB_TYPE[cbp & 3][0]))
       const codedCbp = (cbp & 3) != 3 ? (cbp ^ 0x3C) : cbp
       pb.put(@cast<u32>(H263_CBPY_TAB[codedCbp >> 2][1]), @cast<u64>(H263_CBPY_TAB[codedCbp >> 2][0]))
-      const t = s.tab()
-      const b0 = s.blockIndex[0]
-      const bw = t.b8Stride
-      const mvs: &[[2]i16] = unsafe { { .ptr = t.curMv, .len = t.curMvLen } }
-      var px: i32 = 0
-      var py: i32 = 0
-      if (s.mbY == 0) {
-        px = s.mbX > 0 ? unsafe { @cast<i32>(mvs[b0 - 1][0]) } : 0
-        py = s.mbX > 0 ? unsafe { @cast<i32>(mvs[b0 - 1][1]) } : 0
-      } else {
-        px = unsafe {
-          midPred(@cast<i32>(mvs[b0 - 1][0]), @cast<i32>(mvs[b0 - bw][0]), @cast<i32>(mvs[b0 + 2 - bw][0]))
-        }
-        py = unsafe {
-          midPred(@cast<i32>(mvs[b0 - 1][1]), @cast<i32>(mvs[b0 - bw][1]), @cast<i32>(mvs[b0 + 2 - bw][1]))
-        }
-      }
-      msEncMotionV2(pb, motionX - px)
-      msEncMotionV2(pb, motionY - py)
     } else {
-      const p = TABLE_MB_NON_INTRA[3][cbp + 64]
+      const p = TABLE_MB_NON_INTRA[ms.version == MSMP4_WMV2 ? ms.cbpTableIdx : 3][cbp + 64]
       pb.put(p[1], @cast<u64>(p[0]))
-      const t = s.tab()
-      const b0 = s.blockIndex[0]
-      const bw = t.b8Stride
-      const mvs: &[[2]i16] = unsafe { { .ptr = t.curMv, .len = t.curMvLen } }
-      var px: i32 = 0
-      var py: i32 = 0
-      if (s.mbY == 0) {
-        px = s.mbX > 0 ? unsafe { @cast<i32>(mvs[b0 - 1][0]) } : 0
-        py = s.mbX > 0 ? unsafe { @cast<i32>(mvs[b0 - 1][1]) } : 0
-      } else {
-        px = unsafe {
-          midPred(@cast<i32>(mvs[b0 - 1][0]), @cast<i32>(mvs[b0 - bw][0]), @cast<i32>(mvs[b0 + 2 - bw][0]))
-        }
-        py = unsafe {
-          midPred(@cast<i32>(mvs[b0 - 1][1]), @cast<i32>(mvs[b0 - bw][1]), @cast<i32>(mvs[b0 + 2 - bw][1]))
-        }
-      }
-      msEncMotion(ms, pb, motionX - px, motionY - py)
     }
+    if (counts) s.miscBits += s.newBits(pb)
+    const t = unsafe { &*s.tables }
+    const pr = h263PredMotion(t.curMv, t.curMvLen, &s.blockIndex, t.b8Stride, s.mbX, s.resyncMbX, s.firstSliceLine, true, 0)
+    if (ms.version <= MSMP4_V2) {
+      msEncMotionV2(pb, motionX - pr[0])
+      msEncMotionV2(pb, motionY - pr[1])
+    } else msEncMotion(ms, pb, motionX - pr[0], motionY - pr[1])
+    if (counts) s.mvBits += s.newBits(pb)
     for (var i: usize = 0; i < 6; i++) msEncBlock(ms, s, pb, bi, i)
+    if (counts) s.pTexBits += s.newBits(pb)
   } else {
     var cbp: usize = 0
     for (var i: usize = 0; i < 6; i++) {
@@ -548,7 +558,7 @@ fn encMb(state: *void, s: &mut SliceCtx, pb: &mut BitWriter<BigEndian>, motionX:
     if (ms.version <= MSMP4_V2) {
       if (s.pictType == .I) pb.put(@cast<u32>(V2_INTRA_CBPC[cbp & 3][1]), @cast<u64>(V2_INTRA_CBPC[cbp & 3][0]))
       else {
-        if (ms.useSkipMb) pb.put(1, 0)
+        pb.put(1, 0)
         pb.put(@cast<u32>(V2_MB_TYPE[(cbp & 3) + 4][1]), @cast<u64>(V2_MB_TYPE[(cbp & 3) + 4][0]))
       }
       pb.put(1, 0)
@@ -564,7 +574,7 @@ fn encMb(state: *void, s: &mut SliceCtx, pb: &mut BitWriter<BigEndian>, motionX:
         }
         pb.put(@cast<u32>(MSMP4_MB_I_TABLE[codedCbp][1]), @cast<u64>(MSMP4_MB_I_TABLE[codedCbp][0]))
       } else {
-        if (ms.useSkipMb && ms.version != MSMP4_WMV2) pb.put(1, 0)
+        if (ms.version != MSMP4_WMV2) pb.put(1, 0)
         const ti = ms.version == MSMP4_WMV2 ? ms.cbpTableIdx : 3
         const p = TABLE_MB_NON_INTRA[ti][cbp]
         pb.put(p[1], @cast<u64>(p[0]))
@@ -572,7 +582,10 @@ fn encMb(state: *void, s: &mut SliceCtx, pb: &mut BitWriter<BigEndian>, motionX:
       pb.put(1, 0)
       if (ms.interIntraPred) pb.put(@cast<u32>(TABLE_INTER_INTRA[0][1]), @cast<u64>(TABLE_INTER_INTRA[0][0]))
     }
+    if (counts) s.miscBits += s.newBits(pb)
     for (var i: usize = 0; i < 6; i++) msEncBlock(ms, s, pb, bi, i)
+    if (counts) s.iTexBits += s.newBits(pb)
+    if (ms.version != MSMP4_WMV2) s.iCount++
   }
   if (ms.version < MSMP4_WMV1 && s.pictType == .I) {
     const mbW = (s.cfg.width + 15) / 16
@@ -582,8 +595,7 @@ fn encMb(state: *void, s: &mut SliceCtx, pb: &mut BitWriter<BigEndian>, motionX:
 }
 
 fn afterMb(state: *void, s: &mut SliceCtx) {
-  const mp = unsafe { @cast<*MsEncState>(state) }
-  const ms: &mut MsEncState = unsafe { &mut *mp }
+  _ = state
   const t = s.tab()
   const xy = @cast<usize>(s.mbY) * t.mbStride + @cast<usize>(s.mbX)
   const cmt: &mut [u16] = unsafe { { .ptr = t.curMbType, .len = t.curMbLen } }
@@ -592,13 +604,7 @@ fn afterMb(state: *void, s: &mut SliceCtx) {
   qt[xy] = @cast<i8>(s.qscale)
   if (!s.mbIntra) {
     const dcs: &mut [i16] = unsafe { { .ptr = t.dcVal, .len = t.dcValLen } }
-    var didxs: [6]usize = {}
-    for (var i: usize = 0; i < 6; i++) didxs[i] = msDcBlockIdx(ms, s, i)
-    const mdcs = ms.dcVal.asMutSlice()
-    for (var i: usize = 0; i < 6; i++) {
-      dcs[s.blockIndex[i]] = 1024
-      mdcs[didxs[i]] = 1024
-    }
+    for (var i: usize = 0; i < 6; i++) dcs[s.blockIndex[i]] = 1024
   }
   const mvs: &mut [[2]i16] = unsafe { { .ptr = t.curMv, .len = t.curMvLen } }
   const b0 = s.blockIndex[0]
@@ -615,6 +621,7 @@ fn afterMb(state: *void, s: &mut SliceCtx) {
 }
 
 owned struct MsEncoder {
+  tables: Arc<H263EncTables>,
   state: Arc<MsEncState>,
   mpv: MpvEncoder,
 }
@@ -627,44 +634,32 @@ fn openEnc(o: &mut EncoderOpening, codec: CodecId) -> Result<AnyEncoder, Error> 
   const h = @cast<i32>(params.height)
   if (w <= 0 || h <= 0) return .Err(.InvalidArgument)
   const ver = versionOfCodec(codec)
+  if (settings.bFrames > 0 || settings.isInterlaced || settings.slices > 1) return .Err(.InvalidArgument)
+  if (ver >= MSMP4_WMV1 && (w & 1) != 0) return .Err(.InvalidArgument)
   const tables = try initMsTables(a)
-  var mvPen: [MAX_FCODE + 1][MAX_DMV * 2 + 1]u8 = {}
-  var fcTab: [MAX_MV * 2 + 1]u8 = {}
-  h263InitMvPenalty(&mut mvPen)
-  for (var i: usize = 0; i < MAX_MV * 2 + 1; i++) fcTab[i] = 1
-  var intraAc: [8192]u8 = {}
-  var interAc: [8192]u8 = {}
-  var intraAcL: [8192]u8 = {}
-  var interAcL: [8192]u8 = {}
-  fillAcLen(&tables.rl.asSlice()[2], &mut intraAc, &mut intraAcL)
-  fillAcLen(&tables.rl.asSlice()[5], &mut interAc, &mut interAcL)
-
+  const lengths = try lengthsOf(a, &tables)
+  var counts = Vec<i32>.new(a.asAllocRef())
+  _ = try (counts.pushRepeated(0, 4 * LEVELS * RUNS * 2) |> Result.mapErr(noMemory))
+  // The lengths that a search of levels goes by are those of H.263 (`ff_h263_encode_init`).
+  const shared = try H263EncTables.new(a)
   const br = params.bitRate > 0 ? params.bitRate : 200000
   var cbInit = Vec<u8>.new(a.asAllocRef())
-  var dcInit = Vec<i16>.new(a.asAllocRef())
   const mbW = @cast<usize>((w + 15) / 16)
   const mbH = @cast<usize>((h + 15) / 16)
   const b8Stride = mbW * 2 + 1
-  const mbStride = mbW + 1
-  const dcLen = b8Stride * (mbH * 2 + 2) + mbStride * (mbH + 2) * 2
-  _ = try (cbInit.pushRepeated(0, (mbW * 2 + 2) * (mbH * 2 + 3) + (mbW + 2) * (mbH + 3) * 2) |> Result.mapErr(noMemory))
-  _ = try (dcInit.pushRepeated(1024, dcLen) |> Result.mapErr(noMemory))
+  _ = try (cbInit.pushRepeated(0, (mbW * 2 + 2) * (mbH * 2 + 3)) |> Result.mapErr(noMemory))
   const msState = try (Arc<MsEncState>.new(a, {
-    .version = ver, .tables = tables, .mvPenalty = mvPen, .fcodeTab = fcTab,
-    .intraAcLen = intraAc, .interAcLen = interAc,
-    .intraAcLastLen = intraAcL, .interAcLastLen = interAcL,
-    .rlIdx = 2, .rlChromaIdx = 2, .dcIdx = 1, .mvIdx = 1,
-    .useSkipMb = true, .perMbRl = false, .interIntraPred = false,
-    .flipflopRounding = ver >= MSMP4_V3, .bitRate = br,
-    .sliceHeight = (h + 15) / 16, .esc3LevelLen = 0, .esc3RunLen = 0,
-    .cbpTableIdx = 0, .jTypeBit = true, .abtFlag = true, .mspelBit = true,
-    .perMbRlBit = true, .mspel = false, .perMbAbt = false, .abtType = 0, .jType = false, .codedBlock = cbInit, .dcVal = dcInit, .mbW = mbW, .mbH = mbH, .b8Stride = b8Stride, .mbStride = mbStride,
+    .version = ver, .tables = tables, .lengths = move lengths, .counts = move counts, .rlIdx = 0, .rlChromaIdx = 0, .dcIdx = 1, .mvIdx = 1,
+    .interIntraPred = false, .flipflopRounding = ver >= MSMP4_V3, .bitRate = br, .esc3RunLen = 0, .cbpTableIdx = 0,
+    .codedBlock = move cbInit, .b8Stride = b8Stride,
   }) |> Result.mapErr(noMemory))
   const sp: *void = unsafe { @cast<*void>(msState.get()) }
-  const msRef = msState.get()
+  const lens = shared.get()
   var mat: [64]u16 = {}
   for (var i: usize = 0; i < 64; i++) mat[i] = 16
-  const cfg: EncConfig = {
+  const yScales = ver <= MSMP4_V2 ? &FLAT_DC_SCALES[0] : ver == MSMP4_V3 ? &MPEG4_Y_DC_SCALE : &WMV1_Y_DC_SCALE
+  const cScales = ver <= MSMP4_V2 ? &FLAT_DC_SCALES[0] : ver == MSMP4_V3 ? &MPEG4_C_DC_SCALE : &WMV1_C_DC_SCALE
+  var cfg: EncConfig = {
     .codec = codec, .format = .H263, .width = w, .height = h, .pixFmt = .Yuv420p,
     .chromaX = 1, .chromaY = 1, .chromaFormat = 1,
     .aspect = params.sampleAspect |> Option.unwrapOr(Rational { 0, 1 }),
@@ -672,11 +667,12 @@ fn openEnc(o: &mut EncoderOpening, codec: CodecId) -> Result<AnyEncoder, Error> 
     .frameRate = params.frameRate |> Option.unwrapOr(Rational { settings.timeUnit.den, settings.timeUnit.num }),
     .colorPrimaries = params.color.primaries, .colorTransfer = params.color.transfer, .colorSpace = params.color.space,
     .bitRate = br, .maxRate = settings.rate.most, .minRate = settings.rate.least,
-    .bufSize = settings.rate.buffer, .initialBuf = 0, .tolerance = settings.rate.tolerance,
-    .maxUse = 0.8f, .minUse = 0.0f, .qCompress = 0.5f, .qBlur = 0.5f, .maxQdiff = 3,
-    .iFactor = -0.8f, .iOffset = 0.0f, .bFactor = 1.25f, .bOffset = 1.25f,
+    .bufSize = settings.rate.buffer, .initialBuf = settings.rate.filled, .tolerance = settings.rate.tolerance,
+    .maxUse = settings.rate.mostUse, .minUse = settings.rate.leastUse, .qCompress = settings.rate.compression,
+    .qBlur = settings.rate.blur, .maxQdiff = settings.rate.mostStep,
+    .iFactor = settings.rate.intraFactor, .iOffset = settings.rate.intraOffset, .bFactor = 1.25f, .bOffset = 1.25f,
     .qMin = settings.qMin |> Option.unwrapOr(2), .qMax = settings.qMax |> Option.unwrapOr(31),
-    .lMin = 2 * 118, .lMax = 31 * 118, .mbLMin = 2 * 118, .mbLMax = 31 * 118,
+    .mbLMin = 2 * 118, .mbLMax = 31 * 118,
     .gopSize = settings.gop >= 0 ? settings.gop : 12, .maxBFrames = 0,
     .fixedQscale = match settings.quality { .Some(_) => true, .None => false, },
     .fixedQuality = settings.quality |> Option.unwrapOr(0),
@@ -684,23 +680,16 @@ fn openEnc(o: &mut EncoderOpening, codec: CodecId) -> Result<AnyEncoder, Error> 
     .isClosedGop = false, .isLowDelay = true, .isPsnr = false, .isGray = false, .isQpel = false, .is4mv = false,
     .isGlobalHeader = false, .compliance = settings.compliance, .slices = 1, .sliceThreads = 1,
     .trellis = settings.trellis, .dctAlgo = settings.dct, .idctAlgo = 0, .passes = settings.passes,
-    .profile = 0, .level = 0, .mpvFlags = 0, .motionEst = ME_EPZS,
-    .meCmp = CMP_SAD, .meSubCmp = CMP_SAD, .mbCmp = CMP_SAD, .mePreCmp = CMP_SAD,
-    .ildctCmp = 8, .mbDecision = MB_DECISION_SIMPLE, .diaSize = 0, .preDiaSize = 0, .meRange = 0,
-    .mePre = 0, .mePenaltyComp = 256, .mv0Threshold = 256, .lastPredictorCount = 0, .bidirRefine = 0,
-    .intraPenalty = 0, .scThreshold = 0, .bStrategy = 0, .bSensitivity = 40, .brdScale = 0,
-    .qSquish = 0.0f, .qModAmp = 0.0f, .qModFreq = 0, .initialCplx = 0.0f, .bufferAggressivity = 1.0f,
-    .lumiMasking = 0.0f, .darkMasking = 0.0f, .tempCplxMasking = 0.0f, .spatialCplxMasking = 0.0f,
-    .pMasking = 0.0f, .borderMasking = 0.0f,
-    .lumaElim = 0, .chromaElim = 0, .noiseReduction = 0,
-    .rtpPayloadSize = 0, .rtpMode = false, .errorRate = 0,
+    .profile = 0, .level = 0,
+    .mv0Threshold = 256, .bidirRefine = 0,
+    .rtpPayloadSize = 0, .rtpMode = false,
     .intraDcPrecision = 0, .intraVlcFormat = false, .alternateScan = false, .qScaleType = false,
     .mpegQuant = false,
     .minQcoeff = ver >= MSMP4_WMV1 ? -255 : -127,
     .maxQcoeff = ver >= MSMP4_WMV1 ? 255 : 127,
-    .acEscLength = 16,
-    .skipThreshold = 0, .skipFactor = 0, .skipExp = 0, .skipCmp = CMP_DCTMAX,
-    .yDcScaleVal = 8, .cDcScaleVal = 8, .hasIntraMatrix = false, .hasInterMatrix = false,
+    .acEscLength = 7 + 1 + 6 + 8,
+    .skipCmp = CMP_DCTMAX,
+    .yDcScales = yScales, .cDcScales = cScales, .hasIntraMatrix = false, .hasInterMatrix = false,
     .intraMatrix = mat, .interMatrix = mat,
     .frameRateIndex = 0, .frameRateExt = { 1, 1 }, .dropFrameTimecode = false, .scanOffset = false,
     .timecodeFrameStart = 0, .a53Cc = false, .seqDispExt = 0, .videoFormat = 5,
@@ -708,30 +697,31 @@ fn openEnc(o: &mut EncoderOpening, codec: CodecId) -> Result<AnyEncoder, Error> 
     .h263LoopFilter = false, .h263SliceStructured = false, .gobIndex = h, .mbInfo = 0,
     .flipflopRounding = ver >= MSMP4_V3, .isAcPred = false, .isDataPart = false, .timeIncrementBits = 1,
   }
+  try readShared(a, o.options, &mut cfg)
   const hooks: EncHooks = {
     .state = sp,
-    .mvPenalty = &msRef.mvPenalty,
-    .fcodeTab = &msRef.fcodeTab,
-    .intraAcLen = &msRef.intraAcLen,
-    .interAcLen = &msRef.interAcLen,
-    .intraAcLastLen = &msRef.intraAcLastLen,
-    .interAcLastLen = &msRef.interAcLastLen,
+    .mvPenalty = &lens.mvPenalty,
+    .fcodeTab = &lens.fcodeTab,
+    .intraAcLen = &lens.uniInter,
+    .interAcLen = &lens.uniInter,
+    .intraAcLastLen = &lens.uniInterLast,
+    .interAcLastLen = &lens.uniInterLast,
     .hasLastAcBit = true,
     .writePictureHeader = encPicHdr,
     .writeSliceHeader = encSliceHdr,
     .encodeMb = encMb,
+    .transform = ver == MSMP4_WMV2 ? .Some(wmv2Transform()) : .None,
     .encodeGobHeader = .None,
     .resetDc = .None,
     .cleanQscales = .None,
     .reorderMb = .None,
     .afterMb = .Some(afterMb),
   }
-  var mpv = try MpvEncoder.new(a, cfg, params.share(), hooks, "tex^qComp", o.statistics)
+  var mpv = try MpvEncoder.new(a, cfg, params.share(), hooks, o.options.get("rc_eq") |> Option.unwrapOr("tex^qComp"), o.statistics)
   if (ver >= MSMP4_WMV1) mpv.setScans(&WMV1_SCANTABLE_1, &WMV1_SCANTABLE_0)
   if (ver == MSMP4_WMV2) {
-    var fps: u32 = 25
-    if (cfg.timeUnit.num > 0 && cfg.timeUnit.den > 0) fps = @cast<u32>(cfg.timeUnit.den / cfg.timeUnit.num)
-    if (fps > 31) fps = 31
+    // C writes 5 bits of it, whatever it is. The rate in the header of a picture stops at 31.
+    const fps = cfg.timeUnit.num > 0 ? @cast<u32>(cfg.timeUnit.den / cfg.timeUnit.num) & 31 : 0
     var kbr: u32 = @cast<u32>(br / 1024)
     if (kbr > 2047) kbr = 2047
     const word: u32 = (fps << 27) | (kbr << 16) | (1u32 << 15) | (1u32 << 13) | (1u32 << 12) | (1u32 << 10) | (1u32 << 7)
@@ -741,18 +731,24 @@ fn openEnc(o: &mut EncoderOpening, codec: CodecId) -> Result<AnyEncoder, Error> 
     }
     mpv.setExtradata(try Buffer.from(a, ed[..]))
   }
-  return AnyEncoder.new<MsEncoder>(a, { .state = move msState, .mpv = move mpv })
+  return AnyEncoder.withStatistics<MsEncoder>(a, { .tables = move shared, .state = move msState, .mpv = move mpv })
 }
 
-const ZIGZAG_ENC: [64]u8 = {
-  0, 1, 8, 16, 9, 2, 3, 10,
-  17, 24, 32, 25, 18, 11, 4, 5,
-  12, 19, 26, 33, 40, 48, 41, 34,
-  27, 20, 13, 6, 7, 14, 21, 28,
-  35, 42, 49, 56, 57, 50, 43, 36,
-  29, 22, 15, 23, 30, 37, 44, 51,
-  58, 59, 52, 45, 38, 31, 39, 46,
-  53, 60, 61, 54, 47, 55, 62, 63,
+fn wmv2Put(dst: &mut [u8], at: usize, stride: isize, block: &mut [64]i16) { wmv2IdctPut(dst, at, @cast<usize>(stride), block) }
+fn wmv2Add(dst: &mut [u8], at: usize, stride: isize, block: &mut [64]i16) { wmv2IdctAdd(dst, at, @cast<usize>(stride), block) }
+
+/// `ff_wmv2dsp_init`.
+fn wmv2Transform() -> IdctDsp<u8> {
+  var out = idctDsp8(.Auto, 0)
+  out.put = wmv2Put
+  out.add = wmv2Add
+  for (var i: usize = 0; i < 64; i++) out.permutation[i] = @cast<u8>(i)
+  out.permutationKind = .None
+  return out
+}
+
+impl Statistics for MsEncoder {
+  fn statistics(self: &Self) -> &[u8] { return self.mpv.statisticsBytes() }
 }
 
 impl Encoder for MsEncoder {
