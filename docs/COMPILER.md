@@ -27,14 +27,14 @@ milestone of [ROADMAP.md](ROADMAP.md) cannot do without, then speed, then comfor
 | 22 | Size of programs | `duplicate_drops`, `llvm_data_sections`, `wasm_dependency_exports` | size | 2 | no |
 | 23 | Names for profiles | `wasm_names` | tools | 2 | no |
 
-**Order of work.** `wasm_llvm_stack` comes first: it is wrong code without a word, and one line. Then `duplicate_drops`, which makes every module larger. `default_method_export` and 14 are what every person who ports a package meets.
+**Order of work.** `duplicate_drops` comes first, which makes every module larger. `default_method_export` and 14 are what every person who ports a package meets.
 
 **Found while core was written, without a number yet.** Each has a reproducer with the name in `compiler-items/`, whose first comment says what is expected. `TODO(silk NAME)` marks the detour.
 
 | Name | What happens | Kind | In the port |
 | - | - | - | - |
 | `default_method_export` | A method with a body in an interface is not found when the interface comes through the `pub import` of another module: "is missing and has no body in the interface". So a component cannot leave out what `av_core` gives it | bug | each component has an empty `drain`, `flush` and `seek` |
-| `wasm_llvm_stack` | A wasm module of LLVM has a stack of 64 KiB, Direct gives 1 MiB. What needs more writes over constants without a trap. `-Wl,-z,stack-size=N` is taken and does nothing | **wrong code**, blocks modules from LLVM | none that helps: `av_h264` keeps large values on the heap (`Boxed`), but the scaler and others need more. `av_llvm.wasm` fails 658 cases of FATE for it, and none of them with a stack of 1 MiB, tried by changing the finished module. `linkWasmFreestandingWithOptions` in `c/target_link.silk` gives `-z stack-size=1048576` for tests; it should for every module |
+| `wasm_llvm_stack` | A wasm module of LLVM has a stack of 64 KiB, Direct gives 1 MiB. What needs more writes over constants without a trap. `-Wl,-z,stack-size=N` is taken and does nothing. Repaired after 13290 (`b9aee00cc` of silk-lang/silk): 1 MiB, in front of everything else, so that more than that traps | **wrong code**, blocks modules from LLVM | with 13290 none that helps: `av_h264` keeps large values on the heap (`Boxed`), but the scaler and others need more |
 | `mut_reload` | On LLVM, what is behind one `&mut` is loaded again after a store through another. Direct does it once | speed | bit readers are copied to a local in hot loops |
 | `const_rows` | A `const` array of rows is refused as a slice of rows, `&[[2]u8]`, with a message that names the same type twice | bug | the codes of SBR and PS in `av_aac` are two tables |
 | `wasm_pixel_loop` | Direct for wasm leaves a filter between eight rows scalar. It makes vectors of it on x86-64, and of the same filter along a row on both | speed | `_mixSamples` of `av_vp9` takes the most time of VP9 in the default module |
@@ -102,5 +102,5 @@ cannot choose a platform on the command line, since `--target` is the name of a 
 
 ## 23. Names for profiles
 
-- `wasm_names`: Direct writes no names of functions into a module, and has no option for it, though its linker can. A list of what makes a module large has to come from LLVM with `-g1`.
+- `wasm_names`: Direct writes no names of functions into a module, and has no option for it, though its linker can. A list of what makes a module large has to come from LLVM with `-g1`. Repaired after 13290 (`5feea0df4` of silk-lang/silk): Direct takes `-g1`, for the names alone.
 - Private functions have hashes for names in profiles, and Valgrind 3 does not load the symbols of these programs *.
