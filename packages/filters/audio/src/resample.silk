@@ -22,31 +22,91 @@
 // Port of libavfilter/af_aresample.c (FFmpeg 9.1). The levels that a stream wants for its downmix are not used: links have no side data here.
 //! `aresample`: sound with another rate, layout or format of samples, which the graph also puts between filters that do not agree.
 import av_core {
-  AnyFilter, AudioFrame, ChannelLayout, Env, Error, Filter, FilterCreation, FilterDesc, FilterSetup, FormatQuery, Frame, Pads, removeFrameSides, rescale,
-  SampleFormat, setOptions, SIDE_DEPENDS_ON_CHANNELS
+  AnyFilter, AnyWork, AudioFrame, ChannelLayout, Ending, Env, Error, Executor, Fifo, Filter, FilterCreation, FilterDesc, FilterSetup, FormatQuery, Frame, Link, noMemory,
+  Pads, Progress, removeFrameSides, rescale, SampleFormat, setOptions, SIDE_DEPENDS_ON_CHANNELS, Turns, Work
 }
 import av_graph { newSound, ONE_AUDIO, passRefusal, passWish }
 import av_resample { RESAMPLE_OPTIONS, ResampleOptions, Resampling }
 import std.math
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { replace }
+import std.sync.arc { Arc }
 
 const FIRST: [1]&'static [u8] = { "sample_rate" }
 pub const ARESAMPLE_FILTER: FilterDesc = {
   .name = "aresample", .license = 0, .flags = 0, .inputs = ONE_AUDIO[..], .outputs = ONE_AUDIO[..], .options = RESAMPLE_OPTIONS[..], .inOrder = FIRST[..], .open = open
 }
 
-owned struct Resample {
-  options: ResampleOptions,
-  state: Option<Resampling>,
-  ratio: f64,
+/// What makes the new frames.
+owned struct Converter {
+  context: Resampling,
+  alloc: SyncAllocRef,
+  from: Link,
+  to: Link,
   next: Option<i64>,
   /// The last frame was full, so there is probably more.
   hasMore: bool,
 }
 
+/// Frames that are converted together, and what they become.
+owned struct Batch { given: Fifo<AudioFrame>, made: Fifo<AudioFrame>, failure: Option<Error> }
+
+/// A converter and its next batches. One job after the other has the converter.
+owned struct Shared { converter: Converter, batches: [MOST_BATCHES]Batch, ended: Progress }
+// SAFETY: a converter and its frames own all they have, and `sharedOf` says who uses what.
+unsafe impl Send for Shared {}
+unsafe impl Sync for Shared {}
+/// Batch `n` and then the converter are for job `n` from when the one before it has ended until it has ended itself. A batch is for the filter before it starts
+/// its job and after that has ended, and the converter when no job is left.
+fn sharedOf(s: &Arc<Shared>) -> *Shared { return unsafe { @cast<*Shared>(@cast<*const Shared>(s.get())) } }
+
+/// How many batches there are between what comes in and what goes out. It is always the same, so that nobody can tell from the order of
+/// the frames how many threads there are.
+const MOST_BATCHES: u32 = 3
+/// How many samples come together, which take longer than it takes to wake a thread, but never more than an eighth of a second.
+const BATCH: u32 = 8192
+
+owned struct Converting { shared: Arc<Shared>, index: u32 }
+impl Work for Converting {
+  fn run(self: &mut Self, jobs: &dyn Executor) {
+    const s = self.shared.get()
+    {
+      // SAFETY: the job before this one has ended.
+      const all = unsafe { &mut *sharedOf(&self.shared) }
+      const b = &mut all.batches[self.index % MOST_BATCHES]
+      if let .Err(e) = all.converter.changeAll(b) { b.failure = .Some(e) }
+    }
+    s.ended.count()
+  }
+}
+
+/// Converts batches of frames beside the graph.
+owned struct Line {
+  shared: Arc<Shared>,
+  /// The jobs that were started, and those whose frames were taken.
+  started: u32,
+  taken: u32,
+  turns: Turns,
+  /// The samples in the next batch.
+  samples: u32,
+  most: u32,
+  ready: Fifo<AudioFrame>,
+  failure: Option<Error>,
+}
+
+owned enum State {
+  Closed,
+  /// Each frame at once.
+  Plain(Converter),
+  Ahead(Line),
+}
+
+owned struct Resample { options: ResampleOptions, state: State }
+
 fn open(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
   var o: ResampleOptions = {}
   try setOptions(c.alloc, &mut o, RESAMPLE_OPTIONS[..], c.options)
-  return AnyFilter.active<Resample>(c.alloc, { .options = o, .state = .None, .ratio = 1.0, .next = .None, .hasMore = false })
+  return AnyFilter.active<Resample>(c.alloc, { .options = o, .state = .Closed })
 }
 
 /// `ROUNDED_DIV` of a time.
@@ -55,16 +115,13 @@ fn toSamples(t: i64, rate: i64) -> i64 {
   return (t >= 0 ? t + half : t - half) / rate
 }
 
-impl Resample {
-  fn context(self: &mut Self) -> Result<&mut Resampling, Error> {
-    return match &mut self.state { .Some(s) => .Ok(s), .None => .Err(.InvalidArgument), }
-  }
-
+impl Converter {
   /// `filter_frame`.
-  fn change(self: &mut Self, env: &Env, f: &AudioFrame, pads: &mut dyn Pads) -> Result<Option<AudioFrame>, Error> {
-    const ratio = self.ratio
-    const to = pads.output(0)
-    const s = try self.context()
+  fn change(self: &mut Self, f: &AudioFrame) -> Result<Option<AudioFrame>, Error> {
+    const to = &self.to
+    const from = &self.from
+    const ratio = @cast<f64>(to.sampleRate) / @cast<f64>(from.sampleRate)
+    const s = &mut self.context
     var room = @cast<i64>(@cast<f64>(f.samples) * ratio + 32.0)
     const waiting = s.delay(to.sampleRate)
     if (waiting > 0) {
@@ -74,7 +131,7 @@ impl Resample {
     if (room > 0x7FFFFFFF) return .Err(.OutOfMemory)
     // SAFETY: `keep` takes off what `convert` does not write.
     var out = try unsafe {
-      AudioFrame.toFill(env.alloc, to.sampleFormat, to.layout, to.sampleRate, @cast<u32>(room))
+      AudioFrame.toFill(self.alloc, to.sampleFormat, to.layout, to.sampleRate, @cast<u32>(room))
     }
     out.guessed = f.guessed
     out.dts = f.dts
@@ -85,8 +142,7 @@ impl Resample {
     out.isDiscard = f.isDiscard
     out.side = f.side.share()
     out.metadata = f.metadata.share()
-    if (!to.layout.isSame(f.layout)) try removeFrameSides(&mut out.side, env.alloc, SIDE_DEPENDS_ON_CHANNELS)
-    const from = pads.input(0)
+    if (!to.layout.isSame(f.layout)) try removeFrameSides(&mut out.side, self.alloc, SIDE_DEPENDS_ON_CHANNELS)
     if let .Some(t) = f.pts {
       const fine = rescale(t, from.timeUnit.num * @cast<i64>(to.sampleRate) * from.sampleRate, from.timeUnit.den, .NearInf)
       out.pts = .Some(toSamples(s.nextTime(fine), from.sampleRate))
@@ -100,14 +156,135 @@ impl Resample {
   }
 
   /// `flush_frame`.
-  fn rest(self: &mut Self, env: &Env, isEnd: bool, pads: &mut dyn Pads) -> Result<Option<AudioFrame>, Error> {
-    const s = try self.context()
-    var out = try newSound(env.alloc, pads.output(0), 4096)
-    out.pts = .Some(toSamples(s.nextTime(.None), pads.input(0).sampleRate))
+  fn rest(self: &mut Self, isEnd: bool) -> Result<Option<AudioFrame>, Error> {
+    const s = &mut self.context
+    var out = try newSound(self.alloc, &self.to, 4096)
+    out.pts = .Some(toSamples(s.nextTime(.None), self.from.sampleRate))
     const made = isEnd ? try s.finish(&mut out) : try s.rest(&mut out)
     if (made == 0) return .Ok(.None)
     out.samples = made
     return .Ok(.Some(out))
+  }
+
+  fn changeAll(self: &mut Self, b: &mut Batch) -> Result<void, Error> {
+    while let .Some(f) = b.given.pop() {
+      if (self.hasMore) while let .Some(more) = try self.rest(false) { try b.made.push(more) }
+      self.hasMore = false
+      if let .Some(out) = try self.change(&f) { try b.made.push(out) }
+    }
+    return .Ok()
+  }
+}
+
+impl Line {
+  fn new(converter: Converter) -> Result<Self, Error> {
+    const a = converter.alloc
+    const rate = converter.from.sampleRate
+    const shared: Shared = {
+      .converter = converter, .batches = { newBatch(a), newBatch(a), newBatch(a) }, .ended = Progress.new()
+    }
+    return .Ok({
+      .shared = try (Arc.new(a, shared) |> Result.mapErr(noMemory)), .started = 0, .taken = 0, .turns = try Turns.new(a), .samples = 0,
+      .most = rate / 8 < BATCH ? rate / 8 : BATCH, .ready = Fifo<AudioFrame>.new(a), .failure = .None
+    })
+  }
+
+  /// Another frame. There is room for it.
+  fn add(self: &mut Self, env: &Env, f: AudioFrame) -> Result<void, Error> {
+    self.samples += f.samples
+    // SAFETY: no job has this batch, see `sharedOf`.
+    try unsafe {
+      (*sharedOf(&self.shared)).batches[self.started % MOST_BATCHES].given.push(f)
+    }
+    return self.samples >= self.most ? self.start(env) : .Ok()
+  }
+  fn start(self: &mut Self, env: &Env) -> Result<void, Error> {
+    if (self.samples == 0) return .Ok()
+    const w = try AnyWork.new(env.alloc, Converting { .shared = self.shared.clone(), .index = self.started })
+    self.samples = 0
+    self.started++
+    if let .Some(back) = try self.turns.start(env.jobs, w) {
+      var mine = back
+      mine.run(env.jobs)
+    }
+    return .Ok()
+  }
+
+  /// The frames of the oldest batch get ready.
+  fn take(self: &mut Self, env: &Env) {
+    self.shared.get().ended.await(self.taken + 1, env.waiter())
+    // SAFETY: the job of this batch has ended.
+    const b = unsafe { &mut (*sharedOf(&self.shared)).batches[self.taken % MOST_BATCHES] }
+    self.taken++
+    self.ready = replace(&mut b.made, Fifo<AudioFrame>.new(env.alloc))
+    self.failure = replace(&mut b.failure, .None)
+  }
+
+  /// `Some` once nothing is left of what came in.
+  fn idle(self: &mut Self) -> Option<&mut Converter> {
+    if (self.taken != self.started) return .None
+    // SAFETY: there is no job.
+    return .Some(unsafe { &mut (*sharedOf(&self.shared)).converter })
+  }
+}
+
+fn newBatch(a: SyncAllocRef) -> Batch {
+  return {
+    .given = Fifo<AudioFrame>.new(a), .made = Fifo<AudioFrame>.new(a), .failure = .None
+  }
+}
+
+fn soundOf(f: Frame) -> Result<AudioFrame, Error> { return match f { .Audio(s) => .Ok(s), _ => .Err(.InvalidArgument), } }
+
+/// All frames are taken: what is still in the converter, and then the end if the input has one.
+fn giveRest(c: &mut Converter, pads: &mut dyn Pads) -> Result<bool, Error> {
+  if (c.hasMore) if let .Some(f) = try c.rest(false) {
+    try pads.give(0, .Audio(f))
+    return .Ok(true)
+  }
+  c.hasMore = false
+  return .Ok(false)
+}
+fn giveEnd(c: &mut Converter, e: Ending, pads: &mut dyn Pads) -> Result<void, Error> {
+  if let .Some(f) = try c.rest(true) { return pads.give(0, .Audio(f)) }
+  pads.end(0, { e.reason, c.next })
+  return .Ok()
+}
+
+fn activatePlain(c: &mut Converter, pads: &mut dyn Pads) -> Result<void, Error> {
+  if (try giveRest(c, pads)) return .Ok()
+  while (true) {
+    const f = match pads.take(0) { .Some(f) => try soundOf(f), .None => { break }, }
+    if let .Some(out) = try c.change(&f) { return pads.give(0, .Audio(out)) }
+  }
+  if let .Some(e) = pads.ended(0) { return giveEnd(c, e, pads) }
+  _ = passWish(pads, 0, 0)
+  return .Ok()
+}
+
+fn activateAhead(l: &mut Line, env: &Env, pads: &mut dyn Pads) -> Result<void, Error> {
+  while (true) {
+    if let .Some(f) = l.ready.pop() { return pads.give(0, .Audio(f)) }
+    if let .Some(e) = replace(&mut l.failure, .None) { return .Err(e) }
+    if (l.started - l.taken == MOST_BATCHES) {
+      l.take(env)
+      continue
+    }
+    if let .Some(f) = pads.take(0) {
+      try l.add(env, try soundOf(f))
+      continue
+    }
+    if let .Some(e) = pads.ended(0) {
+      try l.start(env)
+      if let .Some(c) = l.idle() {
+        if (try giveRest(c, pads)) return .Ok()
+        return giveEnd(c, e, pads)
+      }
+      l.take(env)
+      continue
+    }
+    _ = passWish(pads, 0, 0)
+    return .Ok()
   }
 }
 
@@ -142,29 +319,19 @@ impl Filter for Resample {
     o.outFormat = to.sampleFormat
     o.outRate = @cast<i32>(to.sampleRate)
     o.outLayout = to.layout
-    self.state = .Some(try Resampling.new(env.alloc, o))
     to.timeUnit = { 1, o.outRate }
-    self.ratio = @cast<f64>(o.outRate) / @cast<f64>(o.inRate)
+    const c: Converter = {
+      .context = try Resampling.new(env.alloc, o), .alloc = env.alloc, .from = from, .to = *to, .next = .None, .hasMore = false
+    }
+    // Only another rate takes long enough.
+    if (from.sampleRate != to.sampleRate && from.sampleRate >= 8) self.state = .Ahead(try Line.new(c))
+    else self.state = .Plain(c)
     return .Ok()
   }
   fn activate(self: &mut Self, env: &Env, pads: &mut dyn Pads) -> Result<void, Error> {
     if (passRefusal(pads, 0, 0)) return .Ok()
-    if (self.hasMore) if let .Some(f) = try self.rest(env, false, pads) { return pads.give(0, .Audio(f)) }
-    self.hasMore = false
-    while (true) {
-      const taken = match pads.take(0) { .Some(f) => f, .None => { break }, }
-      const f = match taken { .Audio(s) => s, _ => { return .Err(.InvalidArgument) }, }
-      if let .Some(out) = try self.change(env, &f, pads) { return pads.give(0, .Audio(out)) }
+    return match &mut self.state {
+      .Plain(c) => activatePlain(c, pads), .Ahead(l) => activateAhead(l, env, pads), .Closed => .Err(.InvalidArgument),
     }
-    if let .Some(e) = pads.ended(0) {
-      if let .Some(f) = try self.rest(env, true, pads) {
-        try pads.give(0, .Audio(f))
-        return .Ok()
-      }
-      pads.end(0, { e.reason, self.next })
-      return .Ok()
-    }
-    _ = passWish(pads, 0, 0)
-    return .Ok()
   }
 }

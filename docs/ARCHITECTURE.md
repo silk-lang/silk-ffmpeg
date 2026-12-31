@@ -179,6 +179,9 @@ of work: `ahead.silk` in `av_codec`. A frame of FLAC needs no other one, and one
 always for AAC and Opus, a chunk goes on with the decoder of the chunk before it, which still leaves the graphs and the encoders a thread for themselves. Messages and errors wait
 for the turn of their packet. `Session.read` reads the packets, and only from a file with a size and a single stream that is decoded. With one thread nothing of this happens.
 
+Work that needs what the work before it left goes through `Turns` in `av_core`, which keeps one thread busy with it: chunks of AAC and Opus, and the batches of frames that
+`aresample` converts beside its graph when the rate changes. Those are always three batches behind what comes in, so the order of the frames says nothing about the threads.
+
 ### What is frozen
 
 `Decoder`, `StepDecoder`, `Encoder`, `Parser`, `PacketFilter`, `Demuxer`, `Muxer`, `Filter`, `FrameFilter`, their descriptors, and the drivers around them are frozen: a change needs a commit of its own that moves all callers. Each of them has
