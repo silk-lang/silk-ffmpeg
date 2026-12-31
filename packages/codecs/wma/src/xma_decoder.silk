@@ -1,0 +1,1379 @@
+/*
+ * Wmapro compatible decoder
+ * Copyright (c) 2007 Baptiste Coudurier, Benjamin Larsson, Ulion
+ * Copyright (c) 2008 - 2011 Sascha Sommer, Benjamin Larsson
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Verbatim port of libavcodec/wmaprodec.c (FFmpeg 9.1) for XMA1 and XMA2 decoders.
+// Zero unsafe, zero globals.
+//! Xbox Media Audio 1 & 2 (`xma1`, `xma2`) decoders.
+import av_bits { BigEndian, BitReader, Column, Vlc }
+import av_core {
+  AnyDecoder, AudioFrame, CodecParams, Decoder, DecoderDesc, DecoderOpening, Env, Error,
+  FrameSink, noMemory, Packet, Padded
+}
+import av_dsp { sineWindow }
+import av_tx { Transform }
+import std.collections.vec { Vec }
+import std.math
+import std.mem.allocator { SyncAllocRef }
+import std.num { f32FromBits, f32ToBits }
+import wmapro_tables {
+  COEF0_LENS, COEF0_LEVEL, COEF0_RUN, COEF0_SYMS, COEF1_LENS, COEF1_LEVEL, COEF1_RUN, COEF1_SYMS,
+  CRITICAL_FREQ, DEFAULT_DECORR, SCALE_LENS, SCALE_RL_LENS, SCALE_RL_LEVEL, SCALE_RL_RUN,
+  SCALE_RL_SYMS, SCALE_SYMS, VEC1_LENS, VEC1_SYMS, VEC2_LENS, VEC2_SYMS, VEC4_LENS, VEC4_SYMS
+}
+
+const WMAPRO_MAX_CHANNELS: usize = 8
+const MAX_SUBFRAMES: usize = 32
+const MAX_BANDS: usize = 29
+const MAX_FRAMESIZE: usize = 32768
+const XMA_MAX_STREAMS: usize = 8
+const XMA_MAX_CHANNELS_STREAM: usize = 2
+const XMA_MAX_CHANNELS: usize = 16
+
+const BLOCK_MIN_BITS: usize = 6
+const BLOCK_MAX_BITS: usize = 13
+const BLOCK_MIN_SIZE: usize = 64
+const BLOCK_MAX_SIZE: usize = 8192
+const BLOCK_SIZES: usize = 8
+
+const VLCBITS: u32 = 9
+const SCALEVLCBITS: u32 = 8
+const VEC4MAXDEPTH: u32 = 2
+const VEC2MAXDEPTH: u32 = 2
+const VEC1MAXDEPTH: u32 = 2
+const SCALEMAXDEPTH: u32 = 3
+const SCALERLMAXDEPTH: u32 = 3
+const COEFMAXDEPTH: u32 = 3
+const PI: f64 = 3.14159265358979323846
+
+const DEFAULT_DECORR_OFF: [7]usize = { 0, 0, 1, 5, 14, 30, 55 }
+
+const FVAL_TAB: [16]u32 = {
+  0x00000000, 0x3F800000, 0x40000000, 0x40400000,
+  0x40800000, 0x40A00000, 0x40C00000, 0x40E00000,
+  0x41000000, 0x41100000, 0x41200000, 0x41300000,
+  0x41400000, 0x41500000, 0x41600000, 0x41700000,
+}
+
+fn log2u(vIn: u32) -> u32 {
+  var v = vIn
+  var r: u32 = 0
+  while (v > 1) {
+    v >>= 1
+    r++
+  }
+  return r
+}
+
+fn rdU16Le(b: &[u8], off: usize) -> u16 {
+  return @cast<u16>(b[off]) | (@cast<u16>(b[off + 1]) << 8)
+}
+
+fn rdU32Le(b: &[u8], off: usize) -> u32 {
+  return @cast<u32>(b[off]) | (@cast<u32>(b[off + 1]) << 8) | (@cast<u32>(b[off + 2]) << 16) | (@cast<u32>(b[off + 3]) << 24)
+}
+
+fn getRate(sr: u32) -> i32 {
+  if (sr > 44100) return 48000
+  if (sr > 32000) return 44100
+  if (sr > 24000) return 32000
+  return 24000
+}
+
+fn clampI32(v: i32, lo: i32, hi: i32) -> i32 {
+  if (v < lo) return lo
+  if (v > hi) return hi
+  return v
+}
+
+fn getLargeVal(gb: &mut BitReader<BigEndian>) -> u32 {
+  var nBits: u32 = 8
+  if (gb.readBit() != 0) {
+    nBits += 8
+    if (gb.readBit() != 0) {
+      nBits += 8
+      if (gb.readBit() != 0) nBits += 7
+    }
+  }
+  return gb.readLong(nBits)
+}
+
+fn getSbits(gb: &mut BitReader<BigEndian>, n: u32) -> i32 {
+  const v = gb.read(n)
+  const sh = 32u32 - n
+  return (@cast<i32>(v) << sh) >> sh
+}
+
+fn runLevelDecode(
+  gb: &mut BitReader<BigEndian>,
+  vlc: &Vlc,
+  levelTab: &[f32],
+  runTab: &[u16],
+  coeffs: &mut [f32],
+  startOff: usize,
+  numCoefs: usize,
+  blockLen: usize,
+  frameLenBits: u32,
+) -> Result<void, Error> {
+  const mask = blockLen - 1
+  var offset = startOff
+  while (offset < numCoefs) {
+    const code = gb.readVlc(vlc.table(), VLCBITS, COEFMAXDEPTH)
+    if (code > 1) {
+      const idx = @cast<usize>(code)
+      if (idx >= runTab.len) return .Err(.InvalidData)
+      offset += @cast<usize>(runTab[idx])
+      const signMask: u32 = gb.readBit() == 0 ? 0x80000000u32 : 0u32
+      coeffs[offset & mask] = f32FromBits(f32ToBits(levelTab[idx]) ^ signMask)
+    } else if (code == 1) {
+      break
+    } else if (code == 0) {
+      const level = getLargeVal(gb)
+      if (gb.readBit() != 0) {
+        if (gb.readBit() != 0) {
+          if (gb.readBit() != 0) return .Err(.InvalidData)
+          offset += @cast<usize>(gb.read(frameLenBits)) + 4
+        } else {
+          offset += @cast<usize>(gb.read(2)) + 1
+        }
+      }
+      const sign: u32 = gb.readBit() == 0 ? 0xFFFFFFFFu32 : 0u32
+      const sval = @cast<i32>((level ^ sign) - sign)
+      coeffs[offset & mask] = @cast<f32>(sval)
+    } else {
+      return .Err(.InvalidData)
+    }
+    offset++
+  }
+  if (offset > numCoefs) return .Err(.InvalidData)
+  return .Ok()
+}
+
+owned struct WmaProTables {
+  sfVlc: Vlc,
+  sfRlVlc: Vlc,
+  coefVlc0: Vlc,
+  coefVlc1: Vlc,
+  vec4Vlc: Vlc,
+  vec2Vlc: Vlc,
+  vec1Vlc: Vlc,
+  sin64: [33]f32,
+  windows: [BLOCK_SIZES]Vec<f32>,
+}
+
+fn buildTables(a: SyncAllocRef) -> Result<WmaProTables, Error> {
+  var sfVlc = try Vlc.fromLengths(a, SCALEVLCBITS, Column.of(SCALE_LENS[..]), Column.of(SCALE_SYMS[..]), -60, 0)
+  var sfRlVlc = try Vlc.fromLengths(a, VLCBITS, Column.of(SCALE_RL_LENS[..]), Column.of(SCALE_RL_SYMS[..]), 0, 0)
+  var coefVlc0 = try Vlc.fromLengths(a, VLCBITS, Column.of(COEF0_LENS[..]), Column.of(COEF0_SYMS[..]), 0, 0)
+  var coefVlc1 = try Vlc.fromLengths(a, VLCBITS, Column.of(COEF1_LENS[..]), Column.of(COEF1_SYMS[..]), 0, 0)
+  var vec4Vlc = try Vlc.fromLengths(a, VLCBITS, Column.of(VEC4_LENS[..]), Column.of(VEC4_SYMS[..]), -1, 0)
+  var vec2Vlc = try Vlc.fromLengths(a, VLCBITS, Column.of(VEC2_LENS[..]), Column.of(VEC2_SYMS[..]), -1, 0)
+  var vec1Vlc = try Vlc.fromLengths(a, VLCBITS, Column.of(VEC1_LENS[..]), Column.of(VEC1_SYMS[..]), 0, 0)
+  var sin64: [33]f32 = {}
+  for (var i: usize = 0; i < 33; i++) sin64[i] = @cast<f32>(math.sin(@cast<f64>(i) * PI / 64.0))
+  const ar = a.asAllocRef()
+  var windows: [BLOCK_SIZES]Vec<f32> = {
+    Vec<f32>.new(ar), Vec<f32>.new(ar), Vec<f32>.new(ar), Vec<f32>.new(ar),
+    Vec<f32>.new(ar), Vec<f32>.new(ar), Vec<f32>.new(ar), Vec<f32>.new(ar),
+  }
+  for (var i: usize = 0; i < BLOCK_SIZES; i++) {
+    const winLen = 1usize << (BLOCK_MIN_BITS + i)
+    _ = try (windows[i].pushRepeated(0.0f32, winLen) |> Result.mapErr(noMemory))
+    sineWindow(windows[i].asMutSlice())
+  }
+  return .Ok({
+    .sfVlc = sfVlc, .sfRlVlc = sfRlVlc, .coefVlc0 = coefVlc0, .coefVlc1 = coefVlc1,
+    .vec4Vlc = vec4Vlc, .vec2Vlc = vec2Vlc, .vec1Vlc = vec1Vlc, .sin64 = sin64, .windows = windows,
+  })
+}
+
+owned struct BitWriter {
+  buf: Vec<u8>,
+  bitPos: usize,
+}
+
+impl BitWriter {
+  fn reset(self: &mut Self) {
+    const b = self.buf.asMutSlice()
+    for (var i: usize = 0; i < b.len; i++) b[i] = 0
+    self.bitPos = 0
+  }
+  fn putBit(self: &mut Self, bit: u32) {
+    const byteIdx = self.bitPos >> 3
+    if (byteIdx < self.buf.len() && (bit & 1) != 0) {
+      self.buf.asMutSlice()[byteIdx] |= 0x80u8 >> @cast<u32>(self.bitPos & 7)
+    }
+    self.bitPos++
+  }
+  fn copyFromReader(self: &mut Self, src: &[u8], startBit: usize, count: usize) {
+    for (var i: usize = 0; i < count; i++) {
+      const bp = startBit + i
+      const bi = bp >> 3
+      const bit: u32 = bi < src.len ? @cast<u32>((src[bi] >> @cast<u32>(7 - (bp & 7))) & 1) : 0u32
+      self.putBit(bit)
+    }
+  }
+}
+
+owned struct ChannelCtx {
+  prevBlockLen: i32,
+  transmitCoefs: bool,
+  numSubframes: usize,
+  subframeLen: [MAX_SUBFRAMES]i32,
+  subframeOffset: [MAX_SUBFRAMES]i32,
+  curSubframe: usize,
+  decodedSamples: i32,
+  grouped: bool,
+  quantStep: i32,
+  reuseSf: bool,
+  scaleFactorStep: i32,
+  maxScaleFactor: i32,
+  savedSf: [2][MAX_BANDS]i32,
+  sfIdx: usize,
+  tableIdx: usize,
+  coeffsOff: usize,
+  numVecCoeffs: usize,
+  out: Vec<f32>,
+}
+
+struct ChannelGrp {
+  numChannels: usize,
+  transform: bool,
+  transformBand: [MAX_BANDS]bool,
+  decorr: [64]f32,
+  chIdx: [WMAPRO_MAX_CHANNELS]usize,
+}
+
+owned struct WmaProStream {
+  isXma2: bool,
+  sampleRate: u32,
+  blockAlign: u32,
+  frameData: BitWriter,
+  tmp: Vec<f32>,
+  decodeFlags: u32,
+  lenPrefix: bool,
+  drc: bool,
+  bitsPerSample: u32,
+  samplesPerFrame: i32,
+  trimStart: i32,
+  trimEnd: i32,
+  log2FrameSize: u32,
+  lfeChannel: i32,
+  maxNumSubframes: usize,
+  subframeLenBits: u32,
+  maxSubframeLenBit: bool,
+  minSamplesPerSubframe: i32,
+  numSfb: [BLOCK_SIZES]usize,
+  sfbOffsets: [BLOCK_SIZES][MAX_BANDS]i32,
+  sfOffsets: [BLOCK_SIZES][BLOCK_SIZES][MAX_BANDS]usize,
+  subwooferCutoffs: [BLOCK_SIZES]i32,
+  // Packet state
+  nextPacketStart: usize,
+  packetOffset: usize,
+  numSavedBits: usize,
+  frameOffset: usize,
+  packetLoss: bool,
+  packetDone: bool,
+  eofDone: bool,
+  skipPackets: i32,
+  // Frame state
+  gbBitPos: usize,
+  bufBitSize: usize,
+  skipFrame: bool,
+  parsedAllSubframes: bool,
+  // Subframe state
+  subframeLen: i32,
+  nbChannels: usize,
+  chForCurSubframe: usize,
+  chIdxCurSubframe: [WMAPRO_MAX_CHANNELS]usize,
+  numBands: usize,
+  transmitNumVecCoeffs: bool,
+  tableIdx: usize,
+  escLen: u32,
+  numChgroups: usize,
+  chgroup: [WMAPRO_MAX_CHANNELS]ChannelGrp,
+  channel: [WMAPRO_MAX_CHANNELS]ChannelCtx,
+  // Per-stream MDCT transforms (indexed by log2(size) - BLOCK_MIN_BITS)
+  tx: [BLOCK_SIZES]Transform<f32>,
+  // Stream output frame scratch buffer [ch][512]
+  outFrame: [2]Vec<f32>,
+  outValid: bool,
+  outSamples: usize,
+  lastUsed: usize,
+}
+
+fn newChannelCtx(a: SyncAllocRef, samplesPerFrame: i32) -> Result<ChannelCtx, Error> {
+  var out = Vec<f32>.new(a.asAllocRef())
+  _ = try (out.pushRepeated(0.0f32, BLOCK_MAX_SIZE + BLOCK_MAX_SIZE / 2) |> Result.mapErr(noMemory))
+  return .Ok({
+    .prevBlockLen = samplesPerFrame, .transmitCoefs = false, .numSubframes = 0,
+    .subframeLen = {}, .subframeOffset = {}, .curSubframe = 0, .decodedSamples = 0,
+    .grouped = false, .quantStep = 0, .reuseSf = false, .scaleFactorStep = 1,
+    .maxScaleFactor = 0, .savedSf = {}, .sfIdx = 0, .tableIdx = 0,
+    .coeffsOff = 0, .numVecCoeffs = 0, .out = out,
+  })
+}
+
+fn newStream(a: SyncAllocRef, isXma2: bool, sr: u32, totalCh: usize, ed: &[u8], numStream: usize) -> Result<WmaProStream, Error> {
+  const decodeFlags: u32 = 0x10D6
+  const bps: u32 = 16
+  var nbCh: usize = 0
+  if (isXma2 && ed.len == 34) {
+    nbCh = (numStream + 1) * XMA_MAX_CHANNELS_STREAM > totalCh ? 1 : 2
+  } else if (isXma2) {
+    const off = 32 + (ed[0] == 3 ? 0usize : 8usize) + 4 * numStream
+    if (off >= ed.len) return .Err(.InvalidData)
+    nbCh = @cast<usize>(ed[off])
+  } else {
+    const off = 8 + 20 * numStream + 17
+    if (off >= ed.len) return .Err(.InvalidData)
+    nbCh = @cast<usize>(ed[off])
+  }
+  if (nbCh == 0 || nbCh > XMA_MAX_CHANNELS_STREAM || nbCh > totalCh) return .Err(.InvalidData)
+  const blockAlign: u32 = 2048
+  const log2Fs = log2u(blockAlign) + 4
+  const spf: i32 = 512
+  const log2MaxSf = (decodeFlags & 0x38) >> 3
+  const maxNumSf = 1usize << log2MaxSf
+  const maxSfLenBit = maxNumSf == 16 || maxNumSf == 4
+  const sfLenBits = log2u(log2MaxSf) + 1
+  const numBlockSizes = @cast<usize>(log2MaxSf) + 1
+  const minSpf = spf / @cast<i32>(maxNumSf)
+  if (maxNumSf > MAX_SUBFRAMES || minSpf < @cast<i32>(BLOCK_MIN_SIZE)) return .Err(.InvalidData)
+  var numSfb: [BLOCK_SIZES]usize = {}
+  var sfbOffsets: [BLOCK_SIZES][MAX_BANDS]i32 = {}
+  var sfOffsets: [BLOCK_SIZES][BLOCK_SIZES][MAX_BANDS]usize = {}
+  var subCut: [BLOCK_SIZES]i32 = {}
+  const rate = getRate(sr)
+  for (var i: usize = 0; i < numBlockSizes; i++) {
+    const slen = spf >> @cast<u32>(i)
+    var band: usize = 1
+    sfbOffsets[i][0] = 0
+    for (var x: usize = 0; x < MAX_BANDS - 1 && sfbOffsets[i][band - 1] < slen; x++) {
+      var off = (slen * 2 * CRITICAL_FREQ[x]) / rate + 2
+      off &= ~3
+      if (off > sfbOffsets[i][band - 1]) {
+        sfbOffsets[i][band] = off
+        band++
+      }
+      if (off >= slen) break
+    }
+    sfbOffsets[i][band - 1] = slen
+    if (band <= 1) return .Err(.InvalidData)
+    numSfb[i] = band - 1
+  }
+  for (var i: usize = 0; i < numBlockSizes; i++) {
+    for (var b: usize = 0; b < numSfb[i]; b++) {
+      const off = ((sfbOffsets[i][b] + sfbOffsets[i][b + 1] - 1) << @cast<u32>(i)) >> 1
+      for (var x: usize = 0; x < numBlockSizes; x++) {
+        var v: usize = 0
+        while (v + 1 < MAX_BANDS && (sfbOffsets[x][v + 1] << @cast<u32>(x)) < off) v++
+        sfOffsets[i][x][b] = v
+      }
+    }
+  }
+  for (var i: usize = 0; i < numBlockSizes; i++) {
+    const bsz = spf >> @cast<u32>(i)
+    const cut = @cast<i32>((440i64 * @cast<i64>(bsz) + 3i64 * @cast<i64>(sr >> 1) - 1) / @cast<i64>(sr))
+    subCut[i] = clampI32(cut, 4, bsz)
+  }
+  const ar = a.asAllocRef()
+  var fb = Vec<u8>.new(ar)
+  _ = try (fb.pushRepeated(0u8, MAX_FRAMESIZE + 64) |> Result.mapErr(noMemory))
+  var tmp = Vec<f32>.new(ar)
+  _ = try (tmp.pushRepeated(0.0f32, BLOCK_MAX_SIZE) |> Result.mapErr(noMemory))
+  var f0 = Vec<f32>.new(ar)
+  var f1 = Vec<f32>.new(ar)
+  _ = try (f0.pushRepeated(0.0f32, 512) |> Result.mapErr(noMemory))
+  _ = try (f1.pushRepeated(0.0f32, 512) |> Result.mapErr(noMemory))
+  const sc0: f32 = 1.0f32 / @cast<f32>(1usize << (BLOCK_MIN_BITS - 1)) / @cast<f32>(1u64 << (bps - 1))
+  var tx: [BLOCK_SIZES]Transform<f32> = {
+    try Transform<f32>.new(a, .Mdct, true, 64, sc0, 0),
+    try Transform<f32>.new(a, .Mdct, true, 128, sc0 / 2.0f32, 0),
+    try Transform<f32>.new(a, .Mdct, true, 256, sc0 / 4.0f32, 0),
+    try Transform<f32>.new(a, .Mdct, true, 512, sc0 / 8.0f32, 0),
+    try Transform<f32>.new(a, .Mdct, true, 1024, sc0 / 16.0f32, 0),
+    try Transform<f32>.new(a, .Mdct, true, 2048, sc0 / 32.0f32, 0),
+    try Transform<f32>.new(a, .Mdct, true, 4096, sc0 / 64.0f32, 0),
+    try Transform<f32>.new(a, .Mdct, true, 8192, sc0 / 128.0f32, 0),
+  }
+  const chs: [WMAPRO_MAX_CHANNELS]ChannelCtx = {
+    try newChannelCtx(a, spf), try newChannelCtx(a, spf), try newChannelCtx(a, spf), try newChannelCtx(a, spf),
+    try newChannelCtx(a, spf), try newChannelCtx(a, spf), try newChannelCtx(a, spf), try newChannelCtx(a, spf),
+  }
+  return .Ok({
+    .isXma2 = isXma2, .sampleRate = sr, .blockAlign = blockAlign,
+    .frameData = { .buf = fb, .bitPos = 0 }, .tmp = tmp,
+    .decodeFlags = decodeFlags, .lenPrefix = (decodeFlags & 0x40) != 0,
+    .drc = (decodeFlags & 0x80) != 0, .bitsPerSample = bps, .samplesPerFrame = spf,
+    .trimStart = 0, .trimEnd = 0, .log2FrameSize = log2Fs, .lfeChannel = -1,
+    .maxNumSubframes = maxNumSf, .subframeLenBits = sfLenBits, .maxSubframeLenBit = maxSfLenBit,
+    .minSamplesPerSubframe = minSpf, .numSfb = numSfb, .sfbOffsets = sfbOffsets,
+    .sfOffsets = sfOffsets, .subwooferCutoffs = subCut,
+    .nextPacketStart = 0, .packetOffset = 0, .numSavedBits = 0, .frameOffset = 0,
+    .packetLoss = true, .packetDone = false, .eofDone = false, .skipPackets = 0,
+    .gbBitPos = 0, .bufBitSize = 0, .skipFrame = true, .parsedAllSubframes = false,
+    .subframeLen = 0, .nbChannels = nbCh, .chForCurSubframe = 0, .chIdxCurSubframe = {},
+    .numBands = 0, .transmitNumVecCoeffs = false, .tableIdx = 0, .escLen = 0,
+    .numChgroups = 0, .chgroup = {}, .channel = chs, .tx = tx,
+    .outFrame = { f0, f1 }, .outValid = false, .outSamples = 512, .lastUsed = 0,
+  })
+}
+
+impl WmaProStream {
+  fn resetState(self: &mut Self) {
+    for (var i: usize = 0; i < self.nbChannels; i++) {
+      const o = self.channel[i].out.asMutSlice()
+      const n = @cast<usize>(self.samplesPerFrame)
+      for (var j: usize = 0; j < n; j++) o[j] = 0.0f32
+    }
+    self.packetLoss = true
+    self.skipPackets = 0
+    self.eofDone = false
+    self.skipFrame = true
+    self.outValid = false
+  }
+
+  fn decodeSubframeLen(self: &mut Self, gb: &mut BitReader<BigEndian>, offset: i32) -> Result<i32, Error> {
+    if (offset == self.samplesPerFrame - self.minSamplesPerSubframe) return .Ok(self.minSamplesPerSubframe)
+    if (gb.left() < 1) return .Err(.InvalidData)
+    var shift: u32 = 0
+    if (self.maxSubframeLenBit) {
+      if (gb.readBit() != 0) shift = 1 + gb.read(self.subframeLenBits - 1)
+    } else {
+      shift = gb.read(self.subframeLenBits)
+    }
+    const slen = self.samplesPerFrame >> shift
+    if (slen < self.minSamplesPerSubframe || slen > self.samplesPerFrame) return .Err(.InvalidData)
+    return .Ok(slen)
+  }
+
+  fn decodeTilehdr(self: &mut Self, gb: &mut BitReader<BigEndian>) -> Result<void, Error> {
+    var numSamples: [WMAPRO_MAX_CHANNELS]i32 = {}
+    var contains: [WMAPRO_MAX_CHANNELS]bool = {}
+    var chForCur = self.nbChannels
+    var minLen: i32 = 0
+    for (var c: usize = 0; c < self.nbChannels; c++) self.channel[c].numSubframes = 0
+    const fixed = self.maxNumSubframes == 1 || gb.readBit() != 0
+    var iters: usize = 0
+    while (minLen < self.samplesPerFrame) {
+      iters++
+      if (iters > 256) return .Err(.InvalidData)
+      for (var c: usize = 0; c < self.nbChannels; c++) {
+        if (numSamples[c] == minLen) {
+          if (fixed || chForCur == 1 || minLen == self.samplesPerFrame - self.minSamplesPerSubframe) {
+            contains[c] = true
+          } else {
+            contains[c] = gb.readBit() != 0
+          }
+        } else {
+          contains[c] = false
+        }
+      }
+      const slen = try self.decodeSubframeLen(gb, minLen)
+      if (slen <= 0) return .Err(.InvalidData)
+      minLen += slen
+      for (var c: usize = 0; c < self.nbChannels; c++) {
+        if (contains[c]) {
+          if (self.channel[c].numSubframes >= MAX_SUBFRAMES) return .Err(.InvalidData)
+          const idx = self.channel[c].numSubframes
+          self.channel[c].subframeLen[idx] = slen
+          numSamples[c] += slen
+          self.channel[c].numSubframes++
+          if (numSamples[c] > self.samplesPerFrame) return .Err(.InvalidData)
+        } else if (numSamples[c] <= minLen) {
+          if (numSamples[c] < minLen) {
+            chForCur = 0
+            minLen = numSamples[c]
+          }
+          chForCur++
+        }
+      }
+    }
+    for (var c: usize = 0; c < self.nbChannels; c++) {
+      var off: i32 = 0
+      for (var i: usize = 0; i < self.channel[c].numSubframes; i++) {
+        self.channel[c].subframeOffset[i] = off
+        off += self.channel[c].subframeLen[i]
+      }
+    }
+    return .Ok()
+  }
+
+  fn decodeDecorrMatrix(self: &mut Self, tabs: &WmaProTables, gb: &mut BitReader<BigEndian>, gIdx: usize) {
+    const nc = self.chgroup[gIdx].numChannels
+    self.chgroup[gIdx].decorr = {}
+    var rot: [64]i32 = {}
+    const nrot = (nc * (nc - 1)) >> 1
+    for (var i: usize = 0; i < nrot; i++) rot[i] = @cast<i32>(gb.read(6))
+    for (var i: usize = 0; i < nc; i++) {
+      self.chgroup[gIdx].decorr[nc * i + i] = gb.readBit() != 0 ? 1.0f32 : -1.0f32
+    }
+    var offset: usize = 0
+    for (var i: usize = 1; i < nc; i++) {
+      for (var x: usize = 0; x < i; x++) {
+        for (var y: usize = 0; y < i + 1; y++) {
+          const v1 = self.chgroup[gIdx].decorr[x * nc + y]
+          const v2 = self.chgroup[gIdx].decorr[i * nc + y]
+          const n = rot[offset + x]
+          var sinv: f32 = 0.0f32
+          var cosv: f32 = 0.0f32
+          if (n < 32) {
+            sinv = tabs.sin64[@cast<usize>(n)]
+            cosv = tabs.sin64[@cast<usize>(32 - n)]
+          } else {
+            sinv = tabs.sin64[@cast<usize>(64 - n)]
+            cosv = -tabs.sin64[@cast<usize>(n - 32)]
+          }
+          self.chgroup[gIdx].decorr[y + x * nc] = v1 * sinv - v2 * cosv
+          self.chgroup[gIdx].decorr[y + i * nc] = v1 * cosv + v2 * sinv
+        }
+      }
+      offset += i
+    }
+  }
+
+  fn decodeChannelTransform(self: &mut Self, tabs: &WmaProTables, gb: &mut BitReader<BigEndian>) -> Result<void, Error> {
+    self.numChgroups = 0
+    if (self.nbChannels <= 1) return .Ok()
+    var rem = self.chForCurSubframe
+    if (gb.readBit() != 0) return .Err(.PatchWelcome)
+    while (rem > 0 && self.numChgroups < self.chForCurSubframe) {
+      const gi = self.numChgroups
+      self.chgroup[gi].numChannels = 0
+      self.chgroup[gi].transform = false
+      if (rem > 2) {
+        for (var i: usize = 0; i < self.chForCurSubframe; i++) {
+          const c = self.chIdxCurSubframe[i]
+          if (!self.channel[c].grouped && gb.readBit() != 0) {
+            const k = self.chgroup[gi].numChannels
+            self.chgroup[gi].chIdx[k] = c
+            self.chgroup[gi].numChannels++
+            self.channel[c].grouped = true
+          }
+        }
+      } else {
+        var k: usize = 0
+        for (var i: usize = 0; i < self.chForCurSubframe; i++) {
+          const c = self.chIdxCurSubframe[i]
+          if (!self.channel[c].grouped) {
+            self.chgroup[gi].chIdx[k] = c
+            k++
+          }
+          self.channel[c].grouped = true
+        }
+        self.chgroup[gi].numChannels = rem
+      }
+      const nc = self.chgroup[gi].numChannels
+      if (nc == 2) {
+        if (gb.readBit() != 0) {
+          if (gb.readBit() != 0) return .Err(.PatchWelcome)
+        } else {
+          self.chgroup[gi].transform = true
+          if (self.nbChannels == 2) {
+            self.chgroup[gi].decorr[0] = 1.0f32
+            self.chgroup[gi].decorr[1] = -1.0f32
+            self.chgroup[gi].decorr[2] = 1.0f32
+            self.chgroup[gi].decorr[3] = 1.0f32
+          } else {
+            self.chgroup[gi].decorr[0] = 0.70703125f32
+            self.chgroup[gi].decorr[1] = -0.70703125f32
+            self.chgroup[gi].decorr[2] = 0.70703125f32
+            self.chgroup[gi].decorr[3] = 0.70703125f32
+          }
+        }
+      } else if (nc > 2) {
+        if (gb.readBit() != 0) {
+          self.chgroup[gi].transform = true
+          if (gb.readBit() != 0) {
+            self.decodeDecorrMatrix(tabs, gb, gi)
+          } else if (nc <= 6) {
+            const off = DEFAULT_DECORR_OFF[nc]
+            for (var m: usize = 0; m < nc * nc; m++) self.chgroup[gi].decorr[m] = DEFAULT_DECORR[off + m]
+          }
+        }
+      }
+      if (self.chgroup[gi].transform) {
+        if (gb.readBit() == 0) {
+          for (var b: usize = 0; b < self.numBands; b++) self.chgroup[gi].transformBand[b] = gb.readBit() != 0
+        } else {
+          for (var b: usize = 0; b < self.numBands; b++) self.chgroup[gi].transformBand[b] = true
+        }
+      }
+      if (nc > rem) return .Err(.InvalidData)
+      rem -= nc
+      self.numChgroups++
+    }
+    return .Ok()
+  }
+
+  fn decodeScaleFactors(self: &mut Self, tabs: &WmaProTables, gb: &mut BitReader<BigEndian>) -> Result<void, Error> {
+    for (var i: usize = 0; i < self.chForCurSubframe; i++) {
+      const c = self.chIdxCurSubframe[i]
+      const dstIdx = self.channel[c].sfIdx ^ 1
+      if (self.channel[c].reuseSf) {
+        const srcIdx = self.channel[c].sfIdx
+        const tFrom = self.tableIdx
+        const tTo = self.channel[c].tableIdx
+        for (var b: usize = 0; b < self.numBands; b++) {
+          const refB = self.sfOffsets[tFrom][tTo][b]
+          self.channel[c].savedSf[dstIdx][b] = self.channel[c].savedSf[srcIdx][refB]
+        }
+      }
+      if (self.channel[c].curSubframe == 0 || gb.readBit() != 0) {
+        if (!self.channel[c].reuseSf) {
+          const step = @cast<i32>(gb.read(2)) + 1
+          self.channel[c].scaleFactorStep = step
+          var val = 45 / step
+          for (var b: usize = 0; b < self.numBands; b++) {
+            val += gb.readVlc(tabs.sfVlc.table(), SCALEVLCBITS, SCALEMAXDEPTH)
+            self.channel[c].savedSf[dstIdx][b] = val
+          }
+        } else {
+          var b: usize = 0
+          while (b < self.numBands) {
+            const idx = gb.readVlc(tabs.sfRlVlc.table(), VLCBITS, SCALERLMAXDEPTH)
+            var skip: usize = 0
+            var val: i32 = 0
+            var sign: i32 = 0
+            if (idx == 0) {
+              const code = gb.read(14)
+              val = @cast<i32>(code >> 6)
+              sign = @cast<i32>(code & 1) - 1
+              skip = @cast<usize>((code & 0x3F) >> 1)
+            } else if (idx == 1) {
+              break
+            } else {
+              if (idx < 0 || @cast<usize>(idx) >= SCALE_RL_RUN[..].len) return .Err(.InvalidData)
+              skip = @cast<usize>(SCALE_RL_RUN[@cast<usize>(idx)])
+              val = @cast<i32>(SCALE_RL_LEVEL[@cast<usize>(idx)])
+              sign = @cast<i32>(gb.readBit()) - 1
+            }
+            b += skip
+            if (b >= self.numBands) return .Err(.InvalidData)
+            self.channel[c].savedSf[dstIdx][b] += (val ^ sign) - sign
+            b++
+          }
+        }
+        self.channel[c].sfIdx = dstIdx
+        self.channel[c].tableIdx = self.tableIdx
+        self.channel[c].reuseSf = true
+      }
+      const activeIdx = self.channel[c].sfIdx
+      var mx = self.channel[c].savedSf[activeIdx][0]
+      for (var b: usize = 1; b < self.numBands; b++) {
+        const v = self.channel[c].savedSf[activeIdx][b]
+        if (v > mx) mx = v
+      }
+      self.channel[c].maxScaleFactor = mx
+    }
+    return .Ok()
+  }
+
+  fn decodeCoeffs(self: &mut Self, tabs: &WmaProTables, gb: &mut BitReader<BigEndian>, c: usize) -> Result<void, Error> {
+    const useTab1 = gb.readBit() != 0
+    const slen = @cast<usize>(self.subframeLen)
+    const cOff = self.channel[c].coeffsOff
+    const nVec = self.channel[c].numVecCoeffs
+    var rlMode = false
+    var cur: usize = 0
+    var numZeros: usize = 0
+    while ((self.transmitNumVecCoeffs || !rlMode) && cur + 3 < nVec) {
+      var vals: [4]u32 = {}
+      const idx4 = gb.readVlc(tabs.vec4Vlc.table(), VLCBITS, VEC4MAXDEPTH)
+      if (idx4 < 0) {
+        for (var i: usize = 0; i < 4; i += 2) {
+          const idx2 = gb.readVlc(tabs.vec2Vlc.table(), VLCBITS, VEC2MAXDEPTH)
+          if (idx2 < 0) {
+            var v0 = gb.readVlc(tabs.vec1Vlc.table(), VLCBITS, VEC1MAXDEPTH)
+            if (v0 < 0) return .Err(.InvalidData)
+            var v0u = @cast<u32>(v0)
+            if (v0u == 100) v0u += getLargeVal(gb)
+            var v1 = gb.readVlc(tabs.vec1Vlc.table(), VLCBITS, VEC1MAXDEPTH)
+            if (v1 < 0) return .Err(.InvalidData)
+            var v1u = @cast<u32>(v1)
+            if (v1u == 100) v1u += getLargeVal(gb)
+            vals[i] = f32ToBits(@cast<f32>(v0u))
+            vals[i + 1] = f32ToBits(@cast<f32>(v1u))
+          } else {
+            const v2u = @cast<u32>(idx2)
+            vals[i] = FVAL_TAB[@cast<usize>((v2u >> 4) & 15)]
+            vals[i + 1] = FVAL_TAB[@cast<usize>(v2u & 15)]
+          }
+        }
+      } else {
+        const v4u = @cast<u32>(idx4)
+        vals[0] = FVAL_TAB[@cast<usize>((v4u >> 12) & 15)]
+        vals[1] = FVAL_TAB[@cast<usize>((v4u >> 8) & 15)]
+        vals[2] = FVAL_TAB[@cast<usize>((v4u >> 4) & 15)]
+        vals[3] = FVAL_TAB[@cast<usize>(v4u & 15)]
+      }
+      for (var i: usize = 0; i < 4; i++) {
+        if (vals[i] != 0) {
+          const sm: u32 = gb.readBit() == 0 ? 0x80000000u32 : 0u32
+          self.channel[c].out.asMutSlice()[cOff + cur] = f32FromBits(vals[i] ^ sm)
+          numZeros = 0
+        } else {
+          self.channel[c].out.asMutSlice()[cOff + cur] = 0.0f32
+          numZeros++
+          if (numZeros > (slen >> 8)) rlMode = true
+        }
+        cur++
+      }
+    }
+    if (cur < slen) {
+      for (var j = cur; j < slen; j++) self.channel[c].out.asMutSlice()[cOff + j] = 0.0f32
+      const vlc = useTab1 ? &tabs.coefVlc1 : &tabs.coefVlc0
+      const lvls: &[f32] = useTab1 ? COEF1_LEVEL[..] : COEF0_LEVEL[..]
+      const runs: &[u16] = useTab1 ? COEF1_RUN[..] : COEF0_RUN[..]
+      try runLevelDecode(gb, vlc, lvls, runs, self.channel[c].out.asMutSlice()[cOff..cOff + slen], cur, slen, slen, self.escLen)
+    }
+    return .Ok()
+  }
+
+  fn inverseChannelTransform(self: &mut Self) {
+    const slen = self.subframeLen
+    for (var gi: usize = 0; gi < self.numChgroups; gi++) {
+      if (!self.chgroup[gi].transform) continue
+      const nc = self.chgroup[gi].numChannels
+      for (var b: usize = 0; b < self.numBands; b++) {
+        const s0 = self.sfbOffsets[self.tableIdx][b]
+        const s1 = self.sfbOffsets[self.tableIdx][b + 1] < slen ? self.sfbOffsets[self.tableIdx][b + 1] : slen
+        if (self.chgroup[gi].transformBand[b]) {
+          for (var y = s0; y < s1; y++) {
+            var data: [WMAPRO_MAX_CHANNELS]f32 = {}
+            for (var k: usize = 0; k < nc; k++) {
+              const ch = self.chgroup[gi].chIdx[k]
+              data[k] = self.channel[ch].out.asSlice()[self.channel[ch].coeffsOff + @cast<usize>(y)]
+            }
+            var mi: usize = 0
+            for (var k: usize = 0; k < nc; k++) {
+              var sum = 0.0f32
+              for (var j: usize = 0; j < nc; j++) {
+                sum += data[j] * self.chgroup[gi].decorr[mi]
+                mi++
+              }
+              const ch = self.chgroup[gi].chIdx[k]
+              self.channel[ch].out.asMutSlice()[self.channel[ch].coeffsOff + @cast<usize>(y)] = sum
+            }
+          }
+        } else if (self.nbChannels == 2 && nc >= 2) {
+          const sc: f32 = 181.0f32 / 128.0f32
+          const c0 = self.chgroup[gi].chIdx[0]
+          const c1 = self.chgroup[gi].chIdx[1]
+          const o0 = self.channel[c0].coeffsOff
+          const o1 = self.channel[c1].coeffsOff
+          for (var y = s0; y < s1; y++) {
+            const yu = @cast<usize>(y)
+            self.channel[c0].out.asMutSlice()[o0 + yu] *= sc
+            self.channel[c1].out.asMutSlice()[o1 + yu] *= sc
+          }
+        }
+      }
+    }
+  }
+
+  fn applyWindow(self: &mut Self, tabs: &WmaProTables) {
+    for (var i: usize = 0; i < self.chForCurSubframe; i++) {
+      const c = self.chIdxCurSubframe[i]
+      var winlen = self.channel[c].prevBlockLen
+      var start = @cast<isize>(self.channel[c].coeffsOff) - @cast<isize>(winlen >> 1)
+      if (self.subframeLen < winlen) {
+        start += @cast<isize>((winlen - self.subframeLen) >> 1)
+        winlen = self.subframeLen
+      }
+      const widx = @cast<usize>(log2u(@cast<u32>(winlen))) - BLOCK_MIN_BITS
+      const win = tabs.windows[widx].asSlice()
+      const half = @cast<usize>(winlen >> 1)
+      const sOff = @cast<usize>(start)
+      const out = self.channel[c].out.asMutSlice()
+      // Verbatim float_dsp.c vector_fmul_window_c (dst/src0/win += half; i=-half..-1, j=half-1..0):
+      for (var n: usize = 0; n < half; n++) {
+        const j = half - 1 - n
+        const s0 = out[sOff + n]
+        const s1 = out[sOff + half + j]
+        const wi = win[n]
+        const wj = win[half + j]
+        out[sOff + n] = s0 * wj - s1 * wi
+        out[sOff + half + j] = s0 * wi + s1 * wj
+      }
+      self.channel[c].prevBlockLen = self.subframeLen
+    }
+  }
+
+  fn decodeSubframe(self: &mut Self, tabs: &WmaProTables, gb: &mut BitReader<BigEndian>) -> Result<void, Error> {
+    var offset = self.samplesPerFrame
+    var slen = self.samplesPerFrame
+    var total = self.samplesPerFrame * @cast<i32>(self.nbChannels)
+    for (var i: usize = 0; i < self.nbChannels; i++) {
+      self.channel[i].grouped = false
+      if (offset > self.channel[i].decodedSamples) {
+        offset = self.channel[i].decodedSamples
+        slen = self.channel[i].subframeLen[self.channel[i].curSubframe]
+      }
+    }
+    self.chForCurSubframe = 0
+    for (var i: usize = 0; i < self.nbChannels; i++) {
+      const curSf = self.channel[i].curSubframe
+      total -= self.channel[i].decodedSamples
+      if (offset == self.channel[i].decodedSamples && curSf < MAX_SUBFRAMES && slen == self.channel[i].subframeLen[curSf]) {
+        total -= self.channel[i].subframeLen[curSf]
+        self.channel[i].decodedSamples += self.channel[i].subframeLen[curSf]
+        self.chIdxCurSubframe[self.chForCurSubframe] = i
+        self.chForCurSubframe++
+      }
+    }
+    if (total == 0) self.parsedAllSubframes = true
+    self.tableIdx = @cast<usize>(log2u(@cast<u32>(self.samplesPerFrame / slen)))
+    self.numBands = self.numSfb[self.tableIdx]
+    const cut = self.subwooferCutoffs[self.tableIdx]
+    offset += self.samplesPerFrame >> 1
+    for (var i: usize = 0; i < self.chForCurSubframe; i++) {
+      const c = self.chIdxCurSubframe[i]
+      self.channel[c].coeffsOff = @cast<usize>(offset)
+    }
+    self.subframeLen = slen
+    self.escLen = log2u(@cast<u32>(slen - 1)) + 1
+    if (gb.readBit() != 0) {
+      var nfill = @cast<i32>(gb.read(2))
+      if (nfill == 0) {
+        const fl = gb.read(4)
+        nfill = (fl > 0 ? @cast<i32>(gb.read(fl)) : 0) + 1
+      }
+      if (nfill >= 0) {
+        if (@cast<usize>(gb.position() + nfill) > self.numSavedBits) return .Err(.InvalidData)
+        gb.move (@cast<i32>(nfill))
+      }
+    }
+    if (gb.readBit() != 0) return .Err(.PatchWelcome)
+    try self.decodeChannelTransform(tabs, gb)
+    var transmitCoefs = false
+    for (var i: usize = 0; i < self.chForCurSubframe; i++) {
+      const c = self.chIdxCurSubframe[i]
+      const tc = gb.readBit() != 0
+      self.channel[c].transmitCoefs = tc
+      if (tc) transmitCoefs = true
+    }
+    if (slen > @cast<i32>(BLOCK_MAX_SIZE)) return .Err(.InvalidData)
+    if (transmitCoefs) {
+      self.transmitNumVecCoeffs = gb.readBit() != 0
+      if (self.transmitNumVecCoeffs) {
+        const nbits = log2u(@cast<u32>((slen + 3) / 4)) + 1
+        for (var i: usize = 0; i < self.chForCurSubframe; i++) {
+          const c = self.chIdxCurSubframe[i]
+          const nv = @cast<usize>(gb.read(nbits) << 2)
+          if (nv > @cast<usize>(slen)) return .Err(.InvalidData)
+          self.channel[c].numVecCoeffs = nv
+        }
+      } else {
+        for (var i: usize = 0; i < self.chForCurSubframe; i++) {
+          self.channel[self.chIdxCurSubframe[i]].numVecCoeffs = @cast<usize>(slen)
+        }
+      }
+      var qstep = @cast<i32>((90 * self.bitsPerSample) >> 4)
+      var step = getSbits(gb, 6)
+      qstep += step
+      if (step == -32 || step == 31) {
+        const sign: i32 = step == 31 ? 0 : -1
+        var quant: i32 = 0
+        while (@cast<usize>(gb.position() + 5) < self.numSavedBits) {
+          step = @cast<i32>(gb.read(5))
+          if (step != 31) break
+          quant += 31
+        }
+        qstep += ((quant + step) ^ sign) - sign
+      }
+      if (self.chForCurSubframe == 1) {
+        self.channel[self.chIdxCurSubframe[0]].quantStep = qstep
+      } else {
+        const modLen = gb.read(3)
+        for (var i: usize = 0; i < self.chForCurSubframe; i++) {
+          const c = self.chIdxCurSubframe[i]
+          self.channel[c].quantStep = qstep
+          if (gb.readBit() != 0) {
+            if (modLen != 0) self.channel[c].quantStep += @cast<i32>(gb.read(modLen)) + 1
+            else self.channel[c].quantStep++
+          }
+        }
+      }
+      try self.decodeScaleFactors(tabs, gb)
+    }
+    for (var i: usize = 0; i < self.chForCurSubframe; i++) {
+      const c = self.chIdxCurSubframe[i]
+      if (self.channel[c].transmitCoefs && @cast<usize>(gb.position()) < self.numSavedBits) {
+        _ = self.decodeCoeffs(tabs, gb, c)
+      } else {
+        const o = self.channel[c].coeffsOff
+        for (var j: usize = 0; j < @cast<usize>(slen); j++) self.channel[c].out.asMutSlice()[o + j] = 0.0f32
+      }
+    }
+    if (transmitCoefs) {
+      const txIdx = @cast<usize>(log2u(@cast<u32>(slen))) - BLOCK_MIN_BITS
+      self.inverseChannelTransform()
+      for (var i: usize = 0; i < self.chForCurSubframe; i++) {
+        const c = self.chIdxCurSubframe[i]
+        const sfAct = self.channel[c].sfIdx
+        const cOff = self.channel[c].coeffsOff
+        if (@cast<i32>(c) == self.lfeChannel) {
+          for (var j = @cast<usize>(cut); j < @cast<usize>(slen); j++) self.tmp.asMutSlice()[j] = 0.0f32
+        }
+        for (var b: usize = 0; b < self.numBands; b++) {
+          const st = @cast<usize>(self.sfbOffsets[self.tableIdx][b])
+          const en0 = self.sfbOffsets[self.tableIdx][b + 1]
+          const en = @cast<usize>(en0 < slen ? en0 : slen)
+          const exp = self.channel[c].quantStep -
+            (self.channel[c].maxScaleFactor - self.channel[c].savedSf[sfAct][b]) *
+            self.channel[c].scaleFactorStep
+          const quant = @cast<f32>(math.pow(10.0, @cast<f64>(exp) / 20.0))
+          for (var j = st; j < en; j++) {
+            self.tmp.asMutSlice()[j] = self.channel[c].out.asSlice()[cOff + j] * quant
+          }
+        }
+        try self.tx[txIdx].run(self.channel[c].out.asMutSlice()[cOff..cOff + @cast<usize>(slen)], self.tmp.asSlice()[..@cast<usize>(slen)], 1)
+      }
+    }
+    self.applyWindow(tabs)
+    for (var i: usize = 0; i < self.chForCurSubframe; i++) {
+      const c = self.chIdxCurSubframe[i]
+      if (self.channel[c].curSubframe >= self.channel[c].numSubframes) return .Err(.InvalidData)
+      self.channel[c].curSubframe++
+    }
+    return .Ok()
+  }
+
+  fn decodeFrame(self: &mut Self, a: SyncAllocRef, tabs: &WmaProTables) -> bool {
+    const byteSz = (self.numSavedBits + 7) >> 3
+    var snap = Vec<u8>.new(a.asAllocRef())
+    if let .Err(_) = snap.pushSlice(self.frameData.buf.asSlice()[..byteSz]) {
+      self.packetLoss = true
+      return false
+    }
+    if let .Err(_) = snap.pushRepeated(0u8, 64) {
+      self.packetLoss = true
+      return false
+    }
+    const fpd = match Padded.from(snap.asSlice(), byteSz) {
+      .Some(v) => v, .None => {
+        self.packetLoss = true
+        return false
+      },
+    }
+    var gb = match BitReader<BigEndian>.new(fpd) {
+      .Ok(v) => v,
+      .Err(_) => {
+        self.packetLoss = true
+        return false
+      },
+    }
+    if (self.gbBitPos > 0) gb.move (@cast<i32>(self.gbBitPos))
+    var flen: i32 = 0
+    if (self.lenPrefix) flen = @cast<i32>(gb.read(self.log2FrameSize))
+    if let .Err(_) = self.decodeTilehdr(&mut gb) {
+      self.packetLoss = true
+      return false
+    }
+    if (self.nbChannels > 1 && gb.readBit() != 0) {
+      if (gb.readBit() != 0) {
+        for (var i: usize = 0; i < self.nbChannels * self.nbChannels; i++) gb.skip(4)
+      }
+    }
+    if (self.drc) _ = gb.read(8)
+    if (gb.readBit() != 0) {
+      const tb = log2u(@cast<u32>(self.samplesPerFrame * 2))
+      if (gb.readBit() != 0) self.trimStart = @cast<i32>(gb.read(tb))
+      if (gb.readBit() != 0) self.trimEnd = @cast<i32>(gb.read(tb))
+    } else {
+      self.trimStart = 0
+      self.trimEnd = 0
+    }
+    self.parsedAllSubframes = false
+    for (var i: usize = 0; i < self.nbChannels; i++) {
+      self.channel[i].decodedSamples = 0
+      self.channel[i].curSubframe = 0
+      self.channel[i].reuseSf = false
+    }
+    while (!self.parsedAllSubframes) {
+      if let .Err(_) = self.decodeSubframe(tabs, &mut gb) {
+        self.packetLoss = true
+        return false
+      }
+    }
+    const spf = @cast<usize>(self.samplesPerFrame)
+    for (var i: usize = 0; i < self.nbChannels; i++) {
+      const src = self.channel[i].out.asSlice()
+      const dst = self.outFrame[i].asMutSlice()
+      for (var j: usize = 0; j < spf; j++) dst[j] = src[j]
+    }
+    for (var i: usize = 0; i < self.nbChannels; i++) {
+      const o = self.channel[i].out.asMutSlice()
+      for (var j: usize = 0; j < spf / 2; j++) o[j] = o[spf + j]
+    }
+    if (self.skipFrame) {
+      self.skipFrame = false
+      self.outValid = false
+    } else {
+      self.outValid = true
+      self.outSamples = spf
+    }
+    if (self.lenPrefix) {
+      const used = gb.position() - @cast<i32>(self.frameOffset)
+      if (flen != used + 2) {
+        self.packetLoss = true
+        return false
+      }
+      const sk = flen - used - 1
+      if (sk > 0) gb.move (@cast<i32>(sk))
+    } else {
+      while (@cast<usize>(gb.position()) < self.numSavedBits && gb.readBit() == 0) {}
+    }
+    const more = gb.readBit() != 0
+    self.gbBitPos = @cast<usize>(gb.position())
+    return more
+  }
+
+  fn saveBits(self: &mut Self, pktBuf: &[u8], startBit: usize, len: i32, append: bool) -> i32 {
+    if (len <= 0) {
+      self.packetLoss = true
+      return 0
+    }
+    const lu = @cast<usize>(len)
+    var buflen: usize = 0
+    if (!append) {
+      self.frameOffset = startBit & 7
+      self.numSavedBits = self.frameOffset
+      self.frameData.reset()
+      buflen = (self.numSavedBits + lu + 7) >> 3
+    } else {
+      buflen = (self.frameData.bitPos + lu + 7) >> 3
+    }
+    if (buflen > MAX_FRAMESIZE) {
+      self.packetLoss = true
+      return 0
+    }
+    self.numSavedBits += lu
+    if (!append) {
+      self.frameData.copyFromReader(pktBuf, startBit & ~7usize, self.numSavedBits)
+    } else {
+      self.frameData.copyFromReader(pktBuf, startBit, lu)
+    }
+    self.gbBitPos = self.frameOffset
+    return len
+  }
+
+  fn decodePacket(self: &mut Self, a: SyncAllocRef, tabs: &WmaProTables, buf: &[u8]) -> Result<bool, Error> {
+    self.outValid = false
+    self.lastUsed = 0
+    if (buf.len == 0) {
+      self.packetDone = false
+      if (self.eofDone) return .Ok(false)
+      const spf = @cast<usize>(self.samplesPerFrame)
+      for (var i: usize = 0; i < self.nbChannels; i++) {
+        const dst = self.outFrame[i].asMutSlice()
+        const src = self.channel[i].out.asSlice()
+        for (var j: usize = 0; j < spf / 2; j++) dst[j] = src[j]
+        for (var j = spf / 2; j < spf; j++) dst[j] = 0.0f32
+      }
+      self.eofDone = true
+      self.packetDone = true
+      self.outValid = true
+      self.outSamples = spf
+      return .Ok(true)
+    }
+    var pgbPos: usize = 0
+    if (self.packetDone || self.packetLoss) {
+      self.packetDone = false
+      const chunk = buf.len < @cast<usize>(self.blockAlign) ? buf.len : @cast<usize>(self.blockAlign)
+      self.nextPacketStart = buf.len - chunk
+      self.bufBitSize = chunk << 3
+      var pvec = Vec<u8>.new(a.asAllocRef())
+      _ = try (pvec.pushSlice(buf[..chunk]) |> Result.mapErr(noMemory))
+      _ = try (pvec.pushRepeated(0u8, 64) |> Result.mapErr(noMemory))
+      const ppd = match Padded.from(pvec.asSlice(), chunk) { .Some(v) => v, .None => { return .Err(.InvalidData) }, }
+      var pgb = try BitReader<BigEndian>.new(ppd)
+      if (!self.isXma2) {
+        _ = pgb.read(4)
+        pgb.skip(2)
+      } else {
+        _ = pgb.read(6)
+      }
+      var nbpf = @cast<i32>(pgb.read(self.log2FrameSize))
+      pgb.skip(3)
+      self.skipPackets = @cast<i32>(pgb.read(8))
+      pgbPos = @cast<usize>(pgb.position())
+      if (nbpf > 0) {
+        const rem = @cast<i32>(self.bufBitSize) - @cast<i32>(pgbPos)
+        if (nbpf >= rem) {
+          nbpf = rem
+          self.packetDone = true
+        }
+        pgbPos += @cast<usize>(self.saveBits(buf, pgbPos, nbpf, true))
+        if (!self.packetLoss) _ = self.decodeFrame(a, tabs)
+      }
+      if (self.packetLoss) {
+        self.numSavedBits = 0
+        self.packetLoss = false
+      }
+    } else {
+      if (buf.len < self.nextPacketStart) {
+        self.packetLoss = true
+        return .Err(.InvalidData)
+      }
+      const chunk = buf.len - self.nextPacketStart
+      self.bufBitSize = chunk << 3
+      var pvec = Vec<u8>.new(a.asAllocRef())
+      _ = try (pvec.pushSlice(buf[..chunk]) |> Result.mapErr(noMemory))
+      _ = try (pvec.pushRepeated(0u8, 64) |> Result.mapErr(noMemory))
+      const ppd = match Padded.from(pvec.asSlice(), chunk) { .Some(v) => v, .None => { return .Err(.InvalidData) }, }
+      var pgb = try BitReader<BigEndian>.new(ppd)
+      pgb.skip(@cast<u32>(self.packetOffset))
+      pgbPos = @cast<usize>(pgb.position())
+      const rem = @cast<i32>(self.bufBitSize) - @cast<i32>(pgbPos)
+      if (self.lenPrefix && rem > @cast<i32>(self.log2FrameSize)) {
+        const fsz = @cast<i32>(pgb.show(self.log2FrameSize))
+        if (fsz > 0 && fsz <= rem) {
+          pgbPos += @cast<usize>(self.saveBits(buf, pgbPos, fsz, false))
+          if (!self.packetLoss) self.packetDone = !self.decodeFrame(a, tabs)
+        } else {
+          self.packetDone = true
+        }
+      } else if (!self.lenPrefix && self.numSavedBits > self.gbBitPos) {
+        self.packetDone = !self.decodeFrame(a, tabs)
+      } else {
+        self.packetDone = true
+      }
+    }
+    const remAfter = @cast<i32>(self.bufBitSize) - @cast<i32>(pgbPos)
+    if (remAfter < 0) {
+      self.packetLoss = true
+    } else if (self.packetDone && !self.packetLoss && remAfter > 0) {
+      pgbPos += @cast<usize>(self.saveBits(buf, pgbPos, remAfter, false))
+    }
+    self.packetOffset = pgbPos & 7
+    self.lastUsed = pgbPos >> 3
+    if (self.packetLoss) return .Err(.InvalidData)
+    return .Ok(self.outValid)
+  }
+}
+
+owned struct XmaDecoder {
+  params: CodecParams,
+  tabs: WmaProTables,
+  streams: Vec<WmaProStream>,
+  fifos: [2][XMA_MAX_STREAMS]Vec<f32>,
+  fifoPos: [XMA_MAX_STREAMS]usize,
+  startCh: [XMA_MAX_STREAMS]usize,
+  curStream: usize,
+  numStreams: usize,
+  trimStart: i32,
+  trimEnd: i32,
+  flushed: bool,
+}
+
+impl XmaDecoder {
+  fn step(self: &mut Self, env: &Env, buf: &[u8], out: &mut dyn FrameSink) -> Result<void, Error> {
+    var gotFrame = false
+    var pendingErr: Option<Error> = .None
+    if (!self.streams.asSlice()[self.curStream].eofDone) {
+      match self.streams.asMutSlice()[self.curStream].decodePacket(env.alloc, &self.tabs, buf) {
+        .Ok(g) => { gotFrame = g },
+        .Err(e) => { pendingErr = .Some(e) },
+      }
+    }
+    var eof = false
+    if (buf.len == 0) {
+      eof = true
+      for (var i: usize = 0; i < self.numStreams; i++) {
+        if (!self.streams.asSlice()[i].eofDone) {
+          gotFrame = try self.streams.asMutSlice()[i].decodePacket(env.alloc, &self.tabs, buf)
+        }
+        if (!self.streams.asSlice()[i].eofDone) eof = false
+      }
+    }
+    if (self.streams.asSlice()[0].trimStart != 0) self.trimStart = self.streams.asSlice()[0].trimStart
+    if (self.streams.asSlice()[0].trimEnd != 0) self.trimEnd = self.streams.asSlice()[0].trimEnd
+    if (gotFrame) {
+      const s = &self.streams.asSlice()[self.curStream]
+      const nbs = s.outSamples
+      _ = try (self.fifos[0][self.curStream].pushSlice(s.outFrame[0].asSlice()[..nbs]) |> Result.mapErr(noMemory))
+      if (s.nbChannels > 1) {
+        _ = try (self.fifos[1][self.curStream].pushSlice(s.outFrame[1].asSlice()[..nbs]) |> Result.mapErr(noMemory))
+      }
+    } else if let .Some(e) = pendingErr {
+      self.curStream = 0
+      return .Err(e)
+    }
+    if (self.streams.asSlice()[self.curStream].packetDone || self.streams.asSlice()[self.curStream].packetLoss) {
+      if (self.streams.asSlice()[self.curStream].skipPackets != 0) {
+        var best = self.streams.asSlice()[0].skipPackets
+        var bestIdx: usize = 0
+        for (var i: usize = 1; i < self.numStreams; i++) {
+          if (self.streams.asSlice()[i].skipPackets < best) {
+            best = self.streams.asSlice()[i].skipPackets
+            bestIdx = i
+          }
+        }
+        self.curStream = bestIdx
+      }
+      var nbs: usize = 0x7FFFFFFF
+      for (var i: usize = 0; i < self.numStreams; i++) {
+        const sp = self.streams.asSlice()[i].skipPackets - 1
+        self.streams.asMutSlice()[i].skipPackets = sp > 0 ? sp : 0
+        const avail = self.fifos[0][i].len() - self.fifoPos[i]
+        if (avail < nbs) nbs = avail
+      }
+      if (!eof && buf.len > 0) nbs -= nbs < 4096 ? nbs : 4096
+      if ((nbs > 0 || eof || buf.len == 0) && !self.flushed) {
+        if (eof) {
+          const trim = clampI32(self.trimEnd + self.trimStart - 192, 0, @cast<i32>(nbs))
+          nbs -= @cast<usize>(trim)
+          self.flushed = true
+        }
+        if (nbs > 0) {
+          var af = try AudioFrame.new(env.alloc, .Fltp, self.params.layout, self.params.sampleRate, @cast<u32>(nbs))
+          if let .Some(bm) = af.data.bytesMut() {
+            for (var i: usize = 0; i < self.numStreams; i++) {
+              const sc = self.startCh[i]
+              const p0 = self.fifoPos[i]
+              const base0 = sc * af.planeSize
+              for (var j: usize = 0; j < nbs; j++) {
+                const bits = f32ToBits(self.fifos[0][i].asSlice()[p0 + j])
+                bm[base0 + j * 4] = @cast<u8>(bits & 0xFF)
+                bm[base0 + j * 4 + 1] = @cast<u8>((bits >> 8) & 0xFF)
+                bm[base0 + j * 4 + 2] = @cast<u8>((bits >> 16) & 0xFF)
+                bm[base0 + j * 4 + 3] = @cast<u8>((bits >> 24) & 0xFF)
+              }
+              if (self.streams.asSlice()[i].nbChannels > 1) {
+                const base1 = (sc + 1) * af.planeSize
+                for (var j: usize = 0; j < nbs; j++) {
+                  const bits = f32ToBits(self.fifos[1][i].asSlice()[p0 + j])
+                  bm[base1 + j * 4] = @cast<u8>(bits & 0xFF)
+                  bm[base1 + j * 4 + 1] = @cast<u8>((bits >> 8) & 0xFF)
+                  bm[base1 + j * 4 + 2] = @cast<u8>((bits >> 16) & 0xFF)
+                  bm[base1 + j * 4 + 3] = @cast<u8>((bits >> 24) & 0xFF)
+                }
+              }
+              self.fifoPos[i] = p0 + nbs
+            }
+          }
+          try out.frame(.Audio(af))
+        }
+      }
+    }
+    return .Ok()
+  }
+}
+
+impl Decoder for XmaDecoder {
+  fn params(self: &mut Self) -> &mut CodecParams { return &mut self.params }
+  fn flush(self: &mut Self) {
+    for (var i: usize = 0; i < XMA_MAX_STREAMS; i++) {
+      self.fifos[0][i].clear()
+      self.fifos[1][i].clear()
+      self.fifoPos[i] = 0
+    }
+    for (var i: usize = 0; i < self.numStreams; i++) self.streams.asMutSlice()[i].resetState()
+    self.curStream = 0
+    self.flushed = false
+  }
+  fn decode(self: &mut Self, env: &Env, _: &Packet, data: Padded, out: &mut dyn FrameSink) -> Result<usize, Error> {
+    const raw = data.bytes()
+    var off: usize = 0
+    var iters: usize = 0
+    while (off <= raw.len && iters < 256) {
+      iters++
+      const st = self.curStream
+      const wasReady = self.streams.asSlice()[st].packetDone || self.streams.asSlice()[st].packetLoss
+      try self.step(env, raw[off..], out)
+      const used = self.streams.asSlice()[st].lastUsed
+      off += used
+      const nowDone = self.streams.asSlice()[st].packetDone || self.streams.asSlice()[st].packetLoss
+      if (nowDone && !wasReady) break
+      if (iters > 1 && nowDone) break
+      if (used == 0 && self.streams.asSlice()[st].packetOffset == 0 && iters > 1) break
+      if (self.streams.asSlice()[st].eofDone) break
+    }
+    return .Ok(raw.len)
+  }
+  fn drain(self: &mut Self, env: &Env, out: &mut dyn FrameSink) -> Result<void, Error> {
+    if (!self.flushed) try self.step(env, {}, out)
+    return .Ok()
+  }
+}
+
+fn openXma(o: &mut DecoderOpening, isXma2: bool) -> Result<AnyDecoder, Error> {
+  const ed = o.params.extra().bytes()
+  const totalCh = @cast<usize>(o.params.layout.channels)
+  if (totalCh == 0 || ed.len == 0) return .Err(.InvalidData)
+  var numStreams: usize = 0
+  if (isXma2 && ed.len == 34) {
+    numStreams = @cast<usize>(rdU16Le(ed, 0))
+  } else if (isXma2 && ed.len >= 2) {
+    numStreams = @cast<usize>(ed[1])
+    const exp = 32 + (ed[0] == 3 ? 0usize : 8usize) + 4 * numStreams
+    if (ed.len != exp) return .Err(.InvalidArgument)
+  } else if (!isXma2 && ed.len >= 5) {
+    numStreams = @cast<usize>(ed[4])
+    if (ed.len != 8 + 20 * numStreams) return .Err(.InvalidArgument)
+  } else {
+    return .Err(.InvalidArgument)
+  }
+  if (totalCh > XMA_MAX_CHANNELS || numStreams == 0 || numStreams > XMA_MAX_STREAMS) return .Err(.PatchWelcome)
+  var params = o.params.share()
+  params.blockAlign = 2048
+  params.sampleFormat = .Fltp
+  const tabs = try buildTables(o.alloc)
+  const ar = o.alloc.asAllocRef()
+  var streams = Vec<WmaProStream>.new(ar)
+  var startCh: [XMA_MAX_STREAMS]usize = {}
+  var accCh: usize = 0
+  for (var i: usize = 0; i < numStreams; i++) {
+    const st = try newStream(o.alloc, isXma2, params.sampleRate, totalCh, ed, i)
+    startCh[i] = accCh
+    accCh += st.nbChannels
+    _ = try (streams.push(st) |> Result.mapErr(noMemory))
+  }
+  if (accCh != totalCh) return .Err(.InvalidData)
+  const fifos: [2][XMA_MAX_STREAMS]Vec<f32> = {
+    {
+      Vec<f32>.new(ar), Vec<f32>.new(ar), Vec<f32>.new(ar), Vec<f32>.new(ar),
+      Vec<f32>.new(ar), Vec<f32>.new(ar), Vec<f32>.new(ar), Vec<f32>.new(ar),
+    },
+    {
+      Vec<f32>.new(ar), Vec<f32>.new(ar), Vec<f32>.new(ar), Vec<f32>.new(ar),
+      Vec<f32>.new(ar), Vec<f32>.new(ar), Vec<f32>.new(ar), Vec<f32>.new(ar),
+    },
+  }
+  return AnyDecoder.new<XmaDecoder>(o.alloc, {
+    .params = params, .tabs = tabs, .streams = streams, .fifos = fifos,
+    .fifoPos = {}, .startCh = startCh, .curStream = 0, .numStreams = numStreams,
+    .trimStart = 0, .trimEnd = 0, .flushed = false,
+  })
+}
+
+fn openXma1(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> { return openXma(o, false) }
+fn openXma2(o: &mut DecoderOpening) -> Result<AnyDecoder, Error> { return openXma(o, true) }
+
+pub const XMA1_DECODER: DecoderDesc = {
+  .name = "xma1", .codec = .Xma1, .license = 0, .flags = 0, .options = {}, .filters = "", .open = openXma1,
+}
+pub const XMA2_DECODER: DecoderDesc = {
+  .name = "xma2", .codec = .Xma2, .license = 0, .flags = 0, .options = {}, .filters = "", .open = openXma2,
+}
