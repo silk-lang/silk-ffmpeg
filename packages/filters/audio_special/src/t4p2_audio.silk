@@ -1,0 +1,891 @@
+/*
+ * Copyright (c) 2013-2020 Michael Barbour <barbour.michael.0@gmail.com>
+ * Copyright (c) 2014-2021 Jason Jang
+ * Copyright (c) 2016-2021 Paul B Mahol
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+// Verbatim ports of `adecorrelate` (af_adecorrelate.c), `apsyclip` (af_apsyclip.c),
+// and `spectrumsynth` (vaf_spectrumsynth.c) from FFmpeg 9.1.
+import av_core {
+  AnyFilter, AudioFrame, ChannelLayout, Env, Error, Filter, FilterCreation, FilterDesc,
+  FilterSetup, FormatQuery, MediaKind, noMemory, OptionDesc, Pads, PixelFormat,
+  SampleFormat, setOptions, VideoFrame
+}
+import av_graph { ONE_AUDIO }
+import av_tx { Transform }
+import std.collections.vec { Vec }
+import std.math { abs, cos, exp, floor, log, pow, sin, sqrt, tan }
+import std.mem.ops { take }
+import t4_win { generateWindowFunc }
+import t4p2_lfg { Lfg }
+
+const M_PI: f64 = 3.14159265358979323846
+const DBLP_FMT: [1]i32 = { @cast<i32>(SampleFormat.Dblp) }
+const FLTP_FMT: [1]i32 = { @cast<i32>(SampleFormat.Fltp) }
+const TWO_VIDEO: [2]MediaKind = { .Video, .Video }
+const ONE_AUDIO_OUT: [1]MediaKind = { .Audio }
+const SS_PIX_FMTS: [5]i32 = {
+  @cast<i32>(PixelFormat.Gray), @cast<i32>(PixelFormat.Gray16le),
+  @cast<i32>(PixelFormat.Yuv444p), @cast<i32>(PixelFormat.Yuvj444p),
+  @cast<i32>(PixelFormat.Yuv444p16le),
+}
+
+fn rdU16Le(b: &[u8], off: usize) -> u16 {
+  return @cast<u16>(b[off]) | (@cast<u16>(b[off + 1]) << 8)
+}
+
+fn lrintF64(x: f64) -> i64 {
+  const fl = floor(x)
+  const d = x - fl
+  if (d > 0.5) return @cast<i64>(fl + 1.0)
+  if (d < 0.5) return @cast<i64>(fl)
+  const fi = @cast<i64>(fl)
+  return (fi & 1) != 0 ? (fi + 1) : fi
+}
+
+fn roundF64(x: f64) -> f64 {
+  return x >= 0.0 ? floor(x + 0.5) : -floor(-x + 0.5)
+}
+
+fn hypotF32(a: f32, b: f32) -> f32 {
+  const x = @cast<f64>(a)
+  const y = @cast<f64>(b)
+  return @cast<f32>(sqrt(x * x + y * y))
+}
+
+// =========================================================================
+// 1. adecorrelate (verbatim af_adecorrelate.c)
+// =========================================================================
+struct ADecOpts { stages: i32, seed: i64 }
+const ADEC_OPTS: [2]OptionDesc = {
+  { .name = "stages", .kind = .Int, .usual = .Number(6), .min = 1.0, .max = 16.0 },
+  {
+    .name = "seed", .kind = .Int64, .usual = .Number(-1), .min = -1.0, .max = 4294967295.0
+  },
+}
+struct ApState {
+  len: usize,
+  p: usize,
+  off: usize,
+  b0: f64,
+  b1: f64,
+  a0: f64,
+  a1: f64,
+}
+owned struct ADecorrelate {
+  o: ADecOpts,
+  nbCh: usize,
+  aps: Vec<ApState>,
+  mx: Vec<f64>,
+  my: Vec<f64>,
+}
+fn openADec(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
+  var o: ADecOpts = { 6, -1 }
+  try setOptions<ADecOpts>(c.alloc, &mut o, ADEC_OPTS[..], c.options)
+  const a = c.alloc.asAllocRef()
+  return AnyFilter.active<ADecorrelate>(c.alloc, { o, 0, Vec<ApState>.new(a), Vec<f64>.new(a), Vec<f64>.new(a) })
+}
+impl Filter for ADecorrelate {
+  fn formats(self: &mut Self, q: &mut dyn FormatQuery) -> Result<bool, Error> {
+    try q.allow(.Common, .Samples, DBLP_FMT[..])
+    return .Ok(true)
+  }
+  fn configure(self: &mut Self, env: &Env, _: u32, l: &mut dyn FilterSetup) -> Result<void, Error> {
+    const inp = *l.input(0)
+    const fs = @cast<f64>(inp.sampleRate)
+    self.nbCh = @cast<usize>(inp.layout.channels)
+    const stages = @cast<usize>(self.o.stages)
+    const sd: u32 = self.o.seed < 0 ? 1u32 : @cast<u32>(self.o.seed)
+    var lfg = Lfg.new(sd)
+    self.aps.clear()
+    self.mx.clear()
+    self.my.clear()
+    var totalLen: usize = 0
+    for (var ch: usize = 0; ch < self.nbCh; ch++) {
+      for (var j: usize = 0; j < stages; j++) {
+        const delay = (@cast<f64>(lfg.get()) / 4294967295.0) * 2.2917e-3 + 0.83333e-3
+        const ds = lrintF64(roundF64(delay * fs))
+        const dsf = @cast<f64>(ds)
+        const gainLf = -60.0 / (0.1 * fs) * dsf
+        const gainHf = -60.0 / (0.008 * fs) * dsf
+        const w0 = 2.0 * M_PI * 1100.0 / fs
+        const t = tan(w0 / 2.0)
+        const gHf = pow(10.0, gainHf / 20.0)
+        const gd = pow(10.0, (gainLf - gainHf) / 20.0)
+        const sgd = sqrt(gd)
+        const a0r = t + sgd
+        const ln = @cast<usize>(ds + 1)
+        const st: ApState = {
+          ln, 0, totalLen,
+          ((gd * t - sgd) / a0r) * gHf,
+          ((gd * t + sgd) / a0r) * gHf,
+          1.0,
+          (t - sgd) / a0r,
+        }
+        _ = try (self.aps.push(st) |> Result.mapErr(noMemory))
+        totalLen += ln
+      }
+    }
+    _ = try (self.mx.pushRepeated(0.0, totalLen) |> Result.mapErr(noMemory))
+    _ = try (self.my.pushRepeated(0.0, totalLen) |> Result.mapErr(noMemory))
+    _ = env
+    return .Ok()
+  }
+  fn activate(self: &mut Self, env: &Env, pads: &mut dyn Pads) -> Result<void, Error> {
+    if let .Some(fr) = pads.take(0) {
+      if let .Audio(af0) = fr {
+        var af = af0
+        const stages = @cast<usize>(self.o.stages)
+        const n = @cast<usize>(af.samples)
+        var apsS = self.aps.asMutSlice()
+        var mxS = self.mx.asMutSlice()
+        var myS = self.my.asMutSlice()
+        if let .Some(dp0) = af.samplePlanesMut<f64>() {
+          var dp = dp0
+          for (var ch: usize = 0; ch < self.nbCh; ch++) {
+            const row = dp.row(@cast<u32>(ch))
+            for (var sIdx: usize = 0; sIdx < n; sIdx++) {
+              var x = row[sIdx]
+              for (var j: usize = 0; j < stages; j++) {
+                const ai = ch * stages + j
+                const ln = apsS[ai].len
+                const p = apsS[ai].p
+                const off = apsS[ai].off
+                const idx0 = (p < 1 ? ln : p) - 1
+                const iN1 = p
+                const iN2 = (p + 1 >= ln) ? 0 : (p + 1)
+                const b0 = apsS[ai].b0
+                const b1 = apsS[ai].b1
+                const a0 = apsS[ai].a0
+                const a1 = apsS[ai].a1
+                const r = b1 * x + b0 * mxS[off + idx0] + a1 * mxS[off + iN2] + a0 * mxS[off + iN1] -
+                  a1 * myS[off + idx0] - b0 * myS[off + iN2] - b1 * myS[off + iN1]
+                mxS[off + p] = x
+                myS[off + p] = r
+                apsS[ai].p = iN2
+                x = r
+              }
+              row[sIdx] = x
+            }
+          }
+        }
+        try pads.give(0, .Audio(af))
+        pads.again()
+        return .Ok()
+      }
+    }
+    if let .Some(e) = pads.ended(0) {
+      pads.end(0, e)
+      return .Ok()
+    }
+    if (pads.isWanted(0)) pads.ask(0)
+    _ = env
+    return .Ok()
+  }
+}
+pub const ADECORRELATE_FILTER: FilterDesc = {
+  .name = "adecorrelate", .license = 0, .flags = 0, .inputs = ONE_AUDIO[..], .outputs = ONE_AUDIO[..],
+  .options = ADEC_OPTS[..], .inOrder = {}, .open = openADec,
+}
+
+// =========================================================================
+// 2. apsyclip (verbatim af_apsyclip.c)
+// =========================================================================
+struct APsyOpts {
+  levelIn: f64,
+  levelOut: f64,
+  clip: f64,
+  diff: bool,
+  adaptive: f64,
+  iterations: i32,
+  level: bool,
+}
+const APSY_OPTS: [7]OptionDesc = {
+  {
+    .name = "level_in", .field = "levelIn", .kind = .Double, .usual = .Real(1.0), .min = 0.015625, .max = 64.0
+  },
+  {
+    .name = "level_out", .field = "levelOut", .kind = .Double, .usual = .Real(1.0), .min = 0.015625, .max = 64.0
+  },
+  { .name = "clip", .kind = .Double, .usual = .Real(1.0), .min = 0.015625, .max = 1.0 },
+  { .name = "diff", .kind = .Bool, .usual = .Number(0) },
+  { .name = "adaptive", .kind = .Double, .usual = .Real(0.5), .min = 0.0, .max = 1.0 },
+  { .name = "iterations", .kind = .Int, .usual = .Number(10), .min = 1.0, .max = 20.0 },
+  { .name = "level", .kind = .Bool, .usual = .Number(0) },
+}
+const PSY_PTS_F: [10]i32 = { 0, 125, 250, 500, 1000, 2000, 4000, 8000, 16000, 20000 }
+const PSY_PTS_G: [10]i32 = { 14, 14, 16, 18, 20, 20, 20, 17, 14, -10 }
+
+fn avLog2(v0: usize) -> usize {
+  var v = v0
+  var n: usize = 0
+  while (v > 1) {
+    v >>= 1
+    n++
+  }
+  return n
+}
+
+owned struct APsyClip {
+  o: APsyOpts,
+  nbCh: usize,
+  fftSize: usize,
+  overlap: usize,
+  numPsyBins: usize,
+  win: Vec<f32>,
+  invWin: Vec<f32>,
+  margin: Vec<f32>,
+  spread: Vec<f32>,
+  spreadIdx: Vec<usize>,
+  spreadLo: Vec<i32>,
+  spreadHi: Vec<i32>,
+  inFrame: Vec<f32>,
+  outDist: Vec<f32>,
+  pend: Vec<f32>,
+  pendLen: usize,
+  ptsCur: Option<i64>,
+  hasPts: bool,
+  sr: u32,
+  fft: Option<Transform<f32>>,
+  ifft: Option<Transform<f32>>,
+}
+fn openAPsy(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
+  var o: APsyOpts = { 1.0, 1.0, 1.0, false, 0.5, 10, false }
+  try setOptions<APsyOpts>(c.alloc, &mut o, APSY_OPTS[..], c.options)
+  const a = c.alloc.asAllocRef()
+  return AnyFilter.active<APsyClip>(c.alloc, {
+    o, 0, 256, 64, 128,
+    Vec<f32>.new(a), Vec<f32>.new(a), Vec<f32>.new(a), Vec<f32>.new(a),
+    Vec<usize>.new(a), Vec<i32>.new(a), Vec<i32>.new(a),
+    Vec<f32>.new(a), Vec<f32>.new(a), Vec<f32>.new(a), 0, .None, false, 48000, .None, .None
+  })
+}
+impl APsyClip {
+  fn processBlock(self: &mut Self, env: &Env, dstAf: &mut AudioFrame, inPts: Option<i64>) -> Result<void, Error> {
+    const N = self.fftSize
+    const ov = self.overlap
+    const half = N / 2
+    const npb = self.numPsyBins
+    const clipLvl = @cast<f32>(self.o.clip)
+    const clipInv = 1.0f32 / clipLvl
+    const lvlIn = @cast<f32>(self.o.levelIn)
+    const lvlOut = @cast<f32>(self.o.levelOut)
+    const adapt = @cast<f32>(self.o.adaptive)
+    const iters = self.o.iterations
+    const a = env.alloc.asAllocRef()
+    var winBuf = Vec<f32>.new(a)
+    var spec = Vec<f32>.new(a)
+    var delta = Vec<f32>.new(a)
+    var mask = Vec<f32>.new(a)
+    var tmpR = Vec<f32>.new(a)
+    _ = try (winBuf.pushRepeated(0.0f32, N * 2) |> Result.mapErr(noMemory))
+    _ = try (spec.pushRepeated(0.0f32, N * 2) |> Result.mapErr(noMemory))
+    _ = try (delta.pushRepeated(0.0f32, N * 2) |> Result.mapErr(noMemory))
+    _ = try (mask.pushRepeated(0.0f32, half + 1) |> Result.mapErr(noMemory))
+    _ = try (tmpR.pushRepeated(0.0f32, N) |> Result.mapErr(noMemory))
+    var wb = winBuf.asMutSlice()
+    var sp = spec.asMutSlice()
+    var dl = delta.asMutSlice()
+    var mk = mask.asMutSlice()
+    var tr = tmpR.asMutSlice()
+    const wLut = self.win.asSlice()
+    const iwLut = self.invWin.asSlice()
+    const mgLut = self.margin.asSlice()
+    const spTab = self.spread.asSlice()
+    const spIdx = self.spreadIdx.asSlice()
+    const spLo = self.spreadLo.asSlice()
+    const spHi = self.spreadHi.asSlice()
+    var fft = match take(&mut self.fft) { .Some(t) => t, .None => { return .Err(.InvalidArgument) }, }
+    var ifft = match take(&mut self.ifft) { .Some(t) => t, .None => { return .Err(.InvalidArgument) }, }
+    for (var ch: usize = 0; ch < self.nbCh; ch++) {
+      const inf = self.inFrame.asMutSlice()
+      const odf = self.outDist.asMutSlice()
+      const base = ch * N
+      const pBase = ch * ov
+      // Shift input/output buffers by overlap.
+      for (var i: usize = 0; i < N - ov; i++) {
+        inf[base + i] = inf[base + i + ov]
+        odf[base + i] = odf[base + i + ov]
+      }
+      for (var i: usize = 0; i < ov; i++) {
+        inf[base + N - ov + i] = self.pend.asSlice()[pBase + i] * lvlIn
+        odf[base + N - ov + i] = 0.0f32
+      }
+      // Window and forward FFT (complex interleaved as [2*N] f32).
+      for (var i: usize = 0; i < N; i++) {
+        const v = inf[base + i] * wLut[i]
+        tr[i] = v
+        wb[i * 2] = v
+        wb[i * 2 + 1] = 0.0f32
+      }
+      try fft.run(sp, wb, 1)
+      // Calculate mask curve (af_apsyclip.c:281-329).
+      for (var i: usize = 0; i <= half; i++) mk[i] = 0.0f32
+      for (var i: usize = 0; i < npb; i++) {
+        var mag: f32 = 0.0f32
+        if (i == 0) mag = @cast<f32>(abs(@cast<f64>(sp[0])))
+        else if (i == half) mag = @cast<f32>(abs(@cast<f64>(sp[N])))
+        else mag = hypotF32(sp[2 * i], sp[2 * i + 1]) * 2.0f32
+        const ti = spIdx[i]
+        const lo = @cast<i32>(i) + spLo[ti]
+        const hi = @cast<i32>(i) + spHi[ti]
+        const sb = lo > 0 ? @cast<usize>(lo) : 0usize
+        const eb = hi < @cast<i32>(npb) ? @cast<usize>(hi) : npb
+        const rowOff = ti * npb + npb / 2
+        for (var j = sb; j < eb; j++) {
+          mk[j] += spTab[rowOff + j - i] * mag
+        }
+      }
+      for (var i = npb; i <= half; i++) {
+        if (i == half) mk[i] = @cast<f32>(abs(@cast<f64>(sp[N])))
+        else mk[i] = hypotF32(sp[2 * i], sp[2 * i + 1]) * 2.0f32
+      }
+      for (var i: usize = 0; i <= half; i++) mk[i] /= mgLut[i]
+      // Original peak.
+      var origPeak: f32 = 0.0f32
+      for (var i: usize = 0; i < N; i++) {
+        const pv = @cast<f32>(abs(@cast<f64>(tr[i] * iwLut[i])))
+        if (pv > origPeak) origPeak = pv
+      }
+      origPeak *= clipInv
+      var peak = origPeak
+      for (var i: usize = 0; i < N * 2; i++) dl[i] = 0.0f32
+      const lastThird = iters - iters / 3
+      for (var it: i32 = 0; it < iters; it++) {
+        var mShift: f32 = 1.122f32
+        var dBoost: f32 = 1.0f32
+        if (it >= lastThird && peak < 2.0f32) dBoost = 2.0f32
+        // clip_to_window (dl holds real delta at [0..N]).
+        for (var i: usize = 0; i < N; i++) {
+          const lim = clipLvl * wLut[i]
+          const eff = tr[i] + dl[i]
+          if (eff > lim) dl[i] += (lim - eff) * dBoost
+          else if (eff < -lim) dl[i] += (-lim - eff) * dBoost
+        }
+        // r2c + forward FFT
+        var ri: i32 = @cast<i32>(N) - 1
+        while (ri >= 0) {
+          const ui = @cast<usize>(ri)
+          dl[ui * 2] = dl[ui]
+          dl[ui * 2 + 1] = 0.0f32
+          ri--
+        }
+        try fft.run(sp, dl, 1)
+        // limit_clip_spectrum (af_apsyclip.c:348-375)
+        var rel = @cast<f32>(abs(@cast<f64>(sp[0]))) / mk[0]
+        if (rel > 1.0f32) sp[0] /= rel
+        for (var i: usize = 1; i < half; i++) {
+          rel = hypotF32(sp[i * 2], sp[i * 2 + 1]) * 2.0f32 / mk[i]
+          if (rel > 1.0f32) {
+            sp[i * 2] /= rel
+            sp[i * 2 + 1] /= rel
+            sp[N * 2 - i * 2] /= rel
+            sp[N * 2 - i * 2 + 1] /= rel
+          }
+        }
+        rel = @cast<f32>(abs(@cast<f64>(sp[N]))) / mk[half]
+        if (rel > 1.0f32) sp[N] /= rel
+        // inverse FFT + c2r + /N
+        try ifft.run(dl, sp, 1)
+        const invN = 1.0f32 / @cast<f32>(N)
+        for (var i: usize = 0; i < N; i++) dl[i] = dl[i * 2] * invN
+        peak = 0.0f32
+        for (var i: usize = 0; i < N; i++) {
+          const pv = @cast<f32>(abs(@cast<f64>((tr[i] + dl[i]) * iwLut[i])))
+          if (pv > peak) peak = pv
+        }
+        peak *= clipInv
+        if (origPeak > 1.0f32 && peak > 1.0f32) {
+          const dAch = origPeak - peak
+          if (it + 1 < lastThird && dAch > 0.0f32) {
+            const dNeed = origPeak - 1.0f32
+            var dr = dNeed / dAch
+            if (dr > peak) dr = peak
+            if (dr > mShift) mShift = dr
+          } else {
+            if (peak > mShift) mShift = peak
+          }
+        }
+        mShift = 1.0f32 + (mShift - 1.0f32) * adapt
+        for (var i: usize = 0; i <= half; i++) mk[i] *= mShift
+      }
+      // Overlap-add (af_apsyclip.c:493-507).
+      for (var i: usize = 0; i < N; i++) odf[base + i] += dl[i] * wLut[i]
+      if let .Some(dp0) = dstAf.samplePlanesMut<f32>() {
+        var dp = dp0
+        const outRow = dp.row(@cast<u32>(ch))
+        for (var i: usize = 0; i < ov; i++) {
+          var y = odf[base + i] / 1.5f32
+          if (!self.o.diff) y += inf[base + i]
+          if (self.o.level) y *= clipInv
+          outRow[i] = y * lvlOut
+        }
+      }
+    }
+    self.fft = .Some(fft)
+    self.ifft = .Some(ifft)
+    dstAf.pts = inPts
+    return .Ok()
+  }
+}
+impl Filter for APsyClip {
+  fn formats(self: &mut Self, q: &mut dyn FormatQuery) -> Result<bool, Error> {
+    try q.allow(.Common, .Samples, FLTP_FMT[..])
+    return .Ok(true)
+  }
+  fn configure(self: &mut Self, env: &Env, _: u32, l: &mut dyn FilterSetup) -> Result<void, Error> {
+    const inp = *l.input(0)
+    self.sr = inp.sampleRate
+    self.nbCh = @cast<usize>(inp.layout.channels)
+    self.fftSize = inp.sampleRate > 100000 ? 1024 : (inp.sampleRate > 50000 ? 512 : 256)
+    self.overlap = self.fftSize / 4
+    self.numPsyBins = inp.sampleRate <= 50000 ? (self.fftSize / 2) : (inp.sampleRate <= 100000 ? (self.fftSize / 4) : (self.fftSize / 8))
+    const N = self.fftSize
+    const half = N / 2
+    const npb = self.numPsyBins
+    const a = env.alloc.asAllocRef()
+    self.win.clear()
+    self.invWin.clear()
+    _ = try (self.win.pushRepeated(0.0f32, N) |> Result.mapErr(noMemory))
+    _ = try (self.invWin.pushRepeated(0.0f32, N) |> Result.mapErr(noMemory))
+    var ws = self.win.asMutSlice()
+    var iws = self.invWin.asMutSlice()
+    for (var i: usize = 0; i < N; i++) {
+      const v = 0.5f32 * (1.0f32 - @cast<f32>(cos(2.0 * M_PI * @cast<f64>(i) / @cast<f64>(N))))
+      ws[i] = v
+      iws[i] = v > 0.1f32 ? (1.0f32 / v) : 0.0f32
+    }
+    // Margin curve (af_apsyclip.c:94-118).
+    self.margin.clear()
+    _ = try (self.margin.pushRepeated(0.0f32, half + 1) |> Result.mapErr(noMemory))
+    var mg = self.margin.asMutSlice()
+    mg[0] = @cast<f32>(PSY_PTS_G[0])
+    var jj: usize = 0
+    const srI = @cast<i32>(inp.sampleRate)
+    const nI = @cast<i32>(N)
+    for (var i: usize = 0; i < 9; i++) {
+      while (jj <= half && (@cast<i32>(jj) * srI) / nI < PSY_PTS_F[i + 1]) {
+        const binHz = (@cast<i32>(jj) * srI) / nI
+        mg[jj] = @cast<f32>(PSY_PTS_G[i] + ((binHz - PSY_PTS_F[i]) * (PSY_PTS_G[i + 1] - PSY_PTS_G[i])) / (PSY_PTS_F[i + 1] - PSY_PTS_F[i]))
+        jj++
+      }
+    }
+    while (jj <= half) {
+      mg[jj] = @cast<f32>(PSY_PTS_G[9])
+      jj++
+    }
+    for (var i: usize = 0; i <= half; i++) mg[i] = @cast<f32>(pow(10.0, @cast<f64>(mg[i]) / 20.0))
+    // Spread table (af_apsyclip.c:120-183).
+    const rows = avLog2(npb) * 2
+    self.spread.clear()
+    self.spreadIdx.clear()
+    self.spreadLo.clear()
+    self.spreadHi.clear()
+    _ = try (self.spread.pushRepeated(0.0f32, rows * npb) |> Result.mapErr(noMemory))
+    _ = try (self.spreadIdx.pushRepeated(0usize, npb) |> Result.mapErr(noMemory))
+    _ = try (self.spreadLo.pushRepeated(0i32, rows) |> Result.mapErr(noMemory))
+    _ = try (self.spreadHi.pushRepeated(0i32, rows) |> Result.mapErr(noMemory))
+    var st = self.spread.asMutSlice()
+    var si = self.spreadIdx.asMutSlice()
+    var slo = self.spreadLo.asMutSlice()
+    var shi = self.spreadHi.asMutSlice()
+    var ti: usize = 0
+    var bin: usize = 0
+    var inc: usize = 1
+    while (bin < npb && ti < rows) {
+      var sum: f32 = 0.0f32
+      const baseIdx = ti * npb
+      const sBin = (bin * 3) / 4
+      const e0 = ((bin + 1) * 4 + 2) / 3
+      const eBin = e0 < npb ? e0 : npb
+      for (var j = sBin; j < eBin; j++) {
+        const relLog = @cast<f32>(abs(log((@cast<f64>(j) + 0.5) / (@cast<f64>(bin) + 0.5))))
+        const val = @cast<f32>(exp(@cast<f64>(-relLog * (j >= bin ? 40.0f32 : 80.0f32))))
+        sum += val
+        st[baseIdx + npb / 2 + j - bin] = val
+      }
+      for (var j = sBin; j < eBin; j++) st[baseIdx + npb / 2 + j - bin] /= sum
+      slo[ti] = @cast<i32>(sBin) - @cast<i32>(bin)
+      shi[ti] = @cast<i32>(eBin) - @cast<i32>(bin)
+      var nextBin = bin + 1
+      if (bin > 1) {
+        if ((bin & (bin - 1)) == 0) inc = bin / 2
+        nextBin = bin + inc
+      }
+      var k = bin
+      while (k < nextBin && k < npb) {
+        si[k] = ti
+        k++
+      }
+      bin = nextBin
+      ti++
+    }
+    self.inFrame.clear()
+    self.outDist.clear()
+    self.pend.clear()
+    _ = try (self.inFrame.pushRepeated(0.0f32, self.nbCh * N) |> Result.mapErr(noMemory))
+    _ = try (self.outDist.pushRepeated(0.0f32, self.nbCh * N) |> Result.mapErr(noMemory))
+    _ = try (self.pend.pushRepeated(0.0f32, self.nbCh * self.overlap) |> Result.mapErr(noMemory))
+    self.pendLen = 0
+    self.hasPts = false
+    self.fft = .Some(try Transform<f32>.new(env.alloc, .Fft, false, N, 1.0, 0))
+    self.ifft = .Some(try Transform<f32>.new(env.alloc, .Fft, true, N, 1.0, 0))
+    return .Ok()
+  }
+  fn activate(self: &mut Self, env: &Env, pads: &mut dyn Pads) -> Result<void, Error> {
+    const ov = self.overlap
+    if let .Some(fr) = pads.take(0) {
+      if let .Audio(af) = fr {
+        const n = @cast<usize>(af.samples)
+        var consumed: usize = 0
+        var basePts = af.pts
+        while (consumed < n) {
+          if (self.pendLen == 0) {
+            self.ptsCur = match basePts { .Some(p) => .Some(p + @cast<i64>(consumed)), .None => .None, }
+          }
+          const need = ov - self.pendLen
+          const takeN = (n - consumed) < need ? (n - consumed) : need
+          if let .Some(sp) = af.samplePlanes<f32>() {
+            for (var ch: usize = 0; ch < self.nbCh; ch++) {
+              const sRow = sp.row(@cast<u32>(ch))
+              const pS = self.pend.asMutSlice()
+              for (var i: usize = 0; i < takeN; i++) {
+                pS[ch * ov + self.pendLen + i] = sRow[consumed + i]
+              }
+            }
+          }
+          self.pendLen += takeN
+          consumed += takeN
+          if (self.pendLen == ov) {
+            var out = try AudioFrame.new(env.alloc, .Fltp, ChannelLayout.usual(@cast<u32>(self.nbCh)), self.sr, @cast<u32>(ov))
+            try self.processBlock(env, &mut out, self.ptsCur)
+            self.pendLen = 0
+            try pads.give(0, .Audio(out))
+          }
+        }
+        pads.again()
+        return .Ok()
+      }
+    }
+    if let .Some(e) = pads.ended(0) {
+      pads.end(0, e)
+      return .Ok()
+    }
+    if (pads.isWanted(0)) pads.ask(0)
+    return .Ok()
+  }
+}
+pub const APSYCLIP_FILTER: FilterDesc = {
+  .name = "apsyclip", .license = 0, .flags = 0, .inputs = ONE_AUDIO[..], .outputs = ONE_AUDIO[..],
+  .options = APSY_OPTS[..], .inOrder = {}, .open = openAPsy,
+}
+
+// =========================================================================
+// 3. spectrumsynth (verbatim vaf_spectrumsynth.c)
+// =========================================================================
+struct SpecSynthOpts {
+  sampleRate: i32,
+  channels: i32,
+  scale: i32,
+  slide: i32,
+  winFunc: i32,
+  overlap: f32,
+  orientation: i32,
+}
+const SPECSYNTH_OPTS: [38]OptionDesc = {
+  {
+    .name = "sample_rate", .field = "sampleRate", .kind = .Int, .usual = .Number(44100), .min = 15.0, .max = 2147483647.0
+  },
+  { .name = "channels", .kind = .Int, .usual = .Number(1), .min = 1.0, .max = 8.0 },
+  {
+    .name = "scale", .kind = .Int, .usual = .Number(1), .min = 0.0, .max = 1.0, .unit = "scale"
+  },
+  { .name = "lin", .kind = .Constant, .usual = .Number(0), .unit = "scale" },
+  { .name = "log", .kind = .Constant, .usual = .Number(1), .unit = "scale" },
+  {
+    .name = "slide", .kind = .Int, .usual = .Number(2), .min = 0.0, .max = 3.0, .unit = "slide"
+  },
+  { .name = "replace", .kind = .Constant, .usual = .Number(0), .unit = "slide" },
+  { .name = "scroll", .kind = .Constant, .usual = .Number(1), .unit = "slide" },
+  { .name = "fullframe", .kind = .Constant, .usual = .Number(2), .unit = "slide" },
+  { .name = "rscroll", .kind = .Constant, .usual = .Number(3), .unit = "slide" },
+  {
+    .name = "win_func", .field = "winFunc", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 20.0, .unit = "win_func"
+  },
+  { .name = "rect", .kind = .Constant, .usual = .Number(0), .unit = "win_func" },
+  { .name = "hanning", .kind = .Constant, .usual = .Number(1), .unit = "win_func" },
+  { .name = "hann", .kind = .Constant, .usual = .Number(1), .unit = "win_func" },
+  { .name = "hamming", .kind = .Constant, .usual = .Number(2), .unit = "win_func" },
+  { .name = "blackman", .kind = .Constant, .usual = .Number(3), .unit = "win_func" },
+  { .name = "bartlett", .kind = .Constant, .usual = .Number(4), .unit = "win_func" },
+  { .name = "welch", .kind = .Constant, .usual = .Number(5), .unit = "win_func" },
+  { .name = "flattop", .kind = .Constant, .usual = .Number(6), .unit = "win_func" },
+  { .name = "bharris", .kind = .Constant, .usual = .Number(7), .unit = "win_func" },
+  { .name = "bnuttall", .kind = .Constant, .usual = .Number(8), .unit = "win_func" },
+  { .name = "sine", .kind = .Constant, .usual = .Number(9), .unit = "win_func" },
+  { .name = "nuttall", .kind = .Constant, .usual = .Number(10), .unit = "win_func" },
+  { .name = "bhann", .kind = .Constant, .usual = .Number(11), .unit = "win_func" },
+  { .name = "lanczos", .kind = .Constant, .usual = .Number(12), .unit = "win_func" },
+  { .name = "gauss", .kind = .Constant, .usual = .Number(13), .unit = "win_func" },
+  { .name = "tukey", .kind = .Constant, .usual = .Number(14), .unit = "win_func" },
+  { .name = "dolph", .kind = .Constant, .usual = .Number(15), .unit = "win_func" },
+  { .name = "cauchy", .kind = .Constant, .usual = .Number(16), .unit = "win_func" },
+  { .name = "parzen", .kind = .Constant, .usual = .Number(17), .unit = "win_func" },
+  { .name = "poisson", .kind = .Constant, .usual = .Number(18), .unit = "win_func" },
+  { .name = "bohman", .kind = .Constant, .usual = .Number(19), .unit = "win_func" },
+  { .name = "overlap", .kind = .Float, .usual = .Real(1.0), .min = 0.0, .max = 1.0 },
+  {
+    .name = "orientation", .kind = .Int, .usual = .Number(0), .min = 0.0, .max = 1.0, .unit = "orientation"
+  },
+  { .name = "vertical", .kind = .Constant, .usual = .Number(0), .unit = "orientation" },
+  { .name = "horizontal", .kind = .Constant, .usual = .Number(1), .unit = "orientation" },
+  {
+    .name = "s", .field = "scale", .kind = .Int, .usual = .Number(1), .min = 0.0, .max = 1.0, .unit = "scale"
+  },
+  {
+    .name = "o", .field = "overlap", .kind = .Float, .usual = .Real(1.0), .min = 0.0, .max = 1.0
+  },
+}
+owned struct SpectrumSynth {
+  o: SpecSynthOpts,
+  size: usize,
+  winSize: usize,
+  xend: usize,
+  hopSize: usize,
+  start: usize,
+  end: usize,
+  xpos: usize,
+  pts: i64,
+  factor: f32,
+  d16: bool,
+  mag: Option<VideoFrame>,
+  phs: Option<VideoFrame>,
+  buf: Vec<f32>,
+  fft: Option<Transform<f32>>,
+}
+fn openSpecSynth(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
+  var o: SpecSynthOpts = { 44100, 1, 1, 2, 0, 1.0f32, 0 }
+  try setOptions<SpecSynthOpts>(c.alloc, &mut o, SPECSYNTH_OPTS[..], c.options)
+  return AnyFilter.active<SpectrumSynth>(c.alloc, {
+    o, 0, 0, 0, 0, 0, 0, 0, 0, 1.0f32, false, .None, .None, Vec<f32>.new(c.alloc.asAllocRef()), .None
+  })
+}
+impl SpectrumSynth {
+  fn pushCol(self: &mut Self, env: &Env, x: usize, pads: &mut dyn Pads) -> Result<void, Error> {
+    const chs = @cast<usize>(self.o.channels)
+    const h = self.size
+    const nb = self.winSize
+    const a = env.alloc.asAllocRef()
+    var fftIn = Vec<f32>.new(a)
+    var fftOut = Vec<f32>.new(a)
+    _ = try (fftIn.pushRepeated(0.0f32, nb * 2) |> Result.mapErr(noMemory))
+    _ = try (fftOut.pushRepeated(0.0f32, nb * 2) |> Result.mapErr(noMemory))
+    var fi = fftIn.asMutSlice()
+    var fo = fftOut.asMutSlice()
+    var fft = match take(&mut self.fft) { .Some(t) => t, .None => { return .Err(.InvalidArgument) }, }
+    const magF = match &self.mag { .Some(v) => v, .None => { return .Err(.InvalidArgument) }, }
+    const phsF = match &self.phs { .Some(v) => v, .None => { return .Err(.InvalidArgument) }, }
+    var nextStart = self.start
+    var nextEnd = self.end
+    for (var ch: usize = 0; ch < chs; ch++) {
+      const startRow = h * (chs - ch) - 1
+      const endRow = h * (chs - ch - 1)
+      if let .Some(mp) = magF.plane<u8>(0) {
+        if let .Some(pp) = phsF.plane<u8>(0) {
+          for (var f: usize = 0; f < h; f++) {
+            const ry = self.o.orientation == 0 ? (startRow - f) : x
+            const rx = self.o.orientation == 0 ? x : (endRow + f)
+            const mr = mp.row(@cast<u32>(ry))
+            const pr = pp.row(@cast<u32>(ry))
+            const mv = self.d16 ? (@cast<f64>(rdU16Le(mr, rx * 2)) / 65535.0) : (@cast<f64>(mr[rx]) / 255.0)
+            const pv = self.d16 ? (@cast<f64>(rdU16Le(pr, rx * 2)) / 65535.0) : (@cast<f64>(pr[rx]) / 255.0)
+            const magV = self.o.scale == 0 ? mv : pow(10.0, (mv - 1.0) * 6.0)
+            const phV = (pv * 2.0 - 1.0) * M_PI
+            fi[f * 2] = @cast<f32>(magV * cos(phV))
+            fi[f * 2 + 1] = @cast<f32>(magV * sin(phV))
+          }
+        }
+      }
+      fi[h * 2] = 0.0f32
+      fi[h * 2 + 1] = 0.0f32
+      var y = h + 1
+      var f = h - 1
+      while (y < nb) {
+        fi[y * 2] = fi[f * 2]
+        fi[y * 2 + 1] = -fi[f * 2 + 1]
+        y++
+        f--
+      }
+      try fft.run(fo, fi, 1)
+      const bOff = ch * nb * 2
+      const bs = self.buf.asMutSlice()
+      var st = self.start
+      const en = self.end
+      var i: usize = 0
+      var j = st
+      while (j < en && i < nb) {
+        bs[bOff + j] += fo[i * 2]
+        i++
+        j++
+      }
+      while (i < nb) {
+        bs[bOff + j] = fo[i * 2]
+        i++
+        j++
+      }
+      st += self.hopSize
+      var curEn = j
+      if (st >= nb) {
+        st -= nb
+        curEn -= nb
+        if (ch == chs - 1) {
+          var out = try AudioFrame.new(env.alloc, .Fltp, ChannelLayout.usual(@cast<u32>(chs)), @cast<u32>(self.o.sampleRate), @cast<u32>(nb))
+          out.pts = .Some(self.pts)
+          self.pts += @cast<i64>(nb)
+          for (var c: usize = 0; c < chs; c++) {
+            const cOff = c * nb * 2
+            if let .Some(dp0) = out.samplePlanesMut<f32>() {
+              var dp = dp0
+              const dst = dp.row(@cast<u32>(c))
+              for (var n: usize = 0; n < nb; n++) dst[n] = bs[cOff + n] * self.factor
+            }
+            for (var n: usize = 0; n < nb; n++) bs[cOff + n] = bs[cOff + nb + n]
+          }
+          try pads.give(0, .Audio(out))
+        }
+      }
+      nextStart = st
+      nextEnd = curEn
+    }
+    self.start = nextStart
+    self.end = nextEnd
+    self.fft = .Some(fft)
+    return .Ok()
+  }
+  fn tryPush(self: &mut Self, env: &Env, pads: &mut dyn Pads) -> Result<void, Error> {
+    const has0 = match &self.mag { .Some(_) => true, .None => false, }
+    const has1 = match &self.phs { .Some(_) => true, .None => false, }
+    const hasBoth = has0 && has1
+    if (!hasBoth) return .Ok()
+    if (self.o.slide == 0) {
+      try self.pushCol(env, self.xpos, pads)
+      self.xpos++
+      if (self.xpos >= self.xend) self.xpos = 0
+    } else if (self.o.slide == 1) {
+      self.xpos = self.xend - 1
+      try self.pushCol(env, self.xpos, pads)
+    } else if (self.o.slide == 3) {
+      self.xpos = 0
+      try self.pushCol(env, self.xpos, pads)
+    } else {
+      for (var x: usize = 0; x < self.xend; x++) try self.pushCol(env, x, pads)
+    }
+    self.mag = .None
+    self.phs = .None
+    return .Ok()
+  }
+}
+impl Filter for SpectrumSynth {
+  fn formats(self: &mut Self, q: &mut dyn FormatQuery) -> Result<bool, Error> {
+    const sf: [1]i32 = { @cast<i32>(SampleFormat.Fltp) }
+    const sr: [1]i32 = { self.o.sampleRate }
+    const lay: [1]ChannelLayout = { ChannelLayout.usual(@cast<u32>(self.o.channels)) }
+    try q.allow(.Output(0), .Samples, sf[..])
+    try q.allow(.Output(0), .Rates, sr[..])
+    try q.allowLayouts(.Output(0), lay[..])
+    try q.allow(.Input(0), .Pixels, SS_PIX_FMTS[..])
+    try q.allow(.Input(1), .Pixels, SS_PIX_FMTS[..])
+    return .Ok(true)
+  }
+  fn configure(self: &mut Self, env: &Env, _: u32, l: &mut dyn FilterSetup) -> Result<void, Error> {
+    const l0 = *l.input(0)
+    const l1 = *l.input(1)
+    if (l0.width != l1.width || l0.height != l1.height) return .Err(.InvalidData)
+    const chs = @cast<usize>(self.o.channels)
+    self.size = self.o.orientation == 0 ? (@cast<usize>(l0.height) / chs) : (@cast<usize>(l0.width) / chs)
+    self.xend = self.o.orientation == 0 ? @cast<usize>(l0.width) : @cast<usize>(l0.height)
+    if (self.size < 2 || self.xend == 0) return .Err(.InvalidArgument)
+    self.winSize = self.size * 2
+    self.d16 = l0.pixelFormat == .Gray16le || l0.pixelFormat == .Yuv444p16le
+    var ol = l.output(0)
+    ol.sampleRate = @cast<u32>(self.o.sampleRate)
+    ol.timeUnit = { 1, self.o.sampleRate }
+    var wLut = Vec<f32>.new(env.alloc.asAllocRef())
+    _ = try (wLut.pushRepeated(0.0f32, self.winSize) |> Result.mapErr(noMemory))
+    const defOv = generateWindowFunc(wLut.asMutSlice(), self.winSize, self.o.winFunc)
+    var ov = self.o.overlap
+    if (ov == 1.0f32) ov = defOv
+    self.hopSize = @cast<usize>((1.0f32 - ov) * @cast<f32>(self.winSize))
+    if (self.hopSize == 0) return .Err(.InvalidArgument)
+    var fac: f32 = 0.0f32
+    const ws = wLut.asSlice()
+    for (var i: usize = 0; i < self.winSize; i++) fac += ws[i] * ws[i]
+    const denom = 1.0f32 / (1.0f32 - ov) - 1.0f32
+    self.factor = (fac / @cast<f32>(self.winSize)) / (denom > 1.0f32 ? denom : 1.0f32)
+    self.buf.clear()
+    _ = try (self.buf.pushRepeated(0.0f32, chs * self.winSize * 2) |> Result.mapErr(noMemory))
+    self.start = 0
+    self.end = 0
+    self.xpos = 0
+    self.pts = 0
+    self.fft = .Some(try Transform<f32>.new(env.alloc, .Fft, true, self.winSize, 1.0, 0))
+    return .Ok()
+  }
+  fn activate(self: &mut Self, env: &Env, pads: &mut dyn Pads) -> Result<void, Error> {
+    const has0 = match &self.mag { .Some(_) => true, .None => false, }
+    const has1 = match &self.phs { .Some(_) => true, .None => false, }
+    if (!has0) {
+      if let .Some(fr) = pads.take(0) {
+        if let .Video(v) = fr {
+          self.mag = .Some(v)
+          try self.tryPush(env, pads)
+          pads.again()
+          return .Ok()
+        }
+      }
+    }
+    if (!has1) {
+      if let .Some(fr) = pads.take(1) {
+        if let .Video(v) = fr {
+          self.phs = .Some(v)
+          try self.tryPush(env, pads)
+          pads.again()
+          return .Ok()
+        }
+      }
+    }
+    if let .Some(e) = pads.ended(0) {
+      pads.end(0, e)
+      return .Ok()
+    }
+    if let .Some(e) = pads.ended(1) {
+      pads.end(0, e)
+      return .Ok()
+    }
+    if (pads.isWanted(0)) {
+      if (!has0) pads.ask(0)
+      if (!has1) pads.ask(1)
+    }
+    return .Ok()
+  }
+}
+pub const SPECTRUMSYNTH_FILTER: FilterDesc = {
+  .name = "spectrumsynth", .license = 0, .flags = 0, .inputs = TWO_VIDEO[..], .outputs = ONE_AUDIO_OUT[..],
+  .options = SPECSYNTH_OPTS[..], .inOrder = {}, .open = openSpecSynth,
+}
