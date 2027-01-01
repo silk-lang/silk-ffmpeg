@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Makes packages/codecs/vp9/src/transform_vectors.silk from transform.silk: the same transforms on 8 rows or columns at once, for 8 bits a sample.
+"""Makes packages/codecs/vp9/src/transform_vectors.silk from transform.silk: the same transforms on as many rows or columns at once as a
+vector has numbers of 16 bits, for 8 bits a sample.
 
     vp9_transforms.py && silk fmt packages/codecs/vp9/src/transform_vectors.silk
 
@@ -34,6 +35,9 @@ class Maker:
         return self.known[key]
 
     def op(self, op, a, b, kind):
+        named = {"SIMD_INTERLEAVE_LOW": "unpackLow<i16, W>", "SIMD_INTERLEAVE_HIGH": "unpackHigh<i16, W>", "SIMD_NARROW_SIGNED": "packWords<W>"}.get(op)
+        if named:
+            return self.line((op, a, b, kind), f"  const $ = {named}({a}, {b})")
         return self.line((op, a, b, kind), f"  var $: {kind} = {{}}", f"  unsafe {{ @simd({op}, &mut $.data, &{a}.data, &{b}.data) }}")
 
     def const(self, text):
@@ -57,13 +61,13 @@ class Maker:
             return Value(None, of, off)
         terms.sort(key=lambda t: t[1] < 0)
         if all(abs(f) == 1 for _, f in terms) and len({len(v.parts) for v, _ in terms}) == 1:
-            kind = "I16x8" if len(terms[0][0].parts) == 1 else "I32x4"
+            kind = "Vector<i16, W>" if len(terms[0][0].parts) == 1 else "Vector<i32, W>"
             parts = []
             for p in range(len(terms[0][0].parts)):
                 total = None
                 for v, f in terms:
                     if total is None:
-                        total = v.parts[p] if f == 1 else self.op("SIMD_SUB", self.const("I16x8.splat(0)" if kind == "I16x8" else "I32x4.splat(0)"), v.parts[p], kind)
+                        total = v.parts[p] if f == 1 else self.op("SIMD_SUB", self.const("Vector<i16, W>.splat(0)" if kind == "Vector<i16, W>" else "Vector<i32, W>.splat(0)"), v.parts[p], kind)
                     else:
                         total = self.op("SIMD_ADD" if f == 1 else "SIMD_SUB", total, v.parts[p], kind)
                 parts.append(total)
@@ -72,11 +76,11 @@ class Maker:
         taps = [(v.parts[0], f) for v, f in terms]
         sums = [None, None]
         for i in range(0, len(taps), 2):
-            (a, k), (b, m) = sorted(taps[i:i + 2]) if i + 1 < len(taps) else (taps[i], (self.const("I16x8.splat(0)"), 0))
-            by = self.const(f"I32x4.splat({(k & 0xFFFF) | (m << 16)}).bitcast<i16>()")
+            (a, k), (b, m) = sorted(taps[i:i + 2]) if i + 1 < len(taps) else (taps[i], (self.const("Vector<i16, W>.splat(0)"), 0))
+            by = self.const(f"Vector<i32, W>.splat({(k & 0xFFFF) | (m << 16)}).bitcast<i16>()")
             for p, half in enumerate(("LOW", "HIGH")):
-                one = self.op("SIMD_MUL_ADD_PAIRS", self.op(f"SIMD_INTERLEAVE_{half}", a, b, "I16x8"), by, "I32x4")
-                sums[p] = one if sums[p] is None else self.op("SIMD_ADD", sums[p], one, "I32x4")
+                one = self.op("SIMD_MUL_ADD_PAIRS", self.op(f"SIMD_INTERLEAVE_{half}", a, b, "Vector<i16, W>"), by, "Vector<i32, W>")
+                sums[p] = one if sums[p] is None else self.op("SIMD_ADD", sums[p], one, "Vector<i32, W>")
         return Value(sums, of, off)
 
     def shifted(self, terms, add, by):
@@ -87,8 +91,8 @@ class Maker:
         if not v.parts:
             return Value(None, of, 0)
         assert len(v.parts) == 2
-        parts = [self.op("SIMD_ASHR", self.op("SIMD_ADD", p, self.const(f"I32x4.splat({add})"), "I32x4"), self.const(f"I32x4.splat({by})"), "I32x4") for p in v.parts]
-        return self.word(Value([self.op("SIMD_NARROW_SIGNED", *parts, "I16x8")], of, off))
+        parts = [self.op("SIMD_ASHR", self.op("SIMD_ADD", p, self.const(f"Vector<i32, W>.splat({add})"), "Vector<i32, W>"), self.const(f"Vector<i32, W>.splat({by})"), "Vector<i32, W>") for p in v.parts]
+        return self.word(Value([self.op("SIMD_NARROW_SIGNED", *parts, "Vector<i16, W>")], of, off))
 
     def terms(self, e):
         """An expression as `{value: factor}`, with None for the constant."""
@@ -133,7 +137,7 @@ def make(kind, size, inputs):
             part = None
             if i < inputs:
                 m.n += 1
-                m.lines.append(f"  const v{m.n} = take<i16>(r, base + {i})")
+                m.lines.append(f"  const v{m.n} = _take<W>(r, base + {i})")
                 part = [f"v{m.n}"]
             m.names[g[1]] = Value(part, {i: 1.0} if part else {}, 0)
             continue
@@ -144,9 +148,9 @@ def make(kind, size, inputs):
         g = re.match(r"(?:(?:const|var) )?(\w+) = (.*)$", line)
         m.names[g[1]] = m.value(g[2])
     assert sorted(i for i, _ in outs) == list(range(size))
-    m.lines += [f"  put<i16>(r, base + {i}, {v})" for i, v in outs]
+    m.lines += [f"  _put<W>(r, base + {i}, {v})" for i, v in outs]
     name = f"{kind}{size}" + (f"of{inputs}" if inputs != size else "")
-    return m, f"[[gnu::noinline]]\npub fn {name}(r: &mut [I16x8], base: usize) {{\n" + "\n".join(m.lines) + "\n}\n"
+    return m, f"[[gnu::noinline]]\npub fn {name}<W>(r: &mut [Vector<i16, W>], base: usize) {{\n" + "\n".join(m.lines) + "\n}\n"
 
 
 made = [make(*k) for k in (("dct", 4, 4), ("adst", 4, 4), ("dct", 8, 8), ("adst", 8, 8), ("dct", 16, 8), ("dct", 16, 16), ("adst", 16, 16),
@@ -157,16 +161,26 @@ most = int((32767 - 32 - off - factors * off) / (factor * factor))
 out = source[:source.index("\n// Port of")].rstrip() + f"""
 
 // Generated by tools/tables/vp9_transforms.py from transform.silk.
-//! The transforms of `transform` for 8 rows or columns at once with 8 bits a sample: `r` has a vector for each number of a row or column from `base`
-//! on. In `dct32of8` all but the first 8 are 0.
-import av_core {{ I16x8, I32x4, put, take }}
-import std.simd.vector {{
-  SIMD_ADD, SIMD_ASHR, SIMD_INTERLEAVE_HIGH, SIMD_INTERLEAVE_LOW, SIMD_MUL_ADD_PAIRS, SIMD_NARROW_SIGNED, SIMD_SUB
-}}
+//! The transforms of `transform` for 8 or 16 rows or columns at once with 8 bits a sample: `r` has a vector for each number of a row or column from
+//! `base` on. In `dct32of8` all but the first 8 are 0.
+import av_core {{ packWords, put, putOf, take, unpackHigh, unpackLow }}
+import std.simd.vector {{ SIMD_ADD, SIMD_ASHR, SIMD_MUL_ADD_PAIRS, SIMD_SUB, Vector }}
 
 /// Up to this sum of all coefficients of a block, without their signs, no number in either pass needs more than 16 bits: a coefficient adds at most
 /// {factor:.4f} times itself to a number of a pass, and the roundings at most {off:.2f}.
 pub const MOST_SUM: u32 = {most}
+
+/// `r[i]`. For Direct the short vectors have functions of their own.
+[[gnu::always_inline]]
+pub fn _take<W>(r: &[Vector<i16, W>], i: usize) -> Vector<i16, W> {{
+  static if (Type.same<W, u128>()) {{ return take<i16>(r, i) }}
+  else {{ return r[i] }}
+}}
+[[gnu::always_inline]]
+pub fn _put<W>(r: &mut [Vector<i16, W>], i: usize, v: Vector<i16, W>) {{
+  static if (Type.same<W, u128>()) {{ put<i16>(r, i, v) }}
+  else {{ putOf<i16, W>(r, i, v) }}
+}}
 
 """ + "\n".join(t for _, t in made)
 open(target, "w").write(out)

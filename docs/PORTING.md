@@ -866,7 +866,7 @@ Every package must build for `wasm32-unknown-unknown`, except `packages/native` 
 - `sin`, `pow`, `exp` and the others are in `std.math` for every target. In `f32` and for 32-bit tables they give the bits of glibc with the functions that
   [TESTING.md](TESTING.md#mathematics) names. In `f64` a few results differ in the last bit.
 - `std.simd` becomes `v128` on both backends.
-- There is one stack of limited size: 1 MiB from Direct, 64 KiB from LLVM, and more than that writes over constants without a word (`wasm_llvm_stack`). Put more than a few KiB on the heap or in the state.
+- There is one stack of 1 MiB. With the compiler 13290 it is 64 KiB from LLVM, and more than that writes over constants without a word (`wasm_llvm_stack`). Put more than a few KiB on the heap or in the state.
 - A module cannot catch a panic. It ends the instance, so damaged input must be an `Error`.
 
 ## 15. Comparing with C
