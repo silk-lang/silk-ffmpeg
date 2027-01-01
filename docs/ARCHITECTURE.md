@@ -39,7 +39,7 @@ The drawback of the choice: on the main thread of a page a module can only be us
 | Errors | One small `Error`. Exit codes of the tool follow FFmpeg |
 | SIMD | Tables of functions for each DSP area. Scalar code is the reference; vector code comes in milestone 4 |
 | Numbers | No contraction and no reordering of floats: scalar, vector, native and wasm give the same bits |
-| Backends | Direct for daily work and for wasm releases; LLVM `-O3 --cfg wideVectors` for native releases, which is for vectors of 256 bits where the processor has AVX2. A small wasm module is smallest from Direct with `-Os` |
+| Backends | Direct for daily work and for wasm releases; LLVM `-O3` for native releases. With `-O3`, `ffmpeg` and `ffprobe` for x86-64 Linux have all of their code three times, the other two from LLVM for processors with SSE4.2 and with AVX2, that one with vectors of 256 bits, and choose when they start (`also` in their `tasks.silk`). A small wasm module is smallest from Direct with `-Os` |
 | Licence | LGPL 2.1 or later. GPL files only below `packages/gpl`. Eleven components with LGPL source that upstream enables only with `--enable-gpl` carry `LICENSE_GPL` as well: we follow upstream |
 | Command line | A strict subset of FFmpeg's. An option that is not supported is an error |
 | What FFmpeg has only through libraries | See section 7 |
@@ -201,7 +201,7 @@ The end of [section 10](#10-signatures-of-the-shared-packages) lists what is mis
 
 ## 6. WebAssembly
 
-`apps/web` builds three modules from one source: the default one, one without SIMD, and one from LLVM for comparison only: its stack is too small for large pictures ([`wasm_llvm_stack`](COMPILER.md)). All import ten functions: open, close, list, size, read, write, rewrite, log, the time, and random bits, which a muxer needs for `creation_time=now`, the numbers of segments, and the first counters of encrypted tracks (`Moment` of `av_media`). They were run in node and in Chrome.
+`apps/web` builds three modules from one source: the default one, one without SIMD, and one from LLVM, which is faster at most long jobs, starts later and takes 17 minutes to build. With the compiler 13290 its stack is too small for large pictures ([`wasm_llvm_stack`](COMPILER.md)). All import ten functions: open, close, list, size, read, write, rewrite, log, the time, and random bits, which a muxer needs for `creation_time=now`, the numbers of segments, and the first counters of encrypted tracks (`Moment` of `av_media`). They were run in node and in Chrome.
 `apps/player` builds one that only plays, and only WAV. `apps/web/av.mjs` loads all of them.
 
 - `Module.run(args, inputs)` is the command line on files in memory or behind a URL. `Module.open(input)` gives a `Player` that returns pictures as planes of bytes and sound as `Float32Array`s, and seeks.
@@ -391,11 +391,19 @@ interface Muxer {
   fn packet(self, env: &Env, file: &Container, p: &Packet, out: &mut Writer) -> Result<void, Error>
   fn end(self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error>
 }
+// A muxer that hands packets on, made with AnyMuxer.taking: the only owner of a packet can change its data in place
+interface PacketTaker {
+  fn take(self, env: &Env, file: &Container, p: Packet, out: &mut Writer) -> Result<void, Error>
+}
+// Bytes that only come about where somebody looks at them, such as the thread that writes them: Buffer.made(a, len, try AnyMaker.new(a, m))
+interface Maker {
+  fn make(self, out: &mut [u8]) -> bool
+}
 
 // Env.files, for demuxers and muxers that open other files by name. env.ownFiles() is an error when the program lends none.
 interface Files {
   fn open(self, name: &[u8]) -> Result<AnyInput, Error>                      // AnyInput.get() is an Input
-  fn create(self, name: &[u8]) -> Result<AnyOutput, Error>                   // AnyOutput.get() is an Output; call finish() at the end
+  fn create(self, name: &[u8]) -> Result<AnyOutput, Error>                   // AnyOutput.get() is an Output; call finish() at the end, and hasten() when that is later
   fn has(self, name: &[u8]) -> bool
   fn list(self, folder: &[u8], out: &mut dyn NameSink) -> Result<void, Error>
   fn changedAt(self, name: &[u8]) -> Result<i64, Error>

@@ -27,11 +27,54 @@
  */
 
 // Port of dav1d 1.5.3 src/msac.c and src/msac.h. Uses 64-bit `dif` on both 64-bit native and 32-bit wasm.
+import av_core { HAS_BYTE_PAIRS, Twice, loadHalf, loadOf, storeHalf, storeOf, topBits, Wide }
 import levels { invRecenter }
+import std.simd.vector { SIMD_ASHR, Vector }
 
 const EC_PROB_SHIFT: u32 = 6
 const EC_MIN_PROB: u32 = 4
-const EC_WIN_SIZE: u32 = 64
+pub const EC_WIN_SIZE: u32 = 64
+
+/// How many numbers a table of probabilities has room for: those for up to 3, 7 and 15 symbols. `Three` is for 3 symbols and nothing else.
+pub struct Three {}
+pub struct Room4 {}
+pub struct Room8 {}
+pub struct Room16 {}
+
+/// From `15 - n` on: `EC_MIN_PROB` times the number of symbols that are left of `n`.
+pub const _LEAST: [32]u16 = {
+  60, 56, 52, 48, 44, 40, 36, 32, 28, 24, 20, 16, 12, 8, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+}
+/// From `15 - n` on: ones at the place of the counter behind `n` probabilities.
+pub const _COUNTER: [32]u16 = {
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 65535, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+}
+
+[[gnu::always_inline]]
+pub fn _loadRoom<N, W>(cdf: &[u16]) -> Vector<u16, W> {
+  static if (Type.same<N, Room4>() || Type.same<N, Three>()) { return loadHalf<u16>(cdf, 0) }
+  else { return loadOf<u16, W>(cdf, 0) }
+}
+
+/// The limits of the symbols: `((r >> 8) * (p >> 6) >> 1) + 4 * left`, where `r` has only its upper byte.
+[[gnu::always_inline]]
+pub fn _limitsOf<W>(p: Vector<u16, W>, r: Vector<u16, W>, n: usize) -> Vector<u16, W> {
+  const part = p.bitAnd(Vector<u16, W>.splat(0xFFC0))
+  return part.add(part).multiplyHigh(r).add(loadOf<u16, W>(_LEAST[..], 15 - n))
+}
+
+/// The probabilities after a symbol, and the counter behind them. `isDone` is set from the place of the symbol on.
+[[gnu::always_inline]]
+pub fn _learned<W>(p: Vector<u16, W>, isDone: Vector<u16, W>, count: u32, n: usize) -> Vector<u16, W> {
+  const rate = Vector<u16, W>.splat(@cast<u16>(4 + (count >> 4) + (n > 2 ? 1u32 : 0u32)))
+  // Before the symbol `p + ((32768 - p) >> rate)`, from it on `p - (p >> rate)`, which is `p + 1 + ((-1 - p) >> rate)`.
+  const goal = Vector<u16, W>.splat(0xFFFF).average(isDone)
+  const step = goal.subtract(p).bitcast<i16>()
+  var part: Vector<i16, W> = {}
+  unsafe { @simd(SIMD_ASHR, &mut part.data, &step.data, &rate.bitcast<i16>().data) }
+  const next = Vector<u16, W>.splat(@cast<u16>(count + (count < 32 ? 1u32 : 0u32)))
+  return Vector<u16, W>.blend(loadOf<u16, W>(_COUNTER[..], 15 - n), next, p.subtract(isDone).add(part.bitcast<u16>()))
+}
 
 pub struct MsacContext<'a> {
   pub buf: &'a [u8],
@@ -51,9 +94,21 @@ impl<'a> MsacContext<'a> {
     return s
   }
 
+  [[gnu::noinline]]
   fn refill(self: &mut Self) {
     var c: i32 = @cast<i32>(EC_WIN_SIZE) - self.cnt - 24
     var dif = self.dif
+    static if (HAS_BYTE_PAIRS) {
+      if (c >= 0 && c < 56 && self.buf.len - self.pos >= 8) {
+        // 8 bytes at once. The bits of one that has no room are here again next time.
+        const word = ~@bswap(loadHalf<u8>(self.buf, self.pos).bitcast<u64>().data[0])
+        const n = (c >> 3) + 1
+        self.dif = dif | word >> @cast<u32>(56 - c)
+        self.pos += @cast<usize>(n)
+        self.cnt += 8 * n
+        return
+      }
+    }
     while (c >= 0) {
       if (self.pos >= self.buf.len) {
         dif |= ~(~0xFFu64 << @cast<u32>(c))
@@ -119,7 +174,68 @@ impl<'a> MsacContext<'a> {
     return bit
   }
 
+  /// `decodeSymbolAdapt` with all probabilities at once. `N` is the room of `cdf`.
+  [[gnu::noinline]]
+  pub fn _symbolOf<N, W>(self: &mut Self, cdf: &mut [u16], symbols: usize) -> u32 {
+    const n = Type.same<N, Three>() ? 3usize : symbols
+    const p = _loadRoom<N, W>(cdf)
+    const r = self.rng
+    const v = _limitsOf<W>(p, Vector<u16, W>.splat(@cast<u16>(r & 0xFF00)), n)
+    // The counter is less than 64, so that its place has 0: the search ends there.
+    const isDone = v.minimum(Vector<u16, W>.splat(@cast<u16>(self.dif >> (EC_WIN_SIZE - 16)))).equalMask(v)
+    const val = @cast<usize>(@ctz(topBits<W>(isDone.bitcast<u8>()))) >> 1
+    var all: [17]u16 = {}
+    all[0] = @cast<u16>(r)
+    storeOf<u16, W>(v, all[..], 1)
+    const low = @cast<u32>(all[val + 1])
+    const high = @cast<u32>(all[val])
+    if (self.allowUpdateCdf) {
+      const q = _learned<W>(p, isDone, cdf[n], n)
+      static if (Type.same<N, Room4>() || Type.same<N, Three>()) { storeHalf<u16>(q, cdf, 0) }
+      else { storeOf<u16, W>(q, cdf, 0) }
+    }
+    self.norm(self.dif - (@cast<u64>(low) << (EC_WIN_SIZE - 16)), high - low)
+    return @cast<u32>(val)
+  }
+
+  /// `decodeHiTok` with the probabilities in a register from one symbol to the next.
+  [[gnu::noinline]]
+  pub fn _hiTokOf<W>(self: &mut Self, cdf: &mut [u16]) -> u32 {
+    var p = loadHalf<u16>(cdf, 0)
+    var count: u32 = cdf[3]
+    var tok: u32 = 3
+    while (true) {
+      const r = self.rng
+      const v = _limitsOf<W>(p, Vector<u16, W>.splat(@cast<u16>(r & 0xFF00)), 3)
+      const isDone = v.minimum(Vector<u16, W>.splat(@cast<u16>(self.dif >> (EC_WIN_SIZE - 16)))).equalMask(v)
+      const at = @ctz(topBits<W>(isDone.bitcast<u8>())) >> 1
+      // The limits of the three symbols and the 0 behind them, below that of the one before.
+      const all = v.bitcast<u64>().data[0]
+      const low = @cast<u32>((all >> @cast<u32>(16 * at)) & 0xFFFF)
+      const high = at == 0 ? r : @cast<u32>((all >> @cast<u32>(16 * at - 16)) & 0xFFFF)
+      if (self.allowUpdateCdf) {
+        p = _learned<W>(p, isDone, count, 3)
+        count += count < 32 ? 1u32 : 0u32
+      }
+      self.norm(self.dif - (@cast<u64>(low) << (EC_WIN_SIZE - 16)), high - low)
+      tok += @cast<u32>(at)
+      if (at != 3 || tok == 15) break
+    }
+    if (self.allowUpdateCdf) storeHalf<u16>(p, cdf, 0)
+    return tok
+  }
+
+  [[gnu::always_inline]]
   pub fn decodeSymbolAdapt(self: &mut Self, cdf: &mut [u16], nSymbols: usize) -> u32 {
+    static if (HAS_BYTE_PAIRS) {
+      if (nSymbols == 3) return self._symbolOf<Three, u128>(cdf, nSymbols)
+      if (nSymbols < 3) return self._symbolOf<Room4, u128>(cdf, nSymbols)
+      if (nSymbols <= 7) return self._symbolOf<Room8, u128>(cdf, nSymbols)
+      return self._symbolOf<Room16, Twice>(cdf, nSymbols)
+    } else { return self._symbolByOne(cdf, nSymbols) }
+  }
+
+  pub fn _symbolByOne(self: &mut Self, cdf: &mut [u16], nSymbols: usize) -> u32 {
     const c = @cast<u32>(self.dif >> (EC_WIN_SIZE - 16))
     const r = self.rng >> 8
     var u = self.rng
@@ -152,6 +268,7 @@ impl<'a> MsacContext<'a> {
   }
 
   pub fn decodeHiTok(self: &mut Self, cdf: &mut [u16]) -> u32 {
+    static if (HAS_BYTE_PAIRS) { return self._hiTokOf<u128>(cdf) }
     var tokBr = self.decodeSymbolAdapt(cdf, 3)
     var tok = 3 + tokBr
     if (tokBr == 3) {

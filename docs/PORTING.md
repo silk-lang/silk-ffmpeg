@@ -320,7 +320,7 @@ component, one function that opens it, and one interface to use it. They are all
 | `FFCodec`, `FFInputFormat`, `FFOutputFormat` | `DecoderDesc`, `EncoderDesc`, `DemuxerDesc`, `MuxerDesc` |
 | `priv_data` and `init` | your own struct, made by `open` |
 | `close` | nothing: the struct owns what it uses |
-| `AVOption` table, `priv_class` | `const OPTIONS: [N]OptionDesc`, and in `open` `setDefaults` and `setGiven` on your struct. A field is found by the name of the option, or by `.field` |
+| `AVOption` table, `priv_class` | `const OPTIONS: [N]OptionDesc`, and in `open` `setDefaults` and `setGiven` on your struct. A field is found by the name of the option, or by `.field`. A default that is a text is `.Text({ "320x240" })`. In a `const fn` that makes rows, `optionName`, `optionHelp` and `optionText` turn a slice into what a row has: no address, so that a program starts faster |
 | `cb.decode`, `AV_CODEC_CAP_DELAY` | `decode` gives frames to a sink and returns the bytes it used, `drain` gives the rest. `DECODER_*` bits say what the driver has to know |
 | `ff_get_buffer`, `ff_progress_frame_get_buffer` | `FramePool.get`, and `Picture.start` for one that others wait for |
 | `ff_thread_finish_setup` | the end of `StepDecoder.begin`; see section 12 |
@@ -866,7 +866,7 @@ Every package must build for `wasm32-unknown-unknown`, except `packages/native` 
 - `sin`, `pow`, `exp` and the others are in `std.math` for every target. In `f32` and for 32-bit tables they give the bits of glibc with the functions that
   [TESTING.md](TESTING.md#mathematics) names. In `f64` a few results differ in the last bit.
 - `std.simd` becomes `v128` on both backends.
-- There is one stack of limited size: 1 MiB from Direct, 64 KiB from LLVM, and more than that writes over constants without a word (`wasm_llvm_stack`). Put more than a few KiB on the heap or in the state.
+- There is one stack of 1 MiB. With the compiler 13290 it is 64 KiB from LLVM, and more than that writes over constants without a word (`wasm_llvm_stack`). Put more than a few KiB on the heap or in the state.
 - A module cannot catch a panic. It ends the instance, so damaged input must be an `Error`.
 
 ## 15. Comparing with C

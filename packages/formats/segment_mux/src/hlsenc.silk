@@ -25,9 +25,9 @@
 // strftime, hls_enc, hls_key_info_file, hls_start_number_source != generic, method,
 // http_persistent, headers, http_user_agent, and delete_segments return PatchWelcome.
 import av_core {
-  Buffer, AnyMuxer, AnyOutput, Container, DICT_DONT_OVERWRITE, Dictionary, Env, Error, Fifo, findMuxer, isSome, Linked, linkedSets,
+  Buffer, AnyMuxer, AnyOutput, CodecId, Container, DICT_DONT_OVERWRITE, Dictionary, Env, Error, Fifo, findMuxer, isSome, Linked, linkedSets,
   MediaKind, MemoryOutput, MICROSECONDS, Muxer, MUXER_GLOBAL_HEADER, MUXER_NO_FILE,
-  MUXER_NO_SIZE, MuxerDesc, MuxerOpening, noMemory, OptionDesc, Output, Packet, PACKET_KEY, Rational,
+  MUXER_NO_SIZE, MuxerDesc, MuxerOpening, noMemory, OptionDesc, Output, Packet, PACKET_KEY, PacketTaker, Rational,
   rescaleTime, setOptions, Stream, WriteBuffer, Writer
 }
 import common {
@@ -42,6 +42,10 @@ import std.collections.vec { Vec }
 import std.math
 import std.mem.allocator { SyncAllocRef }
 import std.mem.ops { replace, take }
+
+/// A segment that is complete, but may not be in its file yet. Each has a thread that writes it.
+owned struct Closing { file: AnyOutput, path: Vec<u8> }
+const MOST_CLOSING: usize = 2
 
 /// What the muxer of a segment writes to: its file, or memory when what it wrote is taken apart later.
 owned struct SegmentOutput { file: Option<AnyOutput>, memory: MemoryOutput, size: u64 }
@@ -160,7 +164,7 @@ const HLS_OPTIONS: [46]OptionDesc = {
     .name = "fmp4", .kind = .Constant, .usual = .Number(SEG_TYPE_FMP4), .unit = "segment_type"
   },
   {
-    .name = "hls_fmp4_init_filename", .field = "fmp4InitFilename", .kind = .Text, .usual = .Text("init.mp4")
+    .name = "hls_fmp4_init_filename", .field = "fmp4InitFilename", .kind = .Text, .usual = .Text({ "init.mp4" })
   },
   { .name = "hls_fmp4_init_resend", .field = "resendInitFile", .kind = .Bool },
   {
@@ -325,6 +329,8 @@ owned struct HlsMuxer {
   child: Option<AnyMuxer>,
   childFile: Option<Container>,
   childOut: SegmentOutput,
+  /// The segments before, which may still be on their way to their files. Only the playlist says that they are there.
+  closing: Fifo<Closing>,
   childBuf: WriteBuffer,
   bsfs: Vec<StreamBsf>,
   fmp4All: Vec<u8>,
@@ -341,6 +347,11 @@ fn openHls(o: &mut MuxerOpening) -> Result<AnyMuxer, Error> {
     opts.httpPersistent || hasText(&opts.headers) || hasText(&opts.userAgent) ||
     (opts.flags & (HLS_DELETE_SEGMENTS | HLS_PROGRAM_DATE_TIME | HLS_APPEND_LIST)) != 0) {
     return .Err(.PatchWelcome)
+  }
+  // H.264 only gets other bytes in front.
+  var isLeft = false
+  if (opts.segType == SEG_TYPE_MPEGTS && (opts.flags & HLS_SINGLE_FILE) == 0 && opts.plType == PLAYLIST_TYPE_VOD) {
+    for (var i: usize = 0; i < o.file.streams.len(); i++) if (o.file.streams.asSlice()[i].params.codec == CodecId.H264) isLeft = true
   }
   const sets = linkedSets(o.linked)
   const childName: &'static [u8] = opts.segType == SEG_TYPE_FMP4 ? "mp4" : "mpegts"
@@ -424,13 +435,17 @@ fn openHls(o: &mut MuxerOpening) -> Result<AnyMuxer, Error> {
     .child = .None,
     .childFile = .None,
     .childOut = SegmentOutput.inMemory(a),
+    .closing = Fifo<Closing>.new(a),
     .childBuf = WriteBuffer.new(a.asAllocRef()),
     .bsfs = try initBsfs(a, o.file.streams.len()),
     .fmp4All = Vec<u8>.new(a.asAllocRef()),
     .fmp4SplitPts = Vec<i64>.new(a.asAllocRef()),
     .fmp4SplitDurs = Vec<f64>.new(a.asAllocRef()),
   }
-  return AnyMuxer.new<HlsMuxer>(a, h)
+  var all = try AnyMuxer.taking<HlsMuxer>(a, h)
+  all.leavesData = isLeft
+  all.leastLeft = 4096
+  return .Ok(all)
 }
 
 impl HlsMuxer {
@@ -575,6 +590,10 @@ impl HlsMuxer {
     if (self.opts.segType == SEG_TYPE_MPEGTS && (self.opts.flags & HLS_SINGLE_FILE) == 0) {
       // Such a segment is written as it is made. It has its name when it is complete.
       const path = try self.segmentPath(env)
+      for (var i: usize = 0; i < self.closing.len(); i++) {
+        const isSame = match self.closing.at(i) { .Some(c) => eqBytes(path.asSlice(), c.path.asSlice()), .None => false, }
+        if (isSame) try self.close(0)
+      }
       self.childOut.file = .Some(try (try env.ownFiles()).create(path.asSlice()))
     }
     if let .Some(cf) = &mut self.childFile {
@@ -589,6 +608,17 @@ impl HlsMuxer {
       }
     }
     self.packetsWritten = 0
+    return .Ok()
+  }
+
+  /// Whether a segment can come to its file while the next one is made already: nobody hears of it before the end.
+  fn isLate(self: &Self) -> bool { return self.opts.plType == PLAYLIST_TYPE_VOD && (self.opts.flags & HLS_TEMP_FILE) == 0 }
+  /// Waits until no more than `most` segments are not in their files yet.
+  fn close(self: &mut Self, most: usize) -> Result<void, Error> {
+    while (self.closing.len() > most) if let .Some(given) = self.closing.pop() {
+      var c = given
+      try c.file.finish()
+    }
     return .Ok()
   }
 
@@ -612,8 +642,13 @@ impl HlsMuxer {
         try self.appendSeg(env, url1.asSlice(), self.duration, self.curPos, segSize)
         self.curPos += segSize
       } else {
-        if let .Some(f) = &mut self.childOut.file { try f.finish() }
-        self.childOut.file = .None
+        const most: usize = isLast || !self.isLate() ? 0 : MOST_CLOSING
+        if let .Some(given) = take(&mut self.childOut.file) {
+          var f = given
+          if (most != 0) f.hasten()
+          try self.closing.push({ f, try self.segmentPath(env) })
+        }
+        try self.close(most)
         if ((self.opts.flags & HLS_TEMP_FILE) != 0) {
           const path = try self.segmentPath(env)
           try (try env.ownFiles()).rename(path.asSlice(), self.curUrl.asSlice())
@@ -628,18 +663,8 @@ impl HlsMuxer {
   }
 }
 
-impl Muxer for HlsMuxer {
-  fn begin(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> {
-    if ((self.opts.flags & HLS_SINGLE_FILE) != 0) {
-      const files = try env.ownFiles()
-      self.curUrl = try pushStrCopy(env.alloc.asAllocRef(), self.segPattern.asSlice())
-      self.singleOut = .Some(try files.create(self.curUrl.asSlice()))
-    }
-    try self.startSegment(env, file)
-    return .Ok()
-  }
-
-  fn packet(self: &mut Self, env: &Env, file: &Container, p: &Packet, out: &mut Writer) -> Result<void, Error> {
+impl PacketTaker for HlsMuxer {
+  fn take(self: &mut Self, env: &Env, file: &Container, p: Packet, out: &mut Writer) -> Result<void, Error> {
     const stIdx = @cast<usize>(p.stream)
     const st = &file.streams.asSlice()[stIdx]
     const tb = st.timeUnit
@@ -725,9 +750,9 @@ impl Muxer for HlsMuxer {
       self.duration = 0.0
     }
 
-    var kp = p.share()
+    const stream = p.stream
     var filtered = Fifo<Packet>.new(env.alloc)
-    try applyChildCheck(env, self.linked, self.desc, st, p.stream, &mut self.bsfs, kp, &mut filtered)
+    try applyChildCheck(env, self.linked, self.desc, st, stream, &mut self.bsfs, p, &mut filtered)
     if let .Some(ch) = &mut self.child {
       if let .Some(cf) = &self.childFile {
         const cTb = cf.streams.asSlice()[stIdx].timeUnit
@@ -749,7 +774,22 @@ impl Muxer for HlsMuxer {
     self.packetsWritten++
     return .Ok()
   }
+}
 
+impl Muxer for HlsMuxer {
+  fn begin(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> {
+    if ((self.opts.flags & HLS_SINGLE_FILE) != 0) {
+      const files = try env.ownFiles()
+      self.curUrl = try pushStrCopy(env.alloc.asAllocRef(), self.segPattern.asSlice())
+      self.singleOut = .Some(try files.create(self.curUrl.asSlice()))
+    }
+    try self.startSegment(env, file)
+    return .Ok()
+  }
+
+  fn packet(self: &mut Self, env: &Env, file: &Container, p: &Packet, out: &mut Writer) -> Result<void, Error> {
+    return self.take(env, file, p.share(), out)
+  }
   fn end(self: &mut Self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error> {
     var drained = Fifo<Packet>.new(env.alloc)
     try drainBsfs(env, file, &mut self.bsfs, &mut drained)

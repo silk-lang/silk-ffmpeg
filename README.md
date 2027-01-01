@@ -44,7 +44,14 @@ apps/ffmpeg/.silk-cache/out/ffmpeg -i tests/samples/s24_5.1_ext.wav -f framecrc 
 0,        128,        128,       72,      864, 0xf357acb4
 ```
 
-For the fastest program build a release, which takes a few minutes: `silk build -O3 --backend=llvm --cfg wideVectors` in `apps/ffmpeg`.
+For speed, build it with `-O3`:
+
+```sh
+silk build -m ffmpeg -O3
+```
+
+With a compiler later than 13290 and Clang, that makes a program for x86-64 Linux that has all of its code three times, for processors with AVX2, with SSE4.2 and for all others, and picks one when it starts. On such a processor it took less time than FFmpeg with assembly in
+47 of 47 common jobs, and the module less than FFmpeg compiled to WebAssembly in 47 of 47 ([how and how sure](docs/TESTING.md#speed-of-what-people-do-most)). `--also=none` leaves the other two out, for a smaller file and a quicker build.
 
 `ffmpeg -components` prints what is built in, and `apps/ffprobe/.silk-cache/out/ffprobe -show_streams FILE` what is in a file. As in FFmpeg, a file that exists is only replaced with `-y`.
 

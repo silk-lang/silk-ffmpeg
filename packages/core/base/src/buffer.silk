@@ -1,5 +1,6 @@
 //! Shared bytes. This is the only place of core that turns them into slices.
 import error { Error, noMemory }
+import owner { _hold, _place, Holder }
 import padded { PADDING, Padded }
 import sample_format { SampleFormat }
 import std.collections.vec { Vec }
@@ -76,29 +77,65 @@ impl Drop for OpenFile {
   }
 }
 
-/// Bytes that are still in a file. Whoever only hands them on to another file never brings them to memory.
+/// Makes the bytes of a buffer when somebody looks at them.
+pub interface Maker : Sync {
+  /// Fills `out`, which has the length of the buffer. False when something that it needs is not there any more.
+  fn make(self: &Self, out: &mut [u8]) -> bool
+}
+pub owned struct AnyMaker { _state: &'static dyn Maker, _own: Holder }
+// SAFETY: `new` only takes what can go to another thread.
+unsafe impl Send for AnyMaker {}
+unsafe impl Sync for AnyMaker {}
+impl AnyMaker {
+  pub fn new<T: Maker + Send + 'static>(a: SyncAllocRef, state: T) -> Result<Self, Error> {
+    const p = try _place(a, state)
+    return .Ok({ ._state = unsafe { &*p }, ._own = _hold(a, p) })
+  }
+}
+
+/// What is at a place of a file, with a few bytes in front that come from elsewhere.
+owned struct FilePart { file: Arc<OpenFile>, at: u64, front: Vec<u8> }
+enum Origin { File(FilePart), Made(AnyMaker) }
+
+/// Bytes that are not in memory yet. Whoever only hands those of a file on to another one never brings them there.
 owned struct Unread {
-  file: Arc<OpenFile>, at: u64, len: usize, alloc: SyncAllocRef, chunks: Mutex<Vec<Chunk>>
+  from: Origin, len: usize, alloc: SyncAllocRef, chunks: Mutex<Vec<Chunk>>
 }
 const NOTHING: [2]Chunk = {}
 impl Unread {
+  /// Fills `out` with the bytes from `at` on. Those that are made only come all at once.
+  fn readTo(self: &Self, at: usize, out: &mut [u8]) -> bool {
+    return match &self.from {
+      .Made(m) => at == 0 && out.len == self.len && m._state.make(out),
+      .File(f) => {
+        const front = f.front.asSlice()
+        const n: usize = at < front.len ? (front.len - at < out.len ? front.len - at : out.len) : 0usize
+        if (n != 0) copyBytes(out[..n], front[at..][..n])
+        const file = f.file.get()
+        const read = file._read
+        const rest = out[n..]
+        const isGood = rest.len == 0 || read(file._descriptor, f.at + (at + n - front.len), rest) == rest.len
+        if (!isGood) file._hasFailed.store(1, .Relaxed)
+        isGood
+      },
+    }
+  }
+  fn isAway(self: &Self) -> bool { return self.chunks.lock().get().len() == 0 }
+
   /// Reads them, the first time. Nothing when that fails.
   fn load(self: &Self) -> Option<*const u8> {
     var g = self.chunks.lock()
     const own = g.getMut()
     if (own.len() == 0) {
-      const file = self.file.get()
       var isGood = false
       if let .Ok(c) = unwrittenChunks(self.alloc, self.len) {
         *own = c
-        const read = file._read
         // SAFETY: there are at least `len` bytes, and nobody else has seen them.
         const out: &mut [u8] = unsafe { { .ptr = @cast<*u8>(own.asMutSlice().ptr), .len = self.len } }
-        isGood = read(file._descriptor, self.at, out) == self.len
-      }
+        isGood = self.readTo(0, out)
+      } else if let .File(f) = &self.from { f.file.get()._hasFailed.store(1, .Relaxed) }
       if (!isGood) {
         own.clear()
-        file._hasFailed.store(1, .Relaxed)
         return .None
       }
     }
@@ -147,32 +184,68 @@ impl Buffer {
     })
   }
 
-  /// The `len` bytes at `at` of a file, which has them. They are read when somebody looks at them.
-  pub fn unread(a: SyncAllocRef, file: &Arc<OpenFile>, at: u64, len: usize) -> Result<Self, Error> {
-    const own = Vec<Chunk>.new(a.asAllocRef())
+  fn later(a: SyncAllocRef, from: Origin, len: usize) -> Result<Self, Error> {
+    _ = try chunkCount(len)
     const storage: Storage = {
-      .chunks = Vec<Chunk>.new(a.asAllocRef()), .pool = .None, .unread = .Some({ file.clone(), at, len, a, Mutex.new(own) }),
+      .chunks = Vec<Chunk>.new(a.asAllocRef()), .pool = .None, .unread = .Some({ from, len, a, Mutex.new(Vec<Chunk>.new(a.asAllocRef())) }),
     }
     return .Ok({
       ._storage = try (Arc.new(a, storage) |> Result.mapErr(noMemory)), ._len = @cast<u32>(len), ._first = 0
     })
   }
+  /// The `len` bytes at `at` of a file, which has them. They are read when somebody looks at them.
+  pub fn unread(a: SyncAllocRef, file: &Arc<OpenFile>, at: u64, len: usize) -> Result<Self, Error> {
+    return Self.later(a, .File({ file.clone(), at, Vec<u8>.new(a.asAllocRef()) }), len)
+  }
+  /// `len` bytes that `m` makes when somebody looks at them, on the thread where that happens.
+  pub fn made(a: SyncAllocRef, len: usize, m: AnyMaker) -> Result<Self, Error> { return Self.later(a, .Made(m), len) }
 
   /// Where in a file the bytes are, for a buffer made by `unread`. `.None` when they are in memory already.
   pub fn place(self: &Self) -> Option<FilePlace> {
     if let .Some(u) = &self._storage.get().unread {
-      if (u.chunks.lock().get().len() == 0) return .Some({ u.file.get()._descriptor, u.at + self._first })
+      if let .File(f) = &u.from {
+        if (f.front.len() == 0 && u.isAway()) return .Some({ f.file.get()._descriptor, f.at + self._first })
+      }
     }
     return .None
   }
-  /// The first bytes of a buffer with a `place`, which stays as it is. Returns how many came.
-  pub fn readStart(self: &Self, out: &mut [u8]) -> usize {
-    if let .Some(u) = &self._storage.get().unread {
-      const read = u.file.get()._read
-      const n: usize = self._len < out.len ? self._len : out.len
-      return read(u.file.get()._descriptor, u.at + self._first, out[..n])
+  /// `front`, and behind it the bytes from `at` on of this buffer, which has a `place`. `.None` when it has none.
+  pub fn withFront(self: &Self, a: SyncAllocRef, front: Vec<u8>, at: usize) -> Result<Option<Self>, Error> {
+    if (match self.place() { .Some(_) => true, .None => false, } && at <= self._len) if let .Some(u) = &self._storage.get().unread {
+      if let .File(f) = &u.from {
+        const len = front.len() + (self._len - at)
+        return .Ok(.Some(try Self.later(a, .File({ f.file.clone(), f.at + self._first + at, front }), len)))
+      }
     }
-    return 0
+    return .Ok(.None)
+  }
+  /// Whether it takes work to look at the bytes, because they are not in memory.
+  pub fn isAway(self: &Self) -> bool {
+    return match &self._storage.get().unread { .Some(u) => u.isAway(), .None => false, }
+  }
+  /// The bytes that are in memory: all, or the `front` of `withFront`.
+  pub fn ready(self: &Self) -> &[u8] {
+    if (!self.isAway()) return self.bytes()
+    if let .Some(u) = &self._storage.get().unread {
+      if let .File(f) = &u.from {
+        const all = f.front.asSlice()
+        const rest = all[self._first < all.len ? self._first : all.len..]
+        return rest[..rest.len < self._len ? rest.len : self._len]
+      }
+    }
+    return ""
+  }
+  /// Fills `out` with the bytes from `at` on, which do not come to memory for that. False when they are not there.
+  pub fn readTo(self: &Self, at: usize, out: &mut [u8]) -> bool {
+    if (at > self._len || out.len > self._len - at) return false
+    if let .Some(u) = &self._storage.get().unread {
+      const isPart = match &u.from { .File(_) => true, .Made(_) => out.len == u.len, }
+      if (isPart && u.isAway()) return u.readTo(self._first + at, out)
+    }
+    const all = self.bytes()
+    if (all.len != self._len) return false
+    copyBytes(out, all[at..])
+    return true
   }
 
   pub fn from(a: SyncAllocRef, bytes: &[u8]) -> Result<Self, Error> {
@@ -293,9 +366,7 @@ fn chunkCount(len: usize) -> Result<usize, Error> {
   return .Ok((len + PADDING + 63) / 64)
 }
 fn newChunks(a: SyncAllocRef, len: usize) -> Result<Vec<Chunk>, Error> {
-  var chunks = Vec<Chunk>.new(a.asAllocRef())
-  _ = try (chunks.pushRepeated({}, try chunkCount(len)) |> Result.mapErr(noMemory))
-  return .Ok(chunks)
+  return Vec<Chunk>.zeroed(a.asAllocRef(), try chunkCount(len)) |> Result.mapErr(noMemory)
 }
 /// Only the padding is zero.
 fn unwrittenChunks(a: SyncAllocRef, len: usize) -> Result<Vec<Chunk>, Error> {
