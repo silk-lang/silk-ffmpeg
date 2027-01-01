@@ -1,0 +1,375 @@
+/* zlib.h -- interface of the 'zlib' general purpose compression library
+  version 1.3, August 18th, 2023
+
+  Copyright (C) 1995-2023 Jean-loup Gailly and Mark Adler
+
+  This software is provided 'as-is', without any express or implied
+  warranty.  In no event will the authors be held liable for any damages
+  arising from the use of this software.
+
+  Permission is granted to anyone to use this software for any purpose,
+  including commercial applications, and to alter it and redistribute it
+  freely, subject to the following restrictions:
+
+  1. The origin of this software must not be misrepresented; you must not
+     claim that you wrote the original software. If you use this software
+     in a product, an acknowledgment in the product documentation would be
+     appreciated but is not required.
+  2. Altered source versions must be plainly marked as such, and must not be
+     misrepresented as being the original software.
+  3. This notice may not be removed or altered from any source distribution.
+
+  Jean-loup Gailly        Mark Adler
+  jloup@gzip.org          madler@alumni.caltech.edu
+*/
+
+// Port of parts of inflate.c and inffast.c of zlib 1.3, changed for Silk.
+//! Reads the symbols of deflate from a place in the middle on, before anybody knows what comes in front of it.
+//!
+//! What the codes are does not depend on what was unpacked so far, only the bytes do. So a part looks for the start of a block with codes of its own,
+//! which hardly anything else looks like, and lists literals and matches until the next part begins. `Inflate` gets there in the end. When it is at
+//! the same bit then, the list is what it would have read, and only the bytes have to be put together. When it is not, the list is thrown away.
+import av_core { AnyWork, Buffer, Error, Executor, noMemory, Progress, WIDE_VECTORS, Work }
+import byte_stream { load, save }
+import inflate_codes {
+  build, DISTANCE_BITS, DISTANCE_ENTRIES, extraOf, hasShifts, HAS_BASE, IS_LAST, LENGTH_BITS, LENGTH_ENTRIES, LENS, OP, opOf, ORDER, ownBits, WORK
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { replace }
+import std.sync { Arc, Mutex }
+import std.sync.atomic { AtomicU32, Ordering }
+
+/// How far a part looks for a block, in bytes. zlib makes blocks of 16384 symbols, or of 32768 at most.
+const MOST_SEARCH: usize = 65536
+/// How often what looks like a block can turn out to be none, before the part gives up.
+const MOST_GUESSES: u32 = 256
+/// Less than this for each part is not worth a thread.
+const LEAST_PART: usize = 32768
+/// How much of the input one turn may look at, with the next refill.
+const MARGIN: usize = 32
+
+/// As one number: how many literals, `RUN_LENGTH` and above how long the match behind them is, or 0, and `RUN_FAR` and above how far back it is, less 1.
+pub const RUN_LENGTH: u32 = 8
+pub const RUN_FAR: u32 = 17
+const MOST_LITERALS: usize = 255
+
+/// What `_runs` and `_literals` are for: the blocks from bit `from` up to bit `to` of the data.
+pub owned struct Symbols { pub from: u64, pub to: u64, pub literals: Buffer, pub runs: Buffer, pub runCount: usize }
+
+const NOT_BEGUN: u32 = 0
+const BEGUN: u32 = 1
+const UNWANTED: u32 = 2
+
+/// A part that somebody reads. No block begins in it before byte `start`.
+pub owned struct AheadPart {
+  pub start: usize, _ended: Progress, _state: AtomicU32, _symbols: Mutex<Option<Symbols>>
+}
+impl AheadPart {
+  /// Nobody waits for it any more.
+  pub fn giveUp(self: &Self) { self._state.store(UNWANTED, Ordering.Relaxed) }
+  /// What it has found, when it is ready. Only the first call gets it. Never waits for a thread to begin: all of them could be waiting here themselves.
+  pub fn take(self: &Self, jobs: &dyn Executor) -> Option<Symbols> {
+    match self._state.compareExchange(NOT_BEGUN, UNWANTED, Ordering.Relaxed, Ordering.Relaxed) {
+      .Ok(_) => { return .None },
+      .Err(now) => { if (now == UNWANTED) return .None },
+    }
+    self._ended.await(1, jobs.waiter())
+    var g = self._symbols.lock()
+    return replace(g.getMut(), .None)
+  }
+}
+
+owned struct Reading { part: Arc<AheadPart>, data: Buffer, end: usize, alloc: SyncAllocRef }
+impl Work for Reading {
+  fn run(self: &mut Self, jobs: &dyn Executor) {
+    const p = self.part.get()
+    if let .Err(_) = p._state.compareExchange(NOT_BEGUN, BEGUN, Ordering.Relaxed, Ordering.Relaxed) { return }
+    // Without memory it is as if nothing had been found.
+    if let .Ok(found) = readPart(self.alloc, self.data.bytes(), p.start, self.end, &p._state) {
+      var g = p._symbols.lock()
+      _ = replace(g.getMut(), found)
+    }
+    p._ended.report(1, jobs.waiter())
+  }
+}
+
+/// Begins to read `data`, which is all of a stream, in the middle. The first part, which nobody reads here, is for the caller.
+pub fn readAhead(a: SyncAllocRef, jobs: &dyn Executor, data: &Buffer) -> Result<Vec<Arc<AheadPart>>, Error> {
+  var all = Vec<Arc<AheadPart>>.new(a.asAllocRef())
+  const len = data.len()
+  const workers: usize = jobs.workers()
+  // More parts than threads, since the caller puts them together one by one.
+  var count = 3 * workers - 2
+  if (count > len / LEAST_PART) count = len / LEAST_PART
+  if (workers < 2 || count < 2) return .Ok(all)
+  // There is no block to look for in the first one.
+  const first = len / count
+  const size = (len - first) / (count - 1)
+  for (var i: usize = 0; i + 1 < count; i++) {
+    const part: AheadPart = {
+      .start = first + i * size, ._ended = Progress.new(), ._state = AtomicU32.new(NOT_BEGUN), ._symbols = Mutex<Option<Symbols>>.new(.None)
+    }
+    const shared = try (Arc.new(a, part) |> Result.mapErr(noMemory))
+    _ = try (all.push(shared.clone()) |> Result.mapErr(noMemory))
+    const w = try AnyWork.new<Reading>(a, {
+      .part = shared, .data = data.share(), .end = i + 2 == count ? len : first + (i + 1) * size, .alloc = a
+    })
+    if let .Some(back) = jobs.start(w) {
+      var mine = back
+      mine.run(jobs)
+    }
+  }
+  return .Ok(all)
+}
+
+/// Where the next bit is. There is always more of the input than one step needs: `isNear` says when that ends.
+struct Bits<'a> { data: &'a [u8], at: usize, hold: u64, count: u32 }
+impl<'a> Bits<'a> {
+  fn new(data: &'a [u8], bit: u64) -> Self {
+    var r: Self = { data, @cast<usize>(bit >> 3), 0, 0 }
+    r.refill()
+    r.skip(@cast<u32>(bit & 7))
+    return r
+  }
+  [[gnu::always_inline]]
+  fn refill(self: &mut Self) {
+    self.hold |= load<u64>(self.data[self.at..][..8]) << self.count
+    self.at += (63 - self.count) >> 3
+    self.count |= 56
+  }
+  [[gnu::always_inline]]
+  fn skip(self: &mut Self, n: u32) {
+    self.hold >>= n & 63
+    self.count -= n
+  }
+  fn take(self: &mut Self, n: u32) -> u32 {
+    if (self.count < n) self.refill()
+    const v = @cast<u32>(self.hold & ((1u64 << n) - 1))
+    self.skip(n)
+    return v
+  }
+  fn isNear(self: &Self) -> bool { return self.at + MARGIN > self.data.len }
+  fn position(self: &Self) -> u64 { return 8 * @cast<u64>(self.at) - self.count }
+}
+
+owned struct Tables {
+  codes: Vec<u32>, lengths: Vec<u16>, work: Vec<u16>, lengthBits: u32, distanceBits: u32, distances: usize
+}
+impl Tables {
+  fn new(a: SyncAllocRef) -> Result<Self, Error> {
+    return .Ok({
+      .codes = try (Vec<u32>.zeroed(a.asAllocRef(), LENGTH_ENTRIES + DISTANCE_ENTRIES) |> Result.mapErr(noMemory)),
+      .lengths = try (Vec<u16>.zeroed(a.asAllocRef(), LENS) |> Result.mapErr(noMemory)),
+      .work = try (Vec<u16>.zeroed(a.asAllocRef(), WORK) |> Result.mapErr(noMemory)), .lengthBits = 0, .distanceBits = 0, .distances = 0,
+    })
+  }
+
+  /// `TABLE`, `LENLENS` and `CODELENS`: the codes of a block. False for those that are wrong.
+  fn read(self: &mut Self, r: &mut Bits) -> bool {
+    const lengthCount = @cast<usize>(r.take(5)) + 257
+    const distanceCount = @cast<usize>(r.take(5)) + 1
+    const codeCount = @cast<usize>(r.take(4)) + 4
+    if (lengthCount > 286 || distanceCount > 30) return false
+    const all = self.lengths.asMutSlice()
+    const codes = self.codes.asMutSlice()
+    const work = self.work.asMutSlice()
+    for (var i: usize = 0; i < 19; i++) all[ORDER[i]] = i < codeCount ? @cast<u16>(r.take(3)) : 0u16
+    const bits = match build(.Codes, all[..19], codes, 7, work) { .Some(b) => b.bits, .None => { return false }, }
+    const count = lengthCount + distanceCount
+    for (var n: usize = 0; n < count;) {
+      if (r.isNear()) return false
+      r.refill()
+      const here = codes[@cast<usize>(r.hold & ((1u64 << bits) - 1))]
+      r.skip(here & 255)
+      const kind = here >> 16
+      if (kind < 16) {
+        all[n] = @cast<u16>(kind)
+        n++
+        continue
+      }
+      if (kind == 16 && n == 0) return false
+      const value: u16 = kind == 16 ? all[n - 1] : 0
+      const end = n + @cast<usize>(r.take(kind == 16 ? 2 : kind == 17 ? 3 : 7)) + (kind == 18 ? 11 : 3)
+      if (end > count) return false
+      for (; n < end; n++) all[n] = value
+    }
+    if (all[256] == 0) return false
+    match build(.Lengths, all[..lengthCount], codes, LENGTH_BITS, work) {
+      .Some(b) => {
+        self.lengthBits = b.bits
+        self.distances = b.used
+      },
+      .None => { return false },
+    }
+    match build(.Distances, all[lengthCount..][..distanceCount], codes[self.distances..], DISTANCE_BITS, work) {
+      .Some(b) => { self.distanceBits = b.bits },
+      .None => { return false },
+    }
+    return true
+  }
+
+  /// `fixedtables`.
+  fn fixed(self: &mut Self) {
+    const all = self.lengths.asMutSlice()
+    for (var i: usize = 0; i < 288; i++) all[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8
+    _ = build(.Lengths, all[..288], self.codes.asMutSlice(), 9, self.work.asMutSlice())
+    for (var i: usize = 0; i < 32; i++) all[i] = 5
+    _ = build(.Distances, all[..32], self.codes.asMutSlice()[512..], 5, self.work.asMutSlice())
+    self.lengthBits = 9
+    self.distanceBits = 5
+    self.distances = 512
+  }
+}
+
+/// Whether the lengths of the first codes of a block that begins with `low` and, 17 bits later, `high` are those of a whole set.
+[[gnu::always_inline]]
+fn isLikely(low: u64, high: u64) -> bool {
+  const count = (low >> 13 & 15) + 4
+  var sum: u32 = 0
+  for (var i: u64 = 0; i < count; i++) {
+    const n = @cast<u32>(high >> (3 * i)) & 7
+    if (n != 0) sum += 128 >> n
+  }
+  return sum == 128
+}
+
+/// The first bit from byte `start` on where a block with its own codes begins that is not the last one, and its codes.
+fn findBlock(data: &[u8], start: usize, end: usize, t: &mut Tables) -> Option<u64> {
+  var guesses: u32 = 0
+  for (var at = start; at < end && at - start < MOST_SEARCH && at + 2 * MARGIN <= data.len; at++) {
+    const all = load<u64>(data[at..][..8])
+    const more = load<u64>(data[at + 2..][..8])
+    for (var i: u32 = 0; i < 8; i++) {
+      const low = all >> i
+      // Not the last one, its own codes, and as many of them as there can be.
+      if ((low & 7) != 4 || (low >> 3 & 31) > 29 || (low >> 8 & 31) > 29) continue
+      // 57 bits from the 17th on.
+      if (!isLikely(low, more >> i >> 1 | (i == 7 ? @cast<u64>(data[at + 10]) << 56 : 0u64))) continue
+      var r = Bits.new(data, 8 * @cast<u64>(at) + i + 3)
+      if (t.read(&mut r)) return .Some(8 * @cast<u64>(at) + i)
+      guesses++
+      if (guesses == MOST_GUESSES) return .None
+    }
+  }
+  return .None
+}
+
+/// Where the lists of a part end.
+struct Filled { literals: usize, runs: usize }
+
+fn readPart(a: SyncAllocRef, data: &[u8], start: usize, end: usize, state: &AtomicU32) -> Result<Option<Symbols>, Error> {
+  var t = try Tables.new(a)
+  const isWide = hasShifts()
+  const from = match findBlock(data, start, end, &mut t) { .Some(p) => p, .None => { return .Ok(.None) }, }
+  const size = end - start
+  var literals = try Buffer.unwritten(a, 2 * size + 1024)
+  var runs = try Buffer.unwritten(a, (size & ~3) + 1024)
+  var r = Bits.new(data, from)
+  // What there is at the end of the last whole block, where `to` is.
+  var to = from
+  var count: usize = 0
+  const limit = 8 * @cast<u64>(end)
+  {
+    const lit = match literals.bytesMut() { .Some(b) => b, .None => { return .Ok(.None) }, }
+    const run = match runs.bytesMut() { .Some(b) => b, .None => { return .Ok(.None) }, }
+    var f: Filled = { 0, 0 }
+    while (to < limit && !r.isNear() && state.load(Ordering.Relaxed) != UNWANTED) {
+      const isLast = r.take(1) != 0
+      const kind = r.take(2)
+      // Stored bytes need no work, so nothing is gained with them.
+      if (isLast || kind == 0 || kind == 3) break
+      if (kind == 1) t.fixed()
+      else if (!t.read(&mut r)) break
+      if (!(isWide ? readWide(&t, &mut r, lit, run, &mut f) : readSymbols(&t, &mut r, lit, run, &mut f))) break
+      to = r.position()
+      count = f.runs
+    }
+  }
+  if (count == 0) return .Ok(.None)
+  return .Ok(.Some({ from, to, .literals = literals, .runs = runs, .runCount = count }))
+}
+
+/// The symbols of one block. False when it has no end, because of damage or since there is no room.
+[[gnu::always_inline]]
+fn readSymbols(t: &Tables, given: &mut Bits, literals: &mut [u8], runs: &mut [u8], f: &mut Filled) -> bool {
+  const lengths = t.codes.asSlice()
+  const distances = lengths[t.distances..]
+  const lengthMask = (1u64 << t.lengthBits) - 1
+  const distanceMask = (1u64 << t.distanceBits) - 1
+  const data = given.data
+  var r = *given
+  var put = f.literals
+  var next = f.runs
+  // Literals since the last entry.
+  var first = put
+  while (r.at + MARGIN <= data.len && put + 64 <= literals.len && 4 * next + 8 <= runs.len) {
+    r.refill()
+    // There are at least 56 bits: three literals need 45, and a length with its distance 48.
+    var here = lengths[@cast<usize>(r.hold & lengthMask)]
+    if (put - first > MOST_LITERALS - 3) {
+      save<u32>(runs[4 * next..][..4], @cast<u32>(put - first))
+      next++
+      first = put
+    }
+    if ((here & OP) == 0) {
+      r.skip(here & 63)
+      literals[put] = @cast<u8>(here >> 16)
+      put++
+      here = lengths[@cast<usize>(r.hold & lengthMask)]
+      if ((here & OP) == 0) {
+        r.skip(here & 63)
+        literals[put] = @cast<u8>(here >> 16)
+        put++
+        here = lengths[@cast<usize>(r.hold & lengthMask)]
+        if ((here & OP) == 0) {
+          r.skip(here & 63)
+          literals[put] = @cast<u8>(here >> 16)
+          put++
+          continue
+        }
+      }
+      r.refill()
+    }
+    if ((here & IS_LAST) == 0) {
+      r.skip(here & 63)
+      here = lengths[(here >> 16) + @cast<usize>(r.hold & ((1u64 << extraOf(here)) - 1))]
+      if ((here & OP) == 0) {
+        r.skip(here & 63)
+        literals[put] = @cast<u8>(here >> 16)
+        put++
+        continue
+      }
+    }
+    if ((here & HAS_BASE) == 0) {
+      r.skip(here & 63)
+      if (put != first) {
+        save<u32>(runs[4 * next..][..4], @cast<u32>(put - first))
+        next++
+      }
+      *given = r
+      *f = { put, next }
+      return (opOf(here) & 32) != 0
+    }
+    const n = (here >> 16) + @cast<u32>((r.hold & ((1u64 << (here & 63)) - 1)) >> (ownBits(here) & 63))
+    r.skip(here & 63)
+    var far = distances[@cast<usize>(r.hold & distanceMask)]
+    if ((far & IS_LAST) == 0) {
+      r.skip(far & 63)
+      far = distances[(far >> 16) + @cast<usize>(r.hold & ((1u64 << extraOf(far)) - 1))]
+    }
+    if ((far & HAS_BASE) == 0) return false
+    const offset = (far >> 16) + @cast<u32>((r.hold & ((1u64 << (far & 63)) - 1)) >> (ownBits(far) & 63))
+    r.skip(far & 63)
+    save<u32>(runs[4 * next..][..4], @cast<u32>(put - first) | n << RUN_LENGTH | (offset - 1) << RUN_FAR)
+    next++
+    first = put
+  }
+  return false
+}
+static if (WIDE_VECTORS) {
+  [[gnu::target("arch=x86-64-v3")]]
+  fn readWide(t: &Tables, r: &mut Bits, literals: &mut [u8], runs: &mut [u8], f: &mut Filled) -> bool { return readSymbols(t, r, literals, runs, f) }
+} else {
+  fn readWide(t: &Tables, r: &mut Bits, literals: &mut [u8], runs: &mut [u8], f: &mut Filled) -> bool { return readSymbols(t, r, literals, runs, f) }
+}
