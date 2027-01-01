@@ -23,14 +23,15 @@
 
 // Port of libavcodec/proresenc_kostya_common.{h,c} and libavcodec/proresenc_kostya.c (FFmpeg 9.1).
 import av_core {
-  AnyEncoder, CodecParams, ColorRange, copyBytes, Encoder, EncoderDesc, EncoderOpening, EncodeSettings, Env, Error, Frame, noMemory,
-  OptionDesc, Packet, PACKET_KEY, PacketSink, PixelFormat, Plane, setOptions, tag
+  AnyEncoder, CodecParams, ColorRange, copyBytes, Encoder, EncoderDesc, EncoderOpening, EncodeSettings, Env, Error, forEachOf, Frame,
+  noMemory, OptionDesc, Packet, PACKET_KEY, PacketSink, PixelFormat, Plane, setOptions, tag
 }
-import av_dsp { FdctDsp, fdctDsp }
-import coefficients { Divisors, encodeAcs, encodeDcs, estimateAcs, estimateDcs, Quotients, SlicePutBits }
-import data { INTERLACED_SCAN, log2u32, popcount32, PROGRESSIVE_SCAN }
-import enc_aw { AW_QMAT_CHROMA, AW_QMAT_LUMA, blockOf, copyEight }
+import coder { encodeVlcCodeword, makeCode, RowGeometry, SliceCoder, sliceCoder, SlicePutBits }
+import data { DC_CODEBOOK, FIRST_DC_CB, LEVEL_TO_CB, log2u32, popcount32, RUN_TO_CB }
+import enc_aw { AW_QMAT_CHROMA, AW_QMAT_LUMA }
+import slice { CodeBytes, Levels, Size, SlicePlane }
 import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
 import std.encoding.endian { writeU16Be, writeU32Be }
 
 const TRELLIS_WIDTH: usize = 16
@@ -134,6 +135,76 @@ const OPTIONS: [19]OptionDesc = {
 
 struct TrellisNode { prevNode: i32, quant: i32, bits: i32, score: i32 }
 
+fn estimateVlc(codebook: u32, valIn: i32) -> i32 {
+  var val = @cast<u32>(valIn)
+  const switchBits = (codebook & 3) + 1
+  const riceOrder = codebook >> 5
+  const expOrder = (codebook >> 2) & 7
+  const switchVal = switchBits << riceOrder
+  if (val >= switchVal) {
+    val -= switchVal - (1u32 << expOrder)
+    const exp = log2u32(val)
+    return @cast<i32>(exp * 2 - expOrder + switchBits + 1)
+  }
+  return @cast<i32>((val >> riceOrder) + riceOrder + 1)
+}
+
+fn estimateDcs(err: &mut i32, blocks: &[2048]i16, bps: usize, scale: i32) -> i32 {
+  var prevDc = (@cast<i32>(blocks[0]) - 0x4000) / scale
+  var bits = estimateVlc(FIRST_DC_CB, makeCode(prevDc))
+  var codebook: usize = 5
+  var sign: i32 = 0
+  // Mirror proresenc_kostya.c:434 quirk (adds block[1] remainder before loop).
+  if (bps > 1) {
+    const v = @cast<i32>(blocks[64]) - 0x4000
+    *err += (v < 0 ? -v : v) % scale
+  }
+  for (var i: usize = 1; i < bps; i++) {
+    const b0 = @cast<i32>(blocks[i * 64]) - 0x4000
+    const dc = b0 / scale
+    *err += (b0 < 0 ? -b0 : b0) % scale
+    var delta = dc - prevDc
+    const newSign = delta >> 31
+    delta = (delta ^ sign) - sign
+    const code = makeCode(delta)
+    bits += estimateVlc(DC_CODEBOOK[codebook], code)
+    codebook = code < 6 ? @cast<usize>(code) : 6
+    sign = newSign
+    prevDc = dc
+  }
+  return bits
+}
+
+fn estimateAcs(err: &mut i32, blocks: &[2048]i16, bps: usize, scan: &[64]u8, qmat: &[64]i16) -> i32 {
+  var prevRun: usize = 4
+  var prevLevel: usize = 2
+  var run: i32 = 0
+  var bits: i32 = 0
+  const maxCoeffs = bps << 6
+  for (var i: usize = 1; i < 64; i++) {
+    const s = @cast<usize>(scan[i])
+    const q = @cast<i32>(qmat[s])
+    var idx = s
+    while (idx < maxCoeffs) {
+      const val = @cast<i32>(blocks[idx])
+      const level = val / q
+      *err += (val < 0 ? -val : val) % q
+      if (level != 0) {
+        const absL = level < 0 ? -level : level
+        bits += estimateVlc(RUN_TO_CB[prevRun], run)
+        bits += estimateVlc(LEVEL_TO_CB[prevLevel], absL - 1) + 1
+        prevRun = run < 15 ? @cast<usize>(run) : 15
+        prevLevel = absL < 9 ? @cast<usize>(absL) : 9
+        run = 0
+      } else {
+        run++
+      }
+      idx += 64
+    }
+  }
+  return bits
+}
+
 fn estAlphaDiff(cur: i32, prev: i32, abits: u32) -> i32 {
   const dbits: u32 = abits == 8 ? 4 : 7
   const dsize: i32 = 1 << (dbits - 1)
@@ -218,47 +289,6 @@ fn encodeAlphaKs(pb: &mut SlicePutBits, blocks: &[2048]u16, mbs: usize, abits: u
   }
 }
 
-fn getSliceData(
-  fdsp: &FdctDsp, plane: &Plane<u16>, x0: usize, y0: usize, yStep: usize, w: usize, picH: usize,
-  blocks: &mut [2048]i16, mbs: usize, blocksPerMb: usize, isChroma: bool
-) {
-  const mbW = 4 * blocksPerMb
-  var x = x0
-  var bi: usize = 0
-  for (var i: usize = 0; i < mbs; i++) {
-    if (x >= w) {
-      for (var k = bi; k < bi + 64 * (mbs - i) * blocksPerMb; k++) blocks[k] = 0
-      return
-    }
-    var emu: [256]u16 = {}
-    const bh = picH - (y0 / yStep) < 16 ? picH - (y0 / yStep) : 16
-    const bw = w - x < mbW ? w - x : mbW
-    const isFull = x + mbW <= w && bh == 16
-    for (var j: usize = 0; j < bh; j++) {
-      const row = plane.row(y0 + j * yStep)
-      for (var k: usize = 0; k < bw; k++) emu[j * 16 + k] = row[x + k]
-      if (!isFull) {
-        const pix = emu[j * 16 + bw - 1]
-        for (var k = bw; k < mbW; k++) emu[j * 16 + k] = pix
-      }
-    }
-    if (!isFull) {
-      for (var j = bh; j < 16; j++) {
-        for (var k: usize = 0; k < mbW; k++) emu[j * 16 + k] = emu[(bh - 1) * 16 + k]
-      }
-    }
-    // Luma goes row by row, chroma column by column.
-    for (var b: usize = 0; b < blocksPerMb; b++) {
-      const right = isChroma ? b >> 1 : blocksPerMb > 2 ? b & 1 : 0
-      const lower = isChroma ? b & 1 : blocksPerMb > 2 ? b >> 1 : b
-      for (var r: usize = 0; r < 8; r++) copyEight(blocks[..], bi + 8 * r, emu[..], (r + 8 * lower) * 16 + 8 * right)
-      fdsp.fdct(blockOf(blocks, bi))
-      bi += 64
-    }
-    x += mbW
-  }
-}
-
 fn getAlphaDataKs(plane: &Plane<u16>, x0: usize, y0: usize, yStep: usize, w: usize, picH: usize, blocks: &mut [2048]u16, mbs: usize, abits: u32) {
   const sliceW = 16 * mbs
   const copyW = w - x0 < sliceW ? w - x0 : sliceW
@@ -280,12 +310,50 @@ fn getAlphaDataKs(plane: &Plane<u16>, x0: usize, y0: usize, yStep: usize, w: usi
   }
 }
 
+/// A slice: its planes, and what the trellis knows of it.
+struct Slice {
+  planes: [3]SlicePlane,
+  x: usize,
+  mbs: usize,
+  alphaBits: i32,
+  /// `slice_bits` and `slice_score`. A quantizer that nobody asked for has `NOT_CHOSEN` and `SCORE_LIMIT`.
+  bits: [TRELLIS_WIDTH]i32,
+  error: [TRELLIS_WIDTH]i32,
+  /// What the quantizer after the last one of the profile stands for.
+  over: i32,
+  quant: i32,
+  /// The slice with the same samples of which the planes are: this one, or one to the left.
+  source: usize,
+  /// The sizes at each quantizer without alpha, of those with a bit in `isKnown`.
+  known: [TRELLIS_WIDTH]Size,
+  isKnown: u32,
+  /// Where the planes are in the output, with their sizes.
+  at: usize,
+  sizes: [3]usize,
+}
+
+/// More than any limit.
+const NOT_CHOSEN: i32 = 0x3FFFFFFF
+
+[[zeroable]]
+struct Scratch { levels: [3]Levels }
+
+/// What a thread needs.
+owned struct Workspace {
+  slices: Vec<Slice>,
+  nodes: Vec<TrellisNode>,
+  /// One, on the heap, since the stack of wasm is small.
+  scratch: Vec<Scratch>,
+  out: CodeBytes,
+}
+
+/// Where the slices of a row are: in `Workspace.out` of a thread.
+struct RowPlace { worker: u32, at: usize, size: usize, isDone: bool }
+
 owned struct ProresKsEncoder {
   params: CodecParams,
   settings: EncodeSettings,
-  fdsp: FdctDsp,
-  quants: [16]Divisors,
-  quantsChroma: [16]Divisors,
+  coder: SliceCoder,
   quantMat: [64]u8,
   quantChromaMat: [64]u8,
   mbsPerSlice: usize,
@@ -302,190 +370,317 @@ owned struct ProresKsEncoder {
   quantSel: i32,
   profile: usize,
   vendor: [4]u8,
-  frameUpper: usize,
-  sliceUpper: usize,
-  sliceQ: Vec<i32>,
-  nodes: Vec<TrellisNode>,
+  spaces: Vec<Workspace>,
+  rows: Vec<RowPlace>,
+  sliceSizes: Vec<u16>,
+}
+
+/// A picture for the threads.
+struct Pictures<'a> {
+  encoder: &'a ProresKsEncoder,
+  planes: [3]&'a Plane<'a, u16>,
+  alpha: Option<&'a Plane<'a, u16>>,
+  isTopFieldFirst: bool,
+  spaces: *Workspace,
+  rows: *RowPlace,
+  sizes: *u16,
+}
+// SAFETY: a job takes only the row with its own number, with the sizes of its slices, and the workspace of its thread.
+unsafe impl<'a> Sync for Pictures<'a> {}
+
+/// Rows of slices of the first picture, and then of the second.
+fn encodeRowOf(p: &Pictures, i: u32, worker: u32) {
+  const e = p.encoder
+  const row = @cast<usize>(i)
+  // SAFETY: as above.
+  const place = unsafe { &mut p.rows[row] }
+  const space = unsafe { &mut p.spaces[worker] }
+  const sizes: &mut [u16] = unsafe { { .ptr = p.sizes + row * e.slicesWidth, .len = e.slicesWidth } }
+  const at = space.out.at
+  const isDone = match e.encodeRow(p, row / e.mbHeight, row % e.mbHeight, space, sizes) { .Ok(_) => true, .Err(_) => false, }
+  *place = { worker, at, space.out.at - at, isDone }
 }
 
 impl ProresKsEncoder {
-  /// The divisors for `quant`, which are made for `more` when it is one that C does not keep either.
-  fn qmatFor<'a>(self: &'a Self, quant: i32, isChroma: bool, more: &'a mut Divisors) -> &'a Divisors {
-    const kept = isChroma ? &self.quantsChroma : &self.quants
-    if (self.forceQuant != 0) return &kept[0]
-    if (quant < 16) return &kept[@cast<usize>(quant)]
-    const from = isChroma ? &self.quantChromaMat : &self.quantMat
-    var by: [64]i32 = {}
-    for (var i: usize = 0; i < 64; i++) by[i] = @cast<i16>(@cast<i32>(from[i]) * quant)
-    *more = Divisors.of(&by)
-    return more
-  }
-
-  fn estimatePlane(self: &Self, err: &mut i32, blocks: &[2048]i16, mbs: usize, bpmb: usize, qmat: &Divisors, q: &mut Quotients) -> i32 {
-    const scan: &[64]u8 = self.picturesPerFrame > 1 ? &INTERLACED_SCAN : &PROGRESSIVE_SCAN
-    const bps = mbs * bpmb
-    var bits = estimateDcs(err, blocks, bps, qmat.by[0])
-    bits += estimateAcs(err, blocks, bps, qmat, scan, q)
+  fn estimatePlane(self: &Self, err: &mut i32, blocks: &[2048]i16, bps: usize, qmat: &[64]i16) -> i32 {
+    var bits = estimateDcs(err, blocks, bps, @cast<i32>(qmat[0]))
+    bits += estimateAcs(err, blocks, bps, &self.coder.scan, qmat)
     return (bits + 7) & ~7i32
   }
 
-  fn findSliceQuant(
-    self: &mut Self, py: &Plane<u16>, pu: &Plane<u16>, pv: &Plane<u16>, pa: Option<&Plane<u16>>,
-    isTff: bool, curPicIdx: usize, trellisNode: usize, x: usize, y: usize, mbs: usize
-  ) -> usize {
-    const w = @cast<usize>(self.params.width)
+  fn geometry(self: &Self, isTff: bool, curPicIdx: usize, y: usize) -> RowGeometry {
     const h = @cast<usize>(self.params.height)
+    const n = self.picturesPerFrame
+    var lineAdd: usize = n == 1 ? 0 : (curPicIdx ^ (isTff ? 0 : 1))
+    if ((y << 4) * n + lineAdd >= h) lineAdd = 0
+    return {
+      .width = @cast<usize>(self.params.width), .height = (h - lineAdd + n - 1) / n, .first = (y << 4) * n + lineAdd, .step = n
+    }
+  }
+
+  /// Slice `at` at quantizer `q`. With more bits than `most` they are not all, but more than `most`, and the error is any number.
+  fn estimate(self: &Self, slices: &mut [Slice], at: usize, q: i32, most: i32, levels: &mut [3]Levels) -> Size {
+    const alpha = slices[at].alphaBits
+    const s = &mut slices[slices[at].source]
+    const isKept = @cast<usize>(q) < TRELLIS_WIDTH
+    if (isKept && (s.isKnown >> @cast<u32>(q) & 1) != 0) {
+      const n = s.known[@cast<usize>(q)]
+      return { n.bits + alpha, n.error, n.hasOne }
+    }
+    var all: Size = { .bits = 0, .error = 0, .hasOne = false }
+    for (var i: usize = 0; i < 3; i++) {
+      const p = &s.planes[i]
+      if (p.isOrdered) {
+        const r = self.coder.size(p, i, @cast<u32>(q), &mut levels[i], most - alpha - all.bits)
+        all.bits += r.bits
+        all.error += r.error
+        all.hasOne = all.hasOne || r.hasOne
+        if (all.bits + alpha > most) return { all.bits + alpha, all.error, all.hasOne }
+      } else {
+        const qmat = self.coder.numbersAt(i, q)
+        const bits = self.estimatePlane(&mut all.error, &p.values, p.blocks, &qmat)
+        all.bits += bits
+      }
+    }
+    if (isKept) {
+      s.known[@cast<usize>(q)] = all
+      s.isKnown |= 1u32 << @cast<u32>(q)
+    }
+    return { all.bits + alpha, all.error, all.hasOne }
+  }
+
+  /// `slice_bits` and `slice_score` of all quantizers that are not known. The bits of those that no node before can pay are only known to be too many,
+  /// `most` being what the cheapest one leaves.
+  fn estimateAll(self: &Self, slices: &mut [Slice], at: usize, most: i32, levels: &mut [3]Levels) {
     const minQ = KS_PROFILES[self.profile].minQuant
     const maxQ = KS_PROFILES[self.profile].maxQuant
-    var lineAdd: usize = self.picturesPerFrame == 1 ? 0 : (curPicIdx ^ (isTff ? 0 : 1))
-    if ((y << 4) * self.picturesPerFrame + lineAdd >= h) lineAdd = 0
-    const picH = (h - lineAdd + self.picturesPerFrame - 1) / self.picturesPerFrame
-    const yStep = self.picturesPerFrame
-    const yBase = (y << 4) * yStep + lineAdd
-    const is444 = self.chromaFactor == 3
-    const cBpmb: usize = is444 ? 4 : 2
-    const cx = is444 ? (x << 4) : (x << 3)
-    const cw = is444 ? w : (w >> 1)
-
-    var by: [2048]i16 = {}
-    var bu: [2048]i16 = {}
-    var bv: [2048]i16 = {}
-    var ba: [2048]u16 = {}
-    getSliceData(&self.fdsp, py, x << 4, yBase, yStep, w, picH, &mut by, mbs, 4, false)
-    getSliceData(&self.fdsp, pu, cx, yBase, yStep, cw, picH, &mut bu, mbs, cBpmb, true)
-    getSliceData(&self.fdsp, pv, cx, yBase, yStep, cw, picH, &mut bv, mbs, cBpmb, true)
-    var alphaBits: i32 = 0
-    if (self.alphaBits != 0) {
-      if let .Some(p3) = pa {
-        getAlphaDataKs(p3, x << 4, yBase, yStep, w, picH, &mut ba, mbs, self.alphaBits)
-        alphaBits = estimateAlphaPlane(&ba, mbs, self.alphaBits)
+    const last = @cast<usize>(maxQ)
+    const goal = self.bitsPerMb * @cast<i32>(slices[at].mbs)
+    const limit = most > goal ? most : goal
+    for (var i: usize = 0; i < 3; i++) levels[i].forget()
+    for (var q = @cast<usize>(minQ); q <= last; q++) {
+      if (slices[at].bits[q] != NOT_CHOSEN) continue
+      const n = self.estimate(slices, at, @cast<i32>(q), limit, levels)
+      const s = &mut slices[at]
+      s.bits[q] = n.bits
+      s.error[q] = n.bits > 65000 * 8 ? SCORE_LIMIT : n.error
+    }
+    var over = maxQ
+    var n: Size = { slices[at].bits[last], slices[at].error[last] + 1, false }
+    if (n.bits > goal) {
+      over++
+      while (over < 128) {
+        n = self.estimate(slices, at, over, limit, levels)
+        if (n.bits <= goal) break
+        over++
       }
     }
+    const s = &mut slices[at]
+    s.bits[last + 1] = n.bits
+    s.error[last + 1] = n.error
+    s.over = over
+  }
 
-    {
-      const ns = self.nodes.asMutSlice()
-      for (var q = minQ; q < maxQ + 2; q++) {
-        ns[trellisNode + @cast<usize>(q)].prevNode = -1
-        ns[trellisNode + @cast<usize>(q)].quant = q
-      }
+  /// The trellis of `find_slice_quant` for slice `i`, whose nodes follow those of the slice before.
+  fn connect(self: &Self, s: &Slice, i: usize, ns: &mut [TrellisNode]) {
+    const minQ = KS_PROFILES[self.profile].minQuant
+    const maxQ = KS_PROFILES[self.profile].maxQuant
+    const trellisNode = (i + 1) * TRELLIS_WIDTH
+    for (var q = minQ; q < maxQ + 2; q++) {
+      ns[trellisNode + @cast<usize>(q)].prevNode = -1
+      ns[trellisNode + @cast<usize>(q)].quant = q
     }
-
-    var left = Quotients.new()
-    var more: Divisors = {}
-    var moreColor: Divisors = {}
-    var sliceBits: [16]i32 = {}
-    var sliceScore: [16]i32 = {}
-    for (var q = minQ; q <= maxQ; q++) {
-      var err: i32 = 0
-      var bits = alphaBits
-      const ql = &self.quants[@cast<usize>(q)]
-      const qc = &self.quantsChroma[@cast<usize>(q)]
-      bits += self.estimatePlane(&mut err, &by, mbs, 4, ql, &mut left)
-      bits += self.estimatePlane(&mut err, &bu, mbs, cBpmb, qc, &mut left)
-      bits += self.estimatePlane(&mut err, &bv, mbs, cBpmb, qc, &mut left)
-      if (bits > 65000 * 8) err = SCORE_LIMIT
-      sliceBits[@cast<usize>(q)] = bits
-      sliceScore[@cast<usize>(q)] = err
-    }
-
-    var overquant = maxQ
-    if (sliceBits[@cast<usize>(maxQ)] <= self.bitsPerMb * @cast<i32>(mbs)) {
-      sliceBits[@cast<usize>(maxQ + 1)] = sliceBits[@cast<usize>(maxQ)]
-      sliceScore[@cast<usize>(maxQ + 1)] = sliceScore[@cast<usize>(maxQ)] + 1
-    } else {
-      var q = maxQ + 1
-      var lastBits: i32 = 0
-      var lastErr: i32 = 0
-      while (q < 128) {
-        lastErr = 0
-        lastBits = alphaBits
-        const ql = self.qmatFor(q, false, &mut more)
-        const qc = self.qmatFor(q, true, &mut moreColor)
-        lastBits += self.estimatePlane(&mut lastErr, &by, mbs, 4, ql, &mut left)
-        lastBits += self.estimatePlane(&mut lastErr, &bu, mbs, cBpmb, qc, &mut left)
-        lastBits += self.estimatePlane(&mut lastErr, &bv, mbs, cBpmb, qc, &mut left)
-        if (lastBits <= self.bitsPerMb * @cast<i32>(mbs)) break
-        q++
-      }
-      sliceBits[@cast<usize>(maxQ + 1)] = lastBits
-      sliceScore[@cast<usize>(maxQ + 1)] = lastErr
-      overquant = q
-    }
-    const ns = self.nodes.asMutSlice()
-    ns[trellisNode + @cast<usize>(maxQ + 1)].quant = overquant
-
-    const bitsLimit = @cast<i32>(x + mbs) * self.bitsPerMb
+    ns[trellisNode + @cast<usize>(maxQ + 1)].quant = s.over
+    const bitsLimit = @cast<i32>(s.x + s.mbs) * self.bitsPerMb
     for (var pq = minQ; pq < maxQ + 2; pq++) {
       const prev = trellisNode - TRELLIS_WIDTH + @cast<usize>(pq)
       for (var q = minQ; q < maxQ + 2; q++) {
         const cur = trellisNode + @cast<usize>(q)
-        const bits = ns[prev].bits + sliceBits[@cast<usize>(q)]
-        var err = sliceScore[@cast<usize>(q)]
+        const bits = ns[prev].bits + s.bits[@cast<usize>(q)]
+        var err = s.error[@cast<usize>(q)]
         if (bits > bitsLimit) err = SCORE_LIMIT
         const newScore = ns[prev].score < SCORE_LIMIT && err < SCORE_LIMIT ? ns[prev].score + err : SCORE_LIMIT
         if (ns[cur].prevNode == -1 || ns[cur].score >= newScore) {
-          ns[cur].bits = bits
+          // The bits of a node that costs too much do not matter: all that come after it cost too much, too.
+          ns[cur].bits = newScore == SCORE_LIMIT ? 0 : bits
           ns[cur].score = newScore
           ns[cur].prevNode = @cast<i32>(prev)
         }
       }
     }
-
-    var bestErr = ns[trellisNode + @cast<usize>(minQ)].score
-    var bestIdx = trellisNode + @cast<usize>(minQ)
-    for (var q = minQ + 1; q < maxQ + 2; q++) {
-      if (ns[trellisNode + @cast<usize>(q)].score <= bestErr) {
-        bestErr = ns[trellisNode + @cast<usize>(q)].score
-        bestIdx = trellisNode + @cast<usize>(q)
-      }
-    }
-    return bestIdx
   }
 
-  fn encodeSlice(
-    self: &Self, py: &Plane<u16>, pu: &Plane<u16>, pv: &Plane<u16>, pa: Option<&Plane<u16>>,
-    isTff: bool, curPicIdx: usize, pb: &mut SlicePutBits, sizes: &mut [4]usize, x: usize, y: usize, quant: i32, mbs: usize
-  ) -> usize {
-    const w = @cast<usize>(self.params.width)
-    const h = @cast<usize>(self.params.height)
-    var lineAdd: usize = self.picturesPerFrame == 1 ? 0 : (curPicIdx ^ (isTff ? 0 : 1))
-    if ((y << 4) * self.picturesPerFrame + lineAdd >= h) lineAdd = 0
-    const picH = (h - lineAdd + self.picturesPerFrame - 1) / self.picturesPerFrame
-    const yStep = self.picturesPerFrame
-    const yBase = (y << 4) * yStep + lineAdd
-    var more: Divisors = {}
-    var moreColor: Divisors = {}
-    const ql = self.qmatFor(quant, false, &mut more)
-    const qc = self.qmatFor(quant, true, &mut moreColor)
-    var left = Quotients.new()
-    const scan: &[64]u8 = self.picturesPerFrame > 1 ? &INTERLACED_SCAN : &PROGRESSIVE_SCAN
-    const is444 = self.chromaFactor == 3
-    var total: usize = 0
+  /// The end of `find_quant_thread`: the way with the least error. Gives this error.
+  fn follow(self: &Self, all: &mut [Slice], ns: &[TrellisNode]) -> i32 {
+    const minQ = @cast<usize>(KS_PROFILES[self.profile].minQuant)
+    const maxQ = @cast<usize>(KS_PROFILES[self.profile].maxQuant)
+    const end = all.len * TRELLIS_WIDTH
+    var best = end + minQ
+    for (var q = minQ + 1; q < maxQ + 2; q++) if (ns[end + q].score <= ns[best].score) best = end + q
+    const score = ns[best].score
+    for (var i = all.len; i > 0; i--) {
+      all[i - 1].quant = ns[best].quant
+      best = @cast<usize>(ns[best].prevNode)
+    }
+    return score
+  }
 
-    for (var i: usize = 0; i < self.numPlanes; i++) {
-      const isChroma = i == 1 || i == 2
-      const xp = !isChroma || is444 ? (x << 4) : (x << 3)
-      const bpmb: usize = !isChroma || is444 ? 4 : 2
-      const pw = !isChroma || is444 ? w : (w >> 1)
-      if (i < 3) {
-        var blk: [2048]i16 = {}
-        const pl: &Plane<u16> = i == 0 ? py : i == 1 ? pu : pv
-        getSliceData(&self.fdsp, pl, xp, yBase, yStep, pw, picH, &mut blk, mbs, bpmb, isChroma)
-        const qm = !isChroma ? ql : qc
-        encodeDcs(pb, &blk, mbs * bpmb, qm.by[0])
-        encodeAcs(pb, &blk, mbs * bpmb, qm, scan, &mut left)
-      } else {
-        if let .Some(p3) = pa {
-          var ablk: [2048]u16 = {}
-          getAlphaDataKs(p3, xp, yBase, yStep, pw, picH, &mut ablk, mbs, self.alphaBits)
-          encodeAlphaKs(pb, &ablk, mbs, self.alphaBits)
+  fn startNodes(self: &Self, ns: &mut [TrellisNode]) {
+    for (var i: usize = 0; i < TRELLIS_WIDTH; i++) ns[i] = { .prevNode = -1, .quant = 0, .bits = 0, .score = 0 }
+  }
+
+  /// `find_quant_thread`: the quantizers of a row.
+  fn findQuants(self: &Self, all: &mut [Slice], ns: &mut [TrellisNode], levels: &mut [3]Levels) {
+    if (KS_PROFILES[self.profile].minQuant == 1 && self.isCheap(all, ns, levels)) return
+    const minQ = @cast<usize>(KS_PROFILES[self.profile].minQuant)
+    const maxQ = @cast<usize>(KS_PROFILES[self.profile].maxQuant)
+    self.startNodes(ns)
+    for (var i: usize = 0; i < all.len; i++) {
+      var least: i32 = NOT_CHOSEN
+      for (var q = minQ; q < maxQ + 2; q++) {
+        const n = &ns[i * TRELLIS_WIDTH + q]
+        if (n.score < SCORE_LIMIT && n.bits < least) least = n.bits
+      }
+      const limit = @cast<i32>(all[i].x + all[i].mbs) * self.bitsPerMb
+      self.estimateAll(all, i, limit - least, levels)
+      self.connect(&all[i], i, ns)
+    }
+    _ = self.follow(all, ns)
+  }
+
+  /// Whether all slices can have quantizer 1, and then the quantizers of a row. Most work of the trellis is not needed then:
+  ///
+  /// The matrix of quantizer `q` is that of 1 times `q`, so what is lost of a magnitude `v` is `v % (d * q) = v % d + d * (v / d % q)`. This is at least
+  /// what 1 loses, and more if `v / d` is 1. So in a slice where a level is 1 at quantizer 1, all others have a greater error, and in any slice
+  /// none has a smaller one. The least error of a row, `E`, is that of 1 everywhere, and a way through a quantizer with a greater error
+  /// has more than `E`.
+  ///
+  /// Leaving out such nodes, with the error `SCORE_LIMIT`, does not change the result if the best way that is left has the error `E`. Say that
+  /// a node is dead when its score with the least errors of all later slices is more than `E`. A living node has a living node before it, as scores only
+  /// grow, and among the nodes before it the one with the least score is taken, with the last one of several. Those that are dead have more
+  /// than a living one, with or without the nodes that are left out, since those only take away choices. So living nodes keep their
+  /// score, bits and way, and dead ones stay dead. The end that is taken has the score `E`, so it lives, and so does all of its way.
+  fn isCheap(self: &Self, all: &mut [Slice], ns: &mut [TrellisNode], levels: &mut [3]Levels) -> bool {
+    var bits: i32 = 0
+    var error: i32 = 0
+    var hasTies = false
+    for (var i: usize = 0; i < all.len; i++) {
+      const most = @cast<i32>(all[i].x + all[i].mbs) * self.bitsPerMb - bits
+      const n = self.estimate(all, i, 1, most, levels)
+      if (n.bits > most || n.bits > 65000 * 8) return false
+      const s = &mut all[i]
+      s.bits[1] = n.bits
+      s.error[1] = n.error
+      bits += n.bits
+      error += n.error
+      s.quant = 1
+      s.over = 0
+      if (!n.hasOne) {
+        hasTies = true
+        s.over = 1
+      }
+    }
+    if (!hasTies) return true
+    self.startNodes(ns)
+    for (var i: usize = 0; i < all.len; i++) {
+      const limit = @cast<i32>(all[i].x + all[i].mbs) * self.bitsPerMb
+      if (all[i].over != 0) self.estimateAll(all, i, limit, levels)
+      self.connect(&all[i], i, ns)
+    }
+    return self.follow(all, ns) == error
+  }
+
+  fn encodeRow(self: &Self, p: &Pictures, picture: usize, y: usize, space: &mut Workspace, sizes: &mut [u16]) -> Result<void, AllocError> {
+    const g = self.geometry(p.isTopFieldFirst, picture, y)
+    const all = space.slices.asMutSlice()
+    const scratch = &mut space.scratch.asMutSlice()[0]
+    var mbs = self.mbsPerSlice
+    var x: usize = 0
+    var alpha: [2048]u16 = {}
+    for (var i: usize = 0; i < all.len; i++) {
+      while (self.mbWidth - x < mbs) mbs >>= 1
+      const s = &mut all[i]
+      s.x = x
+      s.mbs = mbs
+      s.alphaBits = 0
+      s.quant = self.forceQuant
+      for (var q: usize = 0; q < TRELLIS_WIDTH; q++) {
+        s.bits[q] = NOT_CHOSEN
+        s.error[q] = SCORE_LIMIT
+      }
+      s.source = i
+      s.isKnown = 0
+      s.sizes = {}
+      if (self.alphaBits != 0 && self.forceQuant == 0) {
+        if let .Some(a) = p.alpha {
+          getAlphaDataKs(a, x << 4, g.first, g.step, g.width, g.height, &mut alpha, mbs, self.alphaBits)
+          s.alphaBits = estimateAlphaPlane(&alpha, mbs, self.alphaBits)
         }
       }
-      const cur = pb.flush()
-      sizes[i] = cur - total
-      total = cur
+      if (i != 0 && all[i - 1].mbs == mbs && self.coder.isRepeated(&p.planes, &g, x, mbs)) all[i].source = all[i - 1].source
+      else self.coder.transform(&p.planes, &g, x, mbs, &mut scratch.levels, &mut all[i].planes)
+      x += mbs
     }
-    return total
+    if (self.forceQuant == 0) self.findQuants(all, space.nodes.asMutSlice(), &mut scratch.levels)
+    for (var i: usize = 0; i < all.len; i++) {
+      const s: &Slice = &all[all[i].source]
+      const quant = all[i].quant
+      var mine: [4]usize = {}
+      const headerSize = 2 * self.numPlanes
+      const from = space.out.at
+      try space.out.reserve(headerSize)
+      space.out.at += headerSize
+      const planes = space.out.at
+      if (all[i].source != i && s.quant == quant) {
+        for (var k: usize = 0; k < 3; k++) mine[k] = s.sizes[k]
+        try space.out.repeat(s.at, mine[0] + mine[1] + mine[2])
+      } else {
+        for (var k: usize = 0; k < 3; k++) {
+          mine[k] = try self.coder.write(&s.planes[k], k, @cast<u32>(quant), &mut scratch.levels[k], &mut space.out)
+        }
+        if (all[i].source == i) {
+          all[i].at = planes
+          for (var k: usize = 0; k < 3; k++) all[i].sizes[k] = mine[k]
+        }
+      }
+      const mbsHere = all[i].mbs
+      const xHere = all[i].x
+      if (self.numPlanes > 3) {
+        if let .Some(a) = p.alpha {
+          getAlphaDataKs(a, xHere << 4, g.first, g.step, g.width, g.height, &mut alpha, mbsHere, self.alphaBits)
+          // At most a run of 16 bits and 17 bits for each sample.
+          try space.out.reserve(mbsHere * 256 * 5)
+          var pb = SlicePutBits.new(space.out.rest())
+          encodeAlphaKs(&mut pb, &alpha, mbsHere, self.alphaBits)
+          mine[3] = pb.flush()
+          space.out.at += mine[3]
+        }
+      }
+      const header = space.out.bytesFrom(from)
+      header[0] = @cast<u8>(headerSize << 3)
+      header[1] = @cast<u8>(quant)
+      for (var k: usize = 0; k < self.numPlanes - 1; k++) writeU16Be(header, 2 + k * 2, @cast<u32>(mine[k]))
+      sizes[i] = @cast<u16>(space.out.at - from)
+    }
+    return .Ok()
+  }
+
+  /// A workspace for each thread, with room for a row of slices.
+  fn makeRoom(self: &mut Self, env: &Env) -> Result<void, AllocError> {
+    const a = env.alloc.asAllocRef()
+    const rows = self.picturesPerFrame * self.mbHeight
+    if (self.rows.len() != rows) {
+      self.rows = try Vec<RowPlace>.zeroed(a, rows)
+      self.sliceSizes = try Vec<u16>.zeroed(a, rows * self.slicesWidth)
+    }
+    while (self.spaces.len() < env.jobs.workers()) {
+      _ = try self.spaces.push({
+        .slices = try Vec<Slice>.zeroed(a, self.slicesWidth), .nodes = try Vec<TrellisNode>.zeroed(a, (self.slicesWidth + 1) * TRELLIS_WIDTH),
+        .scratch = try Vec<Scratch>.zeroed(a, 1), .out = CodeBytes.new(Vec<u8>.new(a)),
+      })
+    }
+    for (var i: usize = 0; i < self.spaces.len(); i++) self.spaces.asMutSlice()[i].out.at = 0
+    return .Ok()
   }
 }
 
@@ -539,8 +734,6 @@ fn openKs(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> {
   const qmatC = ksQuantMatrix(opts.quantSel == -1 ? pinfo.quantChromaIdx : @cast<usize>(opts.quantSel))
 
   const forceQuant = (o.settings.quality |> Option.unwrapOr(0i32)) / 118
-  var quants: [16]Divisors = {}
-  var quantsC: [16]Divisors = {}
   var bitsPerMb = opts.bitsPerMb
   if (forceQuant == 0) {
     if (bitsPerMb == 0) {
@@ -552,64 +745,33 @@ fn openKs(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> {
     } else if (bitsPerMb < 128) {
       return .Err(.InvalidData)
     }
-    for (var i = pinfo.minQuant; i < 16; i++) {
-      var luma: [64]i32 = {}
-      var chroma: [64]i32 = {}
-      for (var j: usize = 0; j < 64; j++) {
-        luma[j] = @cast<i32>(qmat[j]) * i
-        chroma[j] = @cast<i32>(qmatC[j]) * i
-      }
-      quants[@cast<usize>(i)] = Divisors.of(&luma)
-      quantsC[@cast<usize>(i)] = Divisors.of(&chroma)
-    }
   } else {
     if (forceQuant > 64) return .Err(.InvalidData)
     var ls: i32 = 0
     var lsc: i32 = 0
-    var luma: [64]i32 = {}
-    var chroma: [64]i32 = {}
     for (var j: usize = 0; j < 64; j++) {
       const qv = @cast<i32>(qmat[j]) * forceQuant
       const qcv = @cast<i32>(qmatC[j]) * forceQuant
-      luma[j] = @cast<i16>(qv)
-      chroma[j] = @cast<i16>(qcv)
       ls += @cast<i32>(log2u32(@cast<u32>((1 << 11) / qv)) * 2 + 1)
       lsc += @cast<i32>(log2u32(@cast<u32>((1 << 11) / qcv)) * 2 + 1)
     }
-    quants[0] = Divisors.of(&luma)
-    quantsC[0] = Divisors.of(&chroma)
     bitsPerMb = ls * 4 + lsc * 4 + (chromaFactor == 3 ? lsc * 4 : 0)
   }
 
-  var frameUpper: usize = (picsPerFrame * slicesPerPic + 1) * (2 + 2 * numPlanes + (mps * @cast<usize>(bitsPerMb)) / 8) + 200
-  var sliceUpper: usize = mps * (chromaFactor == 3 ? 768 : 512) * 8
-  if (alphaBits != 0) {
-    const aSl = (mps * 256 * @cast<usize>(1 + alphaBits + 1) + 7) >> 3
-    frameUpper += (picsPerFrame * slicesPerPic + 1) * aSl
-    sliceUpper += aSl
-  }
   p.bitsPerRawSample = 10
   p.profile = .Some(prof)
   p.tag = pinfo.tag
 
-  var sliceQ = Vec<i32>.new(a.asAllocRef())
-  var nodes = Vec<TrellisNode>.new(a.asAllocRef())
-  if (forceQuant == 0) {
-    sliceQ = try (Vec<i32>.zeroed(a.asAllocRef(), slicesPerPic) |> Result.mapErr(noMemory))
-    const ncnt = (slicesWidth + 1) * TRELLIS_WIDTH
-    for (var i: usize = 0; i < ncnt; i++) {
-      _ = try (nodes.push({ .prevNode = -1, .quant = 0, .bits = 0, .score = 0 }) |> Result.mapErr(noMemory))
-    }
-  }
+  const least = @cast<u32>(forceQuant != 0 ? forceQuant : pinfo.minQuant)
   return AnyEncoder.new<ProresKsEncoder>(a, {
-    .params = p, .settings = o.settings, .fdsp = fdctDsp(10, .Auto),
-    .quants = quants, .quantsChroma = quantsC, .quantMat = qmat, .quantChromaMat = qmatC,
+    .params = p, .settings = o.settings, .coder = try sliceCoder(a, &qmat, &qmatC, interlaced, least, chromaFactor == 3),
+    .quantMat = qmat, .quantChromaMat = qmatC,
     .mbsPerSlice = mps, .mbWidth = mbWidth, .mbHeight = mbHeight, .slicesWidth = slicesWidth,
     .slicesPerPicture = slicesPerPic, .picturesPerFrame = picsPerFrame,
     .chromaFactor = chromaFactor, .numPlanes = numPlanes, .bitsPerMb = bitsPerMb,
     .forceQuant = forceQuant, .alphaBits = alphaBits, .quantSel = opts.quantSel,
-    .profile = pr, .vendor = vendor, .frameUpper = frameUpper, .sliceUpper = sliceUpper,
-    .sliceQ = sliceQ, .nodes = nodes,
+    .profile = pr, .vendor = vendor,
+    .spaces = Vec<Workspace>.new(a.asAllocRef()), .rows = Vec<RowPlace>.new(a.asAllocRef()), .sliceSizes = Vec<u16>.new(a.asAllocRef()),
   })
 }
 
@@ -624,10 +786,33 @@ impl Encoder for ProresKsEncoder {
     const pa = vf.plane<u16>(3)
     const p0Opt: Option<&Plane<u16>> = match &pa { .Some(v) => .Some(v), .None => .None, }
 
-    const cap = self.frameUpper + self.sliceUpper + 32768
-    var pkt = try Packet.new(env.alloc, cap)
-    var buf = match pkt.data.bytesMut() { .Some(v) => v, .None => { return .Err(.OutOfMemory) }, }
-    const sliceHdrSize = 2 * self.numPlanes
+    const is422 = self.chromaFactor == 2
+    const all: [3]&Plane<u16> = { &py, &pu, &pv }
+    for (var i: usize = 0; i < 3; i++) {
+      const w = @cast<usize>(i == 0 || !is422 ? self.params.width : self.params.width >> 1)
+      if (all[i].width() < w || all[i].height() < @cast<usize>(self.params.height)) return .Err(.InvalidArgument)
+    }
+    if let .Some(v) = p0Opt {
+      if (v.width() < @cast<usize>(self.params.width) || v.height() < @cast<usize>(self.params.height)) return .Err(.InvalidArgument)
+    }
+
+    try (self.makeRoom(env) |> Result.mapErr(noMemory))
+    const spaces = self.spaces.asMutSlice().ptr
+    const rowPlaces = self.rows.asMutSlice().ptr
+    const sliceSizes = self.sliceSizes.asMutSlice().ptr
+    const pictures: Pictures = {
+      .encoder = self, .planes = all, .alpha = p0Opt, .isTopFieldFirst = vf.isTopFieldFirst, .spaces = spaces, .rows = rowPlaces, .sizes = sliceSizes,
+    }
+    forEachOf(env.jobs, @cast<u32>(self.rows.len()), &pictures, encodeRowOf)
+    var size: usize = 0
+    for (var i: usize = 0; i < self.rows.len(); i++) {
+      if (!self.rows.asSlice()[i].isDone) return .Err(.OutOfMemory)
+      size += self.rows.asSlice()[i].size
+    }
+
+    // The headers have less than 256 bytes.
+    var pkt = try Packet.new(env.alloc, 256 + size + self.picturesPerFrame * (8 + 2 * self.slicesPerPicture))
+    const buf = match pkt.data.bytesMut() { .Some(v) => v, .None => { return .Err(.OutOfMemory) }, }
 
     var pos: usize = 8
     writeU32Be(buf, 4, 0x69637066u32)
@@ -678,61 +863,15 @@ impl Encoder for ProresKsEncoder {
       pos += 2
       buf[pos] = @cast<u8>(log2u32(@cast<u32>(self.mbsPerSlice)) << 4)
       pos++
-      var sizesPos = pos
-      pos += self.slicesPerPicture * 2
-
-      if (self.forceQuant == 0) {
-        const minQ = KS_PROFILES[self.profile].minQuant
-        const maxQ = KS_PROFILES[self.profile].maxQuant
-        for (var y: usize = 0; y < self.mbHeight; y++) {
-          for (var i = minQ; i < maxQ + 2; i++) {
-            self.nodes.asMutSlice()[@cast<usize>(i)] = { .prevNode = -1, .quant = 0, .bits = 0, .score = 0 }
-          }
-          var mbs = self.mbsPerSlice
-          var x: usize = 0
-          var mb: usize = 0
-          var qIdx: usize = 0
-          while (x < self.mbWidth) {
-            while (self.mbWidth - x < mbs) mbs >>= 1
-            qIdx = self.findSliceQuant(&py, &pu, &pv, p0Opt, vf.isTopFieldFirst, picIdx, (mb + 1) * TRELLIS_WIDTH, x, y, mbs)
-            x += mbs
-            mb++
-          }
-          var sx: isize = @cast<isize>(self.slicesWidth) - 1
-          while (sx >= 0) {
-            self.sliceQ.asMutSlice()[@cast<usize>(sx) + y * self.slicesWidth] = self.nodes.asSlice()[qIdx].quant
-            qIdx = @cast<usize>(self.nodes.asSlice()[qIdx].prevNode)
-            sx--
-          }
-        }
+      const first = picIdx * self.mbHeight
+      for (var i: usize = 0; i < self.slicesPerPicture; i++) {
+        writeU16Be(buf, pos, self.sliceSizes.asSlice()[first * self.slicesWidth + i])
+        pos += 2
       }
-
       for (var y: usize = 0; y < self.mbHeight; y++) {
-        var mbs = self.mbsPerSlice
-        var x: usize = 0
-        var mb: usize = 0
-        while (x < self.mbWidth) {
-          const q = self.forceQuant != 0 ? self.forceQuant : self.sliceQ.asSlice()[mb + y * self.slicesWidth]
-          while (self.mbWidth - x < mbs) mbs >>= 1
-          buf[pos] = @cast<u8>(sliceHdrSize << 3)
-          const shPos = pos + 1
-          pos += sliceHdrSize
-          var sizes: [4]usize = {}
-          var pb = SlicePutBits.new(buf[pos..])
-          const slDataLen = self.encodeSlice(&py, &pu, &pv, p0Opt, vf.isTopFieldFirst, picIdx, &mut pb, &mut sizes, x, y, q, mbs)
-          _ = slDataLen
-          buf[shPos] = @cast<u8>(q)
-          var totalSl = sliceHdrSize + sizes[self.numPlanes - 1]
-          for (var i: usize = 0; i < self.numPlanes - 1; i++) {
-            writeU16Be(buf, shPos + 1 + i * 2, @cast<u32>(sizes[i]))
-            totalSl += sizes[i]
-          }
-          writeU16Be(buf, sizesPos, @cast<u32>(totalSl))
-          sizesPos += 2
-          pos += totalSl - sliceHdrSize
-          x += mbs
-          mb++
-        }
+        const r = self.rows.asSlice()[first + y]
+        copyBytes(buf[pos..pos + r.size], self.spaces.asSlice()[r.worker].out.part(r.at, r.size))
+        pos += r.size
       }
       writeU32Be(buf, picStart + 1, @cast<u32>(pos - picStart))
     }
