@@ -71,7 +71,7 @@
 //! The encoder of Motion JPEG.
 import av_core {
   AnyEncoder, Buffer, CodecParams, ColorRange, CpbProperties, Encoder, ENCODER_FRAME_DURATION, EncoderDesc, EncoderOpening, EncodeSettings, Env, Error, Frame,
-  copyBytes, isSome, log2, noMemory, OptionDesc, Packet, PACKET_KEY, PacketSink, PixelFormat, SideWriter, setOptions, VideoFrame
+  copyBytes, HAS_VECTORS, highWords, I32x4, isSome, load, log2, lowWords, forEachOf, noMemory, OptionDesc, Packet, PACKET_KEY, PacketSink, PixelFormat, SideWriter, setOptions, U64x2, U8x16, VideoFrame
 }
 import av_dsp { PixBlockDsp, pixBlockDsp8, ZIGZAG }
 import av_headers {
@@ -88,8 +88,8 @@ import tables { CodeTable, ofTable, ScanWriter }
 const EOI: u8 = 0xD9
 const RST0: u32 = 0xD0
 
-/// The bits of a macroblock of 12 blocks that has all levels and only long codes.
-const MOST_BITS: usize = 12 * 64 * 27
+/// For the last DC in front of a part, which is not known yet.
+const UNKNOWN: i32 = -2147483648
 
 const HUFFMAN_DEFAULT: i32 = 0
 const HUFFMAN_OPTIMAL: i32 = 1
@@ -123,15 +123,60 @@ owned struct MjpegEncoder {
   /// DC of luma and chroma, then AC.
   tables: [4]CodeTable,
   lengths: Vec<Lengths>,
-  scan: ScanWriter,
+  /// Rows of macroblocks that threads work on at the same time. The first `partCount` make the picture.
+  parts: Vec<Part>,
+  partCount: usize,
   header: Vec<u8>,
-  /// `huff_buffer`: a table, a symbol, and the bits behind it, for a scan whose tables are not known yet.
-  codes: Vec<u32>,
-  codeCount: usize,
   room: Vec<MergeRoom>,
   rate: RateControl,
   lastPts: Option<i64>,
 }
+
+/// Some rows of macroblocks. First all parts collect their codes, then the tables are made, and then all parts write their bits.
+owned struct Part {
+  from: usize,
+  to: usize,
+  /// `huff_buffer`: a table, a symbol, and the bits behind it.
+  codes: Vec<u32>,
+  count: usize,
+  /// How many codes there are up to the end of each row.
+  ends: Vec<usize>,
+  /// How often each symbol of each table is there.
+  seen: [4][256]i32,
+  /// The first DC of each component, its code, and the last DC.
+  first: [3]i32,
+  firstCode: [3]usize,
+  last: [3]i32,
+  /// Whole bytes. The bits in front of the first one belong to the part before.
+  scan: ScanWriter,
+  /// How many bits these are, and how many to take from the next part.
+  skip: u32,
+  more: u32,
+  hasFailed: bool,
+}
+
+/// What all parts read.
+struct Shared<'a> {
+  shape: Shape, width: usize, columns: usize, rows: usize, hasRestarts: bool, firstDc: i32, pixels: &'a PixBlockDsp<u8>, quantizer: &'a Quantizer,
+  lengths: &'a [Lengths], tables: &'a [4]CodeTable, planes: &'a [3]Source<'a>, parts: *Part, count: usize
+}
+// SAFETY: each index changes only its own part, and reads others only when nobody changes them.
+unsafe impl Sync for Shared {}
+
+fn collectPart(s: &Shared, i: u32, worker: u32) {
+  const p = unsafe { &mut *(s.parts + i) }
+  if let .Err(_) = p.collect(s, i == 0) { p.hasFailed = true }
+}
+fn writePart(s: &Shared, i: u32, worker: u32) {
+  const p = unsafe { &mut *(s.parts + i) }
+  const next: &[u32] = @cast<usize>(i) + 1 == s.count ? {} : unsafe { (*(s.parts + (i + 1))).codes.asSlice() }
+  if let .Err(_) = p.write(s, next) { p.hasFailed = true }
+}
+
+struct TableJob<'a> { seen: &'a [4][256]i32, room: *MergeRoom, tables: *CodeTable }
+// SAFETY: each index has a table and a room of its own.
+unsafe impl Sync for TableJob {}
+fn makeTable(t: &TableJob, i: u32, worker: u32) { unsafe { bestTable(&mut *(t.room + i), &t.seen[i], &mut *(t.tables + i)) } }
 
 fn openMjpeg(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> {
   const s = &o.settings
@@ -173,13 +218,13 @@ fn openMjpeg(o: &mut EncoderOpening) -> Result<AnyEncoder, Error> {
   _ = try (lengths.pushRepeated([8192]u8 {}, 2) |> Result.mapErr(noMemory))
   for (var i: usize = 0; i < 2; i++) setLengths(&mut lengths.asMutSlice()[i], &tables[2 + i])
   var room = Vec<MergeRoom>.new(a)
-  if (isBest) _ = try (room.push({}) |> Result.mapErr(noMemory))
+  if (isBest) _ = try (room.pushRepeated({}, 4) |> Result.mapErr(noMemory))
   const precision = @cast<u32>(options.intraDcPrecision)
   return AnyEncoder.new<MjpegEncoder>(o.alloc, {
     .params = p, .options = options, .isBitexact = s.isBitexact, .quality = s.quality, .qMin = qMin, .qMax = qMax,
     .leastStep = s.trellis != 0 ? 1 : (1i32 << 14) / 139, .shape = shape, .hasRestarts = hasRestarts, .isBest = isBest, .usesTrellis = s.trellis != 0,
-    .pixels = pixBlockDsp8(), .quantizer = quantizer(s, precision), .tables = tables, .lengths = lengths, .scan = ScanWriter.new(o.alloc),
-    .header = Vec<u8>.new(a), .codes = Vec<u32>.new(a), .codeCount = 0, .room = room,
+    .pixels = pixBlockDsp8(), .quantizer = quantizer(s, precision), .tables = tables, .lengths = lengths,
+    .header = Vec<u8>.new(a), .parts = Vec<Part>.new(a), .partCount = 0, .room = room,
     .rate = rate, .lastPts = .None,
   })
 }
@@ -217,7 +262,20 @@ fn varianceOf(s: &Source) -> i64 {
       const q = s.square(x, y, 16, 16, &mut room)
       var sum: u32 = 0
       var squares: u32 = 0
-      for (var j: isize = 0; j < 16; j++) {
+      if (HAS_VECTORS) {
+        var sums = U64x2.splat(0)
+        var more = I32x4.splat(0)
+        const zero = U8x16.splat(0)
+        for (var j: isize = 0; j < 16; j++) {
+          const v = load<u8>(q.data, @cast<usize>(@cast<isize>(q.at) + j * q.stride))
+          const low = lowWords(v)
+          const high = highWords(v)
+          sums = sums.add(v.sumAbsoluteDifferences(zero))
+          more = more.add(low.multiplyAddPairs(low)).add(high.multiplyAddPairs(high))
+        }
+        sum = @cast<u32>(sums.reduceAdd())
+        squares = @bitcast<u32>(more.reduceAdd())
+      } else for (var j: isize = 0; j < 16; j++) {
         const row = q.data[@cast<usize>(@cast<isize>(q.at) + j * q.stride)..][..16]
         for (var i: usize = 0; i < 16; i++) {
           const v: u32 = row[i]
@@ -242,133 +300,56 @@ impl MjpegEncoder {
     return l
   }
 
-  /// `mjpeg_encode_mb` and `encode_mb_internal`: the blocks of a macroblock in their order in the scan.
-  fn macroblock(self: &mut Self, planes: &[3]Source, x: usize, y: usize, last: &mut [3]i32) {
-    var room: [256]u8 = {}
-    const luma = planes[0].square(x * 16, y * 16, 16, 16, &mut room)
-    const low = @cast<usize>(@cast<isize>(luma.at) + 8 * luma.stride)
-    if (self.shape == .Full) {
-      const hasRight = 16 * x + 8 < self.params.width
-      self.block(luma.data, luma.at, luma.stride, 0, last)
-      self.block(luma.data, low, luma.stride, 0, last)
-      var roomB: [256]u8 = {}
-      var roomR: [256]u8 = {}
-      const b = planes[1].square(x * 16, y * 16, 16, 16, &mut roomB)
-      const r = planes[2].square(x * 16, y * 16, 16, 16, &mut roomR)
-      const lowB = @cast<usize>(@cast<isize>(b.at) + 8 * b.stride)
-      const lowR = @cast<usize>(@cast<isize>(r.at) + 8 * r.stride)
-      self.block(b.data, b.at, b.stride, 1, last)
-      self.block(b.data, lowB, b.stride, 1, last)
-      self.block(r.data, r.at, r.stride, 2, last)
-      self.block(r.data, lowR, r.stride, 2, last)
-      if (!hasRight) return
-      self.block(luma.data, luma.at + 8, luma.stride, 0, last)
-      self.block(luma.data, low + 8, luma.stride, 0, last)
-      self.block(b.data, b.at + 8, b.stride, 1, last)
-      self.block(b.data, lowB + 8, b.stride, 1, last)
-      self.block(r.data, r.at + 8, r.stride, 2, last)
-      self.block(r.data, lowR + 8, r.stride, 2, last)
-      return
-    }
-    self.block(luma.data, luma.at, luma.stride, 0, last)
-    self.block(luma.data, luma.at + 8, luma.stride, 0, last)
-    self.block(luma.data, low, luma.stride, 0, last)
-    self.block(luma.data, low + 8, luma.stride, 0, last)
-    const height: usize = self.shape == .Wide ? 16 : 8
-    for (var i: u32 = 1; i < 3; i++) {
-      const c = planes[i].square(x * 8, y * height, 8, height, &mut room)
-      self.block(c.data, c.at, c.stride, i, last)
-      if (height == 16) self.block(c.data, @cast<usize>(@cast<isize>(c.at) + 8 * c.stride), c.stride, i, last)
-    }
-  }
-
-  /// `encode_block`, or `record_block` when the tables have to wait for the whole picture.
-  fn block(self: &mut Self, data: &[u8], at: usize, stride: isize, component: u32, before: &mut [3]i32) {
-    var b: [64]i16 = {}
-    const getPixels = self.pixels.getPixels
-    getPixels(&mut b, data, at, stride)
-    const isChroma: usize = component == 0 ? 0 : 1
-    const last = self.quantizer.quantize(&mut b, &self.lengths.asSlice()[isChroma])
-    const dc: i32 = b[0]
-    const change = dc - before[component]
-    before[component] = dc
-    if (self.isBest) {
-      self.codeCount += record(self.codes.asMutSlice()[self.codeCount..], &b, last, change, @cast<u32>(isChroma))
-      return
-    }
-    const w = &mut self.scan
-    w.dc(&self.tables[isChroma], change)
-    const t = &self.tables[2 + isChroma]
-    var run: u32 = 0
-    for (var i: usize = 1; i <= last; i++) {
-      const v: i32 = b[ZIGZAG[i]]
-      if (v == 0) {
-        run++
-        continue
-      }
-      for (; run >= 16; run -= 16) w.put(t.size[0xF0], t.code[0xF0])
-      const n = log2(@cast<u32>(v < 0 ? -v : v)) + 1
-      const code = run << 4 | n
-      w.put(t.size[code] + n, @cast<u32>(t.code[code]) << n | (@cast<u32>(v < 0 ? v - 1 : v) & ((1u32 << n) - 1)))
-      run = 0
-    }
-    if (last < 63) w.put(t.size[0], t.code[0])
-  }
-
-  /// `mjpeg_encode_picture_frame` with the tables of `mjpeg_build_optimal_huffman`.
-  fn putCodes(self: &mut Self) -> Result<void, Error> {
-    const codes = self.codes.asSlice()[..self.codeCount]
-    var seen: [4][256]i32 = {}
-    for (var i: usize = 0; i < codes.len; i++) seen[codes[i] >> 24][codes[i] >> 16 & 0xFF]++
-    var bits: usize = 0
-    for (var i: usize = 0; i < 4; i++) {
-      const t = &mut self.tables[i]
-      bestTable(&mut self.room.asMutSlice()[0], &seen[i], t)
-      for (var k: usize = 0; k < 256; k++) bits += @cast<usize>(seen[i][k]) * (t.size[k] + (k & 15))
-    }
-    if (self.usesTrellis) {
-      for (var i: usize = 0; i < 2; i++) setLengths(&mut self.lengths.asMutSlice()[i], &self.tables[2 + i])
-    }
-    try self.scan.room(bits + 64)
-    const w = &mut self.scan
-    for (var i: usize = 0; i < codes.len; i++) {
-      const c = codes[i]
-      const t = &self.tables[c >> 24]
-      const code = c >> 16 & 0xFF
-      const n = code & 15
-      w.put(t.size[code] + n, @cast<u32>(t.code[code]) << n | (c & 0xFFFF))
-    }
-    return .Ok()
-  }
-
-  /// `encode_picture`.
-  fn attempt(self: &mut Self, f: &VideoFrame) -> Result<void, Error> {
-    const width: usize = (self.params.width + 15) / 16
+  /// `encode_picture`, with `mjpeg_encode_picture_frame` and `mjpeg_build_optimal_huffman` for the best tables.
+  fn attempt(self: &mut Self, env: &Env, f: &VideoFrame) -> Result<void, Error> {
     const height: usize = (self.params.height + 15) / 16
     const planes: [3]Source = { sourceOf(f, 0), sourceOf(f, 1), sourceOf(f, 2) }
-    const FIRST = 128i32 << @cast<u32>(self.options.intraDcPrecision)
-    var last: [3]i32 = { FIRST, FIRST, FIRST }
-    self.scan.start()
-    self.codeCount = 0
-    const blocks: usize = self.shape == .Half ? 6 : self.shape == .Wide ? 8 : 12
-    for (var y: usize = 0; y < height; y++) {
-      if (self.isBest) {
-        const needed = self.codeCount + width * blocks * 65
-        const have = self.codes.len()
-        if (needed > have) _ = try (self.codes.pushRepeated(0u32, needed + needed / 4 - have) |> Result.mapErr(noMemory))
+    const workers: usize = env.jobs.workers()
+    const most = (height + 1) / 2
+    const count = workers < 2 ? 1 : 2 * workers < most ? 2 * workers : most
+    const a = env.alloc.asAllocRef()
+    while (self.parts.len() < count) {
+      const p: Part = {
+        .from = 0, .to = 0, .codes = Vec<u32>.new(a), .count = 0, .ends = Vec<usize>.new(a), .seen = {}, .first = {}, .firstCode = {}, .last = {},
+        .scan = ScanWriter.new(env.alloc), .skip = 0, .more = 0, .hasFailed = false
       }
-      for (var x: usize = 0; x < width; x++) {
-        if (!self.isBest) try self.scan.room(MOST_BITS)
-        self.macroblock(&planes, x, y, &mut last)
-      }
-      if (!self.hasRestarts) continue
-      self.scan.finish()
-      const restart: [2]u8 = { 0xFF, @cast<u8>(RST0 + (@cast<u32>(y) & 7)) }
-      if (y + 1 < height) try self.scan.raw(restart[..])
-      last = { FIRST, FIRST, FIRST }
+      _ = try (self.parts.push(p) |> Result.mapErr(noMemory))
     }
-    if (self.isBest) try self.putCodes()
-    if (!self.hasRestarts) self.scan.finish()
+    self.partCount = count
+    for (var i: usize = 0; i < count; i++) {
+      const p = &mut self.parts.asMutSlice()[i]
+      p.from = height * i / count
+      p.to = height * (i + 1) / count
+      p.hasFailed = false
+    }
+    forEachOf(env.jobs, @cast<u32>(count), &self.shared(&planes), collectPart)
+    const parts = self.parts.asMutSlice()[..count]
+    var seen: [4][256]i32 = {}
+    for (var i: usize = 0; i < count; i++) {
+      if (parts[i].hasFailed) return .Err(.OutOfMemory)
+      if (i != 0 && !self.hasRestarts) {
+        const last = parts[i - 1].last
+        parts[i].join(&last)
+      }
+      for (var t: usize = 0; t < 4; t++) for (var k: usize = 0; k < 256; k++) seen[t][k] += parts[i].seen[t][k]
+    }
+    if (self.isBest) {
+      const t: TableJob = { &seen, self.room.asMutSlice().ptr, self.tables[..].ptr }
+      forEachOf(env.jobs, 4, &t, makeTable)
+      if (self.usesTrellis) {
+        for (var i: usize = 0; i < 2; i++) setLengths(&mut self.lengths.asMutSlice()[i], &self.tables[2 + i])
+      }
+    }
+    if (!self.hasRestarts) {
+      var bits: usize = 0
+      for (var i: usize = 0; i < count; i++) {
+        parts[i].skip = @cast<u32>(0 - bits & 7)
+        bits += parts[i].bits(&self.tables)
+        parts[i].more = i + 1 == count ? 0 : @cast<u32>(0 - bits & 7)
+      }
+    }
+    forEachOf(env.jobs, @cast<u32>(count), &self.shared(&planes), writePart)
+    for (var i: usize = 0; i < count; i++) if (self.parts.asSlice()[i].hasFailed) return .Err(.OutOfMemory)
     self.header.clear()
     const h: Header = {
       .params = &self.params, .isBitexact = self.isBitexact, .tables = &self.tables, .matrix = .Some(&self.quantizer.matrix),
@@ -377,8 +358,25 @@ impl MjpegEncoder {
     return putHeader(&mut self.header, &h, &f.side)
   }
 
+  fn shared<'a>(self: &'a mut Self, planes: &'a [3]Source<'a>) -> Shared<'a> {
+    const parts = self.parts.asMutSlice().ptr
+    return {
+      .shape = self.shape, .width = self.params.width, .columns = (self.params.width + 15) / 16, .rows = (self.params.height + 15) / 16,
+      .hasRestarts = self.hasRestarts, .firstDc = 128i32 << @cast<u32>(self.options.intraDcPrecision), .pixels = &self.pixels, .quantizer = &self.quantizer,
+      .lengths = self.lengths.asSlice(), .tables = &self.tables, .planes = planes, .parts = parts, .count = self.partCount,
+    }
+  }
+
+  /// The bytes of the scan.
+  fn size(self: &Self) -> usize {
+    var n: usize = 0
+    for (var i: usize = 0; i < self.partCount; i++) n += self.parts.asSlice()[i].scan.len()
+    return n
+  }
+
   /// `ff_mpv_encode_picture`.
-  fn picture(self: &mut Self, a: SyncAllocRef, f: &VideoFrame) -> Result<Packet, Error> {
+  fn picture(self: &mut Self, env: &Env, f: &VideoFrame) -> Result<Packet, Error> {
+    const a = env.alloc
     // The aspect of the picture is newer than what the encoder was opened with.
     if (f.sampleAspect.num != 0) self.params.sampleAspect = .Some(f.sampleAspect)
     if let .Some(t) = f.pts {
@@ -391,9 +389,9 @@ impl MjpegEncoder {
     var isFree = false
     while (true) {
       const l = self.setLambda(lambda, isFree)
-      try self.attempt(f)
+      try self.attempt(env, f)
       const most = match self.rate.room() { .Some(n) => n, .None => { break }, }
-      const bits = @cast<i64>(self.header.len() + self.scan.len() + 2) * 8
+      const bits = @cast<i64>(self.header.len() + self.size() + 2) * 8
       if (bits <= most || lambda >= self.options.lmax) break
       const next = l * 9 / 8
       const least = l + @cast<u32>(self.leastStep)
@@ -401,12 +399,17 @@ impl MjpegEncoder {
       isFree = true
     }
     const head = self.header.len()
-    const size = head + self.scan.len() + 2
+    const size = head + self.size() + 2
     self.rate.spend(@cast<i64>(size) * 8)
     var data = try Buffer.zeroed(a, size)
     if let .Some(b) = data.bytesMut() {
       copyBytes(b[..head], self.header.asSlice())
-      copyBytes(b[head..size - 2], self.scan.written())
+      var at = head
+      for (var i: usize = 0; i < self.partCount; i++) {
+        const some = self.parts.asSlice()[i].scan.written()
+        copyBytes(b[at..][..some.len], some)
+        at += some.len
+      }
       b[size - 2] = 0xFF
       b[size - 1] = EOI
     }
@@ -423,33 +426,188 @@ impl MjpegEncoder {
   }
 }
 
-/// `record_block`. Returns how many codes there are, at most 65.
-fn record(to: &mut [u32], b: &[64]i16, last: usize, change: i32, chroma: u32) -> usize {
-  const n = change == 0 ? 0 : log2(@cast<u32>(change < 0 ? -change : change)) + 1
-  to[0] = chroma << 24 | n << 16 | (@cast<u32>(change < 0 ? change - 1 : change) & ((1u32 << n) - 1))
-  var count: usize = 1
-  var run: u32 = 0
-  const table = (chroma | 2) << 24
-  for (var i: usize = 1; i <= last; i++) {
-    const v: i32 = b[ZIGZAG[i]]
-    if (v == 0) {
-      run++
-      continue
+/// A code of table `t`: the symbol has `code` and how many bits `v` has.
+[[gnu::always_inline]]
+fn codeOf(t: u32, code: u32, v: i32) -> u32 {
+  const n = v == 0 ? 0 : log2(@cast<u32>(v < 0 ? -v : v)) + 1
+  return t << 24 | (code | n) << 16 | (@cast<u32>(v < 0 ? v - 1 : v) & ((1u32 << n) - 1))
+}
+
+impl Part {
+  /// The codes of all macroblocks of the part.
+  fn collect(self: &mut Self, s: &Shared, isFirst: bool) -> Result<void, Error> {
+    const blocks: usize = s.shape == .Half ? 6 : s.shape == .Wide ? 8 : 12
+    const d = s.firstDc
+    var last: [3]i32 = { UNKNOWN, UNKNOWN, UNKNOWN }
+    if (isFirst) last = { d, d, d }
+    self.count = 0
+    self.ends.clear()
+    for (var y = self.from; y < self.to; y++) {
+      if (s.hasRestarts) last = { d, d, d }
+      const needed = self.count + s.columns * blocks * 65
+      const have = self.codes.len()
+      if (needed > have) _ = try (self.codes.pushRepeated(0u32, needed + (isFirst ? needed / 4 : needed / 2) - have) |> Result.mapErr(noMemory))
+      for (var x: usize = 0; x < s.columns; x++) self.macroblock(s, x, y, &mut last)
+      _ = try (self.ends.push(self.count) |> Result.mapErr(noMemory))
     }
-    for (; run >= 16; run -= 16) {
-      to[count] = table | 0xF00000
+    self.last = last
+    const codes = self.codes.asSlice()[..self.count]
+    self.seen = {}
+    for (var i: usize = 0; i < codes.len; i++) self.seen[codes[i] >> 24][codes[i] >> 16 & 0xFF]++
+    return .Ok()
+  }
+
+  /// The first DC of each component as what it adds to `before`.
+  fn join(self: &mut Self, before: &[3]i32) {
+    for (var i: usize = 0; i < 3; i++) {
+      const at = self.firstCode[i]
+      const old = self.codes.asSlice()[at]
+      const new = codeOf(i == 0 ? 0 : 1, 0, self.first[i] - before[i])
+      self.codes.asMutSlice()[at] = new
+      self.seen[old >> 24][old >> 16 & 0xFF]--
+      self.seen[new >> 24][new >> 16 & 0xFF]++
+    }
+  }
+
+  fn bits(self: &Self, tables: &[4]CodeTable) -> usize {
+    var all: usize = 0
+    for (var i: usize = 0; i < 4; i++) for (var k: usize = 0; k < 256; k++) all += @cast<usize>(self.seen[i][k]) * (tables[i].size[k] + (k & 15))
+    return all
+  }
+
+  /// Writes the scan. `next` has the codes of the next part.
+  fn write(self: &mut Self, s: &Shared, next: &[u32]) -> Result<void, Error> {
+    const bits = self.bits(s.tables) + 64 * (self.ends.len() + 1)
+    const codes = self.codes.asSlice()[..self.count]
+    const w = &mut self.scan
+    w.start()
+    try w.room(bits)
+    if (!s.hasRestarts) {
+      putCodes(w, codes, s.tables, self.skip, 0xFFFFFFFF)
+      putCodes(w, next, s.tables, 0, self.more)
+      w.finish()
+      return .Ok()
+    }
+    var from: usize = 0
+    for (var y = self.from; y < self.to; y++) {
+      const to = self.ends.asSlice()[y - self.from]
+      putCodes(w, codes[from..to], s.tables, 0, 0xFFFFFFFF)
+      from = to
+      w.finish()
+      const restart: [2]u8 = { 0xFF, @cast<u8>(RST0 + (@cast<u32>(y) & 7)) }
+      if (y + 1 < s.rows) try w.raw(restart[..])
+    }
+    return .Ok()
+  }
+
+  /// `mjpeg_encode_mb` and `encode_mb_internal`: the blocks of a macroblock in their order in the scan.
+  fn macroblock(self: &mut Self, s: &Shared, x: usize, y: usize, last: &mut [3]i32) {
+    var room: [256]u8 = {}
+    const luma = s.planes[0].square(x * 16, y * 16, 16, 16, &mut room)
+    const low = @cast<usize>(@cast<isize>(luma.at) + 8 * luma.stride)
+    if (s.shape == .Full) {
+      const hasRight = 16 * x + 8 < s.width
+      self.block(s, luma.data, luma.at, luma.stride, 0, last)
+      self.block(s, luma.data, low, luma.stride, 0, last)
+      var roomB: [256]u8 = {}
+      var roomR: [256]u8 = {}
+      const b = s.planes[1].square(x * 16, y * 16, 16, 16, &mut roomB)
+      const r = s.planes[2].square(x * 16, y * 16, 16, 16, &mut roomR)
+      const lowB = @cast<usize>(@cast<isize>(b.at) + 8 * b.stride)
+      const lowR = @cast<usize>(@cast<isize>(r.at) + 8 * r.stride)
+      self.block(s, b.data, b.at, b.stride, 1, last)
+      self.block(s, b.data, lowB, b.stride, 1, last)
+      self.block(s, r.data, r.at, r.stride, 2, last)
+      self.block(s, r.data, lowR, r.stride, 2, last)
+      if (!hasRight) return
+      self.block(s, luma.data, luma.at + 8, luma.stride, 0, last)
+      self.block(s, luma.data, low + 8, luma.stride, 0, last)
+      self.block(s, b.data, b.at + 8, b.stride, 1, last)
+      self.block(s, b.data, lowB + 8, b.stride, 1, last)
+      self.block(s, r.data, r.at + 8, r.stride, 2, last)
+      self.block(s, r.data, lowR + 8, r.stride, 2, last)
+      return
+    }
+    self.block(s, luma.data, luma.at, luma.stride, 0, last)
+    self.block(s, luma.data, luma.at + 8, luma.stride, 0, last)
+    self.block(s, luma.data, low, luma.stride, 0, last)
+    self.block(s, luma.data, low + 8, luma.stride, 0, last)
+    const height: usize = s.shape == .Wide ? 16 : 8
+    for (var i: u32 = 1; i < 3; i++) {
+      const c = s.planes[i].square(x * 8, y * height, 8, height, &mut room)
+      self.block(s, c.data, c.at, c.stride, i, last)
+      if (height == 16) self.block(s, c.data, @cast<usize>(@cast<isize>(c.at) + 8 * c.stride), c.stride, i, last)
+    }
+  }
+
+  /// `record_block`.
+  fn block(self: &mut Self, s: &Shared, data: &[u8], at: usize, stride: isize, component: u32, before: &mut [3]i32) {
+    var b: [64]i16 = {}
+    const getPixels = s.pixels.getPixels
+    getPixels(&mut b, data, at, stride)
+    const isChroma: u32 = component == 0 ? 0 : 1
+    const last = s.quantizer.quantize(&mut b, &s.lengths[isChroma])
+    const dc: i32 = b[0]
+    if (before[component] == UNKNOWN) {
+      self.first[component] = dc
+      self.firstCode[component] = self.count
+      before[component] = 0
+    }
+    const to = self.codes.asMutSlice()[self.count..][..65]
+    to[0] = codeOf(isChroma, 0, dc - before[component])
+    before[component] = dc
+    var count: usize = 1
+    var run: u32 = 0
+    const table = isChroma | 2
+    for (var i: usize = 1; i <= last; i++) {
+      const v: i32 = b[ZIGZAG[i]]
+      if (v == 0) {
+        run++
+        continue
+      }
+      for (; run >= 16; run -= 16) {
+        to[count] = table << 24 | 0xF00000
+        count++
+      }
+      to[count] = codeOf(table, run << 4, v)
+      count++
+      run = 0
+    }
+    if (last < 63) {
+      to[count] = table << 24
       count++
     }
-    const k = log2(@cast<u32>(v < 0 ? -v : v)) + 1
-    to[count] = table | (run << 4 | k) << 16 | (@cast<u32>(v < 0 ? v - 1 : v) & ((1u32 << k) - 1))
-    count++
-    run = 0
+    self.count += count
   }
-  if (last < 63) {
-    to[count] = table
-    count++
+}
+
+/// Writes the bits of `codes`, at most `most`, without the first `skip`. Both are less than 8, or `most` is no limit.
+fn putCodes(w: &mut ScanWriter, codes: &[u32], tables: &[4]CodeTable, skip: u32, most: u32) {
+  var before = skip
+  var left = most
+  for (var i: usize = 0; i < codes.len && left != 0; i++) {
+    const c = codes[i]
+    const t = &tables[c >> 24]
+    const code = c >> 16 & 0xFF
+    const extra = code & 15
+    var n = t.size[code] + extra
+    var v = @cast<u32>(t.code[code]) << extra | (c & 0xFFFF)
+    if (before != 0) {
+      const some = before < n ? before : n
+      before -= some
+      n -= some
+      v &= (1u32 << n) - 1
+      if (n == 0) continue
+    }
+    if (most < 8) {
+      if (n > left) {
+        v >>= n - left
+        n = left
+      }
+      left -= n
+    }
+    w.put(n, v)
   }
-  return count
 }
 
 impl Encoder for MjpegEncoder {
@@ -460,7 +618,7 @@ impl Encoder for MjpegEncoder {
       .Video(v) => v,
       .Audio(_) | .Subtitle(_) => { return .Err(.InvalidArgument) },
     }
-    return out.packet(try self.picture(env.alloc, v))
+    return out.packet(try self.picture(env, v))
   }
 
   fn drain(self: &mut Self, env: &Env, out: &mut dyn PacketSink) -> Result<void, Error> { return .Ok() }

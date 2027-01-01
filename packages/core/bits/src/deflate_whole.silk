@@ -1,0 +1,829 @@
+/* zlib.h -- interface of the 'zlib' general purpose compression library
+  version 1.3, August 18th, 2023
+
+  Copyright (C) 1995-2023 Jean-loup Gailly and Mark Adler
+
+  This software is provided 'as-is', without any express or implied
+  warranty.  In no event will the authors be held liable for any damages
+  arising from the use of this software.
+
+  Permission is granted to anyone to use this software for any purpose,
+  including commercial applications, and to alter it and redistribute it
+  freely, subject to the following restrictions:
+
+  1. The origin of this software must not be misrepresented; you must not
+     claim that you wrote the original software. If you use this software
+     in a product, an acknowledgment in the product documentation would be
+     appreciated but is not required.
+  2. Altered source versions must be plainly marked as such, and must not be
+     misrepresented as being the original software.
+  3. This notice may not be removed or altered from any source distribution.
+
+  Jean-loup Gailly        Mark Adler
+  jloup@gzip.org          madler@alumni.caltech.edu
+*/
+
+// Port of deflate_slow and longest_match of deflate.c of zlib 1.3, changed for Silk.
+//! `deflate` of data that is there as a whole, by several threads, with the same bytes as one thread that gets it row by row.
+//!
+//! `deflate_slow` puts every place into the table, so what is in it at a place is known before the search. Where a hash has many places, they are sorted
+//! by it first, and a search goes through a list from its end instead of from one place to the one before. Both ways find the same.
+//!
+//! What `longest_match` finds at a place depends only on the 32 KiB in front of it and on the length that the place before had, not on how the search
+//! came there. So a search that begins somewhere in the middle finds the same as one from the start
+//! as soon as both are at the same place behind a match. A piece of the data is searched from its first byte on, the search of the piece in front goes
+//! on until both meet, and its symbols are continued with those of the piece from there. Blocks have a fixed number of symbols, so where
+//! they are cut is known then, and each gets its codes and its bits on its own.
+import adler { adler32Of, joinAdler32 }
+import av_core { copyBytes, Error, Executor, forEach, Job, noMemory }
+import byte_stream { load, save }
+import deflate_trees { Blocks, Effort, FULL_BLOCK }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+
+const LEAST_MATCH: usize = 3
+const MOST_MATCH: usize = 258
+const LOOKAHEAD: usize = MOST_MATCH + LEAST_MATCH + 1
+const TOO_FAR: usize = 4096
+const WINDOW: usize = 32768
+const MASK: usize = WINDOW - 1
+const MOST_DISTANCE: usize = WINDOW - LOOKAHEAD
+/// The first place where `fill_window` of zlib moves its window, and it does so again after each `WINDOW` bytes.
+const FIRST_SLIDE: usize = WINDOW + MOST_DISTANCE
+
+/// How much of the data one job searches.
+const PIECE: usize = 196608
+/// How far a search goes into the next piece before it stops to look where they meet.
+const BEHIND: usize = 4096
+
+/// One value for each job, or for each thread. It is a pointer, since a slice could not be lent to several of them.
+struct Each<T> { _start: *T, _len: usize }
+// SAFETY: a job only takes the value with its own number.
+unsafe impl<T: Send> Sync for Each<T> {}
+impl<T> Each<T> {
+  fn over(v: &mut [T]) -> Self { return { v.ptr, v.len } }
+  fn at(self: &Self, i: usize) -> &'static mut T {
+    const all: &'static mut [T] = unsafe { { .ptr = self._start, .len = self._len } }
+    return &mut all[i]
+  }
+}
+
+/// Where a search is: the variables of `deflate_slow` that live from one place to the next.
+struct Place { at: usize, matchLength: usize, matchStart: usize, hasPrevious: bool }
+impl Place {
+  fn begin(at: usize) -> Self { return { at, 2, 0, false } }
+  /// Up to where the symbols go. The byte in front of `at` can still wait for its literal.
+  fn covered(self: &Self) -> usize { return self.hasPrevious ? self.at - 1 : self.at }
+}
+
+struct Match { length: usize, start: usize }
+
+/// The places of the data by the hash of their three bytes.
+interface Places {
+  /// All that a search from `at` on can find, and later those up to `reach`. As in zlib, nothing finds the first byte of the data.
+  fn prepare(self: &mut Self, data: &[u8], at: usize, reach: usize)
+  /// `INSERT_STRING`. Three bytes are there.
+  fn enter(self: &mut Self, data: &[u8], at: usize)
+  /// The same for all from `from` to `to`. `isSame` when the bytes from the one in front of `from` to the second last behind `to` are one byte.
+  fn enterAll(self: &mut Self, data: &[u8], from: usize, to: usize, isSame: bool)
+  /// The place before `at`, which is the last that was entered, in its chain, or 0.
+  fn first(self: &Self, data: &[u8], at: usize) -> usize
+  /// `longest_match`: in the chain of `at` the first place with more than `length` same bytes, then the first behind it with still more, and so on.
+  /// `length` is less than `top`, and so many bytes are there.
+  fn longest(self: &Self, data: &[u8], at: usize, length: usize, chain: usize, nice: usize, top: usize) -> Match
+}
+
+/// `head`, and `prev` as the distance to the place before. A place is at most 32 KiB behind, so 16 bits are enough, and 65535 is none.
+owned struct Linked { head: Vec<u32>, gap: Vec<u16> }
+impl Linked {
+  fn new(m: AllocRef) -> Result<Self, Error> {
+    return .Ok({
+      .head = try (Vec<u32>.zeroed(m, WINDOW) |> Result.mapErr(noMemory)), .gap = try (Vec<u16>.zeroed(m, WINDOW) |> Result.mapErr(noMemory)),
+    })
+  }
+
+  /// `word` has the bytes of `at` below.
+  [[gnu::always_inline]]
+  fn insert(self: &mut Self, at: usize, word: u32) {
+    // SAFETY: both lists have `WINDOW` numbers.
+    unsafe {
+      const place = self.head.asMutSlice().ptr + chainOf(word)
+      const far = at - *place
+      *place = @cast<u32>(at)
+      *(self.gap.asMutSlice().ptr + (at & MASK)) = @cast<u16>(far < 65535 ? far : 65535)
+    }
+  }
+}
+impl Linked {
+  /// Whether a search has to go through so many places that it is worth to sort them, as in smooth pictures. `prepare` comes after it.
+  fn hasLongChains(self: &mut Self, data: &[u8]) -> bool {
+    const some = data[data.len / 2..]
+    const n = some.len < SAMPLE + 4 ? (some.len < 4 ? 0 : some.len - 4) : SAMPLE
+    const counts = self.head.asMutSlice()
+    for (var i: usize = 0; i < counts.len; i++) counts[i] = 0
+    var sum: usize = 0
+    for (var i: usize = 0; i < n; i++) {
+      const count = &mut counts[chainOf(load<u32>(some[i..][..4]))]
+      sum += *count < 128 ? *count : 128
+      *count += 1
+    }
+    return sum > LONG_CHAIN * n
+  }
+}
+impl Places for Linked {
+  fn prepare(self: &mut Self, data: &[u8], at: usize, reach: usize) {
+    const head = self.head.asMutSlice()
+    for (var i: usize = 0; i < head.len; i++) head[i] = 0
+    for (var i: usize = at > WINDOW ? at - WINDOW : 0; i < at; i++) self.insert(i, wordAt(data, i))
+  }
+  [[gnu::always_inline]]
+  fn enter(self: &mut Self, data: &[u8], at: usize) { self.insert(at, wordAt(data, at)) }
+  [[gnu::always_inline]]
+  fn enterAll(self: &mut Self, data: &[u8], from: usize, to: usize, isSame: bool) {
+    var i = from
+    if (isSame && to > from + 3) {
+      // As long as all three bytes are the same one, the place in front has them too.
+      const end = to - 2
+      while (i < end) {
+        const some = self.gap.asMutSlice()[i & MASK..]
+        const n = end - i < some.len ? end - i : some.len
+        fillOnes(some[..n])
+        i += n
+      }
+      self.insert(end - 1, wordAt(data, end - 1))
+      self.gap.asMutSlice()[end - 1 & MASK] = 1
+    }
+    for (; i < to; i++) self.insert(i, wordAt(data, i))
+  }
+  [[gnu::always_inline]]
+  fn first(self: &Self, data: &[u8], at: usize) -> usize {
+    const far: usize = self.gap.asSlice()[at & MASK]
+    return far < 65535 && far < at ? at - far : 0
+  }
+  [[gnu::always_inline]]
+  fn longest(self: &Self, data: &[u8], at: usize, length: usize, chain: usize, nice: usize, top: usize) -> Match {
+    var m: Match = { length, 0 }
+    var other = self.first(data, at)
+    if (other == 0 || at - other > MOST_DISTANCE) return m
+    const limit = at > MOST_DISTANCE ? at - MOST_DISTANCE : 0
+    const gap = self.gap.asSlice().ptr
+    var left = chain
+    // SAFETY: `other` is in front of `at`, `m.length` is less than what is left there, and the table has `WINDOW` numbers.
+    unsafe {
+      // The last bytes that a longer match has tell most places apart. A match of 2 has one byte less than that needs.
+      var tail = length == 2 ? wordAt(data, at) << 8 : wordOf(data, at + length - 3)
+      while (true) {
+        const word = m.length == 2 ? wordOf(data, other) << 8 : wordOf(data, other + m.length - 3)
+        if (word == tail) {
+          const n = sameBytes(data, other, at, top)
+          if (n > m.length) {
+            m = { n, other }
+            if (n >= nice) return m
+            tail = wordOf(data, at + n - 3)
+          }
+        }
+        const far: usize = *(gap + (other & MASK))
+        if (far >= other - limit) return m
+        other -= far
+        left--
+        if (left == 0) return m
+      }
+    }
+    return m
+  }
+}
+
+[[gnu::noinline]]
+fn fillOnes(v: &mut [u16]) {
+  for (var i: usize = 0; i < v.len; i++) v[i] = 1
+}
+
+/// How many places `hasLongChains` looks at, and how many there have to be in front of each in its chain.
+const SAMPLE: usize = 8192
+const LONG_CHAIN: usize = 16
+
+/// Both ways, for one thread.
+owned struct Table { linked: Linked, sorted: Sorted }
+impl Table {
+  fn new(m: AllocRef) -> Result<Self, Error> { return .Ok({ .linked = try Linked.new(m), .sorted = try Sorted.new(m) }) }
+}
+
+/// How many places are sorted at once. Their numbers have 16 bits.
+const SPAN: usize = 65528
+
+/// `count` places from `base` on, sorted by `chainOf` and then as they come. Those of chain `h` are in `order` from `starts[h]` to `starts[h + 1]`.
+struct Span { base: usize, count: usize, order: *u16, starts: *u16 }
+
+/// The places in front of a search, and the next ones up to `reach`: the span with the search, and the one before.
+owned struct Sorted {
+  order: Vec<u16>, starts: Vec<u16>, rank: Vec<u16>, now: Span, before: Span, reach: usize
+}
+// SAFETY: the pointers of the spans are to the lists of the table itself.
+unsafe impl Send for Sorted {}
+impl Sorted {
+  fn new(m: AllocRef) -> Result<Self, Error> {
+    var order = try (Vec<u16>.zeroed(m, 2 * SPAN) |> Result.mapErr(noMemory))
+    var starts = try (Vec<u16>.zeroed(m, 2 * (WINDOW + 2)) |> Result.mapErr(noMemory))
+    const a = order.asMutSlice().ptr
+    const b = starts.asMutSlice().ptr
+    // SAFETY: the lists never grow, so they stay where they are.
+    return .Ok(unsafe {
+      {
+        .order = order, .starts = starts, .rank = try (Vec<u16>.zeroed(m, SPAN) |> Result.mapErr(noMemory)), .now = { 1, 0, a, b },
+        .before = { 1, 0, a + SPAN, b + (WINDOW + 2) }, .reach = 0,
+      }
+    })
+  }
+
+  /// The places behind those of `now`, and at most up to `to`.
+  fn next(self: &mut Self, data: &[u8], to: usize) {
+    const old = self.now
+    self.now = self.before
+    self.before = old
+    const base = old.base + old.count
+    self.now.base = base
+    // Three bytes are there.
+    const end = data.len < LEAST_MATCH ? 0 : data.len + 1 - LEAST_MATCH < to ? data.len + 1 - LEAST_MATCH : to
+    self.now.count = end <= base ? 0 : end - base < SPAN ? end - base : SPAN
+    sortPlaces(data[base < data.len ? base : data.len..], &self.now, self.rank.asMutSlice())
+  }
+}
+
+impl Places for Sorted {
+  fn prepare(self: &mut Self, data: &[u8], at: usize, reach: usize) {
+    self.reach = reach
+    self.now.base = at > WINDOW ? at - WINDOW : 1
+    self.now.count = 0
+    self.next(data, at > 1 ? at : 1)
+  }
+
+  [[gnu::always_inline]]
+  fn enter(self: &mut Self, data: &[u8], at: usize) {
+    while (at >= self.now.base + self.now.count && at != 0) self.next(data, self.reach)
+  }
+  [[gnu::always_inline]]
+  fn enterAll(self: &mut Self, data: &[u8], from: usize, to: usize, isSame: bool) {}
+  fn first(self: &Self, data: &[u8], at: usize) -> usize {
+    if (at == 0) return 0
+    const chain = chainOf(wordAt(data, at))
+    // SAFETY: these are places in the lists.
+    unsafe {
+      const a = &self.now
+      const b = &self.before
+      const i: usize = self.rank.asSlice()[at - a.base]
+      if (i > *(a.starts + chain)) return a.base + *(a.order + (i - 1))
+      const k: usize = *(b.starts + (chain + 1))
+      return k > *(b.starts + chain) ? b.base + *(b.order + (k - 1)) : 0
+    }
+  }
+
+  [[gnu::noinline]]
+  fn longest(self: &Self, data: &[u8], at: usize, length: usize, chain: usize, nice: usize, top: usize) -> Match {
+    var m: Match = { length, 0 }
+    // SAFETY: the lists have places in front of `at`, and `m.length` is less than `top`, so at most `top` bytes behind them are read. The other bytes of a word
+    // are there too, but not for the last places.
+    unsafe {
+      const isEnd = at + 8 > data.len
+      const h = chainOf(wordAt(data, at))
+      var test: Test = isEnd ? { 0, 0, 0 } : testFor(data, at, length)
+      var i: usize = *(self.rank.asSlice().ptr + (at - self.now.base))
+      var left = chain
+      for (var k = 0; k < 2; k++) {
+        const s = k == 0 ? &self.now : &self.before
+        if (k == 1) i = *(s.starts + (h + 1))
+        const all = i - *(s.starts + h)
+        const end = i - (all < left ? all : left)
+        left -= i - end
+        const order = s.order
+        while (true) {
+          const from = data.ptr + s.base + test.skip
+          const key = test.key
+          if (test.skip == 0) {
+            const mask = test.mask
+            while (i > end && (*@cast<*const u64>(from + *(order + (i - 1))) & mask) != key) i--
+          } else {
+            while (i > end && *@cast<*const u64>(from + *(order + (i - 1))) != key) i--
+          }
+          if (i == end) break
+          i--
+          const other = s.base + *(order + i)
+          // Only the first one can be as far as the end of the window.
+          if (at - other >= MOST_DISTANCE && (at - other > MOST_DISTANCE || self.first(data, at) != other)) return m
+          const n = sameBytes(data, other, at, top)
+          if (n > m.length) {
+            m = { n, other }
+            if (n >= nice) return m
+            if (!isEnd) test = testFor(data, at, n)
+          }
+        }
+        if (left == 0) return m
+      }
+    }
+    return m
+  }
+}
+
+/// `UPDATE_HASH` for the three lower bytes of `word`.
+[[gnu::always_inline]]
+fn chainOf(word: u32) -> usize { return ((word & 0xFF) << 10 ^ (word >> 3 & 0x1FE0) ^ (word >> 16 & 0xFF)) & 0x7FFF }
+
+/// Fills the lists of `s` for the places of `data`. `rank` tells where each is in `order`.
+[[gnu::noinline]]
+fn sortPlaces(data: &[u8], s: &Span, rank: &mut [u16]) {
+  const n = s.count
+  const starts: &mut [u16] = unsafe { { .ptr = s.starts, .len = WINDOW + 2 } }
+  for (var i: usize = 0; i < starts.len; i++) starts[i] = 0
+  if (n == 0) return
+  const a = data[..n]
+  const b = data[1..][..n]
+  const c = data[2..][..n]
+  const chains = rank[..n]
+  for (var i: usize = 0; i < n; i++) {
+    chains[i] = @cast<u16>((@cast<u32>(a[i]) << 10 ^ @cast<u32>(b[i]) << 5 ^ c[i]) & 0x7FFF)
+  }
+  // SAFETY: a chain is less than `WINDOW`, and there are `n` places in all.
+  unsafe {
+    var i: usize = 0
+    while (i < n) {
+      const run = runAt(data, i, n)
+      const p = s.starts + (@cast<usize>(chains[i]) + 2)
+      *p = *p + @cast<u16>(run)
+      i += run
+    }
+    var sum: u16 = 0
+    for (var i: usize = 2; i < starts.len; i++) {
+      sum += starts[i]
+      starts[i] = sum
+    }
+    i = 0
+    while (i < n) {
+      const run = runAt(data, i, n)
+      const p = s.starts + (@cast<usize>(chains[i]) + 1)
+      const k = *p
+      *p = k + @cast<u16>(run)
+      if (run == 1) {
+        *(s.order + k) = @cast<u16>(i)
+        chains[i] = k
+      } else {
+        countUp({ .ptr = s.order + k, .len = run }, @cast<u16>(i))
+        countUp(chains[i..][..run], k)
+      }
+      i += run
+    }
+  }
+}
+
+[[gnu::always_inline]]
+fn countUp(v: &mut [u16], from: u16) {
+  for (var i: usize = 0; i < v.len; i++) v[i] = from + @cast<u16>(i)
+}
+
+/// How many places from `i` on, below `n`, are in one chain because they are the same byte again and again: 1, or at least 15.
+[[gnu::always_inline]]
+unsafe fn runAt(data: &[u8], i: usize, n: usize) -> usize {
+  if (i + 17 > n || longOf(data, i) != longOf(data, i + 1) || longOf(data, i + 8) != longOf(data, i + 9)) return 1
+  var end = i + 17
+  while (end + 8 <= n && longOf(data, end - 1) == longOf(data, end)) end += 8
+  // The bytes up to `end` are the same.
+  return end - 2 - i
+}
+[[gnu::always_inline]]
+unsafe fn longOf(data: &[u8], at: usize) -> u64 { return *@cast<*const u64>(data.ptr + at) }
+
+/// The three bytes from `at` on, which has at least so many behind it, and one more or a 0.
+[[gnu::always_inline]]
+fn wordAt(data: &[u8], at: usize) -> u32 {
+  if (at + 4 <= data.len) return load<u32>(data[at..][..4])
+  return at + 3 <= data.len ? @cast<u32>(data[at]) | @cast<u32>(data[at + 1]) << 8 | @cast<u32>(data[at + 2]) << 16 : 0
+}
+
+/// The four bytes from `at` on.
+[[gnu::always_inline]]
+unsafe fn wordOf(data: &[u8], at: usize) -> u32 { return *@cast<*const u32>(data.ptr + at) }
+
+/// How many bytes from `a` and from `b` on are the same, at most `most`. Both have so many.
+[[gnu::always_inline]]
+fn sameBytes(data: &[u8], a: usize, b: usize, most: usize) -> usize {
+  var n: usize = 0
+  while (n + 8 <= most) {
+    const other = load<u64>(data[a + n..][..8]) ^ load<u64>(data[b + n..][..8])
+    if (other != 0) return n + @cast<usize>(@ctz(other) >> 3)
+    n += 8
+  }
+  while (n < most && data[a + n] == data[b + n]) n++
+  return n
+}
+
+struct Match { length: usize, start: usize }
+
+/// The bytes that a match of more than `length` has from `skip` on, at most 8 of them: all, or the last ones. In a word these are the bits of `mask`.
+struct Test { skip: usize, mask: u64, key: u64 }
+[[gnu::always_inline]]
+unsafe fn testFor(data: &[u8], at: usize, length: usize) -> Test {
+  if (length >= 7) return { length - 7, ~0u64, longOf(data, at + length - 7) }
+  const mask = ~0u64 >> @cast<u32>(8 * (7 - length))
+  return { 0, mask, longOf(data, at) & mask }
+}
+
+/// The symbols of a piece, as in `Blocks.symbols`.
+owned struct Piece {
+  symbols: Vec<u32>,
+  count: usize,
+  /// Where the search is, and how many symbols there were, when it came to the next piece.
+  next: Place, nextCount: usize,
+  end: Place,
+  /// `ADLER32` of the bytes of the piece.
+  sum: u32,
+  /// The rest depends on how the data came, which only the stream knows.
+  isUnsure: bool,
+  hasFailed: bool,
+}
+fn emptyPiece(m: AllocRef) -> Piece {
+  return {
+    .symbols = Vec<u32>.new(m), .count = 0, .next = Place.begin(0), .nextCount = 0, .end = Place.begin(0), .sum = 1, .isUnsure = false, .hasFailed = false,
+  }
+}
+
+/// `count` calls of `deflate` with `size` bytes each.
+pub struct DeflateRows { pub size: usize, pub count: usize }
+
+/// The first end of a row that is not in front of `at`.
+pub fn _rowEnd(rows: &[DeflateRows], at: usize) -> usize {
+  var start: usize = 0
+  for (var i: usize = 0; i < rows.len; i++) {
+    const r = &rows[i]
+    if (at - start <= r.size * r.count && r.size != 0) return start + (at - start + r.size - 1) / r.size * r.size
+    start += r.size * r.count
+  }
+  return start
+}
+
+/// A search for one piece.
+struct Search<'a> { data: &'a [u8], effort: Effort, rows: &'a [DeflateRows] }
+
+impl<'a> Search<'a> {
+  /// Whether `fill_window` can move the window right at `at`, when the data comes in rows: only when what came last ends less than `LOOKAHEAD` behind.
+  fn canSlide(self: &Self, at: usize) -> bool {
+    if (at < FIRST_SLIDE || ((at - FIRST_SLIDE) & MASK) != 0) return false
+    return _rowEnd(self.rows, at) < at + LOOKAHEAD
+  }
+
+  /// `deflate_slow` from `from` to the first place that is not in front of `until`.
+  fn run<T: Places>(self: &Self, t: &mut T, piece: &mut Piece, from: Place, until: usize) -> Place {
+    const stop = until < self.data.len ? until : self.data.len
+    var p = from
+    while (true) {
+      p = self.fill<T>(t, piece, p, stop)
+      if (p.at >= stop) return p
+      const have = piece.symbols.len()
+      if let .Err(_) = piece.symbols.pushRepeated(0, have == 0 ? 8192usize : have) {
+        piece.hasFailed = true
+        return p
+      }
+    }
+  }
+
+  /// The same, or until there is no room for a symbol more.
+  fn fill<T: Places>(self: &Self, t: &mut T, piece: &mut Piece, from: Place, stop: usize) -> Place {
+    const data = self.data
+    const symbols = piece.symbols.asMutSlice()
+    const lazy: usize = self.effort.lazy
+    const good: usize = self.effort.good
+    const most = data.len
+    var count = piece.count
+    var at = from.at
+    var matchLength = from.matchLength
+    var matchStart = from.matchStart
+    var hasPrevious = from.hasPrevious
+    while (at < stop && count < symbols.len) {
+      const left = most - at
+      const prevLength = matchLength
+      const prevMatch = matchStart
+      matchLength = 2
+      if (left >= LEAST_MATCH) t.enter(data, at)
+      if (prevLength < lazy && at != 0 && left >= LEAST_MATCH) {
+        if (self.canSlide(at) && t.first(data, at) == at - MOST_DISTANCE) piece.isUnsure = true
+        const top = left < MOST_MATCH ? left : MOST_MATCH
+        const nice: usize = self.effort.nice < top ? self.effort.nice : top
+        const chain = prevLength >= good ? self.effort.chain >> 2 : self.effort.chain
+        var found: Match = { prevLength, 0 }
+        if (prevLength < top) found = t.longest(data, at, prevLength, chain, nice, top)
+        const best = found.length
+        if (best > prevLength) matchStart = found.start
+        matchLength = best < left ? best : left
+        if (matchLength == LEAST_MATCH && at - matchStart > TOO_FAR) matchLength = 2
+      }
+      if (prevLength >= LEAST_MATCH && matchLength <= prevLength) {
+        symbols[count] = @cast<u32>((at - 1 - prevMatch) << 8 | (prevLength - LEAST_MATCH))
+        count++
+        const next = at + prevLength - 1
+        const last = next + LEAST_MATCH <= most + 1 ? next : most + 1 - LEAST_MATCH
+        t.enterAll(data, at + 1, last, prevMatch + 2 == at)
+        at = next
+        hasPrevious = false
+        matchLength = 2
+      } else {
+        if (hasPrevious) {
+          symbols[count] = data[at - 1]
+          count++
+        }
+        hasPrevious = true
+        at++
+      }
+    }
+    piece.count = count
+    return { at, matchLength, matchStart, hasPrevious }
+  }
+
+  fn search(self: &Self, t: &mut Table, piece: &mut Piece, from: usize, to: usize) {
+    piece.count = 0
+    piece.isUnsure = false
+    piece.hasFailed = false
+    if (t.linked.hasLongChains(self.data[from..to])) self.searchIn<Sorted>(&mut t.sorted, piece, from, to)
+    else self.searchIn<Linked>(&mut t.linked, piece, from, to)
+    piece.sum = adler32Of(1, self.data[from..to])
+  }
+
+  fn searchIn<T: Places>(self: &Self, t: &mut T, piece: &mut Piece, from: usize, to: usize) {
+    t.prepare(self.data, from, to + BEHIND)
+    piece.next = self.run<T>(t, piece, Place.begin(from), to)
+    piece.nextCount = piece.count
+    const next = piece.next
+    piece.end = to < self.data.len ? self.run<T>(t, piece, next, to + BEHIND) : next
+  }
+}
+
+/// How many bytes a symbol stands for.
+[[gnu::always_inline]]
+fn sizeOf(symbol: u32) -> usize { return symbol >> 8 == 0 ? 1 : @cast<usize>(symbol & 255) + LEAST_MATCH }
+
+struct Meeting { before: usize, after: usize }
+
+/// Where the symbols from `a.nextCount` on and those of the next piece, `b`, which starts at `start`, are both behind a match and at the same place: how
+/// many of each come before.
+fn meet(a: &Piece, b: &Piece, start: usize) -> Option<Meeting> {
+  const x = a.symbols.asSlice()[..a.count]
+  const y = b.symbols.asSlice()[..b.count]
+  var i = a.nextCount
+  var k: usize = 0
+  var at = a.next.covered()
+  var to = start
+  var isBehind = !a.next.hasPrevious
+  var isOther = true
+  for (; ;) {
+    if (at == to && isBehind && isOther) return .Some({ i, k })
+    if (at <= to) {
+      if (i == x.len) return .None
+      at += sizeOf(x[i])
+      isBehind = x[i] >> 8 != 0
+      i++
+    } else {
+      if (k == y.len) return .None
+      to += sizeOf(y[k])
+      isOther = y[k] >> 8 != 0
+      k++
+    }
+  }
+}
+
+/// Symbols that follow each other in the result: `from` to `to` of a list.
+struct Run { list: u32, from: usize, to: usize }
+
+struct Searches<'a> { search: Search<'a>, pieces: Each<Piece>, tables: Each<Table>, size: usize }
+impl<'a> Job for Searches<'a> {
+  fn run(self: &Self, i: u32, worker: u32) {
+    const from = self.size * i
+    const to = from + self.size < self.search.data.len ? from + self.size : self.search.data.len
+    self.search.search(self.tables.at(worker), self.pieces.at(i), from, to)
+  }
+}
+
+/// A block: its bits begin at a whole byte. When it is shorter as it is, there is only its size.
+owned struct Packed { bits: Vec<u8>, bitCount: usize, size: usize, isStored: bool, hasFailed: bool }
+
+struct Packing<'a> {
+  runs: &'a [Run], pieces: Each<Piece>, blocks: Each<Blocks>, packed: Each<Packed>, count: usize
+}
+impl<'a> Job for Packing<'a> {
+  fn run(self: &Self, i: u32, worker: u32) {
+    const b = self.blocks.at(worker)
+    const out = self.packed.at(i)
+    b.reset()
+    var skip = @cast<usize>(i) * FULL_BLOCK
+    var size: usize = 0
+    for (var r: usize = 0; r < self.runs.len && b.symbolCount < FULL_BLOCK; r++) {
+      const run = self.runs[r]
+      if (skip >= run.to - run.from) {
+        skip -= run.to - run.from
+        continue
+      }
+      const all = self.pieces.at(run.list).symbols.asSlice()[run.from + skip..run.to]
+      const left = FULL_BLOCK - b.symbolCount
+      size += b.tally(all.len > left ? all[..left] : all)
+      skip = 0
+    }
+    out.size = size
+    out.bits.clear()
+    out.hasFailed = false
+    const isLast = @cast<usize>(i) + 1 == self.count
+    out.isStored = !b.pack(size, isLast, true)
+    if (out.isStored) return
+    match b.bitsOf(&mut out.bits) { .Ok(n) => { out.bitCount = n }, .Err(_) => { out.hasFailed = true }, }
+  }
+}
+
+/// What `Deflate.whole` keeps from one call to the next.
+pub owned struct Whole {
+  _m: AllocRef,
+  _tables: Vec<Table>,
+  _pieces: Vec<Piece>,
+  _runs: Vec<Run>,
+  _blocks: Vec<Blocks>,
+  _packed: Vec<Packed>,
+}
+
+impl Whole {
+  pub fn new(m: AllocRef) -> Self {
+    return {
+      ._m = m, ._tables = Vec<Table>.new(m), ._pieces = Vec<Piece>.new(m), ._runs = Vec<Run>.new(m), ._blocks = Vec<Blocks>.new(m), ._packed = Vec<Packed>.new(m),
+    }
+  }
+
+  /// Appends the blocks of `data` to `out`, up to the end of the last byte, and returns the sum of the data for the end of the stream. `rows` is how it
+  /// would come to `deflate`. `.None` when the result depends on more than the data: then the stream has to do it.
+  pub fn pack(self: &mut Self, jobs: &dyn Executor, effort: Effort, data: &[u8], rows: &[DeflateRows], out: &mut Vec<u8>) -> Result<Option<u32>, Error> {
+    if (data.len == 0 || data.len >= 0xFFFFFFFF) return .Ok(.None)
+    const workers: usize = jobs.workers()
+    const count = data.len <= PIECE + PIECE / 2 ? 1usize : data.len / PIECE
+    const size = (data.len + count - 1) / count
+    while (self._tables.len() < workers) _ = try (self._tables.push(try Table.new(self._m)) |> Result.mapErr(noMemory))
+    while (self._blocks.len() < workers) _ = try (self._blocks.push(try Blocks.new(self._m)) |> Result.mapErr(noMemory))
+    // Behind the pieces is one more for each, for what a search has to do again.
+    while (self._pieces.len() < 2 * count) _ = try (self._pieces.push(emptyPiece(self._m)) |> Result.mapErr(noMemory))
+    const search: Search = { data, effort, rows }
+    const pieces = Each<Piece>.over(self._pieces.asMutSlice())
+    const s: Searches = { search, pieces, Each<Table>.over(self._tables.asMutSlice()), size }
+    forEach(jobs, @cast<u32>(count), &s)
+    for (var i: usize = 0; i < count; i++) {
+      if (pieces.at(i).hasFailed) return .Err(.OutOfMemory)
+      if (pieces.at(i).isUnsure) return .Ok(.None)
+    }
+
+    self._runs.clear()
+    var sum = pieces.at(0).sum
+    var list: usize = 0
+    var from: usize = 0
+    for (var i: usize = 1; i < count; i++) {
+      const start = size * i
+      const next = start + size < data.len ? start + size : data.len
+      sum = joinAdler32(sum, pieces.at(i).sum, next - start)
+      const a = pieces.at(list)
+      const b = pieces.at(i)
+      if let .Some(m) = meet(a, b, start) {
+        try self.add(list, from, m.before)
+        list = i
+        from = m.after
+        continue
+      }
+      // They have not met, as in a long run of the same byte. The search goes on from where it stopped.
+      try self.add(list, from, a.count)
+      const c = pieces.at(count + i)
+      const t = &mut self._tables.asMutSlice()[0].linked
+      c.count = 0
+      c.isUnsure = false
+      c.hasFailed = false
+      t.prepare(data, a.end.at, next + BEHIND)
+      c.next = a.end
+      c.nextCount = 0
+      c.end = a.end
+      list = count + i
+      from = 0
+      var met: Option<Meeting> = .None
+      while (c.end.at < next && !c.hasFailed) {
+        const from = c.end
+        c.end = search.run<Linked>(t, c, from, from.at + BEHIND < next ? from.at + BEHIND : next)
+        met = meet(c, b, start)
+        if let .Some(_) = met { break }
+      }
+      if (c.hasFailed) return .Err(.OutOfMemory)
+      if (c.isUnsure) return .Ok(.None)
+      if let .Some(m) = met {
+        try self.add(list, from, m.before)
+        list = i
+        from = m.after
+        continue
+      }
+      const end = c.end
+      c.next = end
+      c.nextCount = c.count
+      if (next < data.len) c.end = search.run<Linked>(t, c, end, next + BEHIND)
+      if (c.hasFailed) return .Err(.OutOfMemory)
+      if (c.isUnsure) return .Ok(.None)
+    }
+    // The literal that waits when the data ends does not end a block.
+    const last = pieces.at(list)
+    const isWaiting = last.end.hasPrevious
+    if (isWaiting) {
+      if (last.count == last.symbols.len()) _ = try (last.symbols.push(0) |> Result.mapErr(noMemory))
+      last.symbols.asMutSlice()[last.count] = data[data.len - 1]
+      last.count++
+    }
+    try self.add(list, from, last.count)
+
+    var all: usize = 0
+    const runs = self._runs.asSlice()
+    for (var i: usize = 0; i < runs.len; i++) all += runs[i].to - runs[i].from
+    const full = all / FULL_BLOCK
+    const blocks = isWaiting && all % FULL_BLOCK == 0 ? full : full + 1
+    while (self._packed.len() < blocks) {
+      _ = try (self._packed.push({
+        .bits = Vec<u8>.new(self._m), .bitCount = 0, .size = 0, .isStored = false, .hasFailed = false
+      }) |> Result.mapErr(noMemory))
+    }
+    const p: Packing = {
+      runs, pieces, Each<Blocks>.over(self._blocks.asMutSlice()), Each<Packed>.over(self._packed.asMutSlice()), blocks
+    }
+    forEach(jobs, @cast<u32>(blocks), &p)
+    if (!try self.join(data, blocks, out)) return .Ok(.None)
+    return .Ok(.Some(sum))
+  }
+
+  fn add(self: &mut Self, list: usize, from: usize, to: usize) -> Result<void, Error> {
+    if (from < to) _ = try (self._runs.push({ @cast<u32>(list), from, to }) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+
+  /// The blocks one behind the other. False when zlib might not have the data of a block any more that is shorter as it is.
+  fn join(self: &Self, data: &[u8], count: usize, out: &mut Vec<u8>) -> Result<bool, Error> {
+    const packed = self._packed.asSlice()[..count]
+    var room: usize = 16
+    for (var i: usize = 0; i < count; i++) {
+      if (packed[i].hasFailed) return .Err(.OutOfMemory)
+      if (packed[i].isStored && packed[i].size > MOST_DISTANCE - LOOKAHEAD) return .Ok(false)
+      room += packed[i].isStored ? packed[i].size + 5 : packed[i].bits.len()
+    }
+    const start = out.len()
+    _ = try (out.pushRepeated(0, room) |> Result.mapErr(noMemory))
+    const d = out.asMutSlice()[start..]
+    var put: usize = 0
+    var hold: u64 = 0
+    var bits: u32 = 0
+    var at: usize = 0
+    for (var i: usize = 0; i < count; i++) {
+      const p = &packed[i]
+      if (p.isStored) {
+        const isLast = i + 1 == count
+        hold |= @cast<u64>(isLast) << bits
+        bits += 3
+        for (var n: u32 = 0; n < bits; n += 8) {
+          d[put] = @cast<u8>(hold)
+          hold >>= 8
+          put++
+        }
+        bits = 0
+        hold = 0
+        const n = @cast<u32>(p.size)
+        d[put] = @cast<u8>(n)
+        d[put + 1] = @cast<u8>(n >> 8)
+        d[put + 2] = @cast<u8>(~n)
+        d[put + 3] = @cast<u8>(~n >> 8)
+        put += 4
+        copyBytes(d[put..][..p.size], data[at..][..p.size])
+        put += p.size
+      } else {
+        // `bits` is less than 8 here.
+        const from = p.bits.asSlice()
+        var left = p.bitCount
+        var k: usize = 0
+        while (left >= 56) {
+          const v = load<u64>(from[k..][..8]) & 0xFFFFFFFFFFFFFF
+          save<u64>(d[put..][..8], hold | v << bits)
+          hold = v >> (56 - bits)
+          put += 7
+          k += 7
+          left -= 56
+        }
+        while (left != 0) {
+          const n: u32 = left < 8 ? @cast<u32>(left) : 8
+          hold |= @cast<u64>(@cast<u32>(from[k]) & ((1u32 << n) - 1)) << bits
+          bits += n
+          k++
+          left -= n
+          if (bits >= 8) {
+            d[put] = @cast<u8>(hold)
+            put++
+            hold >>= 8
+            bits -= 8
+          }
+        }
+      }
+      at += p.size
+    }
+    if (bits != 0) {
+      d[put] = @cast<u8>(hold)
+      put++
+    }
+    out.truncate(start + put)
+    return .Ok(true)
+  }
+}
