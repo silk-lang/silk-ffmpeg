@@ -44,6 +44,8 @@ apps/ffmpeg/.silk-cache/out/ffmpeg -i tests/samples/s24_5.1_ext.wav -f framecrc 
 0,        128,        128,       72,      864, 0xf357acb4
 ```
 
+For the fastest program build a release, which takes a few minutes: `silk build -O3 --backend=llvm --cfg wideVectors` in `apps/ffmpeg`.
+
 `ffmpeg -components` prints what is built in, and `apps/ffprobe/.silk-cache/out/ffprobe -show_streams FILE` what is in a file. As in FFmpeg, a file that exists is only replaced with `-y`.
 
 ## Play and read MP4 in a page
