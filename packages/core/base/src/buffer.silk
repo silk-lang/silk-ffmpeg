@@ -5,14 +5,16 @@ import std.collections.vec { Vec }
 import std.mem.allocator { SyncAllocRef }
 import std.mem.ops { replace }
 import std.sync.arc { Arc }
-import std.sync.atomic { AtomicBool, Ordering }
+import std.sync.atomic { AtomicBool, AtomicU32, Ordering }
 import std.sync.locks { Mutex }
 test import std.testing { expectEqual, expectFalse, expectTrue, expectOk, expectSome, testAlloc }
 
 struct [[gnu::aligned(64)]]Chunk { v: [64]u8 }
 
 /// The memory of a buffer. It goes back to its pool when the last owner is gone.
-owned struct Storage { chunks: Vec<Chunk>, pool: Option<Arc<Free>>, isUncleared: AtomicBool }
+owned struct Storage {
+  chunks: Vec<Chunk>, pool: Option<Arc<Free>>, unread: Option<Unread>, isUncleared: AtomicBool
+}
 /// `isUncleared` for memory that never was zero, and that nobody has written.
 owned struct Chunks { all: Vec<Chunk>, isUncleared: bool }
 impl Drop for Storage {
@@ -23,6 +25,66 @@ impl Drop for Storage {
     }
   }
 }
+
+/// A file of the system that is open for reading at any place. Who has a share of it need not look after the `Input` that it comes from.
+pub owned struct OpenFile {
+  _descriptor: i32,
+  /// Fills `out` with what is at a place, as far as the file goes.
+  _read: *fn(i32, u64, &mut [u8]) -> usize,
+  _close: *fn(i32) -> void,
+  _hasFailed: AtomicU32,
+}
+impl OpenFile {
+  /// `descriptor` is closed with `close` when nobody has the file any more.
+  pub fn new(descriptor: i32, read: *fn(i32, u64, &mut [u8]) -> usize, close: *fn(i32) -> void) -> Self {
+    return {
+      ._descriptor = descriptor, ._read = read, ._close = close, ._hasFailed = AtomicU32.new(0)
+    }
+  }
+  pub fn descriptor(self: &Self) -> i32 { return self._descriptor }
+  /// Whether bytes could not be read when somebody looked at them. They were none then.
+  pub fn hasFailed(self: &Self) -> bool { return self._hasFailed.load(.Relaxed) != 0 }
+}
+impl Drop for OpenFile {
+  fn drop(self: &mut Self) {
+    const close = self._close
+    close(self._descriptor)
+  }
+}
+
+/// Bytes that are still in a file. Whoever only hands them on to another file never brings them to memory.
+owned struct Unread {
+  file: Arc<OpenFile>, at: u64, len: usize, alloc: SyncAllocRef, chunks: Mutex<Vec<Chunk>>
+}
+const NOTHING: [2]Chunk = {}
+impl Unread {
+  /// Reads them, the first time. Nothing when that fails.
+  fn load(self: &Self) -> Option<*const u8> {
+    var g = self.chunks.lock()
+    const own = g.getMut()
+    if (own.len() == 0) {
+      const file = self.file.get()
+      var isGood = false
+      if let .Ok(c) = unwrittenChunks(self.alloc, self.len) {
+        *own = c
+        const read = file._read
+        // SAFETY: there are at least `len` bytes, and nobody else has seen them.
+        const out: &mut [u8] = unsafe { { .ptr = @cast<*u8>(own.asMutSlice().ptr), .len = self.len } }
+        isGood = read(file._descriptor, self.at, out) == self.len
+      }
+      if (!isGood) {
+        own.clear()
+        file._hasFailed.store(1, .Relaxed)
+        return .None
+      }
+    }
+    // Nobody changes or frees them while the storage has several owners.
+    return .Some(@cast<*const u8>(own.asSlice().ptr))
+  }
+}
+
+/// Where bytes are that nobody has changed since.
+pub struct FilePlace { pub descriptor: i32, pub at: u64 }
 
 /// What a pool has to give. The one that came back last goes out first, as in C.
 owned struct Free { list: Mutex<Vec<Chunks>>, alloc: SyncAllocRef }
@@ -39,22 +101,61 @@ impl Free {
 }
 
 /// `AVBufferRef`: shared bytes, 64-byte aligned, with `PADDING` bytes behind them, which are zero unless the buffer is from a pool.
-/// A `part` of a buffer has whatever follows it there, and is aligned only when `_first` is.
-pub owned struct Buffer { _storage: Arc<Storage>, _len: usize, _first: usize }
+/// No storage has 2 GiB, see `chunkCount`. A `part` of a buffer has whatever follows it there, and is aligned only when `_first` is.
+pub owned struct Buffer { _storage: Arc<Storage>, _len: u32, _first: u32 }
 
 impl Buffer {
   /// Sizes of 2 GiB and more are damaged input, as in C.
   pub fn zeroed(a: SyncAllocRef, len: usize) -> Result<Self, Error> { return Self.make(a, try newChunks(a, len), .None, len) }
 
+  /// As `zeroed` for `len` bytes that are all written next: only the padding is zero. Until then the bytes are what was in the memory before,
+  /// so a caller that writes less has to `shorten` the buffer to that.
+  pub fn unwritten(a: SyncAllocRef, len: usize) -> Result<Self, Error> {
+    return Self.make(a, try unwrittenChunks(a, len), .None, len)
+  }
+  /// The same for one who writes all bytes before anybody reads them. Only the padding is zero.
+  pub unsafe fn toFill(a: SyncAllocRef, len: usize) -> Result<Self, Error> { return Self.make(a, try unwrittenChunks(a, len), .None, len) }
+
   fn make(a: SyncAllocRef, chunks: Vec<Chunk>, pool: Option<Arc<Free>>, len: usize) -> Result<Self, Error> {
-    const storage: Storage = { .chunks = chunks, .pool = pool, .isUncleared = AtomicBool.new(false) }
+    const storage: Storage = {
+      .chunks = chunks, .pool = pool, .unread = .None, .isUncleared = AtomicBool.new(false)
+    }
     return .Ok({
-      ._storage = try (Arc.new(a, storage) |> Result.mapErr(noMemory)), ._len = len, ._first = 0
+      ._storage = try (Arc.new(a, storage) |> Result.mapErr(noMemory)), ._len = @cast<u32>(len), ._first = 0
     })
   }
 
+  /// The `len` bytes at `at` of a file, which has them. They are read when somebody looks at them.
+  pub fn unread(a: SyncAllocRef, file: &Arc<OpenFile>, at: u64, len: usize) -> Result<Self, Error> {
+    const own = Vec<Chunk>.new(a.asAllocRef())
+    const storage: Storage = {
+      .chunks = Vec<Chunk>.new(a.asAllocRef()), .pool = .None, .unread = .Some({ file.clone(), at, len, a, Mutex.new(own) }),
+    }
+    return .Ok({
+      ._storage = try (Arc.new(a, storage) |> Result.mapErr(noMemory)), ._len = @cast<u32>(len), ._first = 0
+    })
+  }
+
+  /// Where in a file the bytes are, for a buffer made by `unread`. `.None` when they are in memory already.
+  pub fn place(self: &Self) -> Option<FilePlace> {
+    if let .Some(u) = &self._storage.get().unread {
+      if (u.chunks.lock().get().len() == 0) return .Some({ u.file.get()._descriptor, u.at + self._first })
+    }
+    return .None
+  }
+  /// The first bytes of a buffer with a `place`, which stays as it is. Returns how many came.
+  pub fn readStart(self: &Self, out: &mut [u8]) -> usize {
+    if let .Some(u) = &self._storage.get().unread {
+      const read = u.file.get()._read
+      const n: usize = self._len < out.len ? self._len : out.len
+      return read(u.file.get()._descriptor, u.at + self._first, out[..n])
+    }
+    return 0
+  }
+
   pub fn from(a: SyncAllocRef, bytes: &[u8]) -> Result<Self, Error> {
-    var b = try Self.zeroed(a, bytes.len)
+    // SAFETY: the copy has the same length.
+    var b = try unsafe { Self.toFill(a, bytes.len) }
     if let .Some(out) = b.bytesMut() { copyBytes(out, bytes) }
     return .Ok(b)
   }
@@ -67,20 +168,26 @@ impl Buffer {
   }
   /// The `len` bytes from byte `at` on, without a copy: a frame of a packet with several. What follows them stays behind the end.
   pub fn part(self: &Self, at: usize, len: usize) -> Self {
-    const first = at < self._len ? at : self._len
+    const first = at < self._len ? @cast<u32>(at) : self._len
     const rest = self._len - first
     return {
-      ._storage = self._storage.clone(), ._len = len < rest ? len : rest, ._first = self._first + first
+      ._storage = self._storage.clone(), ._len = len < rest ? @cast<u32>(len) : rest, ._first = self._first + first
     }
   }
 
+  /// Whether the first byte is at a multiple of 64.
+  pub fn isAligned(self: &Self) -> bool { return self._first % 64 == 0 }
+
   pub fn bytes(self: &Self) -> &[u8] {
-    // SAFETY: a chunk is 64 initialized bytes and `_first + _len` never exceeds them.
-    return unsafe {
-      {
-        .ptr = @cast<*const u8>(self._storage.get().chunks.asSlice().ptr) + self._first, .len = self._len
+    const s = self._storage.get()
+    var first = @cast<*const u8>(s.chunks.asSlice().ptr)
+    if let .Some(u) = &s.unread {
+      first = match u.load() {
+        .Some(p) => p, .None => { return unsafe { { .ptr = @cast<*const u8>(&NOTHING[0]), .len = 0 } } },
       }
     }
+    // SAFETY: a chunk is 64 initialized bytes and `_first + _len` never exceeds them.
+    return unsafe { { .ptr = first + self._first, .len = self._len } }
   }
 
   /// The same bytes for a bit reader, a decoder or a parser.
@@ -91,9 +198,16 @@ impl Buffer {
 
   /// Nothing while the buffer has another owner: `av_buffer_is_writable`.
   pub fn bytesMut(self: &mut Self) -> Option<&mut [u8]> {
-    const len = self._len
-    const first = self._first
+    const len: usize = self._len
+    const first: usize = self._first
     if let .Some(v) = self._storage.getMut() {
+      if let .Some(u) = &mut v.unread {
+        _ = u.load()
+        // They will not be those of the file any more.
+        v.chunks = replace(u.chunks.lock().getMut(), Vec<Chunk>.new(u.alloc.asAllocRef()))
+        v.unread = .None
+        if (v.chunks.len() == 0) return .None
+      }
       // SAFETY: as in `bytes`, and `getMut` proves that nobody else sees them.
       return .Some(unsafe { { .ptr = @cast<*u8>(v.chunks.asMutSlice().ptr) + first, .len = len } })
     }
@@ -114,33 +228,32 @@ impl Buffer {
 
   /// Where the bytes are, for a picture that several threads write.
   pub fn _base(self: &Self) -> *u8 {
-    return unsafe {
-      @cast<*u8>(@cast<*const u8>(self._storage.get().chunks.asSlice().ptr)) + self._first
-    }
+    return unsafe { @cast<*u8>(self.bytes().ptr) }
   }
 
   /// Makes the buffer shorter, with zeros behind the new end: `av_shrink_packet`.
   pub fn shorten(self: &mut Self, len: usize) {
     if (len >= self._len) return
-    const old = self._len
+    const old: usize = self._len
     if let .Some(b) = self.bytesMut() {
       for (var i = len; i < old && i < len + PADDING; i++) b[i] = 0
     }
-    self._len = len
+    self._len = @cast<u32>(len)
   }
 }
 
-fn newChunks(a: SyncAllocRef, len: usize) -> Result<Vec<Chunk>, Error> {
+fn chunkCount(len: usize) -> Result<usize, Error> {
   if (len > 0x7FFFFFC0 - PADDING) return .Err(.InvalidData)
+  return .Ok((len + PADDING + 63) / 64)
+}
+fn newChunks(a: SyncAllocRef, len: usize) -> Result<Vec<Chunk>, Error> {
   var chunks = Vec<Chunk>.new(a.asAllocRef())
-  _ = try (chunks.pushRepeated({}, (len + PADDING + 63) / 64) |> Result.mapErr(noMemory))
+  _ = try (chunks.pushRepeated({}, try chunkCount(len)) |> Result.mapErr(noMemory))
   return .Ok(chunks)
 }
-
 /// Only the padding is zero.
 fn unwrittenChunks(a: SyncAllocRef, len: usize) -> Result<Vec<Chunk>, Error> {
-  if (len > 0x7FFFFFC0 - PADDING) return .Err(.InvalidData)
-  const count = (len + PADDING + 63) / 64
+  const count = try chunkCount(len)
   var chunks = Vec<Chunk>.new(a.asAllocRef())
   // SAFETY: a chunk is bytes, which are valid with every value, and whatever is behind the first `len` is cleared here.
   unsafe {
@@ -154,14 +267,20 @@ pub owned struct Unwritten { pub buffer: Buffer, pub isNew: bool }
 
 /// `AVBufferPool`: buffers of one size that are used again. A new one is zero, one that comes back keeps what was in it, as in C
 /// with `av_buffer_allocz`: a decoder that leaves rows of a damaged picture alone shows the same old rows as FFmpeg.
-pub owned struct BufferPool { _free: Arc<Free>, _len: usize }
+pub owned struct BufferPool {
+  _free: Arc<Free>, _len: usize,
+  /// Nobody looks at what is in the buffers, so new ones are not cleared either.
+  pub isUnseen: bool,
+}
 
 impl BufferPool {
   pub fn new(a: SyncAllocRef, len: usize) -> Result<Self, Error> {
     const free: Free = {
       .list = Mutex<Vec<Chunks>>.new(Vec<Chunks>.new(a.asAllocRef())), .alloc = a
     }
-    return .Ok({ ._free = try (Arc.new(a, free) |> Result.mapErr(noMemory)), ._len = len })
+    return .Ok({
+      ._free = try (Arc.new(a, free) |> Result.mapErr(noMemory)), ._len = len, .isUnseen = false
+    })
   }
   pub fn len(self: &Self) -> usize { return self._len }
 
@@ -191,10 +310,10 @@ impl BufferPool {
       .Some(c) => {
         var all = c.all
         // SAFETY: these are its bytes.
-        if (c.isUncleared) unsafe { _ = @memset(@cast<*void>(all.asMutSlice().ptr), 0, 64 * all.len()) }
+        if (c.isUncleared && !self.isUnseen) unsafe { _ = @memset(@cast<*void>(all.asMutSlice().ptr), 0, 64 * all.len()) }
         all
       },
-      .None => try newChunks(a, self._len),
+      .None => try (self.isUnseen ? unwrittenChunks(a, self._len) : newChunks(a, self._len)),
     }
     return Buffer.make(a, chunks, .Some(self._free.clone()), self._len)
   }
@@ -206,6 +325,18 @@ pub fn copyBytes(out: &mut [u8], from: &[u8]) {
   const n = out.len < from.len ? out.len : from.len
   // SAFETY: both have `n` bytes, and what is lent for writing overlaps nothing.
   if (n != 0) unsafe { _ = @memcpy(@cast<*void>(out.ptr), @cast<*const void>(from.ptr), n) }
+}
+
+/// `memmove`: puts the `len` bytes at `from` to `to`, also when both places overlap.
+pub fn moveBytes(b: &mut [u8], to: usize, from: usize, len: usize) {
+  const out = b[to..][..len].ptr
+  const start = b[from..][..len].ptr
+  // SAFETY: the slices above are both within `b`.
+  if (len != 0 && to != from) unsafe { _ = @memmove(@cast<*void>(out), @cast<*const void>(start), len) }
+}
+pub fn fillBytes(out: &mut [u8], value: u8) {
+  // SAFETY: the bytes are lent for writing.
+  if (out.len != 0) unsafe { _ = @memset(@cast<*void>(out.ptr), value, out.len) }
 }
 
 fn isWritable(b: &mut Buffer) -> bool {

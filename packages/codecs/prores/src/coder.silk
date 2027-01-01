@@ -1,0 +1,336 @@
+/*
+ * Apple ProRes encoder
+ *
+ * Copyright (c) 2011 Anatoliy Wasserman
+ * Copyright (c) 2012 Konstantin Shishkov
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+//! The planes of a slice for both encoders: with the vectors of `slice` where these can do it, else as C has it.
+import av_core { Error, noMemory, Plane }
+import av_dsp { FdctDsp, fdctDsp }
+import data {
+  DC_CODEBOOK, FIRST_DC_CB, INTERLACED_SCAN, LEVEL_TO_CB, log2u32, PROGRESSIVE_SCAN, RUN_TO_CB
+}
+import slice {
+  CodeBytes, Codes, isSameRow, Levels, makeCodes, Matrix, matrix, Size, SliceDsp, sliceDsp, SlicePlane, sliceRows
+}
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.layout { AllocError }
+
+/// Simple MSB-first bit writer over a mutable byte slice matching FFmpeg's `PutBitContext`.
+pub struct SlicePutBits<'a> {
+  pub buf: &'a mut [u8],
+  pub bitPos: usize,
+  pub bitCap: usize,
+}
+
+impl<'a> SlicePutBits<'a> {
+  pub fn new(buf: &'a mut [u8]) -> Self {
+    return { .buf = buf, .bitPos = 0, .bitCap = buf.len * 8 }
+  }
+
+  pub fn put(self: &mut Self, n: u32, val: u32) {
+    if (n == 0) return
+    const masked = n == 32 ? val : (val & ((1u32 << n) - 1))
+    var left = n
+    while (left > 0) {
+      const byteIdx = self.bitPos >> 3
+      const bitOff = @cast<u32>(self.bitPos & 7)
+      const room = 8 - bitOff
+      const take = left < room ? left : room
+      const chunk = (masked >> (left - take)) & ((1u32 << take) - 1)
+      if (byteIdx < self.buf.len) {
+        const shift = room - take
+        if (bitOff == 0) self.buf[byteIdx] = @cast<u8>(chunk << shift)
+        else self.buf[byteIdx] = @cast<u8>(@cast<u32>(self.buf[byteIdx]) | (chunk << shift))
+      }
+      self.bitPos += @cast<usize>(take)
+      left -= take
+    }
+  }
+
+  pub fn putSigned(self: &mut Self, n: u32, val: i32) {
+    self.put(n, @bitcast<u32>(val))
+  }
+
+  pub fn flush(self: &mut Self) -> usize {
+    const rem = self.bitPos & 7
+    if (rem != 0) self.put(@cast<u32>(8 - rem), 0)
+    return self.bitPos >> 3
+  }
+}
+
+pub fn encodeVlcCodeword(pb: &mut SlicePutBits, codebook: u32, valIn: i32) {
+  var val = @cast<u32>(valIn)
+  const switchBits = (codebook & 3) + 1
+  const riceOrder = codebook >> 5
+  const expOrder = (codebook >> 2) & 7
+  const switchVal = switchBits << riceOrder
+  if (val >= switchVal) {
+    val -= switchVal - (1u32 << expOrder)
+    const exponent = log2u32(val)
+    pb.put(exponent - expOrder + switchBits, 0)
+    pb.put(exponent + 1, val)
+  } else {
+    const exponent = val >> riceOrder
+    if (exponent != 0) pb.put(exponent, 0)
+    pb.put(1, 1)
+    if (riceOrder != 0) pb.put(riceOrder, val)
+  }
+}
+
+pub fn makeCode(x: i32) -> i32 { return (x * 2) ^ (x >> 31) }
+
+fn getSliceData(
+  fdsp: &FdctDsp, plane: &Plane<u16>, x0: usize, y0: usize, yStep: usize, w: usize, picH: usize,
+  blocks: &mut [2048]i16, mbs: usize, blocksPerMb: usize, isChroma: bool
+) {
+  const mbW = 4 * blocksPerMb
+  var x = x0
+  var bi: usize = 0
+  for (var i: usize = 0; i < mbs; i++) {
+    if (x >= w) {
+      for (var k = bi; k < bi + 64 * (mbs - i) * blocksPerMb; k++) blocks[k] = 0
+      return
+    }
+    var emu: [256]u16 = {}
+    const bh = picH - (y0 / yStep) < 16 ? picH - (y0 / yStep) : 16
+    const bw = w - x < mbW ? w - x : mbW
+    const isFull = x + mbW <= w && bh == 16
+    for (var j: usize = 0; j < bh; j++) {
+      const row = plane.row(y0 + j * yStep)
+      for (var k: usize = 0; k < bw; k++) emu[j * 16 + k] = row[x + k]
+      if (!isFull) {
+        const pix = emu[j * 16 + bw - 1]
+        for (var k = bw; k < mbW; k++) emu[j * 16 + k] = pix
+      }
+    }
+    if (!isFull) {
+      for (var j = bh; j < 16; j++) {
+        for (var k: usize = 0; k < mbW; k++) emu[j * 16 + k] = emu[(bh - 1) * 16 + k]
+      }
+    }
+    var b0: [64]i16 = {}
+    var b1: [64]i16 = {}
+    var b2: [64]i16 = {}
+    var b3: [64]i16 = {}
+    if (!isChroma) {
+      for (var r: usize = 0; r < 8; r++) {
+        for (var c: usize = 0; c < 8; c++) b0[r * 8 + c] = @cast<i16>(emu[r * 16 + c])
+      }
+      fdsp.fdct(&mut b0)
+      for (var k: usize = 0; k < 64; k++) blocks[bi + k] = b0[k]
+      bi += 64
+      if (blocksPerMb > 2) {
+        for (var r: usize = 0; r < 8; r++) {
+          for (var c: usize = 0; c < 8; c++) b1[r * 8 + c] = @cast<i16>(emu[r * 16 + 8 + c])
+        }
+        fdsp.fdct(&mut b1)
+        for (var k: usize = 0; k < 64; k++) blocks[bi + k] = b1[k]
+        bi += 64
+      }
+      for (var r: usize = 0; r < 8; r++) {
+        for (var c: usize = 0; c < 8; c++) b2[r * 8 + c] = @cast<i16>(emu[(r + 8) * 16 + c])
+      }
+      fdsp.fdct(&mut b2)
+      for (var k: usize = 0; k < 64; k++) blocks[bi + k] = b2[k]
+      bi += 64
+      if (blocksPerMb > 2) {
+        for (var r: usize = 0; r < 8; r++) {
+          for (var c: usize = 0; c < 8; c++) b3[r * 8 + c] = @cast<i16>(emu[(r + 8) * 16 + 8 + c])
+        }
+        fdsp.fdct(&mut b3)
+        for (var k: usize = 0; k < 64; k++) blocks[bi + k] = b3[k]
+        bi += 64
+      }
+    } else {
+      for (var r: usize = 0; r < 8; r++) {
+        for (var c: usize = 0; c < 8; c++) b0[r * 8 + c] = @cast<i16>(emu[r * 16 + c])
+      }
+      fdsp.fdct(&mut b0)
+      for (var k: usize = 0; k < 64; k++) blocks[bi + k] = b0[k]
+      bi += 64
+      for (var r: usize = 0; r < 8; r++) {
+        for (var c: usize = 0; c < 8; c++) b1[r * 8 + c] = @cast<i16>(emu[(r + 8) * 16 + c])
+      }
+      fdsp.fdct(&mut b1)
+      for (var k: usize = 0; k < 64; k++) blocks[bi + k] = b1[k]
+      bi += 64
+      if (blocksPerMb > 2) {
+        for (var r: usize = 0; r < 8; r++) {
+          for (var c: usize = 0; c < 8; c++) b2[r * 8 + c] = @cast<i16>(emu[r * 16 + 8 + c])
+        }
+        fdsp.fdct(&mut b2)
+        for (var k: usize = 0; k < 64; k++) blocks[bi + k] = b2[k]
+        bi += 64
+        for (var r: usize = 0; r < 8; r++) {
+          for (var c: usize = 0; c < 8; c++) b3[r * 8 + c] = @cast<i16>(emu[(r + 8) * 16 + 8 + c])
+        }
+        fdsp.fdct(&mut b3)
+        for (var k: usize = 0; k < 64; k++) blocks[bi + k] = b3[k]
+        bi += 64
+      }
+    }
+    x += mbW
+  }
+}
+
+fn encodeDcs(pb: &mut SlicePutBits, blocks: &[2048]i16, bps: usize, scale: i32) {
+  var prevDc = (@cast<i32>(blocks[0]) - 0x4000) / scale
+  encodeVlcCodeword(pb, FIRST_DC_CB, makeCode(prevDc))
+  var codebook: usize = 5
+  var sign: i32 = 0
+  for (var i: usize = 1; i < bps; i++) {
+    const dc = (@cast<i32>(blocks[i * 64]) - 0x4000) / scale
+    var delta = dc - prevDc
+    const newSign = delta >> 31
+    delta = (delta ^ sign) - sign
+    const code = makeCode(delta)
+    encodeVlcCodeword(pb, DC_CODEBOOK[codebook], code)
+    codebook = code < 6 ? @cast<usize>(code) : 6
+    sign = newSign
+    prevDc = dc
+  }
+}
+
+fn encodeAcs(pb: &mut SlicePutBits, blocks: &[2048]i16, bps: usize, scan: &[64]u8, qmat: &[64]i16) {
+  var prevRun: usize = 4
+  var prevLevel: usize = 2
+  var run: i32 = 0
+  const maxCoeffs = bps << 6
+  for (var i: usize = 1; i < 64; i++) {
+    const s = @cast<usize>(scan[i])
+    const q = @cast<i32>(qmat[s])
+    var idx = s
+    while (idx < maxCoeffs) {
+      const level = @cast<i32>(blocks[idx]) / q
+      if (level != 0) {
+        const absL = level < 0 ? -level : level
+        encodeVlcCodeword(pb, RUN_TO_CB[prevRun], run)
+        encodeVlcCodeword(pb, LEVEL_TO_CB[prevLevel], absL - 1)
+        pb.putSigned(1, level >> 31)
+        prevRun = run < 15 ? @cast<usize>(run) : 15
+        prevLevel = absL < 9 ? @cast<usize>(absL) : 9
+        run = 0
+      } else {
+        run++
+      }
+      idx += 64
+    }
+  }
+}
+
+/// Where a row of slices is in its picture: the size of the picture, or of the field, and the rows of the frame that it has.
+pub struct RowGeometry { pub width: usize, pub height: usize, pub first: usize, pub step: usize }
+
+/// The matrices of a stream with all that follows from them, and the functions for this processor.
+pub owned struct SliceCoder {
+  fdsp: FdctDsp,
+  dsp: [2]SliceDsp,
+  /// One, on the heap: it has 80 KiB, and the stack of wasm is small.
+  codes: Vec<Codes>,
+  pub scan: [64]u8,
+  /// Where each coefficient is in the scan.
+  places: [64]u8,
+  matrices: [2]Matrix,
+  /// At quantizer 1.
+  numbers: [2][64]u8,
+  is444: bool,
+}
+
+/// For quantizers from `least` on.
+pub fn sliceCoder(a: SyncAllocRef, luma: &[64]u8, chroma: &[64]u8, isInterlaced: bool, least: u32, is444: bool) -> Result<SliceCoder, Error> {
+  var scan = PROGRESSIVE_SCAN
+  if (isInterlaced) scan = INTERLACED_SCAN
+  var places: [64]u8 = {}
+  for (var i: usize = 0; i < 64; i++) places[scan[i]] = @cast<u8>(i)
+  var codes = try (Vec<Codes>.zeroed(a.asAllocRef(), 1) |> Result.mapErr(noMemory))
+  makeCodes(&mut codes.asMutSlice()[0])
+  return .Ok({
+    .fdsp = fdctDsp(10, .Auto), .dsp = sliceDsp(), .codes = codes, .scan = scan, .places = places,
+    .matrices = { matrix(luma, &scan, least), matrix(chroma, &scan, least) }, .numbers = { *luma, *chroma }, .is444 = is444,
+  })
+}
+
+impl SliceCoder {
+  /// The matrix of a plane in the order of the picture.
+  pub fn numbersAt(self: &Self, plane: usize, q: i32) -> [64]i16 {
+    const from = &self.numbers[plane == 0 ? 0 : 1]
+    var out: [64]i16 = {}
+    for (var i: usize = 0; i < 64; i++) out[i] = @cast<i16>(@cast<i32>(from[i]) * q)
+    return out
+  }
+
+  fn dspFor(self: &Self, blocks: usize) -> &SliceDsp { return &self.dsp[blocks >= self.dsp[1].least ? 1 : 0] }
+
+  /// Whether the slice at macroblock `x` has the same samples as the one before it with the same size. False if it is not all inside of the picture.
+  pub fn isRepeated(self: &Self, planes: &[3]&Plane<u16>, g: &RowGeometry, x: usize, mbs: usize) -> bool {
+    if ((x + mbs) * 16 > g.width || g.first / g.step + 16 > g.height) return false
+    for (var i: usize = 0; i < 3; i++) {
+      const perMb: usize = i != 0 && !self.is444 ? 8 : 16
+      const at = x * perMb
+      const n = mbs * perMb
+      for (var y: usize = 0; y < 16; y++) {
+        const row = planes[i].row(g.first + y * g.step)
+        if (!isSameRow(row[at..at + n], row[at - n..at])) return false
+      }
+    }
+    return true
+  }
+
+  /// `get_slice_data` for the three planes of the slice at macroblock `x`.
+  pub fn transform(self: &Self, planes: &[3]&Plane<u16>, g: &RowGeometry, x: usize, mbs: usize, levels: &mut [3]Levels, out: &mut [3]SlicePlane) {
+    for (var i: usize = 0; i < 3; i++) {
+      const isHalf = i != 0 && !self.is444
+      const at = isHalf ? x << 3 : x << 4
+      const w = isHalf ? g.width >> 1 : g.width
+      const perMb: usize = isHalf ? 2 : 4
+      const plane = &mut out[i]
+      plane.blocks = mbs * perMb
+      plane.isOrdered = false
+      const d = self.dspFor(plane.blocks)
+      if (plane.blocks >= d.least) {
+        var room: [2048]u16 = {}
+        const rows = sliceRows(planes[i], at, g.first, g.step, w, g.height, 4 * perMb, mbs, &mut room)
+        if (d.transform(&rows, i != 0, &self.places, &self.matrices[i == 0 ? 0 : 1], &mut levels[i], plane)) continue
+      }
+      getSliceData(&self.fdsp, planes[i], at, g.first, g.step, w, g.height, &mut plane.values, mbs, perMb, i != 0)
+    }
+  }
+
+  /// The size of plane `i` of a slice, which must be ordered, as `sizeOf` has it.
+  pub fn size(self: &Self, p: &SlicePlane, i: usize, q: u32, levels: &mut Levels, most: i32) -> Size {
+    return self.dspFor(p.blocks).size(p, q, &self.matrices[i == 0 ? 0 : 1], &self.codes.asSlice()[0], levels, most)
+  }
+
+  /// Writes plane `i` of a slice, and gives its number of bytes.
+  pub fn write(self: &Self, p: &SlicePlane, i: usize, q: u32, levels: &mut Levels, out: &mut CodeBytes) -> Result<usize, AllocError> {
+    if (p.isOrdered) return self.dspFor(p.blocks).write(p, q, &self.matrices[i == 0 ? 0 : 1], &self.codes.asSlice()[0], levels, out)
+    // No code has more than 47 bits.
+    try out.reserve(64 * p.blocks * 8)
+    const numbers = self.numbersAt(i, @cast<i32>(q))
+    var pb = SlicePutBits.new(out.rest())
+    encodeDcs(&mut pb, &p.values, p.blocks, @cast<i32>(numbers[0]))
+    encodeAcs(&mut pb, &p.values, p.blocks, &self.scan, &numbers)
+    const n = pb.flush()
+    out.at += n
+    return .Ok(n)
+  }
+}

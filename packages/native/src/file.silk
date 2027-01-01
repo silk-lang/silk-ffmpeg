@@ -1,9 +1,12 @@
 //! Files of an operating system as `Input` and `Output`.
 // TODO(silk 21): use them instead of these declarations.
-import av_core { copyBytes, Error, Finish, Input, noMemory, Output }
+import av_core { Buffer, copyBytes, Error, Finish, Input, isSome, noMemory, OpenFile, Output }
+import behind { Behind, isWaiting, Parts, readAllAt, writeAll, writeAllAt }
 import std.collections.vec { Vec }
 import std.fs { stat }
 import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { replace }
+import std.sync.arc { Arc }
 import std.time { unixNowNs }
 test import std.mem.system { SystemAllocator }
 test import av_core { sameText }
@@ -12,49 +15,84 @@ test import std.testing { expectEqual, expectErr, expectOk, expectTrue, tempDir 
 
 extern fn fopen(path: *const u8, mode: *const u8) -> *void
 extern fn fclose(f: *void) -> i32
-extern fn fflush(f: *void) -> i32
-extern fn fseek(f: *void, at: i64, from: i32) -> i32
-extern fn ftell(f: *void) -> i64
-extern fn fread(to: *void, size: usize, count: usize, f: *void) -> usize
-extern fn fwrite(from: *const void, size: usize, count: usize, f: *void) -> usize
-extern fn ferror(f: *void) -> i32
+extern fn fileno(f: *void) -> i32
 extern fn dup(descriptor: i32) -> i32
+extern fn close(descriptor: i32) -> i32
 extern fn fdopen(descriptor: i32, mode: *const u8) -> *void
+extern fn lseek(descriptor: i32, at: i64, from: i32) -> i64
+extern fn read(descriptor: i32, to: *void, size: usize) -> isize
+extern fn pread(descriptor: i32, to: *void, size: usize, at: i64) -> isize
 
 const FROM_START: i32 = 0
+const FROM_HERE: i32 = 1
 const FROM_END: i32 = 2
 /// `EIO`: C does not say more about a failed read.
 const IO_ERROR: Error = .Io(5)
 
 /// How much of a pipe can be read again. Finding the format reads up to 1 MiB, behind any tags.
 const KEPT: usize = 2 << 20
+/// Smaller writes are collected.
+const SMALL: usize = 4096
+/// How much of what replaces bytes is collected.
+const PATCH: u64 = 65536
+/// From here on a file is long enough for a thread that writes it.
+const LONG: u64 = 1 << 20
+/// The same when there is one already.
+const LONG_ENOUGH: u64 = 1 << 17
+/// How much of what is in other files is collected, as `Parts.weight` counts.
+const AWAY: u64 = 1 << 18
+/// How much memory may wait for an index in front of it.
+const KEPT_BACK: u64 = 8 << 20
 
 pub owned struct File {
+  _alloc: SyncAllocRef,
+  /// Only to open and close it, since `open` takes a changing number of arguments, which some systems hand over in a way of their own.
   _file: *void,
+  _descriptor: i32,
   /// `.None` for a pipe.
   _size: Option<u64>,
   _at: u64,
   /// The start of a pipe.
   _start: Vec<u8>,
+  /// What was written and is not yet in the file, and how much was written with that.
+  _held: Parts,
+  _written: u64,
+  /// Where an index comes in front of what was written since, all of which is in `_held`.
+  _roomAt: Option<u64>,
+  _window: Vec<u8>,
+  /// What replaces bytes from `_patchAt` on and is not yet in the file: an index in front of the data is written number by number.
+  _patch: Vec<u8>,
+  _patchAt: u64,
+  _behind: Option<Behind>,
+  _hasFailed: bool,
 }
 
 // SAFETY, for all calls below: `_file` is open from `over` until `drop`, and slices give their real length.
 impl Drop for File {
-  fn drop(self: &mut Self) { unsafe { _ = fclose(self._file) } }
+  fn drop(self: &mut Self) {
+    _ = self.patch()
+    _ = self.empty()
+    // It uses the descriptor.
+    self._behind = .None
+    unsafe { _ = fclose(self._file) }
+  }
 }
 
 impl File {
+  fn new(a: SyncAllocRef, f: *void, size: Option<u64>) -> Self {
+    return {
+      ._file = f, ._descriptor = unsafe { fileno(f) }, ._size = size, ._at = 0, ._start = Vec<u8>.new(a.asAllocRef()), ._held = Parts.new(),
+      ._roomAt = .None, ._window = Vec<u8>.new(a.asAllocRef()),
+      ._written = 0, ._patch = Vec<u8>.new(a.asAllocRef()), ._patchAt = 0, ._behind = .None, ._hasFailed = false, ._alloc = a,
+    }
+  }
   fn over(a: SyncAllocRef, f: *void) -> Result<Self, Error> {
     // `ENOENT`, since C has the real reason only in `errno`.
     if (f == nullptr) return .Err(.Io(2))
-    unsafe {
-      const canSeek = fseek(f, 0, FROM_END) == 0
-      const end = ftell(f)
-      if (canSeek && end >= 0 && fseek(f, 0, FROM_START) == 0) return .Ok({
-        ._file = f, ._size = .Some(@cast<u64>(end)), ._at = 0, ._start = Vec<u8>.new(a.asAllocRef())
-      })
-    }
-    return .Ok({ ._file = f, ._size = .None, ._at = 0, ._start = Vec<u8>.new(a.asAllocRef()) })
+    var all = File.new(a, f, .None)
+    const end = unsafe { lseek(all._descriptor, 0, FROM_END) }
+    if (end >= 0 && unsafe { lseek(all._descriptor, 0, FROM_START) } == 0) all._size = .Some(@cast<u64>(end))
+    return .Ok(all)
   }
 
   /// The path ends with a zero byte, as in `argv`.
@@ -72,25 +110,97 @@ impl File {
     const f = unsafe { fdopen(1, "wb") }
     if (f == nullptr) return .Err(IO_ERROR)
     // Even when it is a file: something may stand in front of what this program writes.
-    return .Ok({ ._file = f, ._size = .None, ._at = 0, ._start = Vec<u8>.new(a.asAllocRef()) })
+    return .Ok(File.new(a, f, .None))
   }
 
-  /// Reads from where the file is.
+  /// Reads on in a pipe. As `fread` it gives less than `out` has room for only at the end or in front of an error.
   fn readOn(self: &mut Self, out: &mut [u8]) -> Result<usize, Error> {
-    const got = unsafe { fread(out.ptr, 1, out.len, self._file) }
-    if (got == 0 && out.len != 0 && unsafe { ferror(self._file) } != 0) return .Err(IO_ERROR)
-    if let .None = self._size {
-      if (self._at == self._start.len() && self._at < KEPT) {
-        _ = try (self._start.pushSlice(out[..got]) |> Result.mapErr(noMemory))
-      }
+    var got: usize = 0
+    while (got < out.len) {
+      const n = unsafe { read(self._descriptor, out[got..].ptr, out.len - got) }
+      if (n < 0 && got == 0) return .Err(IO_ERROR)
+      if (n <= 0) break
+      got += @cast<usize>(n)
     }
+    if (self._at == self._start.len() && self._at < KEPT) _ = try (self._start.pushSlice(out[..got]) |> Result.mapErr(noMemory))
     self._at += got
     return .Ok(got)
   }
+  /// Reads in a file.
+  fn readFrom(self: &Self, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+    var got: usize = 0
+    while (got < out.len) {
+      if (offset > 0x7FFFFFFFFFFFFFFF - @cast<u64>(got)) return .Err(IO_ERROR)
+      const n = unsafe {
+        pread(self._descriptor, out[got..].ptr, out.len - got, @cast<i64>(offset + got))
+      }
+      if (n < 0 && got == 0) return .Err(IO_ERROR)
+      if (n <= 0) break
+      got += @cast<usize>(n)
+    }
+    return .Ok(got)
+  }
 
-  /// Writes what C still holds back.
+  /// The same file for those that read it when this one is gone. `.None` for a pipe, and when the system does not give another number.
+  pub fn openFile(self: &Self) -> Option<Arc<OpenFile>> {
+    if (!isSome(&self._size)) return .None
+    const own = unsafe { dup(self._descriptor) }
+    if (own < 0) return .None
+    return match Arc.new(self._alloc, OpenFile.new(own, readPlace, closePlace)) { .Ok(f) => .Some(f), .Err(_) => .None, }
+  }
+
+  fn empty(self: &mut Self) -> Result<void, Error> {
+    self._roomAt = .None
+    if (self._held.size() == 0) return .Ok()
+    const r = self._held.writeTo(self._descriptor, &mut self._window)
+    self._held.clear()
+    if let .Err(_) = r { self._hasFailed = true }
+    return r
+  }
+  /// Whether the file is long enough for a thread. It has the bytes then that are held.
+  fn hasThread(self: &mut Self) -> bool {
+    if (isSome(&self._behind)) return true
+    if (!isSome(&self._size) || self._hasFailed || self._written < LONG && (self._written < LONG_ENOUGH || !isWaiting())) return false
+    // Without a thread it goes on as before.
+    if let .Ok(b) = Behind.start(self._descriptor, &mut self._held) { self._behind = .Some(b) }
+    return isSome(&self._behind)
+  }
+  /// Behind each change of `_held`: what is too much goes to the file.
+  fn goOn(self: &mut Self) -> Result<void, Error> {
+    if (isSome(&self._roomAt)) {
+      if (self._held.inMemory() < KEPT_BACK) return .Ok()
+      self._roomAt = .None
+    }
+    if (self._held.weight() < AWAY) return .Ok()
+    if (!self.hasThread()) return self.empty()
+    if let .Some(b) = &mut self._behind { return b.goOn(self._written) }
+    return .Ok()
+  }
+  fn replaceAt(self: &mut Self, offset: u64, bytes: &[u8]) -> Result<void, Error> {
+    if let .Some(b) = &mut self._behind { return b.rewrite(offset, bytes, self._written) }
+    if let .Some(at) = self._roomAt {
+      if (offset + bytes.len <= at || offset >= at && self._held.replaceAt(offset - at, bytes)) {
+        return offset < at ? writeAllAt(self._descriptor, bytes, offset) : .Ok()
+      }
+    }
+    try self.empty()
+    return writeAllAt(self._descriptor, bytes, offset)
+  }
+  fn patch(self: &mut Self) -> Result<void, Error> {
+    if (self._patch.len() == 0) return .Ok()
+    var bytes = replace(&mut self._patch, Vec<u8>.new(self._alloc.asAllocRef()))
+    const r = self.replaceAt(self._patchAt, bytes.asSlice())
+    bytes.clear()
+    self._patch = bytes
+    if let .Err(_) = r { self._hasFailed = true }
+    return r
+  }
+  /// Writes what is still held back.
   pub fn flush(self: &mut Self) -> Result<void, Error> {
-    return unsafe { fflush(self._file) } == 0 ? .Ok() : .Err(IO_ERROR)
+    try self.patch()
+    if let .Some(b) = &mut self._behind { return b.flush() }
+    try self.empty()
+    return self._hasFailed ? .Err(IO_ERROR) : .Ok()
   }
 }
 
@@ -117,6 +227,10 @@ impl<'a> NewFile<'a> {
 }
 
 impl<'a> Output for NewFile<'a> {
+  fn give(self: &mut Self, b: &Buffer) -> Result<void, Error> {
+    if let .Some(f) = &mut self._file { return f.give(b) }
+    return .Err(.InvalidArgument)
+  }
   fn create(self: &mut Self) -> Result<void, Error> {
     self.isRefused = true
     if let .Ok(old) = stat(self._alloc.asAllocRef(), self._path) {
@@ -148,18 +262,17 @@ impl<'a> Output for NewFile<'a> {
     if let .Some(f) = &mut self._file { return f.readBack(offset, out) }
     return .Err(.InvalidArgument)
   }
+  fn makeRoom(self: &mut Self, at: u64, size: u64) -> Result<bool, Error> {
+    if let .Some(f) = &mut self._file { return f.makeRoom(at, size) }
+    return .Ok(false)
+  }
 }
 
 impl Input for File {
   fn size(self: &mut Self) -> Option<u64> { return self._size }
+  fn isNear(self: &Self) -> bool { return isSome(&self._size) }
   fn readAt(self: &mut Self, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
-    if let .Some(_) = self._size {
-      if (offset != self._at) {
-        if (offset > 0x7FFFFFFFFFFFFFFF || unsafe { fseek(self._file, @cast<i64>(offset), FROM_START) } != 0) return .Err(IO_ERROR)
-        self._at = offset
-      }
-      return self.readOn(out)
-    }
+    if (isSome(&self._size)) return self.readFrom(offset, out)
     if (offset < self._start.len()) {
       const have = self._start.asSlice()[@cast<usize>(offset)..]
       const n = have.len < out.len ? have.len : out.len
@@ -177,33 +290,78 @@ impl Input for File {
   }
 }
 
+/// For `OpenFile`.
+fn readPlace(descriptor: i32, at: u64, out: &mut [u8]) -> usize { return readAllAt(descriptor, at, out) }
+fn closePlace(descriptor: i32) { unsafe { _ = close(descriptor) } }
+
 impl Output for File {
+  fn give(self: &mut Self, b: &Buffer) -> Result<void, Error> {
+    const end = self._written
+    if let .Some(t) = &mut self._behind {
+      self._written += b.len()
+      return t.share(b, end)
+    }
+    if (!isSome(&self._size) || !isSome(&self._roomAt) && !isSome(&b.place())) return self.write(b.bytes())
+    self._written += b.len()
+    try self._held.share(b)
+    return self.goOn()
+  }
   fn create(self: &mut Self) -> Result<void, Error> { return .Ok() }
   fn write(self: &mut Self, bytes: &[u8]) -> Result<void, Error> {
-    if (bytes.len == 0) return .Ok()
-    return unsafe { fwrite(bytes.ptr, 1, bytes.len, self._file) } == bytes.len ? .Ok() : .Err(IO_ERROR)
+    const end = self._written
+    self._written += bytes.len
+    if let .Some(b) = &mut self._behind { return b.write(bytes, end) }
+    if (isSome(&self._roomAt) || self._held.inMemory() + bytes.len < SMALL) {
+      try self._held.add(bytes)
+      return self.goOn()
+    }
+    if (self.hasThread()) if let .Some(b) = &mut self._behind { return b.write(bytes, end) }
+    try self.empty()
+    const r = writeAll(self._descriptor, bytes)
+    if let .Err(_) = r { self._hasFailed = true }
+    return r
   }
   fn rewrite(self: &mut Self, offset: u64, bytes: &[u8]) -> Result<void, Error> {
-    if let .Some(_) = self._size {
-      unsafe {
-        if (fseek(self._file, @cast<i64>(offset), FROM_START) != 0) return .Err(IO_ERROR)
-        const n = fwrite(bytes.ptr, 1, bytes.len, self._file)
-        return n == bytes.len && fseek(self._file, 0, FROM_END) == 0 ? .Ok() : .Err(IO_ERROR)
-      }
+    if (!isSome(&self._size)) return .Err(.NotSeekable)
+    const inside: u64 = offset < self._patchAt ? 0u64 : offset - self._patchAt
+    if (offset < self._patchAt || inside > self._patch.len() || inside + bytes.len > PATCH) {
+      try self.patch()
+      if (bytes.len >= SMALL) return self.replaceAt(offset, bytes)
+      self._patchAt = offset
     }
-    return .Err(.NotSeekable)
+    const at = @cast<usize>(offset - self._patchAt)
+    const old = self._patch.len() - at < bytes.len ? self._patch.len() - at : bytes.len
+    copyBytes(self._patch.asMutSlice()[at..][..old], bytes[..old])
+    _ = try (self._patch.pushSlice(bytes[old..]) |> Result.mapErr(noMemory))
+    return .Ok()
   }
-  fn isSeekable(self: &Self) -> bool {
-    if let .Some(_) = self._size { return true }
-    return false
-  }
+  fn isSeekable(self: &Self) -> bool { return isSome(&self._size) }
   fn readBack(self: &mut Self, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
-    if let .None = self._size { return .Err(.NotSeekable) }
-    unsafe {
-      if (offset > 0x7FFFFFFFFFFFFFFF || fseek(self._file, @cast<i64>(offset), FROM_START) != 0) return .Err(IO_ERROR)
-      const n = fread(out.ptr, 1, out.len, self._file)
-      return ferror(self._file) == 0 && fseek(self._file, 0, FROM_END) == 0 ? .Ok(n) : .Err(IO_ERROR)
+    if (!isSome(&self._size)) return .Err(.NotSeekable)
+    try self.patch()
+    // What a thread writes behind it does not matter: so a file can be moved back while it is read.
+    const isThere = match &self._behind {
+      .Some(b) => offset <= self._written && b.has(offset + out.len, self._written), .None => false,
     }
+    if (!isThere) try self.flush()
+    return self.readFrom(offset, out)
+  }
+  fn makeRoom(self: &mut Self, at: u64, size: u64) -> Result<bool, Error> {
+    if (!isSome(&self._size) || isSome(&self._behind) || self._hasFailed) return .Ok(false)
+    try self.patch()
+    if (size == 0) {
+      try self.empty()
+      if (at == self._written) self._roomAt = .Some(at)
+      return .Ok(isSome(&self._roomAt))
+    }
+    const isHere = match self._roomAt { .Some(p) => p == at && size <= 0x7FFFFFFF, .None => false, }
+    if (!isHere) return .Ok(false)
+    // The gap is filled last, which is fine for a file.
+    if (unsafe { lseek(self._descriptor, @cast<i64>(size), FROM_HERE) } != @cast<i64>(at + size)) return .Err(IO_ERROR)
+    self._written += size
+    // Little comes behind this, so there is nothing that could be done while a thread writes.
+    try self.empty()
+    return .Ok(true)
   }
 }
 
@@ -243,7 +401,7 @@ pub fn randomSeed(a: SyncAllocRef) -> u64 {
   // SAFETY: the path ends with a zero byte.
   if let .Ok(f) = unsafe { File.openToRead(a, path.ptr) } {
     // SAFETY: `f` is open, and `b` has 8 bytes.
-    _ = unsafe { fread(b[..].ptr, 1, 8, f._file) }
+    _ = unsafe { read(f._descriptor, b[..].ptr, 8) }
   }
   for (var i: usize = 0; i < 8; i++) v ^= @cast<u64>(b[i]) << (8 * i)
   return v

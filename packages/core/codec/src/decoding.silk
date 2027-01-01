@@ -33,9 +33,11 @@ import av_core {
   noMemory, Packet, PACKET_LATE, PACKET_SPARE, PacketSink, ParamChange, Picture, PictureType, Progress, Rational, rescaleTime, setPictureProperties, setSoundProperties,
   Sequential, SkipSamples, StepSink, Subtitle, SubtitleContent, VideoFrame, Work, findOption, isSome
 }
+import ahead { Ahead, away }
 import chain { FilterChain }
 import recoding { Recoding }
 import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { replace }
 import std.sync.arc { Arc }
 import std.sync.atomic { AtomicU32, Ordering }
 
@@ -150,10 +152,15 @@ pub owned struct Decoding {
   _held: Option<Erased<Fifo<Held>>>,
   _exif: Option<ExifPart>,
   _recoding: Recoding,
+  /// The packets that are decoded before their turn. Then `_decoder` only stands for the real one.
+  _ahead: Option<Ahead>,
+  _hasOptions: bool,
   /// `frame_num`, and the packets or parts of them that were damaged.
   pub frames: u64,
   pub errors: u64,
   pub lastError: Option<Error>,
+  /// Nobody looks at the samples of what comes from now on, only at what there is and at `errors`.
+  pub isUnseen: bool,
 }
 
 /// The parts of the driver that a program has only when a component that it links needs them: `decodeParts` says which at compile time.
@@ -181,10 +188,12 @@ pub struct StepPart {
   /// Without a packet it is the end.
   pub begin: *fn(&mut Decoding, &Env, Packet, bool, &mut dyn FrameSink) -> Result<void, Error>,
   pub flush: *fn(&mut Decoding, &Env),
+  /// What the oldest packet gives. False when none is under way.
+  pub oldest: *fn(&mut Decoding, &Env, &mut dyn FrameSink) -> Result<bool, Error>,
 }
 
 const CHAIN: ChainPart = { .open = _openChain, .packet = _throughChain, .drain = _drainChain, .flush = _flushChain }
-const STEPS: StepPart = { .begin = _beginStep, .flush = _flushSteps }
+const STEPS: StepPart = { .begin = _beginStep, .flush = _flushSteps, .oldest = _oldestStep }
 const TEXT: TextPart = { .open = Recoding.open, .recode = Recoding.packet, .give = _giveText }
 pub const EVERY_DECODE_PART: DecodeParts = { .Some(CHAIN), .Some(STEPS), .Some(_givePicture), .Some(TEXT) }
 
@@ -278,6 +287,7 @@ impl Decoding {
     var known = settings
     known.hasFrameThreads = settings.hasFrameThreads && !settings.isAlone && env.jobs.workers() > 1
     // The filters change the packets, but the decoder still gets the parameters of the container.
+    const hasOptions = options.len() != 0
     const checkedParams = try checked(desc, params, &settings)
     var o: DecoderOpening = {
       .alloc = a, .params = &checkedParams, .timeUnit = unit, .settings = known, .options = options
@@ -293,8 +303,8 @@ impl Decoding {
     var exif: Option<ExifPart> = .None
     for (var i: usize = 0; i < sets.len; i++) if let .Some(e) = sets[i].exif { exif = .Some(e) }
     return .Ok({
-      ._exif = exif, ._recoding = recoding, ._decoder = d, ._desc = desc, ._parts = *parts, ._chain = chain, ._settings = known, ._unit = unit, ._guess = {}, ._skip = 0, ._steps = .None, ._held = .None, .frames = 0,
-      .errors = 0, .lastError = .None,
+      ._exif = exif, ._recoding = recoding, ._decoder = d, ._desc = desc, ._parts = *parts, ._chain = chain, ._settings = known, ._unit = unit, ._guess = {}, ._skip = 0, ._steps = .None, ._held = .None, ._ahead = .None, ._hasOptions = hasOptions, .frames = 0,
+      .errors = 0, .lastError = .None, .isUnseen = false,
     })
   }
 
@@ -307,7 +317,63 @@ impl Decoding {
 
   /// What the decoder gets of `env`: all of it, or no threads when it shall be alone.
   fn envOf<'a>(self: &Self, env: &Env<'a>) -> Env<'a> {
-    return self._settings.isAlone ? { env.alloc, &ALONE, env.log, env.files } : { env.alloc, env.jobs, env.log, env.files }
+    return self._settings.isAlone ? { env.alloc, &ALONE, env.log, env.files, env.mayWait } : *env
+  }
+
+  /// How many packets this decoder can have before their turn, or 0. Others may be thrown away until they are used.
+  pub fn mostAhead(self: &mut Self, given: &Env) -> usize {
+    const workers: usize = given.jobs.workers()
+    if (workers < 2 || self._settings.isAlone || self._recoding.isOn() || isSome(&self._chain)) return 0
+    // The first packets say what the container did not.
+    if (self.frames == 0) return 0
+    return match self._desc.ahead { .Some(d) => d.packets * (workers + 2), .None => 0, }
+  }
+
+  /// Begins to decode a packet that `packet` will get later. All packets come here in their order, once one did. An empty one never does. Only
+  /// for a decoder with `mostAhead`.
+  pub fn ahead(self: &mut Self, given: &Env, packet: &Packet) -> Result<void, Error> {
+    const env = &self.envOf(given)
+    if (!isSome(&self._ahead)) {
+      const desc = match self._desc.ahead { .Some(d) => d, .None => { return .Err(.InvalidArgument) }, }
+      const stand = try away(env.alloc, self._decoder.params())
+      const real = replace(&mut self._decoder, stand)
+      self._ahead = .Some(try Ahead.new(env.alloc, {
+        .desc = self._desc, .settings = self._settings, .unit = self._unit, .mayBeAlone = !self._hasOptions
+      }, desc, real))
+    }
+    if let .Some(a) = &mut self._ahead { return a.add(env, packet.share()) }
+    return .Ok()
+  }
+
+  /// No packet follows those that `ahead` got.
+  pub fn endAhead(self: &mut Self, given: &Env) -> Result<void, Error> {
+    const env = &self.envOf(given)
+    if let .Some(a) = &mut self._ahead { return a.start(env) }
+    return .Ok()
+  }
+
+  /// Takes the decoder back.
+  fn settle(self: &mut Self, env: &Env) {
+    var back: Option<AnyDecoder> = .None
+    if let .Some(a) = &mut self._ahead { back = a.finish(env) }
+    if let .Some(d) = back { self._decoder = d }
+    self._ahead = .None
+  }
+
+  /// `_one` for a packet that `ahead` had.
+  fn takeAhead(self: &mut Self, env: &Env, packet: &Packet, out: &mut dyn FrameSink) -> Result<void, Error> {
+    var r = match &mut self._ahead { .Some(a) => try a.take(env), .None => { return .Ok() }, }
+    r.repeat(env)
+    *self._decoder.params() = r.params.share()
+    var p = packet.share()
+    while let .Some(c) = r.calls.pop() {
+      var call = c
+      if let .Err(e) = call.used { return self._check(.Err(e)) }
+      while let .Some(f) = call.frames.pop() { try self._give(env, f, &p, .Some(&p), out) }
+      p.pts = .None
+      p.dts = .None
+    }
+    return .Ok()
   }
 
   /// `avcodec_send_packet` and `avcodec_receive_frame` until there is nothing more. A damaged packet costs its frames and is counted in
@@ -321,7 +387,21 @@ impl Decoding {
         return run(self, env, packet, out)
       }
     }
+    if (isSome(&self._ahead)) {
+      const isBusy = match &self._ahead { .Some(a) => a.isBusy(), .None => false, }
+      if (isBusy) return self.takeAhead(env, packet, out)
+      self.settle(env)
+    }
     return self._one(env, packet, out)
+  }
+
+  /// At the end of the stream, before `drain`: the frames of one packet that is still under way. False when there is none. So whoever has
+  /// enough frames does not get the errors behind them.
+  pub fn drainOne(self: &mut Self, given: &Env, out: &mut dyn FrameSink) -> Result<bool, Error> {
+    // The filters may still have packets.
+    if (isSome(&self._chain)) return .Ok(false)
+    const oldest = match self._parts.steps { .Some(s) => s.oldest, .None => { return .Ok(false) }, }
+    return oldest(self, &self.envOf(given), out)
   }
 
   /// The end of the stream: the frames that are still inside. A decoder that is used again after it needs `flush`.
@@ -333,6 +413,7 @@ impl Decoding {
         try run(self, env, out)
       }
     }
+    self.settle(env)
     const none = try Packet.new(env.alloc, 0)
     match self._decoder.get() {
       .Whole(d) => {
@@ -357,6 +438,7 @@ impl Decoding {
   /// `avcodec_flush_buffers`, after a seek.
   pub fn flush(self: &mut Self, given: &Env) {
     const env = &self.envOf(given)
+    self.settle(env)
     if let .Some(p) = self._parts.steps {
       const flush = p.flush
       flush(self, env)
@@ -528,7 +610,7 @@ pub fn _throughChain(d: &mut Decoding, env: &Env, packet: &Packet, out: &mut dyn
   var all = Fifo<Packet>.new(env.alloc)
   var sink: ToDecoder = { &mut all }
   var p = packet.share()
-  p.wholeSize = .Some(@cast<u32>(p.data.len()))
+  try p.setWholeSize(env.alloc, @cast<u32>(p.data.len()))
   const r: Result<void, Error> = match &mut d._chain {
     .Some(c) => c.getMut().filter(env, p, &mut sink), .None => .Ok(),
   }
@@ -552,7 +634,7 @@ pub fn _beginStep(d: &mut Decoding, env: &Env, p: Packet, isEnd: bool, out: &mut
   if (!isEnd || (d._desc.flags & DECODER_DELAY) != 0) {
     var step = try newStep(env.alloc, p)
     // What such a decoder does for a picture is all in one packet, unless it is split. So `await` knows what it has to start.
-    step.holds = (step.packet.flags & PACKET_SPARE) != 0 && d._settings.hasFrameThreads && isSure(d) && isSome(&step.packet.position)
+    step.holds = (d.isUnseen || (step.packet.flags & PACKET_SPARE) != 0) && d._settings.hasFrameThreads && isSure(d) && isSome(&step.packet.position)
     if (!step.holds) startHeld(d, env, .None)
     // Whoever needs a picture for later does not come here, so what that refers to has to be under way.
     if (step.holds) step.packet.flags &= ~PACKET_LATE
@@ -571,6 +653,12 @@ pub fn _beginStep(d: &mut Decoding, env: &Env, p: Packet, isEnd: bool, out: &mut
   // More packets at once than there are threads, since some wait for others.
   const workers: usize = env.jobs.workers()
   return deliver(d, env, !isEnd && d._settings.hasFrameThreads ? workers + (workers < 4 ? workers : 4) : 0, out)
+}
+pub fn _oldestStep(d: &mut Decoding, env: &Env, out: &mut dyn FrameSink) -> Result<bool, Error> {
+  const n = match &d._steps { .Some(q) => q.get().len(), .None => 0, }
+  if (n == 0) return .Ok(false)
+  try deliver(d, env, n - 1, out)
+  return .Ok(true)
 }
 pub fn _flushSteps(d: &mut Decoding, env: &Env) {
   // Tasks refer to pictures only, so they may end later, but an executor should not have to do what nobody wants.
@@ -621,6 +709,10 @@ fn deliver(d: &mut Decoding, env: &Env, most: usize, out: &mut dyn FrameSink) ->
       match g {
         .Frame(f) => { try d._give(env, f, &s.packet, .Some(&s.packet), out) },
         .Picture(p) => {
+          if (d.isUnseen && mayWait) {
+            try d._give(env, .Video(p.unseen()), &s.packet, .Some(&s.packet), out)
+            continue
+          }
           // All tasks up to this packet were started, so the picture gets its last row.
           if (!p.isFinished()) startHeld(d, env, .Some(&p))
           p.await(env.waiter())
