@@ -157,6 +157,8 @@ Reasons for what is not obvious:
 2. A task owns all that it needs: the packet, the `PictureWriter`, shares of its references, copies of the headers. It reports rows, and waits only for rows of pictures whose tasks started before.
 3. The driver keeps as many packets under way as there are threads, and gives frames in the order in which `begin` named them, always the same number of packets later. Giving them as soon as they are finished is
    quicker, but then the order in which a muxer gets sound and pictures depends on luck: a comparison of damaged files found that. With one thread it runs each task at once, and nothing ever waits.
+4. A decoder may keep a picture that is most likely left out (`PACKET_LATE`) without a task, in `VideoFrame.later`. Whoever needs it, the output or a picture that refers to it, brings the work along. While
+   packets have no task, the driver takes more of them (`UnderWay.Most`), unless an output ends before its input: then damage behind its end must not count more than in C.
 
 So there is no second decoder context for each thread and no `update_thread_context`. The decoder itself needs no lock, and the compiler checks what goes to another thread.
 A picture is only writable through its writer, and only readable through `plane(i, rows, waiter)`, which waits first. When a writer goes away, after an error too, the picture counts as finished, as with
