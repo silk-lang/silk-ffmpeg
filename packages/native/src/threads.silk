@@ -4,21 +4,32 @@ import std.collections.vec { Vec }
 import std.mem.allocator { SyncAllocRef }
 import std.sync.atomic { AtomicU32, fence, Ordering }
 import std.sync { Arc, Condvar, Mutex }
-import std.thread { JoinHandle, spawnWith }
+import std.thread { JoinHandle, spawnWith, yieldNow }
 
 /// A call of `forEach`, on the stack of its caller. `active` only changes under the lock of the pool.
 owned struct Batch {
   job: &'static dyn Job, next: *const AtomicU32, count: u32, helpers: u32, active: AtomicU32, turn: u64
 }
 owned struct Task { work: AnyWork, turn: u64 }
-owned struct Queue { tasks: Fifo<Task>, batches: Vec<*Batch>, count: u32, turn: u64, isStopping: bool }
+/// `looking` threads have nothing to do and see soon when that changes, `sleeping` ones have to be woken, and `called` ones were and are on their way.
+owned struct Queue {
+  tasks: Fifo<Task>, batches: Vec<*Batch>, count: u32, turn: u64, isStopping: bool, looking: u32, sleeping: u32,
+  called: u32
+}
 // SAFETY: a batch is in the queue only as long as its caller waits, every `Job` is `Sync`, and the lock is held
 // for everything else.
 unsafe impl Send for Queue {}
 
 enum Turn { Task(AnyWork), Share(*Batch, u32), Nothing }
 
-owned struct Pool { count: u32, queue: Mutex<Queue>, hasWork: Condvar, isDone: Condvar, rows: Blocking }
+/// `news` counts what came to the queue.
+owned struct Pool {
+  count: u32, queue: Mutex<Queue>, news: AtomicU32, hasWork: Condvar, isDone: Condvar, rows: Blocking
+}
+
+/// How often a thread looks again before it sleeps, each time after others that want its processor. To wake a thread costs the other one as much as
+/// all of this, above all in a virtual machine, and the next work mostly comes sooner.
+const LOOKS: u32 = 300
 
 fn work(job: &dyn Job, next: &AtomicU32, count: u32, worker: u32) {
   while (true) {
@@ -29,6 +40,27 @@ fn work(job: &dyn Job, next: &AtomicU32, count: u32, worker: u32) {
 }
 
 impl Queue {
+  /// How many threads to wake so that there is one for each thing to do. Work can wait for other work, so nothing may be left to those that are busy.
+  fn missing(self: &mut Self) -> u32 {
+    var n = @cast<u32>(self.tasks.len())
+    for (var i: usize = 0; i < self.batches.len(); i++) {
+      // SAFETY: as for `Queue`.
+      const b = unsafe { &*self.batches.asSlice()[i] }
+      const taken = unsafe { (*b.next).load(Ordering.Relaxed) }
+      // The caller takes the first one.
+      const first = taken == 0 ? 1u32 : taken
+      const left = first < b.count ? b.count - first : 0
+      const most = self.count - 1 > b.helpers ? self.count - 1 - b.helpers : 0
+      n += left < most ? left : most
+    }
+    const coming = self.looking + self.called
+    if (n <= coming) return 0
+    const more = n - coming < self.sleeping ? n - coming : self.sleeping
+    self.sleeping -= more
+    self.called += more
+    return more
+  }
+
   /// What came first. A batch of a later frame must not take a thread from the frame that it waits for.
   fn take(self: &mut Self) -> Turn {
     const all = self.batches.asSlice()
@@ -50,21 +82,49 @@ impl Queue {
 impl Pool {
   /// Without memory for it the caller does all.
   fn share(self: &Self, b: &mut Batch, isFirst: bool) -> bool {
-    var q = self.queue.lock()
-    const all = q.getMut()
-    b.turn = isFirst ? 0 : all.turn
-    all.turn++
-    return match all.batches.push(b) { .Ok(_) => true, .Err(_) => false, }
+    var missing: u32 = 0
+    {
+      var q = self.queue.lock()
+      const all = q.getMut()
+      b.turn = isFirst ? 0 : all.turn
+      all.turn++
+      if let .Err(_) = all.batches.push(b) { return false }
+      missing = all.missing()
+      _ = self.news.fetchAdd(1, Ordering.Release)
+    }
+    self.call(missing)
+    return true
+  }
+  /// Wakes so many.
+  fn call(self: &Self, missing: u32) {
+    for (var i: u32 = 0; i < missing; i++) self.hasWork.notifyOne()
   }
 
   /// Waits for something to do. `.Nothing` is the end, and only comes when no work is left, so nobody waits for work that never runs.
   fn next(self: &Self) -> Turn {
-    var q = self.queue.lock()
+    var isNew = true
     while (true) {
-      const t = q.getMut().take()
-      const isNothing = match &t { .Nothing => true, _ => false, }
-      if (!isNothing || q.get().isStopping) return t
-      self.hasWork.wait(&mut q)
+      var seen: u32 = 0
+      {
+        var q = self.queue.lock()
+        if (!isNew) q.getMut().looking--
+        while (true) {
+          const t = q.getMut().take()
+          const isNothing = match &t { .Nothing => true, _ => false, }
+          if (!isNothing || q.get().isStopping) return t
+          seen = self.news.load(Ordering.Relaxed)
+          if (isNew) break
+          q.getMut().sleeping++
+          self.hasWork.wait(&mut q)
+          // It can also wake for no reason. Then somebody else is still asleep for it.
+          if (q.get().called != 0) q.getMut().called--
+          else q.getMut().sleeping--
+          isNew = true
+        }
+        q.getMut().looking++
+        isNew = false
+      }
+      for (var i: u32 = 0; i < LOOKS && self.news.load(Ordering.Acquire) == seen; i++) yieldNow()
     }
   }
 
@@ -100,8 +160,8 @@ impl Pool {
       }
       const isShared = self.share(&mut b, isFirst)
       if (isShared) {
-        self.hasWork.notifyAll()
         work(job, &next, count, 0)
+        for (var i: u32 = 0; i < LOOKS && b.active.load(Ordering.Relaxed) != 0; i++) yieldNow()
         var q = self.queue.lock()
         for (var i: usize = 0; i < q.get().batches.len(); i++) {
           if (q.get().batches.asSlice()[i] == @cast<*Batch>(&mut b)) {
@@ -122,13 +182,18 @@ impl Executor for Pool {
   fn _run(self: &Self, count: u32, job: &dyn Job) { self.runAll(count, job, false) }
   fn start(self: &Self, w: AnyWork) -> Option<AnyWork> {
     if (self.count < 2) return .Some(w)
-    var q = self.queue.lock()
-    const all = q.getMut()
-    const turn = all.turn
-    all.turn++
-    if let .Err(_) = all.tasks.makeRoom() { return .Some(w) }
-    _ = all.tasks.push({ w, turn })
-    self.hasWork.notifyOne()
+    var missing: u32 = 0
+    {
+      var q = self.queue.lock()
+      const all = q.getMut()
+      const turn = all.turn
+      all.turn++
+      if let .Err(_) = all.tasks.makeRoom() { return .Some(w) }
+      _ = all.tasks.push({ w, turn })
+      missing = all.missing()
+      _ = self.news.fetchAdd(1, Ordering.Release)
+    }
+    self.call(missing)
     return .None
   }
   fn waiter(self: &Self) -> &dyn Waiter { return &self.rows }
@@ -146,9 +211,9 @@ const REFUSED: u32 = 2
 
 pub fn threads(a: SyncAllocRef, count: u32) -> Result<Threads, Error> {
   const pool: Pool = {
-    .count = count == 0 ? 1u32 : count, .hasWork = Condvar.new(), .isDone = Condvar.new(), .rows = blocking(),
+    .count = count == 0 ? 1u32 : count, .news = AtomicU32.new(0), .hasWork = Condvar.new(), .isDone = Condvar.new(), .rows = blocking(),
     .queue = Mutex.new(Queue {
-      .tasks = Fifo<Task>.new(a), .batches = Vec<*Batch>.new(a.asAllocRef()), .count = count, .turn = 1, .isStopping = false
+      .tasks = Fifo<Task>.new(a), .batches = Vec<*Batch>.new(a.asAllocRef()), .count = count, .turn = 1, .isStopping = false, .looking = 0, .sleeping = 0, .called = 0
     }),
   }
   return .Ok({
@@ -187,6 +252,7 @@ impl Drop for Threads {
     {
       var q = self._pool.get().queue.lock()
       q.getMut().isStopping = true
+      _ = self._pool.get().news.fetchAdd(1, Ordering.Release)
     }
     self._pool.get().hasWork.notifyAll()
     var all = self._handles.lock()
@@ -207,6 +273,7 @@ impl Executor for Threads {
 /// For the one that calls. Work gets the waiter of the `Pool`.
 impl Waiter for Threads {
   fn wait(self: &Self, p: &Progress, rows: u32) {
+    if (isSoon(p, rows)) return
     if (rows == ALL_ROWS && self._state.load(Ordering.Relaxed) == STARTED && self._hasOneMore.load(Ordering.Relaxed) == 0) {
       var h = self._handles.lock()
       if (self._hasOneMore.load(Ordering.Relaxed) == 0) _ = self.add(h.getMut())
@@ -217,11 +284,20 @@ impl Waiter for Threads {
   fn wake(self: &Self) { self._pool.get().rows.wake() }
 }
 
+fn isSoon(p: &Progress, rows: u32) -> bool {
+  for (var i: u32 = 0; i < LOOKS; i++) {
+    if (p.isReady(rows)) return true
+    yieldNow()
+  }
+  return p.isReady(rows)
+}
+
 /// Waits for `Progress` with one lock for all. Rows are reported much more often than somebody waits for them, so `wake` looks first.
 pub owned struct Blocking { _lock: Mutex<u32>, _changed: Condvar, _waiting: AtomicU32 }
 pub fn blocking() -> Blocking { return { Mutex.new(0u32), Condvar.new(), AtomicU32.new(0) } }
 impl Waiter for Blocking {
   fn wait(self: &Self, p: &Progress, rows: u32) {
+    if (isSoon(p, rows)) return
     _ = self._waiting.fetchAdd(1, Ordering.SeqCst)
     // Either this one sees the rows, or `wake` sees this one.
     fence(Ordering.SeqCst)
