@@ -389,11 +389,19 @@ interface Muxer {
   fn packet(self, env: &Env, file: &Container, p: &Packet, out: &mut Writer) -> Result<void, Error>
   fn end(self, env: &Env, file: &Container, out: &mut Writer) -> Result<void, Error>
 }
+// A muxer that hands packets on, made with AnyMuxer.taking: the only owner of a packet can change its data in place
+interface PacketTaker {
+  fn take(self, env: &Env, file: &Container, p: Packet, out: &mut Writer) -> Result<void, Error>
+}
+// Bytes that only come about where somebody looks at them, such as the thread that writes them: Buffer.made(a, len, try AnyMaker.new(a, m))
+interface Maker {
+  fn make(self, out: &mut [u8]) -> bool
+}
 
 // Env.files, for demuxers and muxers that open other files by name. env.ownFiles() is an error when the program lends none.
 interface Files {
   fn open(self, name: &[u8]) -> Result<AnyInput, Error>                      // AnyInput.get() is an Input
-  fn create(self, name: &[u8]) -> Result<AnyOutput, Error>                   // AnyOutput.get() is an Output; call finish() at the end
+  fn create(self, name: &[u8]) -> Result<AnyOutput, Error>                   // AnyOutput.get() is an Output; call finish() at the end, and hasten() when that is later
   fn has(self, name: &[u8]) -> bool
   fn list(self, folder: &[u8], out: &mut dyn NameSink) -> Result<void, Error>
   fn changedAt(self, name: &[u8]) -> Result<i64, Error>
