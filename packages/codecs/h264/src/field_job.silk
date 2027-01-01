@@ -39,6 +39,7 @@ import filter { filterRow }
 import macroblock { Functions, reconstruct }
 import parameter_sets { PictureSet }
 import references { DirectTables, Lists }
+import pending { Pending }
 import state { Boxed, Dimensions, Motion, MOST_PICTURES }
 import std.collections.vec { Vec }
 import std.mem.allocator { SyncAllocRef }
@@ -241,11 +242,14 @@ impl Shared {
 }
 
 /// How the slices of a field wait for rows of others.
-struct Waits<'a> { pictures: &'a [Option<Picture>], isField: [37]bool, waiter: &'a dyn Waiter }
+struct Waits<'a> {
+  pictures: &'a [Option<Picture>], pending: &'a [Option<Arc<Pending>>], isField: [37]bool, waiter: &'a dyn Waiter, jobs: &'a dyn Executor
+}
 impl<'a> Rows for Waits<'a> {
   fn await(self: &Self, parent: u32, field: u32, rows: i32) {
     const n: u32 = rows < 0 ? 0 : @cast<u32>(rows)
     if let .Some(p) = &self.pictures[parent] {
+      if let .Some(q) = &self.pending[parent] { q.get().run(self.jobs) }
       if (self.isField[parent]) _ = p.field<u8>(field, 0, n, self.waiter)
       else _ = p.plane<u8>(0, n, self.waiter)
     }
@@ -268,10 +272,14 @@ pub owned struct FieldJob {
   pub writer: PictureWriter,
   /// The memory of the picture is new, and the job clears it, each row when it begins with it. Only for frames.
   pub isUncleared: bool,
+  /// The tables of the picture: who runs the job, and nobody before, clears them when they are new.
+  pub motion: Option<Arc<Motion>>,
   /// `frame.parents`.
   pub parents: Vec<Parent>,
   /// What `frame.parents` stands for, and what keeps it.
   pub pictures: Vec<Option<Picture>>,
+  /// What makes those of them that may not have been decoded.
+  pub pending: Vec<Option<Arc<Pending>>>,
   pub tables: Vec<Option<Arc<Motion>>>,
   pub pictureSet: Arc<PictureSet>,
   /// `reference` of the picture behind the others.
@@ -295,6 +303,7 @@ impl Drop for FieldJob {
   /// Nobody ran it.
   fn drop(self: &mut Self) {
     if (self.isUncleared) clearRows(&self.frame.pixels, self.frame.mbHeight, 0, self.frame.mbHeight)
+    self.clearMotion()
   }
 }
 
@@ -329,6 +338,15 @@ fn readerOf(data: Padded<'static>, s: &Source) -> Result<BitReader<'static, BigE
 }
 
 impl FieldJob {
+  fn clearMotion(self: &mut Self) { if let .Some(m) = take(&mut self.motion) { m.get().clear() } }
+  /// Nobody runs it, and nobody looks at the picture.
+  fn leave(self: &mut Self) {
+    self.motion = .None
+    if (!self.isUncleared) return
+    self.isUncleared = false
+    self.writer.leave()
+  }
+
   /// All units.
   fn units(self: &Self) -> Padded<'static> {
     const p = self.data.padded().first(self.dataLen)
@@ -583,7 +601,9 @@ impl FieldJob {
     h.toBlock = Cells<u32>.over(room.toBlock.asMutSlice())
     h.toRecent = Cells<u32>.over(room.toRecent.asMutSlice())
     h.ref2frame = Cells<[2][64]i8>.over(room.toFrame.asMutSlice())
-    var waits: Waits = { .pictures = self.pictures.asSlice(), .isField = {}, .waiter = w }
+    var waits: Waits = {
+      .pictures = self.pictures.asSlice(), .pending = self.pending.asSlice(), .isField = {}, .waiter = w, .jobs = env.jobs
+    }
     for (var i: usize = 0; i < 37; i++) waits.isField[i] = h.parents[i].isFieldPicture
     // SAFETY: `h` and all that copies it are gone before `waits` is.
     h.rows = unsafe { &*@cast<*const Waits>(&waits) }
@@ -591,12 +611,12 @@ impl FieldJob {
     if (self.isFirst) room.concealment.start(false)
     const isStopped = self.all<P, C>(env, &h, room, dsp, workers)
     if (self.clearsRows()) clearRows(&h.pixels, h.mbHeight, room.contexts.asSlice()[0].clearTo, h.mbHeight)
-    if (self.conceals && self.shared.get().conceal != 0 && !h.isField && self.slices.len() != 0) try self.conceal(&h, room, w, isStopped)
+    if (self.conceals && self.shared.get().conceal != 0 && !h.isField && self.slices.len() != 0) try self.conceal(&h, room, env, isStopped)
     return isStopped ? .Err(.InvalidData) : .Ok()
   }
 
   /// The end of `decode_nal_units`: `ff_er_frame_end` for what no slice had. When the work stopped, the last header is that of the slice at hand.
-  fn conceal(self: &Self, h: &Frame, room: &mut Workspace, w: &dyn Waiter, isStopped: bool) -> Result<void, Error> {
+  fn conceal(self: &Self, h: &Frame, room: &mut Workspace, env: &Env, isStopped: bool) -> Result<void, Error> {
     if (room.concealment.count == 0) return .Ok()
     const s = &mut room.contexts.asMutSlice()[0]
     if (!isStopped) {
@@ -612,8 +632,8 @@ impl FieldJob {
         .parent = @cast<u8>(MOST_PICTURES), .structure = isThere ? self.lastStructure : 0, .poc = 0, .picId = 0
       }
     }
-    const last = self.referenceOf(h, first, w)
-    const next = self.referenceOf(h, second, w)
+    const last = self.referenceOf(h, first, env)
+    const next = self.referenceOf(h, second, env)
     var patch: Patch = { h, s, self.shared.get() }
     const size = h.mbStride * @cast<usize>(h.mbHeight)
     var motion: ConcealMotion = {
@@ -633,12 +653,13 @@ impl FieldJob {
   }
 
   /// `ff_h264_set_erpic`.
-  fn referenceOf<'a>(self: &'a Self, h: &'a Frame, i: usize, w: &dyn Waiter) -> ConcealReference<'a> {
+  fn referenceOf<'a>(self: &'a Self, h: &'a Frame, i: usize, env: &Env) -> ConcealReference<'a> {
     if (i < self.pictures.len()) {
       if let .Some(p) = self.pictures.at(i) {
         const from = &h.parents[i]
         if (from.pixels.isWide == h.pixels.isWide && from.pixels.stride == h.pixels.stride && from.pixels.len[0] == h.pixels.len[0]) {
-          p.await(w)
+          if let .Some(q) = self.pending.at(i) { q.get().run(env.jobs) }
+          p.await(env.waiter())
           const l: PlaneLayout = {
             0, from.pixels.stride * (h.isHigh ? 2 : 1), @cast<usize>(16 * h.mbWidth) * (h.isHigh ? 2usize : 1usize), @cast<usize>(16 * h.mbHeight)
           }
@@ -663,6 +684,7 @@ impl DecoderTask for FieldJob {
       b.from.await(env.waiter())
       for (var i: usize = 0; i < 3; i++) copyBytes(self.frame.pixels.cells(i).all(), b.pixels.cells(i).all())
     }
+    self.clearMotion()
     const shared = self.shared.get()
     if (shared.skipsPixels) {
       self.writer.report(ALL_ROWS, env.waiter())
@@ -686,6 +708,10 @@ impl DecoderTask for FieldJob {
 
 /// A job on its way to the driver.
 pub owned struct GivenJob { pub job: Boxed<FieldJob> }
+impl Drop for GivenJob {
+  /// The decoder has ended or forgets all pictures.
+  fn drop(self: &mut Self) { self.job.getMut().leave() }
+}
 impl DecoderTask for GivenJob {
   fn run(self: &mut Self, env: &Env) -> Result<void, Error> { return self.job.getMut().run(env) }
 }
@@ -694,12 +720,7 @@ impl DecoderTask for GivenJob {
 pub owned struct LateJob { pub job: Boxed<FieldJob>, pub alloc: SyncAllocRef }
 impl Drop for LateJob {
   /// Nobody wanted it.
-  fn drop(self: &mut Self) {
-    const j = self.job.getMut()
-    if (!j.isUncleared) return
-    j.isUncleared = false
-    j.writer.leave()
-  }
+  fn drop(self: &mut Self) { self.job.getMut().leave() }
 }
 impl Work for LateJob {
   fn run(self: &mut Self, jobs: &dyn Executor) {
