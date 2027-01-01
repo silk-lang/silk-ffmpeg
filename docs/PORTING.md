@@ -320,7 +320,7 @@ component, one function that opens it, and one interface to use it. They are all
 | `FFCodec`, `FFInputFormat`, `FFOutputFormat` | `DecoderDesc`, `EncoderDesc`, `DemuxerDesc`, `MuxerDesc` |
 | `priv_data` and `init` | your own struct, made by `open` |
 | `close` | nothing: the struct owns what it uses |
-| `AVOption` table, `priv_class` | `const OPTIONS: [N]OptionDesc`, and in `open` `setDefaults` and `setGiven` on your struct. A field is found by the name of the option, or by `.field` |
+| `AVOption` table, `priv_class` | `const OPTIONS: [N]OptionDesc`, and in `open` `setDefaults` and `setGiven` on your struct. A field is found by the name of the option, or by `.field`. A default that is a text is `.Text({ "320x240" })`. In a `const fn` that makes rows, `optionName`, `optionHelp` and `optionText` turn a slice into what a row has: no address, so that a program starts faster |
 | `cb.decode`, `AV_CODEC_CAP_DELAY` | `decode` gives frames to a sink and returns the bytes it used, `drain` gives the rest. `DECODER_*` bits say what the driver has to know |
 | `ff_get_buffer`, `ff_progress_frame_get_buffer` | `FramePool.get`, and `Picture.start` for one that others wait for |
 | `ff_thread_finish_setup` | the end of `StepDecoder.begin`; see section 12 |
