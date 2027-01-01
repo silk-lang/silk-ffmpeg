@@ -1,0 +1,1065 @@
+/*
+ * Apple ProRes encoder
+ *
+ * Copyright (c) 2011 Anatoliy Wasserman
+ * Copyright (c) 2012 Konstantin Shishkov
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+//! The coefficients of a slice for both encoders, for all blocks at once: the transform, the size at a quantizer, and the codes.
+//!
+//! C keeps 64 coefficients for each block, and reads coefficient after coefficient, each of all blocks. Here they are in the order in
+//! which they are read, so one vector has the same coefficient of 8 or 16 blocks, which all have the same quantizer.
+//!
+//! A slice with samples of more than 10 bits, or with few blocks, takes the way of C in `enc_ks` and `enc_aw`, which stays the reference.
+import av_core { HAS_VECTORS, I16x8, isZeroWords, load, Plane }
+import data { DC_CODEBOOK, FIRST_DC_CB, LEVEL_TO_CB, log2u32, RUN_TO_CB }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+import std.simd.cpu { CpuFeatures }
+import std.simd.vector { SIMD_ASHR, SIMD_COPY, SIMD_LSHR, SIMD_SHL, SIMD_SHUFFLE, Vector }
+
+/// The most blocks of a plane in a slice.
+pub const MOST_BLOCKS: usize = 32
+
+/// A plane of a slice. When `isOrdered`, `values[i * blocks + b]` is the coefficient of block `b` at place `i` of the scan, and all of them have less
+/// than 16 bits with their sign. Else `values[b * 64 + i]` is coefficient `i` in the order of the picture, as in C.
+///
+/// The matrix of each quantizer `q` is that of 1 times `q`, and a level is `v / (d * q) = v / d / q`, both rounded down. So what is kept is `v / d` of those
+/// coefficients that are not 0 at the least quantizer, and at each other one there are some of these.
+[[zeroable]]
+pub struct SlicePlane {
+  pub values: [2048]i16,
+  /// The levels at quantizer 1 that are not 0 at the least one, from `START` on: the place, `i * blocks + b`, and the magnitude above bit 16. Zeros follow.
+  list: [2048 + 48]u32,
+  /// For each of them the number in the matrix, above bit 16.
+  steps: [2048 + 48]u32,
+  /// Where they end.
+  end: usize,
+  /// The sum of all magnitudes from place 1 on.
+  total: i32,
+  /// The same for the first coefficients: their magnitudes at quantizer 1, their signs as 0 or -1, and the sum of what they are at first.
+  firsts: [MOST_BLOCKS]i16,
+  signs: [MOST_BLOCKS]i16,
+  firstTotal: i32,
+  /// A power of two, as macroblocks in a slice are, up to `MOST_BLOCKS`.
+  pub blocks: usize,
+  pub isOrdered: bool,
+}
+
+/// A matrix in the order of the scan, and how to divide by its numbers.
+///
+/// For `d` from 2 to 2^13, `l = ceil(log2(d))` and `f = ceil(2^(15 + l) / d)`, which has 16 bits, `f * d = 2^(15 + l) + e` with `0 <= e < d <= 2^l`.
+/// So `a * f / 2^(15 + l) = a / d + a * e / (d * 2^(15 + l))`. For `a <= 2^15` the last term is less than `1 / 2^l <= 1 / d`, and what `a / d`
+/// lacks to the next whole number is at least `1 / d` or, when `a / d` is whole, 1. So both have the same whole part for every `a` from 0 to 2^15.
+[[zeroable]]
+pub struct Matrix {
+  step: [64]u16,
+  factor: [64]u16,
+  /// `l - 1`: the upper half of the product is shifted by 16 already.
+  shift: [64]u16,
+  /// The least quantizer that `size` and `write` may ask for.
+  least: u32,
+}
+
+/// `d` is at least 2 and has at most 13 bits.
+fn factorOf(d: u32) -> u32 {
+  const l = log2u32(d - 1) + 1
+  return ((1u32 << (15 + l)) + d - 1) / d
+}
+
+/// How to divide levels, of less than 2^14, by `d` from 2 on, with factors of 15 bits: `f = ceil(2^(14 + l) / d)`. As above, `2 * a * f / 2^(15 + l)` is `a / d` with
+/// less than `a / 2^(14 + l) <= 1 / 2^l` more.
+struct Divisor { factor: i16, shift: u32 }
+fn divisor(d: u32) -> Divisor {
+  const l = log2u32(d - 1) + 1
+  return { @cast<i16>(((1u32 << (14 + l)) + d - 1) / d), l - 1 }
+}
+
+/// The numbers of `qmat` are from 2 to 63.
+pub fn matrix(qmat: &[64]u8, scan: &[64]u8, least: u32) -> Matrix {
+  var m: Matrix = {}
+  m.least = least
+  for (var i: usize = 0; i < 64; i++) {
+    const d: u32 = qmat[scan[i]]
+    m.step[i] = @cast<u16>(d)
+    m.factor[i] = @cast<u16>(factorOf(d))
+    m.shift[i] = @cast<u16>(log2u32(d - 1))
+  }
+  return m
+}
+
+/// A code: its bits below bit 48, and their number above.
+type Code = u64
+
+[[gnu::always_inline]]
+fn lengthOf(c: Code) -> u32 { return @cast<u32>(c >> 48) }
+
+/// `encode_vlc_codeword` as a number and its length.
+fn codeOf(codebook: u32, value: u32) -> Code {
+  const switchBits = (codebook & 3) + 1
+  const rice = codebook >> 5
+  const order = (codebook >> 2) & 7
+  const limit = switchBits << rice
+  if (value >= limit) {
+    const v = value - limit + (1u32 << order)
+    const e = log2u32(v)
+    return @cast<u64>(v) | @cast<u64>(2 * e - order + switchBits + 1) << 48
+  }
+  return @cast<u64>(1u32 << rice | (value & ((1u32 << rice) - 1))) | @cast<u64>((value >> rice) + 1 + rice) << 48
+}
+
+const RUNS: usize = 256
+const LEVELS: usize = 256
+const DCS: usize = 256
+/// More than all bits of a plane.
+const RARE: u32 = 1 << 20
+
+/// The lengths of the codes that are used most, and the codes: their number of bits below bit 8, and the bits above. Those with the same run, level or
+/// difference follow each other, since most of them are small. The place among them is what came before: a run up to 15, a level up to 9, or the code of a
+/// difference up to 6. The last run, level and difference stand for all greater ones: they have no code, and `RARE` as their length.
+[[zeroable]]
+pub struct Codes { lengths: [FIRST_CODES + 8 * DCS]u32, codes: [FIRST_CODES + 8 * DCS]u32 }
+
+/// Where the levels and the differences begin. A level has its sign, for which the code has a 0.
+const LEVEL_CODES: usize = 16 * RUNS
+const FIRST_CODES: usize = LEVEL_CODES + 16 * LEVELS
+
+fn packed(c: Code) -> u32 { return @cast<u32>(c) << 8 | lengthOf(c) }
+
+fn levelCode(before: usize, level: u32) -> Code {
+  const c = codeOf(LEVEL_TO_CB[before], level - 1)
+  return ((c & 0xFFFFFFFFFFFF) << 1) | @cast<u64>(lengthOf(c) + 1) << 48
+}
+
+/// Fills tables that are zero.
+pub fn makeCodes(c: &mut Codes) {
+  for (var before: usize = 0; before < 16; before++) {
+    for (var i: usize = 0; i < RUNS; i++) c.put(i * 16 + before, i < RUNS - 1 ? packed(codeOf(RUN_TO_CB[before], @cast<u32>(i))) : 0)
+    if (before < 10) {
+      for (var i: usize = 1; i < LEVELS; i++) {
+        c.put(LEVEL_CODES + i * 16 + before, i < LEVELS - 1 ? packed(levelCode(before, @cast<u32>(i))) : 0)
+      }
+    }
+    if (before < 7) {
+      for (var i: usize = 0; i < DCS; i++) {
+        c.put(FIRST_CODES + i * 8 + before, i < DCS - 1 ? packed(codeOf(DC_CODEBOOK[before], @cast<u32>(i))) : 0)
+      }
+    }
+  }
+}
+impl Codes {
+  fn put(self: &mut Self, i: usize, code: u32) {
+    self.codes[i] = code
+    self.lengths[i] = code == 0 ? RARE : code & 0xFF
+  }
+}
+
+/// The codes of a thread, one after the other. `bytes` has room behind `at`.
+pub owned struct CodeBytes { bytes: Vec<u8>, pub at: usize }
+impl CodeBytes {
+  pub fn new(bytes: Vec<u8>) -> Self { return { bytes, 0 } }
+  pub fn part(self: &Self, from: usize, size: usize) -> &[u8] { return self.bytes.asSlice()[from..from + size] }
+  /// Where the next codes go.
+  pub fn rest(self: &mut Self) -> &mut [u8] { return self.bytes.asMutSlice()[self.at..] }
+  pub fn bytesFrom(self: &mut Self, from: usize) -> &mut [u8] { return self.bytes.asMutSlice()[from..] }
+  /// Writes `n` bytes from place `from` on again.
+  pub fn repeat(self: &mut Self, from: usize, n: usize) -> Result<void, AllocError> {
+    try self.reserve(n)
+    const all = self.bytes.asMutSlice()
+    for (var i: usize = 0; i < n; i++) all[self.at + i] = all[from + i]
+    self.at += n
+    return .Ok()
+  }
+  /// Room for `n` bytes from `at` on.
+  pub fn reserve(self: &mut Self, n: usize) -> Result<void, AllocError> {
+    const len = self.bytes.len()
+    if (len - self.at >= n) return .Ok()
+    _ = try self.bytes.pushRepeated(0, (len > n ? len : n) + 4096)
+    return .Ok()
+  }
+}
+
+/// Bits that wait for eight whole bytes: the lower `64 - free` of `bits`. What lies above them is written already.
+struct Waiting { bits: u64, free: u32, at: usize }
+
+[[gnu::always_inline]]
+fn putWord<W>(d: &mut [u8], at: usize, word: u64) {
+  _ = d[at + 7]
+  const bytes = @bswap(word)
+  // SAFETY: the index above is that of the last of the 8 bytes.
+  unsafe { _ = @memcpy(@cast<*void>(d.ptr + at), @cast<*const void>(&bytes), 8) }
+}
+
+/// From 1 to 63 bits.
+[[gnu::always_inline]]
+fn append<W>(w: &mut Waiting, d: &mut [u8], bits: u64, count: u32) {
+  if (count < w.free) {
+    w.bits = w.bits << count | bits
+    w.free -= count
+    return
+  }
+  // `free` is not 64 here, since `count` is less.
+  const rest = count - w.free
+  putWord<W>(d, w.at, w.bits << w.free | bits >> rest)
+  w.at += 8
+  w.bits = bits
+  w.free = 64 - rest
+}
+
+/// Fills the last byte with zeros.
+[[gnu::always_inline]]
+fn finish<W>(w: &mut Waiting, d: &mut [u8]) {
+  if (w.free == 64) return
+  putWord<W>(d, w.at, w.bits << w.free)
+  w.at += @cast<usize>((64 - w.free + 7) / 8)
+}
+
+/// All numbers of a vector of `W` from element `at` on.
+[[gnu::always_inline]]
+fn loadAll<T, W>(s: &[T], at: usize) -> Vector<T, W> {
+  _ = s[at + Type.sizeOf<W>() / Type.sizeOf<T>() - 1]
+  var out: Vector<T, W> = {}
+  // SAFETY: the index above is that of the last element.
+  unsafe {
+    const from = @cast<*const [Type.sizeOf<W>() / Type.sizeOf<T>()]T>(s.ptr + at)
+    @simd(SIMD_COPY, &mut out.data, from, from)
+  }
+  return out
+}
+[[gnu::always_inline]]
+fn storeAll<T, W>(v: Vector<T, W>, d: &mut [T], at: usize) {
+  _ = d[at + Type.sizeOf<W>() / Type.sizeOf<T>() - 1]
+  // SAFETY: as above.
+  unsafe {
+    @simd(SIMD_COPY, @cast<*[Type.sizeOf<W>() / Type.sizeOf<T>()]T>(d.ptr + at), &v.data, &v.data)
+  }
+}
+
+[[gnu::always_inline]]
+fn shiftDown<T, W>(v: Vector<T, W>, by: u32) -> Vector<T, W> {
+  const counts = Vector<T, W>.splat(@cast<T>(by))
+  var out: Vector<T, W> = {}
+  unsafe { @simd(SIMD_ASHR, &mut out.data, &v.data, &counts.data) }
+  return out
+}
+[[gnu::always_inline]]
+fn shiftDownUnsigned<T, W>(v: Vector<T, W>, by: T) -> Vector<T, W> {
+  const counts = Vector<T, W>.splat(by)
+  var out: Vector<T, W> = {}
+  unsafe { @simd(SIMD_LSHR, &mut out.data, &v.data, &counts.data) }
+  return out
+}
+[[gnu::always_inline]]
+fn shiftUp<T, W>(v: Vector<T, W>, by: Vector<T, W>) -> Vector<T, W> {
+  var out: Vector<T, W> = {}
+  unsafe { @simd(SIMD_SHL, &mut out.data, &v.data, &by.data) }
+  return out
+}
+[[gnu::always_inline]]
+fn magnitudes<W>(v: Vector<i16, W>) -> Vector<i16, W> { return v.maximum(Vector<i16, W>.splat(0).subtract(v)) }
+
+/// The two halves of a vector of 256 bits change places. One of 128 bits stays.
+[[gnu::always_inline]]
+fn swapHalves<W>(v: Vector<u64, W>) -> Vector<u64, W> {
+  static if (Type.same<W, u128>()) { return v }
+  else {
+    var out: Vector<u64, W> = {}
+    unsafe { @simd(SIMD_SHUFFLE, &mut out.data, &v.data, &v.data, 2, 3, 0, 1) }
+    return out
+  }
+}
+/// The two numbers in the middle of four change places, as when two vectors of 256 bits become one with instructions that do not cross 128 bits.
+[[gnu::always_inline]]
+fn swapMiddle<W>(v: Vector<i16, W>) -> Vector<i16, W> {
+  static if (Type.same<W, u128>()) { return v }
+  else {
+    const x = v.bitcast<u64>()
+    var out: Vector<u64, W> = {}
+    unsafe { @simd(SIMD_SHUFFLE, &mut out.data, &x.data, &x.data, 0, 2, 1, 3) }
+    return out.bitcast<i16>()
+  }
+}
+
+/// `interleaveLow` and `interleaveHigh` for each 128 bits.
+[[gnu::always_inline]]
+fn low16<W>(a: Vector<i16, W>, b: Vector<i16, W>) -> Vector<i16, W> {
+  static if (Type.same<W, u128>()) { return a.interleaveLow(b) }
+  else {
+    var out: Vector<i16, W> = {}
+    unsafe {
+      @simd(SIMD_SHUFFLE, &mut out.data, &a.data, &b.data, 0, 16, 1, 17, 2, 18, 3, 19, 8, 24, 9, 25, 10, 26, 11, 27)
+    }
+    return out
+  }
+}
+[[gnu::always_inline]]
+fn high16<W>(a: Vector<i16, W>, b: Vector<i16, W>) -> Vector<i16, W> {
+  static if (Type.same<W, u128>()) { return a.interleaveHigh(b) }
+  else {
+    var out: Vector<i16, W> = {}
+    unsafe {
+      @simd(SIMD_SHUFFLE, &mut out.data, &a.data, &b.data, 4, 20, 5, 21, 6, 22, 7, 23, 12, 28, 13, 29, 14, 30, 15, 31)
+    }
+    return out
+  }
+}
+[[gnu::always_inline]]
+fn low32<W>(a: Vector<i32, W>, b: Vector<i32, W>) -> Vector<i64, W> {
+  static if (Type.same<W, u128>()) { return a.interleaveLow(b).bitcast<i64>() }
+  else {
+    var out: Vector<i32, W> = {}
+    unsafe {
+      @simd(SIMD_SHUFFLE, &mut out.data, &a.data, &b.data, 0, 8, 1, 9, 4, 12, 5, 13)
+    }
+    return out.bitcast<i64>()
+  }
+}
+[[gnu::always_inline]]
+fn high32<W>(a: Vector<i32, W>, b: Vector<i32, W>) -> Vector<i64, W> {
+  static if (Type.same<W, u128>()) { return a.interleaveHigh(b).bitcast<i64>() }
+  else {
+    var out: Vector<i32, W> = {}
+    unsafe {
+      @simd(SIMD_SHUFFLE, &mut out.data, &a.data, &b.data, 2, 10, 3, 11, 6, 14, 7, 15)
+    }
+    return out.bitcast<i64>()
+  }
+}
+[[gnu::always_inline]]
+fn low64<W>(a: Vector<i64, W>, b: Vector<i64, W>) -> Vector<i16, W> {
+  static if (Type.same<W, u128>()) { return a.interleaveLow(b).bitcast<i16>() }
+  else {
+    var out: Vector<i64, W> = {}
+    unsafe { @simd(SIMD_SHUFFLE, &mut out.data, &a.data, &b.data, 0, 4, 2, 6) }
+    return out.bitcast<i16>()
+  }
+}
+[[gnu::always_inline]]
+fn high64<W>(a: Vector<i64, W>, b: Vector<i64, W>) -> Vector<i16, W> {
+  static if (Type.same<W, u128>()) { return a.interleaveHigh(b).bitcast<i16>() }
+  else {
+    var out: Vector<i64, W> = {}
+    unsafe { @simd(SIMD_SHUFFLE, &mut out.data, &a.data, &b.data, 1, 5, 3, 7) }
+    return out.bitcast<i16>()
+  }
+}
+
+/// The same row or column of each block: eight numbers.
+struct Eight<W> { v: [8]Vector<i16, W> }
+
+/// Of rows of eight numbers for each 128 bits, their columns.
+[[gnu::always_inline]]
+fn turned<W>(rows: Eight<W>) -> Eight<W> {
+  const v = &rows.v
+  const a = low16(v[0], v[1]).bitcast<i32>()
+  const b = low16(v[2], v[3]).bitcast<i32>()
+  const c = low16(v[4], v[5]).bitcast<i32>()
+  const d = low16(v[6], v[7]).bitcast<i32>()
+  const e = high16(v[0], v[1]).bitcast<i32>()
+  const f = high16(v[2], v[3]).bitcast<i32>()
+  const g = high16(v[4], v[5]).bitcast<i32>()
+  const h = high16(v[6], v[7]).bitcast<i32>()
+  const ab = low32(a, b)
+  const ba = high32(a, b)
+  const cd = low32(c, d)
+  const dc = high32(c, d)
+  const ef = low32(e, f)
+  const fe = high32(e, f)
+  const gh = low32(g, h)
+  const hg = high32(g, h)
+  return {
+    {
+      low64(ab, cd), high64(ab, cd), low64(ba, dc), high64(ba, dc), low64(ef, gh), high64(ef, gh), low64(fe, hg), high64(fe, hg)
+    }
+  }
+}
+
+struct Rows {}
+struct Columns {}
+
+/// Factors for a pair.
+[[gnu::always_inline]]
+fn factors<W>(a: i32, b: i32) -> Vector<i16, W> { return Vector<i32, W>.splat((a & 0xFFFF) | b << 16).bitcast<i16>() }
+
+/// `DESCALE` of `x * p + y * q` in both halves of a pass of `ff_jpeg_fdct_islow_10`. What it gives has 16 bits.
+[[gnu::always_inline]]
+fn scaled<P, W>(xl: Vector<i16, W>, xh: Vector<i16, W>, yl: Vector<i16, W>, yh: Vector<i16, W>, p: Vector<i16, W>, q: Vector<i16, W>) -> Vector<i16, W> {
+  const shift: u32 = Type.same<P, Rows>() ? 12 : 15
+  const round = Vector<i32, W>.splat(1i32 << (shift - 1))
+  const low = xl.multiplyAddPairs(p).add(yl.multiplyAddPairs(q)).add(round)
+  const high = xh.multiplyAddPairs(p).add(yh.multiplyAddPairs(q)).add(round)
+  return shiftDown<i32, W>(low, shift).narrowSaturate<i16>(shiftDown<i32, W>(high, shift))
+}
+
+/// One pass of `ff_jpeg_fdct_islow_10` (`slow8` of av_dsp, where the names of the numbers are) for one row or column of as many blocks as `W` has lanes.
+/// With 256 bits, the lanes come out with the numbers in the middle in the other place, so that two passes give the order of the first.
+///
+/// Samples from 0 to 1023 give at most 16368 after the rows, since no sum of the factors is greater than that of the first output. So the sums
+/// and differences of two inputs have 16 bits in both passes, and of the outputs of the columns the greatest is 32736.
+[[gnu::always_inline]]
+fn pass<P, W>(from: Eight<W>) -> Eight<W> {
+  const d = &from.v
+  const t0 = d[0].add(d[7])
+  const t7 = d[0].subtract(d[7])
+  const t1 = d[1].add(d[6])
+  const t6 = d[1].subtract(d[6])
+  const t2 = d[2].add(d[5])
+  const t5 = d[2].subtract(d[5])
+  const t3 = d[3].add(d[4])
+  const t4 = d[3].subtract(d[4])
+  const al = low16(t0, t3)
+  const ah = high16(t0, t3)
+  const bl = low16(t1, t2)
+  const bh = high16(t1, t2)
+  const cl = low16(t4, t5)
+  const ch = high16(t4, t5)
+  const el = low16(t6, t7)
+  const eh = high16(t6, t7)
+  var o0: Vector<i16, W> = {}
+  var o4: Vector<i16, W> = {}
+  static if (Type.same<P, Rows>()) {
+    const x = t0.add(t3)
+    const y = t1.add(t2)
+    const p = x.add(y)
+    const m = x.subtract(y)
+    o0 = swapMiddle(p.add(p))
+    o4 = swapMiddle(m.add(m))
+  } else {
+    o0 = quarter(al, ah, bl, bh, factors<W>(1, 1))
+    o4 = quarter(al, ah, bl, bh, factors<W>(-1, -1))
+  }
+  const A: i32 = 9633
+  const B: i32 = 7373
+  const C: i32 = 20995
+  const E: i32 = 16069
+  const F: i32 = 3196
+  return {
+    {
+      o0,
+      scaled<P, W>(cl, ch, el, eh, factors<W>(A - B, A - F), factors<W>(A, 12299 - B + A - F)),
+      scaled<P, W>(al, ah, bl, bh, factors<W>(4433 + 6270, -4433 - 6270), factors<W>(4433, -4433)),
+      scaled<P, W>(cl, ch, el, eh, factors<W>(A - E, A - C), factors<W>(25172 - C + A - E, A)),
+      o4,
+      scaled<P, W>(cl, ch, el, eh, factors<W>(A, 16819 - C + A - F), factors<W>(A - C, A - F)),
+      scaled<P, W>(al, ah, bl, bh, factors<W>(4433, -4433), factors<W>(4433 - 15137, 15137 - 4433)),
+      scaled<P, W>(cl, ch, el, eh, factors<W>(2446 - B + A - E, A), factors<W>(A - E, A - B)),
+    }
+  }
+}
+[[gnu::always_inline]]
+fn quarter<W>(al: Vector<i16, W>, ah: Vector<i16, W>, bl: Vector<i16, W>, bh: Vector<i16, W>, sign: Vector<i16, W>) -> Vector<i16, W> {
+  const ones = factors<W>(1, 1)
+  const two = Vector<i32, W>.splat(2)
+  const low = al.multiplyAddPairs(ones).add(bl.multiplyAddPairs(sign)).add(two)
+  const high = ah.multiplyAddPairs(ones).add(bh.multiplyAddPairs(sign)).add(two)
+  return shiftDown<i32, W>(low, 2).narrowSaturate<i16>(shiftDown<i32, W>(high, 2))
+}
+
+/// From where the blocks of a slice are to where they come in the stream, for 256 bits: the lower half has every second block of a row of blocks.
+[[gnu::always_inline]]
+fn inOrder<W>(v: Vector<i16, W>, isChroma: bool) -> Vector<i16, W> {
+  static if (Type.same<W, u128>()) { return v }
+  else {
+    if (isChroma) {
+      return pairsInOrder(v)
+    }
+    var out: Vector<i16, W> = {}
+    unsafe {
+      @simd(SIMD_SHUFFLE, &mut out.data, &v.data, &v.data, 0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15)
+    }
+    return out
+  }
+}
+/// Two blocks of the lower half, two of the upper, and so on.
+[[gnu::always_inline]]
+fn pairsInOrder<W>(v: Vector<i16, W>) -> Vector<i16, W> {
+  const x = v.bitcast<i32>()
+  var out: Vector<i32, W> = {}
+  unsafe {
+    @simd(SIMD_SHUFFLE, &mut out.data, &x.data, &x.data, 0, 4, 1, 5, 2, 6, 3, 7)
+  }
+  return out.bitcast<i16>()
+}
+
+/// The greatest lane, of numbers without a sign bit.
+[[gnu::always_inline]]
+fn greatest<W>(v: Vector<i16, W>) -> u16 {
+  const a = v.maximum(swapHalves(v.bitcast<u64>()).bitcast<i16>()).bitcast<u64>()
+  const x = Vector<u64, u128> { .data = { a.data[0], a.data[1] } }.bitcast<i16>()
+  var y: I16x8 = {}
+  unsafe {
+    @simd(SIMD_SHUFFLE, &mut y.data, &x.data, &x.data, 4, 5, 6, 7, 0, 1, 2, 3)
+  }
+  const b = x.maximum(y)
+  unsafe {
+    @simd(SIMD_SHUFFLE, &mut y.data, &b.data, &b.data, 2, 3, 0, 1, 6, 7, 4, 5)
+  }
+  const c = b.maximum(y)
+  unsafe {
+    @simd(SIMD_SHUFFLE, &mut y.data, &c.data, &c.data, 1, 0, 3, 2, 5, 4, 7, 6)
+  }
+  return @cast<u16>(c.maximum(y).data[0])
+}
+
+/// Whether two rows of the same length, a multiple of 8, have the same samples.
+pub fn isSameRow(a: &[u16], b: &[u16]) -> bool {
+  var all = I16x8.splat(0)
+  for (var i: usize = 0; i < a.len; i += 8) all = all.bitOr(load<u16>(a, i).bitXor(load<u16>(b, i)).bitcast<i16>())
+  return isZeroWords(all)
+}
+
+/// The 16 rows of a plane of a slice, from sample (`x`, `y`) on, with every `step`th row of the plane. A macroblock has `perMb` samples in a row. The
+/// picture has `width` samples and, of these rows, `height`: what lies outside is the last sample of the row or column, but a macroblock
+/// that begins on the right of the picture is 0. This is `get_slice_data` for the way of `transform`.
+pub fn sliceRows<'a>(
+  plane: &'a Plane<u16>, x: usize, y: usize, step: usize, width: usize, height: usize, perMb: usize, mbs: usize, room: &'a mut [2048]u16
+) -> [16]&'a [u16] {
+  const size = mbs * perMb
+  const lines = height - y / step
+  var out: [16]&[u16] = {}
+  if (x + size <= width && lines >= 16) {
+    for (var i: usize = 0; i < 16; i++) out[i] = plane.row(y + i * step)[x..]
+    return out
+  }
+  const there = x >= width ? 0 : width - x < size ? width - x : size
+  const whole = (there + perMb - 1) / perMb * perMb
+  for (var i: usize = 0; i < 16; i++) {
+    const line = i < lines ? i : lines - 1
+    const row = plane.row(y + line * step)
+    for (var k: usize = 0; k < there; k++) room[i * size + k] = row[x + k]
+    for (var k = there; k < whole; k++) room[i * size + k] = row[x + there - 1]
+    for (var k = whole; k < size; k++) room[i * size + k] = 0
+  }
+  for (var i: usize = 0; i < 16; i++) out[i] = room[i * size..][..size]
+  return out
+}
+
+/// Transforms the blocks of a plane of a slice, whose 16 rows begin at the first sample of `rows`. There are as many blocks as `W` has lanes, or a
+/// multiple. `places` has the place in the scan for each coefficient. False, with nothing done, for samples with more than 10 bits.
+[[gnu::always_inline]]
+fn transformOf<W>(rows: &[16]&[u16], isChroma: bool, places: &[64]u8, m: &Matrix, l: &mut Levels, out: &mut SlicePlane) -> bool {
+  const lanes = Vector<i16, W>.lanes()
+  const blocks = out.blocks
+  var total = Vector<i32, W>.splat(0)
+  var all = Vector<u16, W>.splat(0)
+  var most: [64]u16 = {}
+  for (var from: usize = 0; from < blocks; from += lanes) {
+    var between: [64]Vector<i16, W> = {}
+    for (var y: usize = 0; y < 8; y++) {
+      var e: Eight<W> = {}
+      for (var k: usize = 0; k < 8; k++) {
+        // 256 bits have two blocks side by side.
+        static if (Type.same<W, u128>()) {
+          const x = isChroma ? (k >> 1) * 8 : (k >> 2) * 16 + (k & 1) * 8
+          const below = isChroma ? k & 1 : k >> 1 & 1
+          const a = loadAll<u16, W>(rows[8 * below + y], from * 4 + x)
+          all = all.bitOr(a)
+          e.v[k] = a.bitcast<i16>()
+        } else {
+          const a = loadAll<u16, W>(rows[8 * (k & 1) + y], from * 4 + (k >> 1) * 16)
+          all = all.bitOr(a)
+          e.v[k] = a.bitcast<i16>()
+        }
+      }
+      const r = pass<Rows, W>(turned<W>(e))
+      for (var k: usize = 0; k < 8; k++) between[8 * y + k] = r.v[k]
+    }
+    for (var x: usize = 0; x < 8; x++) {
+      const c = pass<Columns, W>({
+        {
+          between[x], between[8 + x], between[16 + x], between[24 + x], between[32 + x], between[40 + x], between[48 + x], between[56 + x]
+        }
+      })
+      for (var y: usize = 0; y < 8; y++) {
+        const place = @cast<usize>(places[8 * y + x])
+        const w = inOrder<W>(c.v[y], isChroma)
+        storeAll<i16, W>(w, out.values[..], place * blocks + from)
+        if (place == 0) continue
+        const m = magnitudes(w)
+        total = total.add(m.multiplyAddPairs(Vector<i16, W>.splat(1)))
+        const g = greatest<W>(m)
+        most[place] = g > most[place] ? g : most[place]
+      }
+    }
+  }
+  out.total = sumOf<W>(total)
+  var bits: u16 = 0
+  for (var i: usize = 0; i < lanes; i++) bits |= all.data[i]
+  out.isOrdered = bits < 1024
+  if (out.isOrdered) listAll<W>(out, m, &most, l)
+  return out.isOrdered
+}
+
+/// The levels at one quantizer that are not 0, as in `SlicePlane.list`.
+[[zeroable]]
+pub struct Levels {
+  list: [2048 + 48]u32,
+  /// Of a plane whose sizes at rising quantizers are asked for: the levels at quantizer 1, with their steps above bit 32, that are not 0 at the last one.
+  rest: [2048 + 48]u64,
+  /// Where they end. 0 stands for a new plane.
+  end: usize,
+}
+impl Levels {
+  /// The next `size` is for another plane.
+  pub fn forget(self: &mut Self) { self.end = 0 }
+}
+
+/// What stands before the first level gives the run 4 and the level 2, with which C begins.
+const START: usize = 2
+
+[[gnu::always_inline]]
+fn begin(list: &mut [u32], blocks: usize) {
+  list[0] = @cast<u32>(blocks - 6)
+  list[1] = @cast<u32>(blocks - 1) | 2 << 16
+}
+
+/// Makes the lists of a plane whose values and `most` are known.
+[[gnu::always_inline]]
+fn listAll<W>(p: &mut SlicePlane, m: &Matrix, most: &[64]u16, l: &mut Levels) {
+  const lanes = Vector<i16, W>.lanes()
+  const blocks = p.blocks
+  const least = m.least << 16
+  var n = START
+  begin(p.list[..], blocks)
+  var ordinals: Vector<i16, W> = {}
+  for (var i: usize = 0; i < lanes; i++) ordinals.data[i] = @cast<i16>(i)
+  // All levels first, since the processor can only go on to the next place while it does not have to know how many there are here.
+  var end: usize = 0
+  for (var i: usize = 1; i < 64; i++) {
+    if (@cast<u32>(most[i]) < m.step[i] * m.least) continue
+    const factor = Vector<u16, W>.splat(m.factor[i])
+    for (var at = i * blocks; at < (i + 1) * blocks; at += lanes) {
+      const v = shiftDownUnsigned<u16, W>(magnitudes(loadAll<i16, W>(p.values[..], at)).bitcast<u16>().multiplyHigh(factor), m.shift[i])
+      const level = swapMiddle(v.bitcast<i16>())
+      const place = swapMiddle(Vector<i16, W>.splat(@cast<i16>(at)).add(ordinals))
+      storeAll<u32, W>(low16(place, level).bitcast<u32>(), l.list[..], end)
+      storeAll<u32, W>(high16(place, level).bitcast<u32>(), l.list[..], end + lanes / 2)
+      end += lanes
+    }
+  }
+  for (var from: usize = 0; from < end; from += blocks) {
+    const i = @cast<usize>(l.list[from] & 0xFFFF) / blocks
+    const first = n
+    for (var k = from; k < from + blocks; k += 4) {
+      n = keepOne<W>(l.list[k], &mut p.list, n, least)
+      n = keepOne<W>(l.list[k + 1], &mut p.list, n, least)
+      n = keepOne<W>(l.list[k + 2], &mut p.list, n, least)
+      n = keepOne<W>(l.list[k + 3], &mut p.list, n, least)
+    }
+    const step = Vector<u32, W>.splat(@cast<u32>(m.step[i]) << 16)
+    for (var k = first; k < n; k += lanes / 2) storeAll<u32, W>(step, p.steps[..], k)
+  }
+  p.end = n
+  const none = Vector<u32, W>.splat(0)
+  for (var i: usize = 0; i < 16; i += lanes / 2) {
+    storeAll<u32, W>(none, p.list[..], n + i)
+    storeAll<u32, W>(none, p.steps[..], n + i)
+  }
+
+  const factor = Vector<u16, u128>.splat(m.factor[0])
+  const ones = I16x8.splat(1)
+  var total = Vector<i32, u128>.splat(0)
+  for (var i: usize = 0; i < blocks; i += 8) {
+    const x = loadAll<i16, u128>(p.values[..], i).subtract(I16x8.splat(0x4000))
+    const a = magnitudes(x)
+    total = total.add(a.multiplyAddPairs(ones))
+    storeAll<i16, u128>(shiftDown<i16, u128>(x, 15), p.signs[..], i)
+    storeAll<i16, u128>(shiftDownUnsigned<u16, u128>(a.bitcast<u16>().multiplyHigh(factor), m.shift[0]).bitcast<i16>(), p.firsts[..], i)
+  }
+  p.firstTotal = total.data[0] + total.data[1] + total.data[2] + total.data[3]
+}
+
+/// Adds `v`, and gives where the list ends then: only behind it if it is `least` or more.
+[[gnu::always_inline]]
+fn keepOne<W>(v: u32, list: &mut [2048 + 48]u32, n: usize, least: u32) -> usize {
+  list[n] = v
+  return n + (v >= least ? 1usize : 0usize)
+}
+/// The same for numbers with something above bit 32, which does not count.
+[[gnu::always_inline]]
+fn keepWide<W>(v: u64, list: &mut [2048 + 48]u64, n: usize, least: u32) -> usize {
+  list[n] = v
+  return n + (@cast<u32>(v & 0xFFFFFFFF) >= least ? 1usize : 0usize)
+}
+
+struct Found { end: usize, taken: i32, hasOne: bool }
+
+/// The levels at quantizer 1, with what they stand for.
+[[gnu::always_inline]]
+fn atOne<W>(p: &SlicePlane) -> Found {
+  var taken = Vector<i32, W>.splat(0)
+  var ones = Vector<u32, W>.splat(0)
+  const upper = Vector<u32, W>.splat(0xFFFF0000)
+  const one = Vector<u32, W>.splat(1 << 16)
+  for (var i = START; i < p.end; i += Vector<u32, W>.lanes()) {
+    const v = loadAll<u32, W>(p.list[..], i).bitAnd(upper)
+    taken = taken.add(v.bitcast<i16>().multiplyAddPairs(loadAll<u32, W>(p.steps[..], i).bitcast<i16>()))
+    ones = ones.bitOr(v.equalMask(one))
+  }
+  return { p.end, sumOf<W>(taken), sumOf<W>(ones.bitcast<i32>()) != 0 }
+}
+
+/// The levels at quantizer `q`, 2 or more, with what they stand for, which is still to be multiplied by `q`.
+[[gnu::always_inline]]
+fn atQuantizer<W>(p: &SlicePlane, q: u32, l: &mut Levels) -> Found {
+  const lanes = Vector<u32, W>.lanes()
+  var taken = Vector<i32, W>.splat(0)
+  const by = divisor(q)
+  const factor = Vector<i32, W>.splat(@cast<i32>(by.factor) << 16).bitcast<i16>()
+  const lower = Vector<u32, W>.splat(0xFFFF)
+  begin(l.list[..], p.blocks)
+  for (var i = START; i < p.end; i += lanes) {
+    const e = loadAll<u32, W>(p.list[..], i)
+    const v = shiftDown<i16, W>(e.bitcast<i16>().add(e.bitcast<i16>()).multiplyHigh(factor), by.shift)
+    taken = taken.add(v.multiplyAddPairs(loadAll<u32, W>(p.steps[..], i).bitcast<i16>()))
+    storeAll<u32, W>(e.bitAnd(lower).bitOr(v.bitcast<u32>()), l.list[..], i)
+  }
+  var n = START
+  for (var i = START; i < p.end; i += 4) {
+    const a = l.list[i]
+    const b = l.list[i + 1]
+    const c = l.list[i + 2]
+    const d = l.list[i + 3]
+    n = keepOne<W>(a, &mut l.list, n, 1 << 16)
+    n = keepOne<W>(b, &mut l.list, n, 1 << 16)
+    n = keepOne<W>(c, &mut l.list, n, 1 << 16)
+    n = keepOne<W>(d, &mut l.list, n, 1 << 16)
+  }
+  return { n, sumOf<W>(taken), false }
+}
+
+/// The same as `atQuantizer`, for a plane whose sizes at lower quantizers were asked for since `Levels.forget`, if at all.
+[[gnu::always_inline]]
+fn atNext<W>(p: &SlicePlane, q: u32, l: &mut Levels) -> Found {
+  if (l.end == 0) {
+    for (var i = START; i < p.end; i += 4) {
+      const e = loadAll<u32, u128>(p.list[..], i)
+      const s = loadAll<u32, u128>(p.steps[..], i)
+      storeAll<u64, u128>(e.interleaveLow(s).bitcast<u64>(), l.rest[..], i)
+      storeAll<u64, u128>(e.interleaveHigh(s).bitcast<u64>(), l.rest[..], i + 2)
+    }
+    l.end = p.end
+  }
+  // What is 0 at one quantizer is 0 at all greater ones.
+  const old = l.end
+  var n = START
+  for (var i = START; i < old; i += 4) {
+    const a = l.rest[i]
+    const b = l.rest[i + 1]
+    const c = l.rest[i + 2]
+    const d = l.rest[i + 3]
+    n = keepWide<W>(a, &mut l.rest, n, q << 16)
+    n = keepWide<W>(b, &mut l.rest, n, q << 16)
+    n = keepWide<W>(c, &mut l.rest, n, q << 16)
+    n = keepWide<W>(d, &mut l.rest, n, q << 16)
+  }
+  l.end = n
+  const lanes = Vector<u64, W>.lanes()
+  const none = Vector<u64, W>.splat(0)
+  for (var i: usize = 0; i < 8; i += lanes) storeAll<u64, W>(none, l.rest[..], n + i)
+
+  const by = divisor(q)
+  const factor = Vector<u64, W>.splat(@cast<u64>(@cast<u32>(@cast<i32>(by.factor)) << 16)).bitcast<i16>()
+  var taken = Vector<i32, W>.splat(0)
+  begin(l.list[..], p.blocks)
+  for (var i = START; i < n; i += 2 * lanes) {
+    const a = loadAll<u64, W>(l.rest[..], i)
+    const b = loadAll<u64, W>(l.rest[..], i + lanes)
+    const x = shiftDown<i16, W>(a.bitcast<i16>().add(a.bitcast<i16>()).multiplyHigh(factor), by.shift)
+    const y = shiftDown<i16, W>(b.bitcast<i16>().add(b.bitcast<i16>()).multiplyHigh(factor), by.shift)
+    taken = taken.add(x.multiplyAddPairs(shiftDownUnsigned<u64, W>(a, 32).bitcast<i16>()))
+    taken = taken.add(y.multiplyAddPairs(shiftDownUnsigned<u64, W>(b, 32).bitcast<i16>()))
+    const lower = Vector<u64, W>.splat(0xFFFF)
+    storeAll<u32, W>(evenOf<W>(a.bitAnd(lower).bitOr(x.bitcast<u64>()).bitcast<u32>(), b.bitAnd(lower).bitOr(y.bitcast<u64>()).bitcast<u32>()), l.list[..], i)
+  }
+  return { n, sumOf<W>(taken), false }
+}
+
+/// Every second lane of `a` and then of `b`, from the first one on.
+[[gnu::always_inline]]
+fn evenOf<W>(a: Vector<u32, W>, b: Vector<u32, W>) -> Vector<u32, W> {
+  var out: Vector<u32, W> = {}
+  static if (Type.same<W, u128>()) {
+    unsafe { @simd(SIMD_SHUFFLE, &mut out.data, &a.data, &b.data, 0, 2, 4, 6) }
+  } else {
+    unsafe {
+      @simd(SIMD_SHUFFLE, &mut out.data, &a.data, &b.data, 0, 2, 4, 6, 8, 10, 12, 14)
+    }
+  }
+  return out
+}
+
+[[gnu::always_inline]]
+fn sumOf<W>(v: Vector<i32, W>) -> i32 {
+  var sum: i32 = 0
+  for (var i: usize = 0; i < Vector<i32, W>.lanes(); i++) sum += v.data[i]
+  return sum
+}
+
+/// How many levels `Group` has.
+const GROUP: usize = 64
+
+/// The places in `Codes` of the codes for some levels one after the other: for each its run, and itself.
+struct Group { codes: [2 * GROUP]u16 }
+
+[[gnu::always_inline]]
+fn groupOf<W>(list: &[u32], from: usize, g: &mut Group) {
+  const lanes = Vector<u32, W>.lanes()
+  const four = Vector<i16, W>.splat(4)
+  const one = Vector<i16, W>.splat(1)
+  // Numbers for the place and the level.
+  const most = Vector<u32, W>.splat(@cast<u32>(RUNS - 1) | @cast<u32>(LEVELS - 1) << 16).bitcast<i16>()
+  const mostBefore = Vector<u32, W>.splat(15 | 9 << 16).bitcast<i16>()
+  const start = Vector<u32, W>.splat(@cast<u32>(LEVEL_CODES) << 16)
+  const lower = Vector<u32, W>.splat(0xFFFF)
+  for (var i: usize = 0; i < GROUP; i += lanes) {
+    const e = loadAll<u32, W>(list, from + i)
+    const before = loadAll<u32, W>(list, from + i - 1)
+    const run = e.subtract(before).bitAnd(lower)
+    const runBefore = before.subtract(loadAll<u32, W>(list, from + i - 2)).bitAnd(lower)
+    // The runs are too great by one.
+    const now = e.bitAnd(upperOf<W>()).bitOr(run).bitcast<i16>().subtract(oneBelow<W>()).minimum(most)
+    const past = before.bitAnd(upperOf<W>()).bitOr(runBefore).bitcast<i16>().subtract(oneBelow<W>()).minimum(mostBefore)
+    const codes = shiftUp(now, four).bitOr(past).bitcast<u32>().bitOr(start)
+    storeAll<u16, W>(codes.bitcast<u16>(), g.codes[..], 2 * i)
+  }
+}
+[[gnu::always_inline]]
+fn upperOf<W>() -> Vector<u32, W> { return Vector<u32, W>.splat(0xFFFF0000) }
+[[gnu::always_inline]]
+fn oneBelow<W>() -> Vector<i16, W> { return Vector<u32, W>.splat(1).bitcast<i16>() }
+
+/// The first coefficients: the codes, that of the first block with its sign as `make_code` has it, and those of the differences, with their places in
+/// `Codes` from block 1 on. `error` is what they lose.
+struct Firsts { codes: [MOST_BLOCKS]u16, places: [MOST_BLOCKS]u16, error: i32 }
+
+/// The last lane of `a` and all but the last one of `b`.
+[[gnu::always_inline]]
+fn after<W>(a: Vector<i16, W>, b: Vector<i16, W>) -> Vector<i16, W> {
+  var out: Vector<i16, W> = {}
+  unsafe {
+    @simd(SIMD_SHUFFLE, &mut out.data, &a.data, &b.data, 7, 8, 9, 10, 11, 12, 13, 14)
+  }
+  return out
+}
+
+/// `estimate_dcs` without the bits.
+[[gnu::always_inline]]
+fn firstsOf<W>(p: &SlicePlane, q: u32, m: &Matrix) -> Firsts {
+  const blocks = p.blocks
+  var out: Firsts = {}
+  const factor = Vector<u16, u128>.splat(q == 1 ? 0u16 : @cast<u16>(factorOf(q)))
+  const shift: u16 = q == 1 ? 0u16 : @cast<u16>(log2u32(q - 1))
+  const ones = I16x8.splat(1)
+  var taken = Vector<i32, u128>.splat(0)
+  const magnitude = @cast<i32>(p.firsts[0]) / @cast<i32>(q)
+  const first = p.signs[0] < 0 ? -magnitude : magnitude
+  // No difference before the first, which has no sign either.
+  var dcBefore = I16x8.splat(@cast<i16>(first))
+  var signBefore = I16x8.splat(0)
+  var codeBefore = I16x8.splat(0)
+  for (var i: usize = 0; i < blocks; i += 8) {
+    const f = loadAll<i16, u128>(p.firsts[..], i)
+    const sign = loadAll<i16, u128>(p.signs[..], i)
+    const level = q == 1 ? f : shiftDownUnsigned<u16, u128>(f.bitcast<u16>().multiplyHigh(factor), shift).bitcast<i16>()
+    taken = taken.add(level.multiplyAddPairs(ones))
+    const dc = level.bitXor(sign).subtract(sign)
+    const difference = dc.subtract(after<u128>(dcBefore, dc))
+    dcBefore = dc
+    const itsSign = shiftDown<i16, u128>(difference, 15)
+    const turn = after<u128>(signBefore, itsSign)
+    signBefore = itsSign
+    const d = difference.bitXor(turn).subtract(turn)
+    const code = d.add(d).bitXor(shiftDown<i16, u128>(d, 15))
+    storeAll<u16, u128>(code.bitcast<u16>(), out.codes[..], i)
+    const place = shiftUp(code.minimum(I16x8.splat(@cast<i16>(DCS - 1))), I16x8.splat(3)).bitOr(after<u128>(codeBefore, code).minimum(I16x8.splat(6)))
+    codeBefore = code
+    storeAll<u16, u128>(place.bitOr(I16x8.splat(@cast<i16>(FIRST_CODES))).bitcast<u16>(), out.places[..], i)
+  }
+  out.codes[0] = @cast<u16>((first * 2) ^ (first >> 31))
+  // C begins with this code book.
+  out.places[1] = out.places[1] & ~7u16 | 5
+  const step = @cast<i32>(m.step[0]) * @cast<i32>(q)
+  // C counts what is lost at the second block twice, and at the first not at all.
+  out.error = p.firstTotal - sumOf<u128>(taken) * step + lostOf(p.values[1], step) - lostOf(p.values[0], step)
+  return out
+}
+fn lostOf(value: i16, step: i32) -> i32 {
+  const v = @cast<i32>(value) - 0x4000
+  return (v < 0 ? -v : v) % step
+}
+
+[[zeroable]]
+pub struct Size {
+  /// Whole bytes.
+  pub bits: i32,
+  /// The sum of what the levels lack.
+  pub error: i32,
+  /// At quantizer 1, whether a level from place 1 on is 1 or -1.
+  pub hasOne: bool,
+}
+
+/// `estimate_slice_plane`, for a quantizer that is greater than all since `Levels.forget`. With more than `most` bits, `bits` can be any number from `most + 1` to the right one.
+[[gnu::always_inline]]
+fn sizeOf<W>(p: &SlicePlane, q: u32, m: &Matrix, c: &Codes, l: &mut Levels, most: i32) -> Size {
+  const f = firstsOf<W>(p, q, m)
+  var bits = lengthOf(codeOf(FIRST_DC_CB, f.codes[0]))
+  for (var i: usize = 1; i < p.blocks; i++) bits += c.lengths[f.places[i]]
+  if (bits >= RARE) bits = rareFirsts(c, &f, p.blocks)
+  const found = q == 1 ? atOne<W>(p) : atNext<W>(p, q, l)
+  const list: &[u32] = q == 1 ? p.list[..] : l.list[..]
+  var g: Group = {}
+  for (var from = START; from < found.end; from += GROUP) {
+    groupOf<W>(list, from, &mut g)
+    const n = found.end - from < GROUP ? found.end - from : GROUP
+    var sum: u32 = 0
+    for (var i: usize = 0; i < 2 * n; i++) sum += c.lengths[g.codes[i]]
+    if (sum >= RARE) sum = rareLengths(c, list[from - 1..], &g, n)
+    bits += sum
+    if (@cast<i32>(bits) > most) break
+  }
+  return {
+    @cast<i32>((bits + 7) & ~7u32), f.error + p.total - found.taken * @cast<i32>(q), found.hasOne
+  }
+}
+
+[[gnu::noinline]]
+fn rareFirsts(c: &Codes, f: &Firsts, blocks: usize) -> u32 {
+  var bits = lengthOf(codeOf(FIRST_DC_CB, f.codes[0]))
+  for (var i: usize = 1; i < blocks; i++) bits += firstCode(c, f, i) & 0xFF
+  return bits
+}
+
+fn firstCode(c: &Codes, f: &Firsts, i: usize) -> u32 {
+  const at: usize = f.places[i]
+  return c.codes[at] != 0 ? c.codes[at] : packed(codeOf(DC_CODEBOOK[at & 7], f.codes[i]))
+}
+
+/// The lengths of a group in which a run or level has no place in the tables. `list` begins one before the group.
+[[gnu::noinline]]
+fn rareLengths(c: &Codes, list: &[u32], g: &Group, n: usize) -> u32 {
+  var sum: u32 = 0
+  for (var i: usize = 0; i < n; i++) sum += (runCode(c, list, g, i) & 0xFF) + (codeOfLevel(c, list, g, i) & 0xFF)
+  return sum
+}
+
+[[gnu::noinline]]
+fn runCode(c: &Codes, list: &[u32], g: &Group, i: usize) -> u32 {
+  const at: usize = g.codes[2 * i]
+  return c.codes[at] != 0 ? c.codes[at] : packed(codeOf(RUN_TO_CB[at & 15], (list[i + 1] & 0xFFFF) - (list[i] & 0xFFFF) - 1))
+}
+
+[[gnu::noinline]]
+fn codeOfLevel(c: &Codes, list: &[u32], g: &Group, i: usize) -> u32 {
+  const at: usize = g.codes[2 * i + 1]
+  return c.codes[at] != 0 ? c.codes[at] : packed(levelCode(at & 15, list[i + 1] >> 16))
+}
+
+/// `encode_slice_plane`: writes the codes and fills the last byte. Gives the number of bytes.
+[[gnu::always_inline]]
+fn writeOf<W>(p: &SlicePlane, q: u32, m: &Matrix, c: &Codes, l: &mut Levels, out: &mut CodeBytes) -> Result<usize, AllocError> {
+  // A code has less than 5 bytes for a first coefficient, and less than 8 for a run with a level.
+  const ROOM: usize = GROUP * 8 + 16
+  try out.reserve(ROOM)
+  const from = out.at
+  const f = firstsOf<W>(p, q, m)
+  var w: Waiting = { .bits = 0, .free = 64, .at = from }
+  {
+    const d = out.bytes.asMutSlice()
+    const first = packed(codeOf(FIRST_DC_CB, f.codes[0]))
+    append<W>(&mut w, d, first >> 8, first & 63)
+    for (var i: usize = 1; i < p.blocks; i++) {
+      var v = c.codes[f.places[i]]
+      if (v == 0) v = firstCode(c, &f, i)
+      append<W>(&mut w, d, v >> 8, v & 63)
+    }
+  }
+  const end = q == 1 ? p.end : atQuantizer<W>(p, q, l).end
+  const list: &[u32] = q == 1 ? p.list[..] : l.list[..]
+  var g: Group = {}
+  for (var from = START; from < end; from += GROUP) {
+    out.at = w.at
+    try out.reserve(ROOM)
+    const d = out.bytes.asMutSlice()
+    groupOf<W>(list, from, &mut g)
+    const n = end - from < GROUP ? end - from : GROUP
+    for (var i: usize = 0; i < n; i++) {
+      var r = c.codes[g.codes[2 * i]]
+      var v = c.codes[g.codes[2 * i + 1]]
+      if (r == 0) r = runCode(c, list[from - 1..], &g, i)
+      if (v == 0) v = codeOfLevel(c, list[from - 1..], &g, i)
+      const sign = @cast<u32>(@bitcast<u16>(p.values[list[from + i] & 0xFFFF])) >> 15
+      append<W>(&mut w, d, @cast<u64>(r >> 8) << (v & 63) | @cast<u64>(v >> 8 | sign), (r + v) & 63)
+    }
+  }
+  out.at = w.at
+  try out.reserve(8)
+  finish<W>(&mut w, out.bytes.asMutSlice())
+  out.at = w.at
+  return .Ok(w.at - from)
+}
+
+pub type TransformSliceFn = *fn(&[16]&[u16], bool, &[64]u8, &Matrix, &mut Levels, &mut SlicePlane) -> bool
+pub type SizeFn = *fn(&SlicePlane, u32, &Matrix, &Codes, &mut Levels, i32) -> Size
+pub type WriteFn = *fn(&SlicePlane, u32, &Matrix, &Codes, &mut Levels, &mut CodeBytes) -> Result<usize, AllocError>
+
+pub struct SliceDsp {
+  /// The least number of blocks, of which the number of blocks is a multiple.
+  pub least: usize,
+  pub transform: TransformSliceFn,
+  pub size: SizeFn,
+  pub write: WriteFn,
+}
+
+fn transform128(rows: &[16]&[u16], isChroma: bool, places: &[64]u8, m: &Matrix, l: &mut Levels, out: &mut SlicePlane) -> bool {
+  return transformOf<u128>(rows, isChroma, places, m, l, out)
+}
+fn size128(p: &SlicePlane, q: u32, m: &Matrix, c: &Codes, l: &mut Levels, most: i32) -> Size { return sizeOf<u128>(p, q, m, c, l, most) }
+fn write128(p: &SlicePlane, q: u32, m: &Matrix, c: &Codes, l: &mut Levels, out: &mut CodeBytes) -> Result<usize, AllocError> {
+  return writeOf<u128>(p, q, m, c, l, out)
+}
+
+static if (Target.arch == TargetArch.X86_64) {
+  [[gnu::target("arch=x86-64-v3")]]
+  fn transform256(rows: &[16]&[u16], isChroma: bool, places: &[64]u8, m: &Matrix, l: &mut Levels, out: &mut SlicePlane) -> bool {
+    return transformOf<u256>(rows, isChroma, places, m, l, out)
+  }
+  [[gnu::target("arch=x86-64-v3")]]
+  fn size256(p: &SlicePlane, q: u32, m: &Matrix, c: &Codes, l: &mut Levels, most: i32) -> Size { return sizeOf<u256>(p, q, m, c, l, most) }
+  [[gnu::target("arch=x86-64-v3")]]
+  fn write256(p: &SlicePlane, q: u32, m: &Matrix, c: &Codes, l: &mut Levels, out: &mut CodeBytes) -> Result<usize, AllocError> {
+    return writeOf<u256>(p, q, m, c, l, out)
+  }
+}
+
+/// The functions for this processor: those for 8 blocks at a time, and those for 16 or again the same. None without vectors.
+pub fn sliceDsp() -> [2]SliceDsp {
+  if (!HAS_VECTORS) {
+    const none: SliceDsp = { .least = 64, .transform = transform128, .size = size128, .write = write128 }
+    return { none, none }
+  }
+  const narrow: SliceDsp = { .least = 8, .transform = transform128, .size = size128, .write = write128 }
+  static if (Target.arch == TargetArch.X86_64) {
+    const has = CpuFeatures.detect()
+    if (has.has(.Avx2) && has.has(.Bmi1) && has.has(.Bmi2) && has.has(.Lzcnt) && has.has(.Fma)) {
+      return { narrow, { .least = 16, .transform = transform256, .size = size256, .write = write256 } }
+    }
+  }
+  return { narrow, narrow }
+}
