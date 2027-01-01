@@ -1,0 +1,169 @@
+/*
+ * AAC decoder
+ *
+ * This file is part of FFmpeg.
+ *
+ * FFmpeg is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version.
+ *
+ * FFmpeg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with FFmpeg; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+ */
+
+//! The last step of a frame, from its spectra to its samples, for another thread. Nothing that is read from a packet needs the samples, unless
+//! there is long-term prediction, coupling or SBR.
+import av_core { Error, Frame, noMemory }
+import filter_bank { synthesize }
+import sample { clear, clipOutput }
+import state { Bank, Channel, Ics, MAX_CHANNELS }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.ops { replace }
+import std.sync.arc { Arc }
+import std.sync.locks { Mutex }
+import zeroed { Zeroed }
+
+/// How much of `Channel.saved` the frames here use, and how long a spectrum is.
+pub const SAVED: usize = 512
+pub const LINES: usize = 1024
+
+/// One spectrum: `place` is twice the index of the slot, with the channel in it.
+pub struct Voice<S> { place: usize, ics: Ics<S> }
+/// A frame from `voices` spectra. For each channel one more than the number of its spectrum among them, or 0 for silence.
+pub struct Plan { voices: usize, rows: [MAX_CHANNELS]u16 }
+
+/// The spectra of some frames.
+pub owned struct Batch<S> { _voices: Vec<Voice<S>>, _spectra: Vec<S>, _plans: Vec<Plan>, _open: Plan }
+impl<S> Batch<S> {
+  pub fn new(a: SyncAllocRef) -> Self {
+    return {
+      ._voices = Vec<Voice<S>>.new(a.asAllocRef()), ._spectra = Vec<S>.new(a.asAllocRef()), ._plans = Vec<Plan>.new(a.asAllocRef()), ._open = {}
+    }
+  }
+  pub fn clear(self: &mut Self) {
+    self._voices.clear()
+    self._spectra.clear()
+    self._plans.clear()
+    self._open = {}
+  }
+  pub fn isEmpty(self: &Self) -> bool { return self._plans.len() == 0 }
+  /// A spectrum of the next frame.
+  pub fn add(self: &mut Self, place: usize, c: &Channel<S>) -> Result<void, Error> {
+    _ = try (self._voices.push({ .place = place, .ics = c.ics }) |> Result.mapErr(noMemory))
+    _ = try (self._spectra.pushSlice(c.spectrum[..]) |> Result.mapErr(noMemory))
+    self._open.voices++
+    return .Ok()
+  }
+  /// Channel `row` of the next frame gets what `add` got for `place`, or silence.
+  pub fn lead(self: &mut Self, row: usize, place: usize) {
+    const first = self._voices.len() - self._open.voices
+    for (var i = first; i < self._voices.len(); i++) if (self._voices.asSlice()[i].place == place) self._open.rows[row] = @cast<u16>(i - first + 1)
+  }
+  /// The next frame has all it needs.
+  pub fn end(self: &mut Self) -> Result<void, Error> {
+    _ = try (self._plans.push(replace(&mut self._open, {})) |> Result.mapErr(noMemory))
+    return .Ok()
+  }
+}
+
+/// What goes from one frame to the next in this step. It is for one `Rest` after the other, and for the decoder when none is left.
+pub owned struct Late<S> {
+  _alloc: SyncAllocRef,
+  _bank: Bank<S>,
+  /// `Channel.saved` of each place.
+  _saved: Vec<S>,
+  _output: Zeroed<S>,
+  _empty: Mutex<Vec<Batch<S>>>,
+}
+// SAFETY: it owns all it has, `_empty` has a lock, and `lateOf` says who uses the rest.
+unsafe impl<S> Send for Late<S> {}
+unsafe impl<S> Sync for Late<S> {}
+/// Only for the rest whose turn it is, and for the decoder before the first one and behind the last one.
+pub fn lateOf<S>(l: &Arc<Late<S>>) -> *Late<S> { return unsafe { @cast<*Late<S>>(@cast<*const Late<S>>(l.get())) } }
+
+impl<S> Late<S> {
+  pub fn new(a: SyncAllocRef, bank: Bank<S>) -> Result<Self, Error> {
+    return .Ok({
+      ._alloc = a, ._bank = bank, ._saved = Vec<S>.new(a.asAllocRef()), ._output = try Zeroed<S>.new(a, LINES),
+      ._empty = Mutex<Vec<Batch<S>>>.new(Vec<Batch<S>>.new(a.asAllocRef())),
+    })
+  }
+  /// An empty batch, with the memory of an old one if there is one.
+  pub fn batch(self: &Self) -> Batch<S> {
+    var g = self._empty.lock()
+    return match g.getMut().pop() { .Some(b) => b, .None => Batch<S>.new(self._alloc), }
+  }
+  pub fn giveBack(self: &Self, b: Batch<S>) {
+    var old = b
+    old.clear()
+    var g = self._empty.lock()
+    _ = g.getMut().push(old)
+  }
+  /// `Channel.saved` of a place. A new one is silent.
+  pub fn saved(self: &mut Self, place: usize) -> Result<&mut [S], Error> {
+    const end = (place + 1) * SAVED
+    if (self._saved.len() < end) _ = try (self._saved.pushRepeated(@cast<S>(0), end - self._saved.len()) |> Result.mapErr(noMemory))
+    return .Ok(self._saved.asMutSlice()[place * SAVED..][..SAVED])
+  }
+  pub fn places(self: &Self) -> usize { return self._saved.len() / SAVED }
+}
+
+/// What the frames of a batch still need.
+pub owned struct Rest<S> { late: Arc<Late<S>>, batch: Option<Batch<S>>, at: usize, voice: usize }
+impl<S> Rest<S> {
+  pub fn new(late: Arc<Late<S>>, batch: Batch<S>) -> Self { return { .late = late, .batch = .Some(batch), .at = 0, .voice = 0 } }
+
+  /// `FrameRest.write`
+  pub fn write(self: &mut Self, frame: &mut Frame) -> Result<void, Error> {
+    // SAFETY: it is the turn of this one.
+    const l = unsafe { &mut *lateOf<S>(&self.late) }
+    var isLast = false
+    if let .Some(b) = &self.batch {
+      const plan = b._plans.asSlice()[self.at]
+      const f = match frame { .Audio(x) => x, _ => { return .Err(.InvalidArgument) }, }
+      const n: usize = f.samples
+      const channels: usize = f.layout.channels
+      var planes = match f.samplePlanesMut<S>() { .Some(p) => p, .None => { return .Err(.InvalidArgument) }, }
+      for (var i: usize = 0; i < channels; i++) if (plan.rows[i] == 0) clear<S>(planes.row(@cast<u32>(i)))
+      for (var v: usize = 0; v < plan.voices; v++) {
+        const voice = &b._voices.asSlice()[self.voice + v]
+        const spectrum = b._spectra.asSlice()[(self.voice + v) * LINES..][..LINES]
+        var rows: usize = 0
+        var row: usize = 0
+        for (var i: usize = 0; i < channels; i++) if (plan.rows[i] == v + 1) {
+          row = i
+          rows++
+        }
+        _ = try l.saved(voice.place)
+        const saved = l._saved.asMutSlice()[voice.place * SAVED..][..SAVED]
+        if (rows == 1) {
+          const to = planes.row(@cast<u32>(row))
+          try synthesize<S>(&mut l._bank, &voice.ics, spectrum, saved, to, n, 128)
+          clipOutput<S>(to)
+          continue
+        }
+        // Two channels can have the same samples, and damaged data has some for none.
+        const out = l._output.allMut()[..n]
+        try synthesize<S>(&mut l._bank, &voice.ics, spectrum, saved, out, n, 128)
+        clipOutput<S>(out)
+        for (var i: usize = 0; i < channels; i++) if (plan.rows[i] == v + 1) {
+          const to = planes.row(@cast<u32>(i))
+          for (var k: usize = 0; k < to.len; k++) to[k] = out[k]
+        }
+      }
+      self.at++
+      self.voice += plan.voices
+      isLast = self.at == b._plans.len()
+    } else return .Err(.InvalidArgument)
+    if (isLast) if let .Some(b) = replace(&mut self.batch, .None) { l.giveBack(b) }
+    return .Ok()
+  }
+}

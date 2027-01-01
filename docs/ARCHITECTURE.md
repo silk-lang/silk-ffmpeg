@@ -39,7 +39,7 @@ The drawback of the choice: on the main thread of a page a module can only be us
 | Errors | One small `Error`. Exit codes of the tool follow FFmpeg |
 | SIMD | Tables of functions for each DSP area. Scalar code is the reference; vector code comes in milestone 4 |
 | Numbers | No contraction and no reordering of floats: scalar, vector, native and wasm give the same bits |
-| Backends | Direct for daily work and for wasm releases; LLVM `-O3` for native releases. A small wasm module is smallest from Direct with `-Os` |
+| Backends | Direct for daily work and for wasm releases; LLVM `-O3 --cfg wideVectors` for native releases, which is for vectors of 256 bits where the processor has AVX2. A small wasm module is smallest from Direct with `-Os` |
 | Licence | LGPL 2.1 or later. GPL files only below `packages/gpl`. Eleven components with LGPL source that upstream enables only with `--enable-gpl` carry `LICENSE_GPL` as well: we follow upstream |
 | Command line | A strict subset of FFmpeg's. An option that is not supported is an error |
 | What FFmpeg has only through libraries | See section 7 |

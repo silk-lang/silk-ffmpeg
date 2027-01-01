@@ -21,18 +21,20 @@
 // Port of libavfilter/af_loudnorm.c (FFmpeg 9.1).
 //! `loudnorm` EBU R128 loudness normalization filter.
 import av_core {
-  AnyFilter, AudioFrame, Closing, Env, Error, Filter, FilterCreation, FilterDesc, FilterSetup, fixedText, FormatQuery, Frame, HAS_VECTORS, isZero, Line, load, noMemory,
-  OptionDesc, Pads, sameText, setOptions, startsWith, store, U8x16
+  AnyFilter, AnyWork, AudioFrame, Closing, Env, Error, Executor, Filter, FILTER_LATE, FilterCreation, FilterDesc, FilterSetup, fixedText, FormatQuery, Frame, HAS_VECTORS, isZero, Line, load, noMemory,
+  OptionDesc, Pads, Progress, sameText, setOptions, startsWith, store, Turns, U8x16, Work
 }
 import av_graph { newSound, ONE_AUDIO, passRefusal, Report }
 import common {
   absD, M_PI, optBool, optConst, optF64, optInt, optStr, roundInt, soundLike
 }
 import ebur128 { Ebur128, loudnessOf }
-import meter { Meter }
+import meter { Meter, MOST_FRAMES }
 import std.collections.vec { Vec }
 import std.math
+import std.mem.ops { replace }
 import std.simd.vector { Vector }
+import std.sync.arc { Arc }
 
 const FT_FIRST: i32 = 0
 const FT_INNER: i32 = 1
@@ -105,11 +107,10 @@ fn frameSizeMs(sr: usize, msec: usize) -> usize {
 /// frame behind it.
 struct Late { index: usize, place: usize, global: f64, threshold: f64 }
 
-owned struct LoudNorm {
-  opts: LoudOpts,
-  frameType: i32,
+/// The last 3 s, and 210 ms of them with their gains.
+owned struct Limiter {
+  nch: usize,
   targetTp: f64,
-  offset: f64,
   buf: Vec<f64>,
   bufSize: usize,
   bufIdx: usize,
@@ -125,6 +126,36 @@ owned struct LoudNorm {
   atkLen: i32,
   relLen: i32,
   gainRed: [2]f64,
+}
+
+/// A frame that comes in, its gains, and the one that goes out.
+owned struct Slot { sound: Option<AudioFrame>, gains: Gains, out: Option<AudioFrame> }
+struct Gains { first: f64, next: f64, all: f64 }
+owned struct Shared { limiter: Limiter, slots: [MOST_FRAMES]Slot, ended: Progress }
+// SAFETY: a limiter and the frames own all they have, and `sharedOf` says who uses what.
+unsafe impl Send for Shared {}
+unsafe impl Sync for Shared {}
+/// The limiter is for one job after the other, and for the filter when no job is left. A slot is for the filter before its job starts and after it has ended.
+fn sharedOf(s: &Arc<Shared>) -> *Shared { return unsafe { @cast<*Shared>(@cast<*const Shared>(s.get())) } }
+
+owned struct Limiting { shared: Arc<Shared>, index: u32 }
+impl Work for Limiting {
+  fn run(self: &mut Self, jobs: &dyn Executor) {
+    {
+      // SAFETY: the job before this one has ended.
+      const all = unsafe { &mut *sharedOf(&self.shared) }
+      const slot = &mut all.slots[self.index % MOST_FRAMES]
+      if let .Some(f) = &slot.sound { if let .Some(out) = &mut slot.out { all.limiter.change(f, slot.gains, out) } }
+      slot.sound = .None
+    }
+    self.shared.get().ended.count()
+  }
+}
+
+owned struct LoudNorm {
+  opts: LoudOpts,
+  frameType: i32,
+  offset: f64,
   delta: [30]f64,
   weights: [21]f64,
   prevDelta: f64,
@@ -138,6 +169,11 @@ owned struct LoudNorm {
   r128Out: Option<Ebur128>,
   late: [8]Late,
   lateCount: usize,
+  shared: Arc<Shared>,
+  /// The jobs of `shared` that were started, and those whose frames were taken.
+  started: u32,
+  taken: u32,
+  turns: Turns,
 }
 
 impl LoudNorm {
@@ -251,11 +287,11 @@ fn copy(to: &mut [f64], from: &[f64]) {
 fn after(at: usize, nch: usize, size: usize) -> usize { return at + nch < size ? at + nch : 0 }
 
 fn findPeakBuf(
-  buf: &[f64], lsz: usize, nch: usize, limIdx: usize, frameType: i32, ceil: f64,
+  buf: &[f64], lsz: usize, nch: usize, limIdx: usize, isFirst: bool, ceil: f64,
   prevSmp: &mut [f64], peakIdx: &mut usize, off: i32, ns: i32, pkOut: &mut f64,
 ) -> i32 {
   var idx = (@cast<usize>(@cast<i32>(limIdx) + off * @cast<i32>(nch)) + 1920 * nch) % lsz
-  if (frameType == FT_FIRST) {
+  if (isFirst) {
     for (var c: usize = 0; c < nch; c++) {
       const pi = (idx + c + lsz - nch) % lsz
       prevSmp[c] = absD(buf[pi])
@@ -307,11 +343,19 @@ fn findPeakBuf(
 }
 
 impl LoudNorm {
-  /// What the meter found for the frame before, and with that sometimes the gains of the frames that waited for a loudness.
+  /// What the meter found, until only `most` frames are left for which it is still at work or was not asked.
+  fn collectTo(self: &mut Self, env: &Env, most: u32) {
+    while (true) {
+      const waiting: u32 = match &self.r128In { .Some(m) => m.waiting(), .None => 0, }
+      if (waiting <= most) return
+      self.collect(env)
+    }
+  }
+  /// What the meter found for the oldest frame, and with that sometimes the gains of the frames that waited for a loudness.
   fn collect(self: &mut Self, env: &Env) {
     const meter = match &mut self.r128In { .Some(m) => m, .None => { return }, }
+    const last = (self.index + 30 - @cast<usize>(meter.waiting())) % 30
     const found = match meter.take(env) { .Some(f) => f, .None => { return }, }
-    const last = self.index == 0 ? 29usize : self.index - 1
     self.late[self.lateCount] = {
       .index = last, .place = found.place, .global = found.global, .threshold = found.threshold
     }
@@ -344,15 +388,17 @@ impl LoudNorm {
     }
     self.lateCount = 0
   }
+}
 
-  fn truePeakLimiter(self: &mut Self, dst: &mut [f64], ns: i32) {
+impl Limiter {
+  fn truePeakLimiter(self: &mut Self, dst: &mut [f64], ns: i32, isFirst: bool) {
     const nch = self.nch
     const lsz = self.limSize
     const ceil = self.targetTp
     const buf = self.limBuf.asMutSlice()
     var idx = self.limIdx
     var smpCnt: i32 = 0
-    if (self.frameType == FT_FIRST) {
+    if (isFirst) {
       var mx: f64 = 0.0
       for (var n: usize = 0; n < 1920; n++) {
         for (var c: usize = 0; c < nch; c++) {
@@ -369,7 +415,7 @@ impl LoudNorm {
     while (smpCnt < ns) {
       if (self.limState == LS_OUT) {
         var pv: f64 = 0.0
-        const pd = findPeakBuf(buf, lsz, nch, self.limIdx, self.frameType, ceil, self.prevSmp.asMutSlice(), &mut self.peakIdx, smpCnt, ns - smpCnt, &mut pv)
+        const pd = findPeakBuf(buf, lsz, nch, self.limIdx, isFirst, ceil, self.prevSmp.asMutSlice(), &mut self.peakIdx, smpCnt, ns - smpCnt, &mut pv)
         if (pd != -1) {
           self.envCnt = 0
           smpCnt += pd - self.atkLen
@@ -398,7 +444,7 @@ impl LoudNorm {
         }
       } else if (self.limState == LS_SUSTAIN) {
         var pv: f64 = 0.0
-        const pd = findPeakBuf(buf, lsz, nch, self.limIdx, self.frameType, ceil, self.prevSmp.asMutSlice(), &mut self.peakIdx, smpCnt, ns, &mut pv)
+        const pd = findPeakBuf(buf, lsz, nch, self.limIdx, isFirst, ceil, self.prevSmp.asMutSlice(), &mut self.peakIdx, smpCnt, ns, &mut pv)
         if (pd == -1) {
           self.limState = LS_RELEASE
           self.gainRed[0] = self.gainRed[1]
@@ -449,6 +495,75 @@ impl LoudNorm {
       if (idx == lsz) idx = 0
     }
   }
+
+  /// The first 3 s.
+  fn fill(self: &mut Self, src: &[f64], gain: f64, all: f64) {
+    copy(self.buf.asMutSlice()[self.bufIdx..][..src.len], src)
+    for (var i: usize = 0; i < self.limSize; i++) self.limBuf.asMutSlice()[i] = self.buf.asSlice()[i] * gain * all
+    self.limIdx = 0
+    self.bufIdx = self.limSize
+  }
+  /// A frame of up to 100 ms goes in and the one of 210 ms before it comes out, or most of it.
+  fn change(self: &mut Self, sound: &AudioFrame, gains: Gains, out: &mut AudioFrame) {
+    const ns = @cast<usize>(sound.samples)
+    const nch = self.nch
+    var src: &[f64] = {}
+    if let .Some(p) = sound.samplePlanes<f64>() { src = p.row(0) }
+    var n: usize = 0
+    while (n < ns) {
+      // What is read is 210 ms in front of what is written, so a run of up to 100 ms does not read what it writes.
+      const run = fewer(fewer((ns - n) * nch, self.limSize - self.limIdx), fewer(self.bufSize - self.prevBufIdx, self.bufSize - self.bufIdx))
+      const to = self.limBuf.asMutSlice()[self.limIdx..][..run]
+      amplify(to, self.buf.asSlice()[self.bufIdx..][..run], nch, n, ns, gains.first, gains.next, gains.all)
+      copy(self.buf.asMutSlice()[self.prevBufIdx..][..run], src[n * nch..][..run])
+      n += run / nch
+      self.limIdx = (self.limIdx + run) % self.limSize
+      self.prevBufIdx = (self.prevBufIdx + run) % self.bufSize
+      self.bufIdx = (self.bufIdx + run) % self.bufSize
+    }
+    const sub = (frameSizeMs(@cast<usize>(sound.sampleRate), 100) - ns) * nch
+    self.limIdx = (self.limIdx + sub) % self.limSize
+    // The limiter writes `ns` samples.
+    if let .Some(p) = out.samplePlanesMut<f64>() {
+      var planes = p
+      self.truePeakLimiter(planes.row(0), @cast<i32>(ns), false)
+    }
+  }
+}
+
+impl LoudNorm {
+  /// The limiter itself. No frame is on its way.
+  fn limiter(self: &mut Self) -> &mut Limiter {
+    // SAFETY: there is no job.
+    return unsafe { &mut (*sharedOf(&self.shared)).limiter }
+  }
+  /// Whether nobody has to know a frame that goes out before the next one comes in.
+  fn isAhead(self: &Self) -> bool { return self.frameType == FT_INNER && self.aboveThresh && self.opts.print_format == 0 }
+
+  /// Starts to make `out`. Fewer than `MOST_FRAMES` are on their way.
+  fn start(self: &mut Self, env: &Env, sound: AudioFrame, gains: Gains, out: AudioFrame) -> Result<void, Error> {
+    // SAFETY: what was here before is taken, so its job has ended.
+    unsafe {
+      (*sharedOf(&self.shared)).slots[self.started % MOST_FRAMES] = { .sound = .Some(sound), .gains = gains, .out = .Some(out) }
+    }
+    const w = try AnyWork.new(env.alloc, Limiting { .shared = self.shared.clone(), .index = self.started })
+    self.started++
+    if let .Some(back) = try self.turns.start(env.jobs, w) {
+      var mine = back
+      mine.run(env.jobs)
+    }
+    return .Ok()
+  }
+  /// The oldest frame that was started.
+  fn take(self: &mut Self, env: &Env) -> Option<AudioFrame> {
+    if (self.taken == self.started) return .None
+    self.shared.get().ended.await(self.taken + 1, env.waiter())
+    const at = self.taken % MOST_FRAMES
+    self.taken++
+    // SAFETY: that job has ended.
+    return unsafe { replace(&mut (*sharedOf(&self.shared)).slots[at].out, .None) }
+  }
+
   fn runChunk(self: &mut Self, env: &Env, sound: &AudioFrame, pts: i64, pads: &mut dyn Pads) -> Result<void, Error> {
     const ns = @cast<usize>(sound.samples)
     var src: &[f64] = {}
@@ -459,12 +574,11 @@ impl LoudNorm {
     const sf3000 = frameSizeMs(self.sr, 3000)
     // C always measures. Nobody can see that of what comes in once the gains are known, or that of what goes out once it was loud enough.
     const isShown = self.opts.print_format != 0
-    self.collect(env)
+    self.collectTo(env, self.isAhead() ? MOST_FRAMES - 1 : 0)
     if let .Some(m) = &mut self.r128In {
-      const rin = m.get(env)
-      rin.setFull(isShown || self.frameType == FT_FIRST)
+      if (m.waiting() == 0) m.get(env).setFull(isShown || self.frameType == FT_FIRST)
       if (self.frameType == FT_INNER) try m.start(env, sound.share())
-      else if (isShown || self.frameType == FT_FIRST) rin.addFrames(src, ns)
+      else if (isShown || self.frameType == FT_FIRST) m.get(env).addFrames(src, ns)
     }
     if let .Some(rout) = &mut self.r128Out { rout.setFull(isShown) }
 
@@ -472,7 +586,8 @@ impl LoudNorm {
       const global = match &mut self.r128In { .Some(m) => m.get(env).loudnessGlobal(), .None => -70.0, }
       const tp = match &mut self.r128In { .Some(m) => m.get(env).maxSamplePeak(), .None => 1.0, }
       const off = math.pow(10.0, (self.opts.i - global) / 20.0)
-      self.offset = (tp * off < self.targetTp || tp <= 0.0) ? off : self.targetTp / tp
+      const most = self.limiter().targetTp
+      self.offset = (tp * off < most || tp <= 0.0) ? off : most / tp
       self.frameType = FT_LINEAR
     }
 
@@ -488,8 +603,6 @@ impl LoudNorm {
     for (var i: usize = 0; i < 29; i++) self.pts[i] = self.pts[i + 1]
 
     if (self.frameType == FT_FIRST) {
-      for (var i: usize = 0; i < ns * nch; i++) self.buf.asMutSlice()[self.bufIdx + i] = src[i]
-      self.bufIdx += ns * nch
       const st = match &mut self.r128In { .Some(m) => m.get(env).loudnessShortterm(), .None => -70.0, }
       var envSt: f64 = 0.0
       if (st < self.opts.measured_thresh) {
@@ -502,21 +615,14 @@ impl LoudNorm {
       const d0 = math.pow(10.0, envSt / 20.0)
       for (var i: usize = 0; i < 30; i++) self.delta[i] = d0
       self.prevDelta = d0
-      self.bufIdx = 0
-      self.limIdx = 0
-      for (var n: usize = 0; n < self.limSize / nch; n++) {
-        for (var c: usize = 0; c < nch; c++) {
-          self.limBuf.asMutSlice()[self.limIdx + c] = self.buf.asSlice()[self.bufIdx + c] * d0 * self.offset
-        }
-        self.limIdx = after(self.limIdx, nch, self.limSize)
-        self.bufIdx += nch
-      }
+      const offset = self.offset
+      self.limiter().fill(src[..ns * nch], d0, offset)
       var out = try newSound(env.alloc, ol, @cast<u32>(sf100))
       out.pts = .Some(pts)
       if let .Some(_dp) = out.samplePlanesMut<f64>() {
         var _dp2 = _dp
         const dst = _dp2.row(0)
-        self.truePeakLimiter(dst, @cast<i32>(sf100))
+        self.limiter().truePeakLimiter(dst, @cast<i32>(sf100), true)
         if (isShown || !self.aboveThresh) if let .Some(rout) = &mut self.r128Out { rout.addFrames(dst, sf100) }
       }
       self.frameType = FT_INNER
@@ -524,49 +630,38 @@ impl LoudNorm {
     }
 
     if (self.frameType == FT_INNER) {
-      const gain = self.gauss((self.index + 10) % 30)
-      const gainNext = self.gauss((self.index + 11) % 30)
-      var n: usize = 0
-      while (n < ns) {
-        // What is read is 210 ms in front of what is written, so a run of up to 100 ms does not read what it writes.
-        const run = fewer(fewer((ns - n) * nch, self.limSize - self.limIdx), fewer(self.bufSize - self.prevBufIdx, self.bufSize - self.bufIdx))
-        const to = self.limBuf.asMutSlice()[self.limIdx..][..run]
-        amplify(to, self.buf.asSlice()[self.bufIdx..][..run], nch, n, ns, gain, gainNext, self.offset)
-        copy(self.buf.asMutSlice()[self.prevBufIdx..][..run], src[n * nch..][..run])
-        n += run / nch
-        self.limIdx = (self.limIdx + run) % self.limSize
-        self.prevBufIdx = (self.prevBufIdx + run) % self.bufSize
-        self.bufIdx = (self.bufIdx + run) % self.bufSize
+      const isAhead = self.isAhead()
+      const gains: Gains = {
+        .first = self.gauss((self.index + 10) % 30), .next = self.gauss((self.index + 11) % 30), .all = self.offset
       }
-      const sub = (sf100 - ns) * nch
-      self.limIdx = (self.limIdx + sub) % self.limSize
-      // SAFETY: the limiter writes `ns` samples.
-      var out = try unsafe {
-        AudioFrame.toFill(env.alloc, ol.sampleFormat, ol.layout, ol.sampleRate, @cast<u32>(ns))
-      }
+      var out = try AudioFrame.unwritten(env.alloc, ol.sampleFormat, ol.layout, ol.sampleRate, @cast<u32>(ns))
       out.pts = .Some(usePts)
-      if let .Some(_dp) = out.samplePlanesMut<f64>() {
-        var _dp2 = _dp
-        const dst = _dp2.row(0)
-        self.truePeakLimiter(dst, @cast<i32>(ns))
-        if (isShown || !self.aboveThresh) if let .Some(rout) = &mut self.r128Out { rout.addFrames(dst, ns) }
+      self.prevNbSamples = ns
+      if (isAhead) {
+        self.index = (self.index + 1) % 30
+        return self.start(env, sound.share(), gains, out)
+      }
+      self.limiter().change(sound, gains, &mut out)
+      if let .Some(p) = out.samplePlanes<f64>() {
+        if (isShown || !self.aboveThresh) if let .Some(rout) = &mut self.r128Out { rout.addFrames(p.row(0), ns) }
       }
       self.index = (self.index + 1) % 30
-      if (!self.aboveThresh) self.collect(env)
-      self.prevNbSamples = ns
+      if (!self.aboveThresh) self.collectTo(env, 0)
       return pads.give(0, .Audio(out))
     }
 
     if (self.frameType == FT_FINAL) {
       const gain = self.gauss((self.index + 10) % 30)
-      self.limIdx = 0
+      const offset = self.offset
+      const l = self.limiter()
+      l.limIdx = 0
       var sIdx: usize = 0
-      for (var n: usize = 0; n < self.limSize / nch; n++) {
+      for (var n: usize = 0; n < l.limSize / nch; n++) {
         for (var c: usize = 0; c < nch; c++) {
-          self.limBuf.asMutSlice()[self.limIdx + c] = src[sIdx + c] * gain * self.offset
+          l.limBuf.asMutSlice()[l.limIdx + c] = src[sIdx + c] * gain * offset
         }
         sIdx += nch
-        self.limIdx = after(self.limIdx, nch, self.limSize)
+        l.limIdx = after(l.limIdx, nch, l.limSize)
       }
       var out = try newSound(env.alloc, ol, @cast<u32>(ns))
       out.pts = .Some(usePts)
@@ -576,13 +671,13 @@ impl LoudNorm {
         var dOff: usize = 0
         var i: usize = 0
         while (i < ns / sf100) {
-          self.truePeakLimiter(dst[dOff..], @cast<i32>(sf100))
+          l.truePeakLimiter(dst[dOff..], @cast<i32>(sf100), false)
           for (var n: usize = 0; n < sf100; n++) {
             for (var c: usize = 0; c < nch; c++) {
-              self.limBuf.asMutSlice()[self.limIdx + c] = sIdx < ns * nch ? src[sIdx + c] * gain * self.offset : 0.0
+              l.limBuf.asMutSlice()[l.limIdx + c] = sIdx < ns * nch ? src[sIdx + c] * gain * offset : 0.0
             }
             if (sIdx < ns * nch) sIdx += nch
-            self.limIdx = after(self.limIdx, nch, self.limSize)
+            l.limIdx = after(l.limIdx, nch, l.limSize)
           }
           dOff += sf100 * nch
           i++
@@ -614,9 +709,9 @@ impl Filter for LoudNorm {
     return .Ok(true)
   }
   fn configure(self: &mut Self, env: &Env, _: u32, links: &mut dyn FilterSetup) -> Result<void, Error> {
-    const l = links.input(0)
-    self.sr = @cast<usize>(l.sampleRate)
-    self.nch = @cast<usize>(l.layout.channels)
+    const from = links.input(0)
+    self.sr = @cast<usize>(from.sampleRate)
+    self.nch = @cast<usize>(from.layout.channels)
     var rIn = try Ebur128.new(env.alloc, self.nch, self.sr)
     var rOut = try Ebur128.new(env.alloc, self.nch, self.sr)
     if (self.nch == 1 && self.opts.dual_mono) {
@@ -625,35 +720,52 @@ impl Filter for LoudNorm {
     }
     self.r128In = .Some(try Meter.new(env.alloc, rIn))
     self.r128Out = .Some(rOut)
-    self.bufSize = frameSizeMs(self.sr, 3000) * self.nch
-    self.limSize = frameSizeMs(self.sr, 210) * self.nch
-    self.buf.clear()
-    self.limBuf.clear()
-    self.prevSmp.clear()
-    _ = try (self.buf.pushRepeated(0.0, self.bufSize) |> Result.mapErr(noMemory))
-    _ = try (self.limBuf.pushRepeated(0.0, self.limSize) |> Result.mapErr(noMemory))
-    _ = try (self.prevSmp.pushRepeated(0.0, self.nch) |> Result.mapErr(noMemory))
     self.initGauss()
-    self.bufIdx = 0
-    self.prevBufIdx = 0
-    self.limIdx = 0
     self.index = 1
-    self.limState = LS_OUT
     self.offset = math.pow(10.0, self.offset / 20.0)
-    self.targetTp = math.pow(10.0, self.opts.tp / 20.0)
-    self.atkLen = @cast<i32>(frameSizeMs(self.sr, 10))
-    self.relLen = @cast<i32>(frameSizeMs(self.sr, 100))
+    const sr = self.sr
+    const nch = self.nch
+    const tp = self.opts.tp
+    const l = self.limiter()
+    l.nch = nch
+    l.bufSize = frameSizeMs(sr, 3000) * nch
+    l.limSize = frameSizeMs(sr, 210) * nch
+    l.buf.clear()
+    l.limBuf.clear()
+    l.prevSmp.clear()
+    _ = try (l.buf.pushRepeated(0.0, l.bufSize) |> Result.mapErr(noMemory))
+    _ = try (l.limBuf.pushRepeated(0.0, l.limSize) |> Result.mapErr(noMemory))
+    _ = try (l.prevSmp.pushRepeated(0.0, nch) |> Result.mapErr(noMemory))
+    l.bufIdx = 0
+    l.prevBufIdx = 0
+    l.limIdx = 0
+    l.limState = LS_OUT
+    l.targetTp = math.pow(10.0, tp / 20.0)
+    l.atkLen = @cast<i32>(frameSizeMs(sr, 10))
+    l.relLen = @cast<i32>(frameSizeMs(sr, 100))
     return .Ok()
   }
   fn activate(self: &mut Self, env: &Env, pads: &mut dyn Pads) -> Result<void, Error> {
     if (passRefusal(pads, 0, 0)) return .Ok()
-    const n = @cast<u32>(frameSizeMs(self.sr, self.frameType == FT_FIRST ? 3000 : 100))
-    const got: Option<Frame> = self.frameType == FT_LINEAR ? pads.take(0) : try pads.takeSamples(env, 0, n, n)
-    if let .Some(f) = got {
-      const s = match f { .Audio(x) => x, _ => { return .Err(.InvalidArgument) }, }
-      try self.runChunk(env, &s, match s.pts { .Some(v) => v, .None => 0, }, pads)
+    while (true) {
+      // A frame that is on its way goes out when there is no room for another one, or at once when somebody minds the time.
+      if (self.started - self.taken == MOST_FRAMES || !env.mayWait) if let .Some(f) = self.take(env) {
+        try pads.give(0, .Audio(f))
+        if (env.mayWait) return .Ok()
+        continue
+      }
+      const n = @cast<u32>(frameSizeMs(self.sr, self.frameType == FT_FIRST ? 3000 : 100))
+      const got: Option<Frame> = self.frameType == FT_LINEAR ? pads.take(0) : try pads.takeSamples(env, 0, n, n)
+      if let .Some(f) = got {
+        const s = match f { .Audio(x) => x, _ => { return .Err(.InvalidArgument) }, }
+        const isAhead = self.isAhead()
+        try self.runChunk(env, &s, match s.pts { .Some(v) => v, .None => 0, }, pads)
+        if (isAhead) continue
+      }
+      break
     }
     if let .Some(e) = pads.ended(0) {
+      if let .Some(f) = self.take(env) { return pads.give(0, .Audio(f)) }
       try self.flush(env, pads)
       pads.end(0, e)
       return .Ok()
@@ -668,17 +780,20 @@ impl LoudNorm {
   fn flush(self: &mut Self, env: &Env, pads: &mut dyn Pads) -> Result<void, Error> {
     if (self.frameType == FT_INNER) {
       const sf100 = frameSizeMs(self.sr, 100)
-      const nb = (self.bufSize / self.nch) - self.prevNbSamples - (sf100 - self.prevNbSamples)
-      const off = ((self.limSize / self.nch) - sf100) * self.nch
-      self.bufIdx = (self.bufIdx + self.bufSize - off) % self.bufSize
+      const nch = self.nch
+      const before = self.prevNbSamples
+      const m = self.limiter()
+      const nb = (m.bufSize / nch) - before - (sf100 - before)
+      const off = ((m.limSize / nch) - sf100) * nch
+      m.bufIdx = (m.bufIdx + m.bufSize - off) % m.bufSize
       const l = *pads.input(0)
       var tail = try AudioFrame.new(env.alloc, l.sampleFormat, l.layout, l.sampleRate, @cast<u32>(nb))
       if let .Some(p) = tail.samplePlanesMut<f64>() {
         var planes = p
         const to = planes.row(0)
         for (var n: usize = 0; n < nb; n++) {
-          for (var c: usize = 0; c < self.nch; c++) to[n * self.nch + c] = self.buf.asSlice()[(self.bufIdx + c) % self.bufSize]
-          self.bufIdx = (self.bufIdx + self.nch) % self.bufSize
+          for (var c: usize = 0; c < nch; c++) to[n * nch + c] = m.buf.asSlice()[(m.bufIdx + c) % m.bufSize]
+          m.bufIdx = (m.bufIdx + nch) % m.bufSize
         }
       }
       self.frameType = FT_FINAL
@@ -773,6 +888,10 @@ impl Closing for LoudNorm {
   }
 }
 
+fn emptySlot() -> Slot {
+  return { .sound = .None, .gains = { 0.0, 0.0, 0.0 }, .out = .None }
+}
+
 fn openLoudNorm(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
   var opts: LoudOpts = { -24.0, 7.0, -2.0, 0.0, 0.0, 99.0, -70.0, 0.0, true, false, 0, .None }
   try setOptions<LoudOpts>(c.alloc, &mut opts, OPTIONS[..], c.options)
@@ -794,16 +913,20 @@ fn openLoudNorm(c: &mut FilterCreation) -> Result<AnyFilter, Error> {
       }
     }
   }
+  const a = c.alloc.asAllocRef()
+  const limiter: Limiter = {
+    0, 0.0, Vec<f64>.new(a), 0, 0, 0, Vec<f64>.new(a), 0, 0, Vec<f64>.new(a), LS_OUT, 0, 0, 0, 0, 0, {}
+  }
+  const shared: Shared = {
+    .limiter = limiter, .slots = { emptySlot(), emptySlot(), emptySlot() }, .ended = Progress.new()
+  }
   return AnyFilter.activeWithClosing<LoudNorm>(c.alloc, {
-    opts, ft, 0.0, off,
-    Vec<f64>.new(c.alloc.asAllocRef()), 0, 0, 0,
-    Vec<f64>.new(c.alloc.asAllocRef()), 0, 0,
-    Vec<f64>.new(c.alloc.asAllocRef()), LS_OUT, 0, 0, 0, 0, 0, {}, {}, {}, 0.0, 1, {}, false, 0, 0, 192000,
-    .None, .None, {}, 0,
+    opts, ft, off, {}, {}, 0.0, 1, {}, false, 0, 0, 192000, .None, .None, {}, 0, try (Arc.new(c.alloc, shared) |> Result.mapErr(noMemory)), 0, 0,
+    try Turns.new(c.alloc),
   })
 }
 
 pub const LOUDNORM_FILTER: FilterDesc = {
-  .name = "loudnorm", .license = 0, .flags = 0, .options = OPTIONS[..],
+  .name = "loudnorm", .license = 0, .flags = FILTER_LATE, .options = OPTIONS[..],
   .inputs = ONE_AUDIO[..], .outputs = ONE_AUDIO[..], .open = openLoudNorm,
 }
